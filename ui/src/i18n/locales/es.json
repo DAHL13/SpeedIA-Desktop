@@ -3,9 +3,17 @@
     "title": "SpeedIA",
     "subtitle": "Optimizador y lanzador de IA local"
   },
-  "stage0": {
-    "heading": "Base de la Etapa 0 lista",
-    "description": "La detección de hardware, el planificador de memoria GGUF y el autoajuste de llama.cpp aparecerán aquí en las próximas etapas."
+  "language": {
+    "label": "Idioma",
+    "en": "English",
+    "es": "Español"
+  },
+  "common": {
+    "unknown": "Desconocido",
+    "none": "Ninguno",
+    "yes": "Sí",
+    "no": "No",
+    "na": "N/D"
   },
   "status": {
     "heading": "Estado del entorno",
@@ -14,11 +22,107 @@
     "supported": "Soportada",
     "unsupported": "No soportada",
     "loading": "Cargando estado del núcleo...",
-    "previewOnly": "Ejecutando en vista previa del navegador sin el backend de Tauri."
+    "previewOnly": "Ejecutando en vista previa del navegador sin el backend de Tauri. Abre la aplicación de escritorio para detectar hardware y planificar modelos GGUF."
   },
-  "language": {
-    "label": "Idioma",
-    "en": "English",
-    "es": "Español"
+  "hardware": {
+    "heading": "Hardware detectado",
+    "refresh": "Actualizar",
+    "refreshing": "Detectando...",
+    "loading": "Detectando CPU, RAM, GPUs y estado de energía...",
+    "error": "No se pudo detectar el hardware del equipo.",
+    "cpu": "Procesador",
+    "cores": "Núcleos",
+    "coresValue": "{{physical}} físicos / {{logical}} lógicos",
+    "simd": "Instrucciones SIMD",
+    "ram": "Memoria del sistema (RAM)",
+    "ramTotalAvailable": "{{available}} disponibles de {{total}} totales",
+    "ramDetails": "Configuración de RAM",
+    "ramDetailsValue": "{{type}} · {{speed}} MT/s · {{channels}} canales · {{modules}} módulo(s)",
+    "os": "Sistema operativo",
+    "power": "Estado de energía",
+    "powerState": {
+      "ac": "Corriente alterna",
+      "battery": "Batería",
+      "unknown": "Desconocido"
+    },
+    "gpusHeading": "Dispositivos gráficos (GPU)",
+    "noGpus": "No se detectaron GPUs; se usará inferencia en CPU.",
+    "gpuKind": {
+      "integrated": "Integrada",
+      "dedicated": "Dedicada",
+      "unknown": "Desconocido"
+    },
+    "gpuSource": {
+      "engine": "llama.cpp",
+      "system": "API del SO",
+      "merged": "llama.cpp + SO"
+    },
+    "vramTotal": "VRAM",
+    "vramFree": "VRAM libre",
+    "sharedMem": "RAM compartida",
+    "backend": "Backend"
+  },
+  "planner": {
+    "heading": "Planificador de memoria GGUF",
+    "description": "Elige un archivo de modelo GGUF local para leer sus metadatos y estimar si cabe en tu RAM y VRAM.",
+    "chooseFile": "Elegir modelo GGUF",
+    "pathLabel": "Ruta del modelo (.gguf)",
+    "pathPlaceholder": "C:\\modelos\\llama-3.2-3b-q4_k_m.gguf",
+    "contextLabel": "Contexto objetivo",
+    "contextAuto": "Automático (hasta 4K)",
+    "kvTypeLabel": "Precisión caché KV",
+    "analyze": "Analizar",
+    "analyzing": "Analizando...",
+    "error": "No se pudo analizar el archivo GGUF seleccionado.",
+    "verdict": {
+      "fits": "Cabe holgadamente",
+      "fits_tight": "Cabe con margen justo",
+      "does_not_fit": "No cabe en la memoria disponible"
+    },
+    "maxContext": "Contexto máximo que cabe",
+    "targetContext": "Contexto evaluado",
+    "kvUpperBoundNote": "El tamaño de la caché KV es una cota superior estimada; modelos con ventana deslizante o híbridos usan menos.",
+    "modelSummary": "Metadatos del modelo",
+    "modelArch": "Arquitectura",
+    "modelQuant": "Cuantización",
+    "modelSize": "Tamaño de archivo",
+    "modelLayers": "Capas",
+    "modelHeads": "Cabezas (Q / KV)",
+    "modelMaxCtx": "Contexto máximo del modelo",
+    "modelMoe": "Mixture of Experts (MoE)",
+    "modelMoeValue": "{{experts}} expertos ({{active}} activos)",
+    "ramBreakdown": "Desglose de RAM",
+    "vramBreakdown": "Desglose de VRAM dedicada",
+    "requiredVsBudget": "{{required}} requeridos / {{budget}} presupuesto seguro (90 % disponible)",
+    "weights": "Pesos del modelo",
+    "kvCache": "Caché KV (cota superior)",
+    "computeBuffers": "Buffers de cómputo",
+    "osReserve": "Reserva del SO",
+    "layersOffloaded": "Capas en GPU",
+    "recommendations": "Recomendaciones del planificador",
+    "recMmap": "mmap",
+    "recMlock": "mlock",
+    "recGpuLayers": "Capas GPU (-ngl)",
+    "recCpuMoe": "Expertos MoE en CPU",
+    "warningsHeading": "Notas y advertencias",
+    "warningCodes": {
+      "kv_estimate_is_upper_bound": "La estimación de caché KV es una cota superior antes de optimizaciones del motor.",
+      "sliding_window_reduces_actual_kv": "El modelo usa ventana deslizante; el uso real de KV puede ser menor.",
+      "integrated_gpu_shared_memory": "La GPU integrada comparte la RAM del sistema; la memoria unificada determina el límite.",
+      "available_ram_unknown_fallback": "No se pudo leer la RAM disponible; se asumió el 50 % de la RAM total.",
+      "tight_memory_headroom": "El uso supera el 80 % del presupuesto seguro; evita aplicaciones pesadas en segundo plano.",
+      "does_not_fit": "La memoria estimada supera el 90 % de la disponible. Revisa las alternativas ordenadas."
+    },
+    "alternativesHeading": "Alternativas ordenadas",
+    "altFits": "Cabe",
+    "altNoFit": "Aún no cabe",
+    "altKind": {
+      "lower_context": "Menor contexto",
+      "quantized_kv_cache": "Caché KV cuantizada",
+      "cpu_gpu_split": "Reparto CPU / GPU",
+      "moe_expert_offload": "Reparto de expertos MoE",
+      "lower_quantization": "Cuantización menor"
+    },
+    "altRamVram": "RAM est.: {{ram}}"
   }
 }

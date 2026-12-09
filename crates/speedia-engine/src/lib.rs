@@ -1,9 +1,13 @@
 //! Inference engine abstraction for SpeedIA (`llama.cpp`, and later `Ollama`).
 
 pub mod error;
+pub mod probe;
 pub mod traits;
 
 pub use error::EngineError;
+pub use probe::{
+    EngineFitCapability, discover_llama_binary, probe_engine_devices, probe_fit_capability,
+};
 pub use traits::{
     DEFAULT_HOST, DEFAULT_PORT, Engine, EngineCapabilities, EngineKind, EngineLaunchRequest,
     EngineStatus,

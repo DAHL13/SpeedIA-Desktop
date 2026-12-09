@@ -7,7 +7,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | Etapa | Estado |
 | --- | --- |
 | 0 — Base del repositorio | Completada |
-| 1 — Hardware, GGUF y planificador de memoria | Pendiente |
+| 1 — Hardware, GGUF y planificador de memoria | Completada |
 | 2 — Gestión del motor | Pendiente |
 | 3 — Integración con Windows y seguridad | Pendiente |
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 0 — Base del repositorio (2026-12-08).
+Etapa 1 — Hardware, GGUF y planificador de memoria (2026-12-08).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -44,7 +44,10 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
    cargo build --workspace
    ```
 3. **Ejecución:**
-   - CLI de desarrollo: `cargo run -p speedia-cli -- info` o `cargo run -p speedia-cli -- detect`
+   - CLI de desarrollo:
+     - `cargo run -p speedia-cli -- info`
+     - `cargo run -p speedia-cli -- detect` (o `--json`, `--engine-bin <ruta>`)
+     - `cargo run -p speedia-cli -- plan <modelo.gguf>` (acepta `--ctx`, `--kv-type f16|q8-0|q4-0`, `--json`, `--engine-bin`, `--compare-log`)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
 
 ## Verificaciones reales
@@ -61,20 +64,41 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **GitHub Actions:** `actions/checkout@v7`, `actions/setup-node@v7` (`node-version: "24"`), `dtolnay/rust-toolchain@stable`, `Swatinem/rust-cache@v2`.
 - **Resultados locales verificados:** `npm run typecheck`, `npm run test` (2/2), `npm run build`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (10/10 en 5 crates), `cargo build --workspace` y lanzamiento de ventana Tauri en Windows en verde.
 
+### Etapa 1
+- **Crates y paquetes añadidos/verificados:** `sha2 0.11.3`, `sysinfo 0.40.5` (`default-features = false, features = ["system"]`), `wmi 0.18.4` (`default-features = false`, solo Windows), `windows 0.62.2` (solo Windows: `Win32_Foundation`, `Win32_System_Power`, `Win32_Graphics_Dxgi`), `tauri-plugin-dialog 2.9.0` y `@tauri-apps/plugin-dialog 2.9.0`.
+- **Diferencias de API verificadas en crates:**
+  - `sysinfo 0.40.5`: `System::new_with_specifics(...)`, `System::physical_core_count()`, `System::long_os_version()`, `System::os_version()` y `System::name()` devuelven `Result<_, sysinfo::Error>` en lugar de `Option`/`Self`.
+  - `wmi 0.18.4`: `WMIConnection::new()` no toma argumentos (inicializa COM internamente con `CoIncrementMTAUsage`); en `speedia-platform` se ejecuta en un `std::thread::spawn` dedicado para aislar el apartamento COM frente al hilo UI de WebView2.
+  - `llama.cpp`: no había binarios (`llama-cli`, `llama-server`, `llama-bench`, `llama-fit-params`) instalados en el equipo durante la Etapa 1; `speedia-engine::probe` implementa la detección previa de `--list-devices` y `--fit` vía `--help` más búsqueda de `llama-fit-params`, quedando lista la validación en vivo con modelo real para la Etapa 2.
+- **Fixtures GGUF creados en `tests/fixtures/`:** `small_3b_q4_k_m.gguf` (393 B), `large_70b_q4_k_m.gguf` (394 B), `moe_mixtral_8x7b_q4_k_m.gguf` (462 B) y `gemma_sliding_q8_0.gguf` (636 B, incluye `tokenizer.ggml.tokens` para probar el salto de arreglos sin asignaciones).
+- **Verificación en el equipo del usuario (`speedia-cli detect`):**
+  - CPU: `AMD Ryzen 5 7530U with Radeon Graphics` (`x86_64`), `6 physical / 12 logical`, SIMD `sse4.2, avx, avx2, fma, f16c`.
+  - RAM: `29.84 GiB total | 16.15 GiB available`, `2` módulos `DDR4`, `3200 MT/s`, `2` canales (`P0 CHANNEL A` / `P0 CHANNEL B`).
+  - GPU: `AMD Radeon (TM) Graphics (Integrated)`, `VRAM: 1.98 GiB`, `Shared: 14.92 GiB` vía DXGI (backend/VRAM libre marcados como `Unknown` con motivo cuando no hay binario de `llama.cpp`).
+  - SO y energía: `Windows 11 Pro` (`11 (26300)`), `AC power`.
+- **Verificación CLI `plan` sobre fixtures:** `small_3b_q4_k_m.gguf` (`FITS`, ctx máx `85699`), `large_70b_q4_k_m.gguf --ctx 131072` (`DOES NOT FIT`, ctx máx `30203`, alternativas ordenadas), `moe_mixtral_8x7b_q4_k_m.gguf --json` (JSON válido con `suggested_cpu_moe: true` y alternativa `moe_expert_offload`).
+- **Resultados locales verificados:**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (5/5 en 2 archivos: `format.test.ts` 3, `i18n/index.test.ts` 2), `npm run build` limpio.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (33/33: `speedia-core` 19 unit + 2 fixtures, `speedia-platform` 4, `speedia-engine` 4, `speedia-cli` 1, `speedia-app` 3) y `cargo build --workspace` en verde.
+
 ## Decisiones tomadas durante la implementación
 
 - **Rust edition 2024 y resolver 3** · aprovechar la versión estable vigente (`1.100.1`) desde el inicio · Etapa 0.
 - **Trait `Engine` síncrono en Etapa 0** (`probe`, `build_command`, `start`, `stop`, `status`) con validación estricta de host loopback (`127.0.0.1`, `localhost`, `::1`) y puerto > 0 · evita introducir `async_trait` prematuramente antes de definir la gestión de procesos/HTTP en Etapa 2 · Etapa 0.
-- **`WindowsPlatform` devuelve `PlatformError::NotImplemented` en sus stubs; `LinuxPlatform` y `MacOsPlatform` devuelven `PlatformError::Unsupported`** · distingue claramente lo pendiente de Windows (Etapas 1 y 3) de las plataformas aún no soportadas (Etapa 8) · Etapa 0.
+- **`WindowsPlatform` devuelve `PlatformError::NotImplemented` en sus stubs; `LinuxPlatform` y `MacOsPlatform` devuelven `PlatformError::Unsupported`** · distingue claramente lo pendiente de Windows (Etapa 3) de las plataformas aún no soportadas (Etapa 8) · Etapa 0 / Etapa 1.
 - **Servidor Vite fijado en `127.0.0.1:1420`** · cumple la regla de red local únicamente en loopback · Etapa 0.
 - **Iconos generados con `tauri icon` conservando solo los formatos de escritorio** (PNG, ICO, ICNS) · evita ruido de carpetas móviles (`android/`, `ios/`) en esta app de escritorio · Etapa 0.
 - **Repositorio remoto en GitHub:** `DAHL13/SpeedIA-local-AI-tuner-launcher` (`https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher`) · Etapa 0.
+- **Enumeración DXGI (`IDXGIFactory1`) para GPUs del sistema en Windows + hilo dedicado para WMI (`Win32_PhysicalMemory`)** · DXGI reporta exactamente memoria dedicada vs compartida y `VendorId`/`DeviceId` sin desbordar los 4 GiB de `Win32_VideoController.AdapterRAM`; aislar WMI en un hilo propio evita colisiones COM STA/MTA con Tauri WebView2 · Etapa 1.
+- **Tipo `Detected<T>` (`known` / `unknown` con motivo) en `HardwareFingerprint`** · garantiza serialización explícita y cero panics en toda detección de hardware · Etapa 1.
+- **Dependencias Windows (`windows`, `wmi`) bajo `target.'cfg(target_os = "windows")'`** · mantiene compilando y pasando tests el workspace en Linux y macOS en CI · Etapa 1.
 
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
-- No hay bloqueos pendientes para comenzar la Etapa 1 (`docs/plan/ETAPA_1_hardware-planificador.md`).
+- No hay un binario real de `llama.cpp` ni un archivo GGUF completo con tensores instalado en el equipo todavía: en la Etapa 2 (gestión/descarga del motor) se deberá validar en vivo `--list-devices`, el contraste de tamaño KV en logs (`compare_kv_estimate`) y `--fit` / `llama-fit-params` con un modelo pequeño real.
 
 ## Historial
 
 - **2026-12-08 — Etapa 0:** Base del repositorio creada y verificada (workspace Rust, Tauri 2 + React/TS/Vite + i18n es/en, traits `Platform` y `Engine`, CLI stub, CI multiplataforma en GitHub Actions, documentación y plantillas).
+- **2026-12-08 — Etapa 1:** Detección de hardware (`HardwareFingerprint` + `sysinfo` + WMI RAM + DXGI GPUs + estado de energía), lector GGUF mínimo v2/v3 con fixtures, planificador de memoria RAM/VRAM con alternativas ordenadas, subcomandos `detect` y `plan` en `speedia-cli`, comandos IPC y pantalla mínima localizada en Tauri + React.

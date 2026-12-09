@@ -1,6 +1,9 @@
 //! Pure, OS- and UI-agnostic core domain types and helpers for SpeedIA.
 
 pub mod error;
+pub mod gguf;
+pub mod hardware;
+pub mod planner;
 
 pub use error::CoreError;
 

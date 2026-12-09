@@ -3,9 +3,17 @@
     "title": "SpeedIA",
     "subtitle": "Local AI Tuner & Launcher"
   },
-  "stage0": {
-    "heading": "Stage 0 Foundation Ready",
-    "description": "Hardware detection, GGUF memory planning, and llama.cpp auto-tuning will appear here in upcoming stages."
+  "language": {
+    "label": "Language",
+    "en": "English",
+    "es": "Español"
+  },
+  "common": {
+    "unknown": "Unknown",
+    "none": "None",
+    "yes": "Yes",
+    "no": "No",
+    "na": "N/A"
   },
   "status": {
     "heading": "Runtime Status",
@@ -14,11 +22,107 @@
     "supported": "Supported",
     "unsupported": "Unsupported",
     "loading": "Loading backend status...",
-    "previewOnly": "Running in browser preview mode without Tauri backend."
+    "previewOnly": "Running in browser preview mode without Tauri backend. Launch the desktop app to inspect hardware and plan GGUF models."
   },
-  "language": {
-    "label": "Language",
-    "en": "English",
-    "es": "Español"
+  "hardware": {
+    "heading": "Detected Hardware",
+    "refresh": "Refresh",
+    "refreshing": "Detecting...",
+    "loading": "Detecting CPU, RAM, GPUs, and power state...",
+    "error": "Could not detect host hardware.",
+    "cpu": "Processor",
+    "cores": "Cores",
+    "coresValue": "{{physical}} physical / {{logical}} logical",
+    "simd": "Instruction sets",
+    "ram": "System Memory (RAM)",
+    "ramTotalAvailable": "{{available}} available of {{total}} total",
+    "ramDetails": "RAM configuration",
+    "ramDetailsValue": "{{type}} · {{speed}} MT/s · {{channels}} ch · {{modules}} DIMM(s)",
+    "os": "Operating System",
+    "power": "Power Source",
+    "powerState": {
+      "ac": "AC Power",
+      "battery": "Battery",
+      "unknown": "Unknown"
+    },
+    "gpusHeading": "Graphics Devices (GPU)",
+    "noGpus": "No GPU devices detected; CPU inference will be used.",
+    "gpuKind": {
+      "integrated": "Integrated",
+      "dedicated": "Dedicated",
+      "unknown": "Unknown"
+    },
+    "gpuSource": {
+      "engine": "llama.cpp",
+      "system": "OS API",
+      "merged": "llama.cpp + OS"
+    },
+    "vramTotal": "VRAM",
+    "vramFree": "Free VRAM",
+    "sharedMem": "Shared RAM",
+    "backend": "Backend"
+  },
+  "planner": {
+    "heading": "GGUF Memory Planner",
+    "description": "Select a local GGUF model file to inspect its metadata and estimate whether it fits in your RAM and VRAM.",
+    "chooseFile": "Choose GGUF Model",
+    "pathLabel": "Model file path (.gguf)",
+    "pathPlaceholder": "C:\\models\\llama-3.2-3b-q4_k_m.gguf",
+    "contextLabel": "Target context",
+    "contextAuto": "Auto (up to 4K)",
+    "kvTypeLabel": "KV Cache precision",
+    "analyze": "Analyze Fit",
+    "analyzing": "Analyzing...",
+    "error": "Could not analyze the selected GGUF file.",
+    "verdict": {
+      "fits": "Fits comfortably",
+      "fits_tight": "Fits with tight headroom",
+      "does_not_fit": "Does not fit in available memory"
+    },
+    "maxContext": "Max fitting context",
+    "targetContext": "Evaluated context",
+    "kvUpperBoundNote": "KV cache size is an upper-bound estimate; sliding-window or hybrid models may use less.",
+    "modelSummary": "Model Metadata",
+    "modelArch": "Architecture",
+    "modelQuant": "Quantization",
+    "modelSize": "File size",
+    "modelLayers": "Layers",
+    "modelHeads": "Heads (Q / KV)",
+    "modelMaxCtx": "Trained context",
+    "modelMoe": "Mixture of Experts",
+    "modelMoeValue": "{{experts}} experts ({{active}} active)",
+    "ramBreakdown": "System RAM Breakdown",
+    "vramBreakdown": "Dedicated VRAM Breakdown",
+    "requiredVsBudget": "{{required}} required / {{budget}} safe budget (90% of available)",
+    "weights": "Model weights",
+    "kvCache": "KV cache (upper bound)",
+    "computeBuffers": "Compute buffers",
+    "osReserve": "OS reserve",
+    "layersOffloaded": "Offloaded layers",
+    "recommendations": "Planner Recommendations",
+    "recMmap": "mmap",
+    "recMlock": "mlock",
+    "recGpuLayers": "GPU layers (-ngl)",
+    "recCpuMoe": "CPU MoE offload",
+    "warningsHeading": "Notes & Warnings",
+    "warningCodes": {
+      "kv_estimate_is_upper_bound": "KV cache estimate is an upper bound before engine-specific optimizations.",
+      "sliding_window_reduces_actual_kv": "Model uses sliding window attention; actual KV memory can be lower.",
+      "integrated_gpu_shared_memory": "Integrated GPU shares system RAM; total fit is governed by unified memory.",
+      "available_ram_unknown_fallback": "Available RAM could not be read; conservatively assumed 50% of total RAM.",
+      "tight_memory_headroom": "Memory usage exceeds 80% of the safe budget; avoid heavy background apps.",
+      "does_not_fit": "Estimated footprint exceeds 90% of available memory. Consider one of the alternatives below."
+    },
+    "alternativesHeading": "Ordered Alternatives",
+    "altFits": "Fits",
+    "altNoFit": "Still too large",
+    "altKind": {
+      "lower_context": "Lower context",
+      "quantized_kv_cache": "Quantized KV cache",
+      "cpu_gpu_split": "CPU / GPU split",
+      "moe_expert_offload": "MoE expert offload",
+      "lower_quantization": "Lower quantization"
+    },
+    "altRamVram": "Est. RAM: {{ram}}"
   }
 }

@@ -1,0 +1,26 @@
+import { describe, expect, it } from "vitest";
+
+import { formatBytes, formatPercent, formatQuantization, formatTokens } from "./format";
+
+describe("format utilities", () => {
+  it("formats byte counts into GiB, MiB, KiB, and B", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2.0 KiB");
+    expect(formatBytes(448 * 1024 * 1024)).toBe("448.0 MiB");
+    expect(formatBytes(16 * 1024 * 1024 * 1024)).toBe("16.00 GiB");
+  });
+
+  it("formats token counts and percentages cleanly", () => {
+    expect(formatTokens(0)).toBe("0");
+    expect(formatTokens(4096)).toContain("(4K)");
+    expect(formatPercent(8, 10)).toBe("80%");
+    expect(formatPercent(5, 0)).toBe("0%");
+  });
+
+  it("formats known and unknown quantization values", () => {
+    expect(formatQuantization("q4_k_m")).toBe("Q4_K_M");
+    expect(formatQuantization({ unknown: { file_type: 99 } })).toBe("UNKNOWN (99)");
+    expect(formatQuantization({ unknown: { file_type: null } })).toBe("UNKNOWN");
+  });
+});

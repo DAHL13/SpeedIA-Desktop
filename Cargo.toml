@@ -18,6 +18,8 @@ repository = "https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher"
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -25,4 +27,5 @@ clap = { version = "4.6.10", features = ["derive"] }
 tauri = { version = "2.13.0", features = [] }
 tauri-build = { version = "2.8.0", features = [] }
 speedia-core = { path = "crates/speedia-core" }
+speedia-engine = { path = "crates/speedia-engine" }
 speedia-platform = { path = "crates/speedia-platform" }

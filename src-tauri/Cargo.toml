@@ -19,9 +19,11 @@ tauri-build.workspace = true
 
 [dependencies]
 tauri.workspace = true
+tauri-plugin-dialog = "2.9.0"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 speedia-core.workspace = true
+speedia-engine.workspace = true
 speedia-platform.workspace = true

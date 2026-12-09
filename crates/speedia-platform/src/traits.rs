@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 
 use crate::PlatformError;
 
@@ -61,4 +62,10 @@ pub trait Platform: Send + Sync {
         pid: u32,
         priority: ProcessPriority,
     ) -> Result<(), PlatformError>;
+
+    /// Reads physical RAM hardware metadata (speed, channels, memory type) from the OS.
+    fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError>;
+
+    /// Lists GPUs reported by the OS graphics subsystem for integrated/dedicated classification.
+    fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError>;
 }

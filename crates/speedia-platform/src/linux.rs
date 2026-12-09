@@ -1,3 +1,5 @@
+use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+
 use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessPriority};
 
 /// Linux platform adapter (unsupported until Stage 8).
@@ -60,6 +62,20 @@ impl Platform for LinuxPlatform {
         Err(PlatformError::Unsupported {
             platform: self.name(),
             operation: "set_process_priority",
+        })
+    }
+
+    fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "ram_hardware_details",
+        })
+    }
+
+    fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "system_gpus",
         })
     }
 }

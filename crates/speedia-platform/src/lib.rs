@@ -1,16 +1,20 @@
 //! Cross-platform OS abstraction for SpeedIA.
 
 pub mod error;
+pub mod hardware;
 pub mod linux;
 pub mod macos;
 pub mod traits;
 pub mod windows;
 
 pub use error::PlatformError;
+pub use hardware::detect_hardware;
 pub use linux::LinuxPlatform;
 pub use macos::MacOsPlatform;
 pub use traits::{Platform, PowerPlan, PowerSource, ProcessPriority};
 pub use windows::WindowsPlatform;
+
+use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 
 /// Fallback adapter for operating systems other than Windows, Linux, and macOS.
 #[derive(Debug, Default, Clone, Copy)]
@@ -65,6 +69,20 @@ impl Platform for UnsupportedPlatform {
         Err(PlatformError::Unsupported {
             platform: self.name(),
             operation: "set_process_priority",
+        })
+    }
+
+    fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "ram_hardware_details",
+        })
+    }
+
+    fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "system_gpus",
         })
     }
 }
@@ -132,21 +150,43 @@ mod tests {
                 operation: "set_process_priority",
             })
         );
+        assert_eq!(
+            platform.ram_hardware_details(),
+            Err(PlatformError::Unsupported {
+                platform: expected_name,
+                operation: "ram_hardware_details",
+            })
+        );
+        assert_eq!(
+            platform.system_gpus(),
+            Err(PlatformError::Unsupported {
+                platform: expected_name,
+                operation: "system_gpus",
+            })
+        );
     }
 
     #[test]
-    fn windows_platform_exposes_stage0_stubs() {
+    fn windows_platform_exposes_stage1_queries_and_stage3_stubs() {
         let win = WindowsPlatform::new();
         assert_eq!(win.name(), "windows");
         assert!(win.is_supported());
         assert!(win.supports_tray());
-        assert_eq!(
-            win.power_source(),
-            Err(PlatformError::NotImplemented {
-                platform: "windows",
-                operation: "power_source",
-            })
-        );
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(win.power_source().is_ok());
+            assert!(win.ram_hardware_details().is_ok());
+            assert!(win.system_gpus().is_ok());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(matches!(
+                win.power_source(),
+                Err(PlatformError::Unsupported { .. })
+            ));
+        }
+
         assert_eq!(
             win.active_power_plan(),
             Err(PlatformError::NotImplemented {
@@ -175,6 +215,21 @@ mod tests {
                 operation: "set_process_priority",
             })
         );
+    }
+
+    #[test]
+    fn detect_hardware_produces_valid_fingerprint_without_panicking() {
+        let current = current_platform();
+        let fp = detect_hardware(current.as_ref(), None);
+        fp.validate().expect("valid hardware schema");
+        assert!(fp.cpu.logical_cores.as_option().copied().unwrap_or(0) > 0);
+        assert!(fp.ram.total_bytes.as_option().copied().unwrap_or(0) > 0);
+        assert!(fp.ram.available_bytes.as_option().copied().unwrap_or(0) > 0);
+
+        let fallback = detect_hardware(&UnsupportedPlatform, None);
+        fallback.validate().expect("valid fallback schema");
+        assert!(!fallback.power.is_known());
+        assert!(!fallback.ram.speed_mts.is_known());
     }
 
     #[test]

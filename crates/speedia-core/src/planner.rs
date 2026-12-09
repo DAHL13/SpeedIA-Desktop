@@ -1,0 +1,1228 @@
+//! Pure memory planner and engine validation helpers for GGUF models.
+
+use serde::{Deserialize, Serialize};
+
+use crate::OptimizationGoal;
+use crate::gguf::{GgufMetadata, ModelInfo};
+use crate::hardware::{GpuInfo, HardwareFingerprint};
+
+/// Versioned schema identifier for [`MemoryPlan`] outputs.
+pub const PLAN_SCHEMA_V1: &str = "speedia.plan.v1";
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const MIN_OS_RESERVE_BYTES: u64 = 2 * GIB;
+const MIN_RAM_COMPUTE_BUFFER_BYTES: u64 = 512 * MIB;
+const MAX_RAM_COMPUTE_BUFFER_BYTES: u64 = 1024 * MIB;
+const MIN_VRAM_COMPUTE_BUFFER_BYTES: u64 = 256 * MIB;
+const MAX_VRAM_COMPUTE_BUFFER_BYTES: u64 = 1024 * MIB;
+const DEFAULT_CONTEXT_CAP: u32 = 4096;
+const MIN_USEFUL_CONTEXT: u32 = 512;
+
+/// KV cache precision supported by `llama.cpp` (`--cache-type-k` / `--cache-type-v`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheType {
+    #[default]
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl KvCacheType {
+    /// Bytes per KV element as specified in Stage 1 section 6.2.
+    pub fn bytes_per_element(self) -> f64 {
+        match self {
+            Self::F16 => 2.0,
+            Self::Q8_0 => 1.0625,
+            Self::Q4_0 => 0.5625,
+        }
+    }
+
+    /// CLI flag value expected by `llama.cpp`.
+    pub fn llama_flag_value(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+}
+
+/// Planning inputs controlling target context, KV quantization, and goal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlanRequest {
+    pub target_ctx: Option<u32>,
+    pub kv_cache_type: KvCacheType,
+    pub goal: Option<OptimizationGoal>,
+}
+
+/// Overall fit verdict produced by [`plan_memory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitStatus {
+    Fits,
+    FitsTight,
+    DoesNotFit,
+}
+
+/// RAM budget and consumption breakdown in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamBreakdown {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub budget_bytes: u64,
+    pub os_reserve_bytes: u64,
+    pub model_weights_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub compute_buffers_bytes: u64,
+    pub required_bytes: u64,
+    pub fits: bool,
+}
+
+/// Dedicated GPU VRAM budget and consumption breakdown in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramBreakdown {
+    pub gpu_name: String,
+    pub total_vram_bytes: u64,
+    pub usable_vram_bytes: u64,
+    pub budget_bytes: u64,
+    pub layers_offloaded: u32,
+    pub total_layers: u32,
+    pub model_weights_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub compute_buffers_bytes: u64,
+    pub required_bytes: u64,
+    pub fits: bool,
+}
+
+/// Non-benchmarked memory safety recommendations (section 5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRecommendations {
+    pub suggested_mmap: bool,
+    pub suggested_mlock: bool,
+    pub suggested_gpu_layers: Option<u32>,
+    pub suggested_cpu_moe: bool,
+}
+
+/// Category of actionable remediation when a configuration is tight or does not fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlternativeKind {
+    LowerContext,
+    QuantizedKvCache,
+    CpuGpuSplit,
+    MoeExpertOffload,
+    LowerQuantization,
+}
+
+/// A ranked alternative configuration evaluated by [`plan_memory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanAlternative {
+    pub kind: AlternativeKind,
+    pub label: String,
+    pub fits: bool,
+    pub target_ctx: u32,
+    pub kv_cache_type: KvCacheType,
+    pub gpu_layers: Option<u32>,
+    pub cpu_moe: bool,
+    pub quantization: String,
+    pub estimated_ram_required_bytes: u64,
+    pub estimated_vram_required_bytes: Option<u64>,
+}
+
+/// Machine-readable warning codes for localized UI presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanWarningCode {
+    KvEstimateIsUpperBound,
+    SlidingWindowReducesActualKv,
+    IntegratedGpuSharedMemory,
+    AvailableRamUnknownFallback,
+    TightMemoryHeadroom,
+    DoesNotFit,
+}
+
+/// Structured warning emitted alongside a [`MemoryPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanWarning {
+    pub code: PlanWarningCode,
+    pub message: String,
+}
+
+/// Complete memory fit analysis for a model + hardware pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPlan {
+    pub schema: String,
+    pub fits: bool,
+    pub status: FitStatus,
+    pub target_ctx: u32,
+    pub max_context_tokens: u32,
+    pub kv_cache_type: KvCacheType,
+    pub kv_is_upper_bound: bool,
+    pub ram: RamBreakdown,
+    pub vram: Option<VramBreakdown>,
+    pub recommendations: PlanRecommendations,
+    pub alternatives: Vec<PlanAlternative>,
+    pub warnings: Vec<PlanWarning>,
+}
+
+/// Result of comparing predicted KV bytes against `llama.cpp` runtime logs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KvValidationComparison {
+    pub estimated_bytes: u64,
+    pub reported_bytes: u64,
+    pub delta_bytes: i64,
+    pub delta_percent: f64,
+    pub within_tolerance: bool,
+}
+
+/// Parsed summary from `llama-fit-params` or `--fit` output for contrast validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineFitContrast {
+    pub gpu_layers: Option<u32>,
+    pub context_size: Option<u32>,
+    pub raw_summary: String,
+}
+
+/// Estimates KV cache bytes (`2 * n_layer * n_ctx * n_head_kv * head_dim * bytes_per_element`).
+pub fn estimate_kv_cache_bytes(meta: &GgufMetadata, n_ctx: u32, kv_type: KvCacheType) -> u64 {
+    if n_ctx == 0 || meta.n_layer == 0 || meta.n_head_kv == 0 {
+        return 0;
+    }
+    let head_dims = u64::from(meta.head_dim_k()) + u64::from(meta.head_dim_v());
+    let elements = u64::from(meta.n_layer)
+        .saturating_mul(u64::from(n_ctx))
+        .saturating_mul(u64::from(meta.n_head_kv))
+        .saturating_mul(head_dims);
+    let raw = (elements as f64) * kv_type.bytes_per_element();
+    if raw <= 0.0 { 0 } else { raw.ceil() as u64 }
+}
+
+/// Computes OS memory reserve: `max(2 GiB, 15% of total RAM)`.
+pub fn estimate_os_reserve_bytes(ram_total_bytes: u64) -> u64 {
+    let pct = ((ram_total_bytes as f64) * 0.15).floor() as u64;
+    MIN_OS_RESERVE_BYTES.max(pct)
+}
+
+/// Computes RAM compute buffers (`~10%` of active RAM model+KV footprint, clamped to `0.5–1 GiB`).
+pub fn estimate_compute_buffer_bytes(active_weights_bytes: u64, kv_bytes: u64) -> u64 {
+    let base = active_weights_bytes.saturating_add(kv_bytes);
+    if base == 0 {
+        return 0;
+    }
+    let ten_pct = ((base as f64) * 0.10).round() as u64;
+    ten_pct.clamp(MIN_RAM_COMPUTE_BUFFER_BYTES, MAX_RAM_COMPUTE_BUFFER_BYTES)
+}
+
+fn estimate_vram_compute_buffer_bytes(gpu_weights_bytes: u64, gpu_kv_bytes: u64) -> u64 {
+    let base = gpu_weights_bytes.saturating_add(gpu_kv_bytes);
+    if base == 0 {
+        return 0;
+    }
+    let ten_pct = ((base as f64) * 0.10).round() as u64;
+    ten_pct.clamp(MIN_VRAM_COMPUTE_BUFFER_BYTES, MAX_VRAM_COMPUTE_BUFFER_BYTES)
+}
+
+/// Computes a full [`MemoryPlan`] for `model` on `hardware` using the Stage 1 formulas.
+pub fn plan_memory(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    request: &PlanRequest,
+) -> MemoryPlan {
+    let target_ctx = resolve_target_context(&model.metadata, request);
+    let total_ram = hardware.ram.total_bytes.as_option().copied().unwrap_or(0);
+    let (available_ram, available_ram_missing) = match hardware.ram.available_bytes.as_option() {
+        Some(&avail) => (avail, false),
+        None => (total_ram / 2, true),
+    };
+
+    let os_reserve = estimate_os_reserve_bytes(total_ram);
+    let ram_budget = ((available_ram as f64) * 0.90).floor() as u64;
+
+    let dedicated_gpu = select_dedicated_gpu(hardware);
+    let eval = evaluate_configuration(
+        model.file_size_bytes,
+        &model.metadata,
+        target_ctx,
+        request.kv_cache_type,
+        total_ram,
+        available_ram,
+        os_reserve,
+        ram_budget,
+        dedicated_gpu.as_ref(),
+        None,
+        false,
+    );
+
+    let max_context_tokens = find_max_context(
+        model.file_size_bytes,
+        &model.metadata,
+        request.kv_cache_type,
+        total_ram,
+        available_ram,
+        os_reserve,
+        ram_budget,
+        dedicated_gpu.as_ref(),
+    );
+
+    let fits = eval.ram.fits && eval.vram.as_ref().is_none_or(|v| v.fits);
+    let status = classify_fit_status(fits, &eval.ram, eval.vram.as_ref());
+
+    let recommendations = PlanRecommendations {
+        suggested_mmap: true,
+        suggested_mlock: fits
+            && status == FitStatus::Fits
+            && eval.ram.required_bytes <= ((available_ram as f64) * 0.70).floor() as u64,
+        suggested_gpu_layers: eval.vram.as_ref().map(|v| v.layers_offloaded),
+        suggested_cpu_moe: model.metadata.is_moe()
+            && (dedicated_gpu.is_none()
+                || eval
+                    .vram
+                    .as_ref()
+                    .is_some_and(|v| v.layers_offloaded < v.total_layers)),
+    };
+
+    let alternatives = build_alternatives(
+        model,
+        target_ctx,
+        request.kv_cache_type,
+        max_context_tokens,
+        fits,
+        &eval,
+        total_ram,
+        available_ram,
+        os_reserve,
+        ram_budget,
+        dedicated_gpu.as_ref(),
+    );
+
+    let mut warnings = vec![PlanWarning {
+        code: PlanWarningCode::KvEstimateIsUpperBound,
+        message: "KV cache estimate is an upper bound before engine-specific memory optimizations."
+            .to_owned(),
+    }];
+
+    if model.metadata.has_sliding_window() {
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::SlidingWindowReducesActualKv,
+            message: format!(
+                "Model uses sliding window attention ({}); actual KV usage can be lower.",
+                model.metadata.sliding_window.unwrap_or(0)
+            ),
+        });
+    }
+    if dedicated_gpu.is_none() && hardware.best_integrated_gpu().is_some() {
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::IntegratedGpuSharedMemory,
+            message: "Integrated GPU shares system RAM; unified memory capacity governs total fit."
+                .to_owned(),
+        });
+    }
+    if available_ram_missing {
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::AvailableRamUnknownFallback,
+            message:
+                "Available RAM was unknown; conservatively assumed 50% of total RAM is available."
+                    .to_owned(),
+        });
+    }
+    if status == FitStatus::FitsTight {
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::TightMemoryHeadroom,
+            message: "Configuration fits with tight headroom (>80% of safe budget).".to_owned(),
+        });
+    } else if !fits {
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::DoesNotFit,
+            message:
+                "Estimated memory exceeds 90% of available memory; review ranked alternatives."
+                    .to_owned(),
+        });
+    }
+
+    MemoryPlan {
+        schema: PLAN_SCHEMA_V1.to_owned(),
+        fits,
+        status,
+        target_ctx,
+        max_context_tokens,
+        kv_cache_type: request.kv_cache_type,
+        kv_is_upper_bound: true,
+        ram: eval.ram,
+        vram: eval.vram,
+        recommendations,
+        alternatives,
+        warnings,
+    }
+}
+
+fn resolve_target_context(meta: &GgufMetadata, request: &PlanRequest) -> u32 {
+    if let Some(ctx) = request.target_ctx {
+        return ctx.max(1).min(meta.context_length.max(1));
+    }
+    match request.goal {
+        Some(OptimizationGoal::LongContext) => meta.context_length.min(16384),
+        Some(OptimizationGoal::Lightweight) => meta.context_length.min(2048),
+        Some(OptimizationGoal::Fast) | None => meta
+            .context_length
+            .min(DEFAULT_CONTEXT_CAP)
+            .max(MIN_USEFUL_CONTEXT.min(meta.context_length)),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DedicatedGpuPool<'a> {
+    gpu: &'a GpuInfo,
+    usable_vram_bytes: u64,
+    total_vram_bytes: u64,
+    vram_budget_bytes: u64,
+}
+
+fn select_dedicated_gpu(hardware: &HardwareFingerprint) -> Option<DedicatedGpuPool<'_>> {
+    let gpu = hardware.best_dedicated_gpu()?;
+    let total_vram = gpu
+        .vram_total_bytes
+        .as_option()
+        .copied()
+        .or_else(|| gpu.vram_free_bytes.as_option().copied())?;
+    let usable_vram = gpu
+        .vram_free_bytes
+        .as_option()
+        .copied()
+        .unwrap_or(total_vram);
+    if usable_vram == 0 {
+        return None;
+    }
+    let budget = ((usable_vram as f64) * 0.90).floor() as u64;
+    Some(DedicatedGpuPool {
+        gpu,
+        usable_vram_bytes: usable_vram,
+        total_vram_bytes: total_vram,
+        vram_budget_bytes: budget,
+    })
+}
+
+struct EvalOutput {
+    ram: RamBreakdown,
+    vram: Option<VramBreakdown>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_configuration(
+    model_size_bytes: u64,
+    meta: &GgufMetadata,
+    n_ctx: u32,
+    kv_type: KvCacheType,
+    total_ram: u64,
+    available_ram: u64,
+    os_reserve: u64,
+    ram_budget: u64,
+    dedicated_gpu: Option<&DedicatedGpuPool<'_>>,
+    forced_gpu_layers: Option<u32>,
+    cpu_moe_offload: bool,
+) -> EvalOutput {
+    let total_kv = estimate_kv_cache_bytes(meta, n_ctx, kv_type);
+    let n_layers = meta.n_layer.max(1);
+
+    let (ram_weights, ram_kv, vram) = if let Some(pool) = dedicated_gpu {
+        let effective_gpu_weights_pool = if cpu_moe_offload && meta.is_moe() {
+            // Attention + shared layers stay on GPU (~25% of MoE model weights), routed experts in RAM.
+            ((model_size_bytes as f64) * 0.25).round() as u64
+        } else {
+            model_size_bytes
+        };
+        let cpu_moe_ram_weights = if cpu_moe_offload && meta.is_moe() {
+            model_size_bytes.saturating_sub(effective_gpu_weights_pool)
+        } else {
+            0
+        };
+
+        let layers_offloaded = match forced_gpu_layers {
+            Some(l) => l.min(n_layers),
+            None => max_fitting_gpu_layers(
+                effective_gpu_weights_pool,
+                total_kv,
+                n_layers,
+                pool.vram_budget_bytes,
+            ),
+        };
+
+        let gpu_weights = split_layer_bytes(effective_gpu_weights_pool, layers_offloaded, n_layers);
+        let gpu_kv = split_layer_kv_bytes(total_kv, layers_offloaded, n_layers);
+        let vram_compute = estimate_vram_compute_buffer_bytes(gpu_weights, gpu_kv);
+        let vram_required = gpu_weights
+            .saturating_add(gpu_kv)
+            .saturating_add(vram_compute);
+        let vram_fits = vram_required <= pool.vram_budget_bytes;
+
+        let rem_weights = effective_gpu_weights_pool
+            .saturating_sub(gpu_weights)
+            .saturating_add(cpu_moe_ram_weights);
+        let rem_kv = total_kv.saturating_sub(gpu_kv);
+
+        let vram_breakdown = VramBreakdown {
+            gpu_name: pool.gpu.name.clone(),
+            total_vram_bytes: pool.total_vram_bytes,
+            usable_vram_bytes: pool.usable_vram_bytes,
+            budget_bytes: pool.vram_budget_bytes,
+            layers_offloaded,
+            total_layers: n_layers,
+            model_weights_bytes: gpu_weights,
+            kv_cache_bytes: gpu_kv,
+            compute_buffers_bytes: vram_compute,
+            required_bytes: vram_required,
+            fits: vram_fits,
+        };
+
+        (rem_weights, rem_kv, Some(vram_breakdown))
+    } else {
+        (model_size_bytes, total_kv, None)
+    };
+
+    let ram_compute = estimate_compute_buffer_bytes(ram_weights, ram_kv);
+    let ram_required = ram_weights
+        .saturating_add(ram_kv)
+        .saturating_add(ram_compute)
+        .saturating_add(os_reserve);
+    let ram_fits = ram_required <= ram_budget;
+
+    let ram = RamBreakdown {
+        total_bytes: total_ram,
+        available_bytes: available_ram,
+        budget_bytes: ram_budget,
+        os_reserve_bytes: os_reserve,
+        model_weights_bytes: ram_weights,
+        kv_cache_bytes: ram_kv,
+        compute_buffers_bytes: ram_compute,
+        required_bytes: ram_required,
+        fits: ram_fits,
+    };
+
+    EvalOutput { ram, vram }
+}
+
+fn split_layer_bytes(total_bytes: u64, layers_offloaded: u32, n_layers: u32) -> u64 {
+    if layers_offloaded == 0 {
+        0
+    } else if layers_offloaded >= n_layers {
+        total_bytes
+    } else {
+        // Account for output/embed tensors staying in RAM (~1 extra virtual layer).
+        let denom = u64::from(n_layers) + 1;
+        ((total_bytes as u128 * u128::from(layers_offloaded)) / u128::from(denom)) as u64
+    }
+}
+
+fn split_layer_kv_bytes(total_kv: u64, layers_offloaded: u32, n_layers: u32) -> u64 {
+    if layers_offloaded == 0 {
+        0
+    } else if layers_offloaded >= n_layers {
+        total_kv
+    } else {
+        ((total_kv as u128 * u128::from(layers_offloaded)) / u128::from(n_layers)) as u64
+    }
+}
+
+fn max_fitting_gpu_layers(
+    gpu_weight_pool: u64,
+    total_kv: u64,
+    n_layers: u32,
+    vram_budget: u64,
+) -> u32 {
+    let mut best = 0_u32;
+    for layers in (1..=n_layers).rev() {
+        let w = split_layer_bytes(gpu_weight_pool, layers, n_layers);
+        let kv = split_layer_kv_bytes(total_kv, layers, n_layers);
+        let buf = estimate_vram_compute_buffer_bytes(w, kv);
+        if w.saturating_add(kv).saturating_add(buf) <= vram_budget {
+            best = layers;
+            break;
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_max_context(
+    model_size_bytes: u64,
+    meta: &GgufMetadata,
+    kv_type: KvCacheType,
+    total_ram: u64,
+    available_ram: u64,
+    os_reserve: u64,
+    ram_budget: u64,
+    dedicated_gpu: Option<&DedicatedGpuPool<'_>>,
+) -> u32 {
+    let max_possible = meta.context_length.max(1);
+    let check = |ctx: u32| -> bool {
+        let out = evaluate_configuration(
+            model_size_bytes,
+            meta,
+            ctx,
+            kv_type,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu,
+            None,
+            false,
+        );
+        out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits)
+    };
+
+    if !check(1) {
+        return 0;
+    }
+    if check(max_possible) {
+        return max_possible;
+    }
+
+    let mut lo = 1_u32;
+    let mut hi = max_possible;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if check(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn classify_fit_status(fits: bool, ram: &RamBreakdown, vram: Option<&VramBreakdown>) -> FitStatus {
+    if !fits {
+        return FitStatus::DoesNotFit;
+    }
+    let ram_tight = ram.budget_bytes > 0
+        && ram.required_bytes >= ((ram.budget_bytes as f64) * 0.80).floor() as u64;
+    let vram_tight = vram.is_some_and(|v| {
+        v.budget_bytes > 0 && v.required_bytes >= ((v.budget_bytes as f64) * 0.80).floor() as u64
+    });
+    if ram_tight || vram_tight {
+        FitStatus::FitsTight
+    } else {
+        FitStatus::Fits
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_alternatives(
+    model: &ModelInfo,
+    target_ctx: u32,
+    kv_type: KvCacheType,
+    max_context_tokens: u32,
+    current_fits: bool,
+    current_eval: &EvalOutput,
+    total_ram: u64,
+    available_ram: u64,
+    os_reserve: u64,
+    ram_budget: u64,
+    dedicated_gpu: Option<&DedicatedGpuPool<'_>>,
+) -> Vec<PlanAlternative> {
+    let mut alts = Vec::new();
+    let current_quant = model.metadata.quantization.display_name();
+
+    // 1. Lower context alternative
+    if !current_fits && max_context_tokens >= MIN_USEFUL_CONTEXT && max_context_tokens < target_ctx
+    {
+        // Snap down to a clean power-of-two/multiple-of-512 step when reasonable.
+        let snapped = (max_context_tokens / 512) * 512;
+        let alt_ctx = snapped.max(MIN_USEFUL_CONTEXT);
+        let out = evaluate_configuration(
+            model.file_size_bytes,
+            &model.metadata,
+            alt_ctx,
+            kv_type,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu,
+            None,
+            false,
+        );
+        let alt_fits = out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits);
+        alts.push(PlanAlternative {
+            kind: AlternativeKind::LowerContext,
+            label: format!("Reduce context to {alt_ctx} tokens"),
+            fits: alt_fits,
+            target_ctx: alt_ctx,
+            kv_cache_type: kv_type,
+            gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+            cpu_moe: false,
+            quantization: current_quant.clone(),
+            estimated_ram_required_bytes: out.ram.required_bytes,
+            estimated_vram_required_bytes: out.vram.as_ref().map(|v| v.required_bytes),
+        });
+    }
+
+    // 2. Quantized KV cache alternatives
+    let kv_candidates: &[KvCacheType] = match kv_type {
+        KvCacheType::F16 => &[KvCacheType::Q8_0, KvCacheType::Q4_0],
+        KvCacheType::Q8_0 => &[KvCacheType::Q4_0],
+        KvCacheType::Q4_0 => &[],
+    };
+    for &cand_kv in kv_candidates {
+        let out = evaluate_configuration(
+            model.file_size_bytes,
+            &model.metadata,
+            target_ctx,
+            cand_kv,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu,
+            None,
+            false,
+        );
+        let alt_fits = out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits);
+        if !current_fits || alt_fits {
+            alts.push(PlanAlternative {
+                kind: AlternativeKind::QuantizedKvCache,
+                label: format!("Quantize KV cache to {}", cand_kv.llama_flag_value()),
+                fits: alt_fits,
+                target_ctx,
+                kv_cache_type: cand_kv,
+                gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+                cpu_moe: false,
+                quantization: current_quant.clone(),
+                estimated_ram_required_bytes: out.ram.required_bytes,
+                estimated_vram_required_bytes: out.vram.as_ref().map(|v| v.required_bytes),
+            });
+        }
+    }
+
+    // 3. CPU/GPU split alternative when a dedicated GPU cannot take 100% of layers
+    if let Some(ref vram) = current_eval.vram
+        && vram.layers_offloaded < vram.total_layers
+    {
+        alts.push(PlanAlternative {
+            kind: AlternativeKind::CpuGpuSplit,
+            label: format!(
+                "Split layers across GPU ({}/{}) and system RAM",
+                vram.layers_offloaded, vram.total_layers
+            ),
+            fits: current_fits,
+            target_ctx,
+            kv_cache_type: kv_type,
+            gpu_layers: Some(vram.layers_offloaded),
+            cpu_moe: false,
+            quantization: current_quant.clone(),
+            estimated_ram_required_bytes: current_eval.ram.required_bytes,
+            estimated_vram_required_bytes: Some(vram.required_bytes),
+        });
+    }
+
+    // 4. MoE expert offload alternative (--cpu-moe / --n-cpu-moe)
+    if model.metadata.is_moe() {
+        let out = evaluate_configuration(
+            model.file_size_bytes,
+            &model.metadata,
+            target_ctx,
+            kv_type,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu,
+            None,
+            true,
+        );
+        let alt_fits = out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits);
+        alts.push(PlanAlternative {
+            kind: AlternativeKind::MoeExpertOffload,
+            label: format!(
+                "Offload routed MoE experts ({} experts) to CPU (--cpu-moe)",
+                model.metadata.expert_count.unwrap_or(0)
+            ),
+            fits: alt_fits,
+            target_ctx,
+            kv_cache_type: kv_type,
+            gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+            cpu_moe: true,
+            quantization: current_quant.clone(),
+            estimated_ram_required_bytes: out.ram.required_bytes,
+            estimated_vram_required_bytes: out.vram.as_ref().map(|v| v.required_bytes),
+        });
+    }
+
+    // 5. Lower quantization alternatives
+    if let Some(current_bpw) = model.metadata.quantization.approx_bits_per_weight() {
+        let lower_quants = model.metadata.quantization.next_lower_candidates();
+        let mut best_fitting: Option<PlanAlternative> = None;
+        let mut smallest_cand: Option<PlanAlternative> = None;
+
+        for cand_quant in lower_quants {
+            let Some(target_bpw) = cand_quant.approx_bits_per_weight() else {
+                continue;
+            };
+            let scaled_size =
+                ((model.file_size_bytes as f64) * (target_bpw / current_bpw)).round() as u64;
+            let out = evaluate_configuration(
+                scaled_size,
+                &model.metadata,
+                target_ctx,
+                kv_type,
+                total_ram,
+                available_ram,
+                os_reserve,
+                ram_budget,
+                dedicated_gpu,
+                None,
+                false,
+            );
+            let alt_fits = out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits);
+            let alt = PlanAlternative {
+                kind: AlternativeKind::LowerQuantization,
+                label: format!("Switch to {} quantization", cand_quant.display_name()),
+                fits: alt_fits,
+                target_ctx,
+                kv_cache_type: kv_type,
+                gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+                cpu_moe: false,
+                quantization: cand_quant.display_name(),
+                estimated_ram_required_bytes: out.ram.required_bytes,
+                estimated_vram_required_bytes: out.vram.as_ref().map(|v| v.required_bytes),
+            };
+            if alt_fits && best_fitting.is_none() {
+                best_fitting = Some(alt.clone());
+            }
+            smallest_cand = Some(alt);
+        }
+
+        if let Some(alt) = best_fitting.or(smallest_cand)
+            && (!current_fits || alt.fits)
+        {
+            alts.push(alt);
+        }
+    }
+
+    // Order: fitting options first, then preferred strategy order (context/KV -> split -> MoE -> lower quant).
+    alts.sort_by_key(|a| (!a.fits, alternative_priority(a.kind)));
+    alts
+}
+
+fn alternative_priority(kind: AlternativeKind) -> u8 {
+    match kind {
+        AlternativeKind::LowerContext => 0,
+        AlternativeKind::QuantizedKvCache => 1,
+        AlternativeKind::CpuGpuSplit => 2,
+        AlternativeKind::MoeExpertOffload => 3,
+        AlternativeKind::LowerQuantization => 4,
+    }
+}
+
+/// Parses reported KV cache bytes from `llama.cpp` runtime log lines.
+pub fn parse_llama_kv_cache_log(log: &str) -> Option<u64> {
+    let mut kv_self_bytes: Option<u64> = None;
+    let mut kv_buffer_sum: u64 = 0;
+    let mut saw_kv_buffer = false;
+
+    for line in log.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("kv self size")
+            && let Some(bytes) = extract_mib_or_gib_after_equals(line)
+        {
+            kv_self_bytes = Some(bytes);
+        } else if lower.contains("kv buffer size")
+            && let Some(bytes) = extract_mib_or_gib_after_equals(line)
+        {
+            kv_buffer_sum = kv_buffer_sum.saturating_add(bytes);
+            saw_kv_buffer = true;
+        }
+    }
+
+    kv_self_bytes.or(saw_kv_buffer.then_some(kv_buffer_sum))
+}
+
+fn extract_mib_or_gib_after_equals(line: &str) -> Option<u64> {
+    let (_, rhs) = line.split_once('=')?;
+    let tokens: Vec<&str> = rhs.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let Ok(val) = pair[0].parse::<f64>() else {
+            continue;
+        };
+        let unit = pair[1].trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if unit.eq_ignore_ascii_case("mib") {
+            return Some((val * (MIB as f64)).round() as u64);
+        }
+        if unit.eq_ignore_ascii_case("gib") {
+            return Some((val * (GIB as f64)).round() as u64);
+        }
+        if unit.eq_ignore_ascii_case("kib") {
+            return Some((val * 1024.0).round() as u64);
+        }
+    }
+    None
+}
+
+/// Compares our estimated KV cache bytes against engine-reported KV cache bytes.
+pub fn compare_kv_estimate(estimated_bytes: u64, reported_bytes: u64) -> KvValidationComparison {
+    let delta_bytes = (estimated_bytes as i128 - reported_bytes as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let delta_percent = if reported_bytes == 0 {
+        0.0
+    } else {
+        ((delta_bytes as f64) / (reported_bytes as f64)) * 100.0
+    };
+    // Within 20% or estimated >= reported (upper bound) with <=25% overhead.
+    let within_tolerance =
+        delta_percent.abs() <= 20.0 || (estimated_bytes >= reported_bytes && delta_percent <= 25.0);
+    KvValidationComparison {
+        estimated_bytes,
+        reported_bytes,
+        delta_bytes,
+        delta_percent,
+        within_tolerance,
+    }
+}
+
+/// Parses `llama-fit-params` or `--fit` output lines for GPU layer / context contrast.
+pub fn parse_llama_fit_params_output(output: &str) -> Option<EngineFitContrast> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut gpu_layers = None;
+    let mut context_size = None;
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let flag = pair[0].trim();
+        let val = pair[1].trim_matches(|c: char| !c.is_ascii_digit());
+        if matches!(flag, "-ngl" | "--gpu-layers" | "--n-gpu-layers")
+            && let Ok(parsed) = val.parse::<u32>()
+        {
+            gpu_layers = Some(parsed);
+        } else if matches!(flag, "-c" | "--ctx-size")
+            && let Ok(parsed) = val.parse::<u32>()
+        {
+            context_size = Some(parsed);
+        }
+    }
+
+    Some(EngineFitContrast {
+        gpu_layers,
+        context_size,
+        raw_summary: trimmed.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::QuantizationType;
+    use crate::hardware::{
+        CpuInfo, Detected, GpuKind, GpuSource, HARDWARE_SCHEMA_V1, OsInfo, PowerState, RamInfo,
+    };
+
+    fn laptop_32gb_igpu(available_gib: u64) -> HardwareFingerprint {
+        HardwareFingerprint {
+            schema: HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: CpuInfo {
+                model: Detected::known("AMD Ryzen 5 7530U".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: Detected::known(6),
+                logical_cores: Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned(), "fma".to_owned()],
+            },
+            ram: RamInfo {
+                total_bytes: Detected::known(32 * GIB),
+                available_bytes: Detected::known(available_gib * GIB),
+                speed_mts: Detected::known(3200),
+                channels: Detected::known(2),
+                memory_type: Detected::known("DDR4".to_owned()),
+                module_count: Detected::known(2),
+            },
+            gpus: vec![GpuInfo {
+                name: "AMD Radeon (TM) Graphics".to_owned(),
+                vendor: Some("AMD".to_owned()),
+                kind: GpuKind::Integrated,
+                vram_total_bytes: Detected::known(2 * GIB),
+                vram_free_bytes: Detected::unknown("No engine probe"),
+                shared_memory_bytes: Detected::known(15 * GIB),
+                backend: Detected::unknown("No engine probe"),
+                engine_device_id: None,
+                source: GpuSource::System,
+            }],
+            gpu_detection_note: None,
+            os: OsInfo {
+                family: "windows".to_owned(),
+                name: Detected::known("Windows 11 Pro".to_owned()),
+                version: Detected::known("26300".to_owned()),
+            },
+            power: Detected::known(PowerState::Ac),
+        }
+    }
+
+    fn workstation_64gb_rtx_8gb() -> HardwareFingerprint {
+        let mut hw = laptop_32gb_igpu(48);
+        hw.ram.total_bytes = Detected::known(64 * GIB);
+        hw.gpus.push(GpuInfo {
+            name: "NVIDIA GeForce RTX 4060".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            kind: GpuKind::Dedicated,
+            vram_total_bytes: Detected::known(8 * GIB),
+            vram_free_bytes: Detected::known(7600 * MIB),
+            shared_memory_bytes: Detected::known(32 * GIB),
+            backend: Detected::known("cuda".to_owned()),
+            engine_device_id: Some("CUDA0".to_owned()),
+            source: GpuSource::Merged,
+        });
+        hw
+    }
+
+    fn workstation_64gb_rtx_24gb() -> HardwareFingerprint {
+        let mut hw = laptop_32gb_igpu(48);
+        hw.ram.total_bytes = Detected::known(64 * GIB);
+        hw.gpus.push(GpuInfo {
+            name: "NVIDIA GeForce RTX 4090".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            kind: GpuKind::Dedicated,
+            vram_total_bytes: Detected::known(24 * GIB),
+            vram_free_bytes: Detected::known(23 * GIB),
+            shared_memory_bytes: Detected::known(32 * GIB),
+            backend: Detected::known("cuda".to_owned()),
+            engine_device_id: Some("CUDA0".to_owned()),
+            source: GpuSource::Merged,
+        });
+        hw
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_model(
+        name: &str,
+        size_bytes: u64,
+        n_layer: u32,
+        n_embd: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        ctx: u32,
+        quant: QuantizationType,
+        expert_count: Option<u32>,
+    ) -> ModelInfo {
+        ModelInfo {
+            schema: crate::gguf::MODEL_SCHEMA_V1.to_owned(),
+            path: format!("{name}.gguf"),
+            file_size_bytes: size_bytes,
+            fast_hash: "00".repeat(32),
+            metadata: GgufMetadata {
+                version: 3,
+                tensor_count: 200,
+                metadata_kv_count: 20,
+                architecture: "llama".to_owned(),
+                name: Some(name.to_owned()),
+                file_type: None,
+                quantization: quant,
+                quantization_version: Some(2),
+                n_layer,
+                n_embd,
+                n_head,
+                n_head_kv,
+                key_length: None,
+                value_length: None,
+                context_length: ctx,
+                sliding_window: None,
+                expert_count,
+                expert_used_count: expert_count.map(|_| 2),
+            },
+        }
+    }
+
+    #[test]
+    fn kv_cache_and_os_reserve_follow_stage1_formulas() {
+        let model = make_model(
+            "3B",
+            2 * GIB,
+            28,
+            3072,
+            24,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        // 2 * 28 * 4096 * 8 * 128 * 2.0 = 469,762,048 bytes (448 MiB)
+        assert_eq!(
+            estimate_kv_cache_bytes(&model.metadata, 4096, KvCacheType::F16),
+            469_762_048
+        );
+        // Q8_0 = 1.0625 bytes/elem
+        assert_eq!(
+            estimate_kv_cache_bytes(&model.metadata, 4096, KvCacheType::Q8_0),
+            249_561_088
+        );
+        // Q4_0 = 0.5625 bytes/elem
+        assert_eq!(
+            estimate_kv_cache_bytes(&model.metadata, 4096, KvCacheType::Q4_0),
+            132_120_576
+        );
+
+        // max(2 GiB, 15% of 8 GiB = 1.2 GiB) == 2 GiB
+        assert_eq!(estimate_os_reserve_bytes(8 * GIB), 2 * GIB);
+        // max(2 GiB, 15% of 32 GiB = 4.8 GiB) == 4.8 GiB
+        assert_eq!(
+            estimate_os_reserve_bytes(32 * GIB),
+            ((32 * GIB) as f64 * 0.15).floor() as u64
+        );
+    }
+
+    #[test]
+    fn plans_small_3b_model_as_fitting_on_32gb_laptop() {
+        let hw = laptop_32gb_igpu(16);
+        let model = make_model(
+            "Llama-3.2-3B-Q4_K_M",
+            2 * GIB,
+            28,
+            3072,
+            24,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        assert!(plan.fits);
+        assert_eq!(plan.status, FitStatus::Fits);
+        assert!(plan.max_context_tokens >= 32768);
+        assert!(plan.vram.is_none());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.code == PlanWarningCode::IntegratedGpuSharedMemory)
+        );
+    }
+
+    #[test]
+    fn plans_large_70b_model_as_not_fitting_with_ranked_alternatives() {
+        let hw = laptop_32gb_igpu(16);
+        let model = make_model(
+            "Llama-3.3-70B-Q4_K_M",
+            42 * GIB,
+            80,
+            8192,
+            64,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        assert!(!plan.fits);
+        assert_eq!(plan.status, FitStatus::DoesNotFit);
+        assert_eq!(plan.max_context_tokens, 0);
+        assert!(
+            plan.alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::LowerQuantization)
+        );
+    }
+
+    #[test]
+    fn plans_moe_model_on_dedicated_8gb_gpu_with_cpu_gpu_split_and_moe_offload() {
+        let hw = workstation_64gb_rtx_8gb();
+        let model = make_model(
+            "Mixtral-8x7B-Q4_K_M",
+            26 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            Some(8),
+        );
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        let vram = plan.vram.as_ref().expect("dedicated GPU breakdown");
+        assert!(vram.layers_offloaded > 0 && vram.layers_offloaded < vram.total_layers);
+        assert!(plan.recommendations.suggested_cpu_moe);
+        assert!(
+            plan.alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::CpuGpuSplit)
+        );
+        assert!(
+            plan.alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::MoeExpertOffload && a.fits)
+        );
+    }
+
+    #[test]
+    fn plans_8b_model_full_offload_on_24gb_dedicated_gpu() {
+        let hw = workstation_64gb_rtx_24gb();
+        let model = make_model(
+            "Llama-3.1-8B-Q4_K_M",
+            5 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        assert!(plan.fits);
+        let vram = plan.vram.as_ref().expect("dedicated GPU breakdown");
+        assert_eq!(vram.layers_offloaded, 32);
+        assert_eq!(plan.ram.model_weights_bytes, 0);
+        assert_eq!(plan.ram.kv_cache_bytes, 0);
+    }
+
+    #[test]
+    fn lower_context_and_quantized_kv_recover_tight_ram_budget() {
+        let hw = laptop_32gb_igpu(11);
+        // 3.5 GiB weights + ~4.8 GiB OS reserve + 0.5 GiB compute = ~8.8 GiB before KV, budget = 9.9 GiB
+        // F16 at 16384 ctx = 2.0 GiB (does not fit); Q8_0 = 1.0625 GiB (fits); Q4_0 = 0.5625 GiB (fits).
+        let model = make_model(
+            "Model-8B-Q4_K_M",
+            3_500 * MIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let req = PlanRequest {
+            target_ctx: Some(16384),
+            kv_cache_type: KvCacheType::F16,
+            goal: None,
+        };
+        let plan = plan_memory(&hw, &model, &req);
+        assert!(!plan.fits);
+        assert!(plan.max_context_tokens >= 512 && plan.max_context_tokens < 16384);
+        assert!(
+            plan.alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::LowerContext && a.fits)
+        );
+        assert!(
+            plan.alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::QuantizedKvCache && a.fits)
+        );
+    }
+
+    #[test]
+    fn parses_llama_kv_logs_and_fit_params_for_validation() {
+        let log = "\
+llama_kv_cache_init: layer 0: dev = CPU
+llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):  224.00 MiB
+";
+        let reported = parse_llama_kv_cache_log(log).expect("parse kv log");
+        assert_eq!(reported, 448 * MIB);
+        let cmp = compare_kv_estimate(469_762_048, reported);
+        assert!(cmp.within_tolerance);
+
+        let fit = parse_llama_fit_params_output("-ngl 24 -c 8192").expect("parse fit");
+        assert_eq!(fit.gpu_layers, Some(24));
+        assert_eq!(fit.context_size, Some(8192));
+    }
+}
