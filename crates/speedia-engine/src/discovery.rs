@@ -34,6 +34,10 @@ pub struct DiscoveredEngine {
     pub binary_path: PathBuf,
     pub tag: Option<String>,
     pub backend: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub accepted: bool,
 }
 
@@ -164,6 +168,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                 binary_path: resolved,
                 tag: None,
                 backend: None,
+                asset_name: None,
+                sha256: None,
                 accepted: true,
             });
         }
@@ -184,6 +190,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                     binary_path: entry.binary_path,
                     tag: Some(entry.tag),
                     backend: Some(entry.backend_detail),
+                    asset_name: Some(entry.asset_name),
+                    sha256: Some(entry.sha256),
                     accepted: entry.accepted_by_user,
                 });
             }
@@ -209,6 +217,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                         binary_path: candidate,
                         tag: None,
                         backend: None,
+                        asset_name: None,
+                        sha256: None,
                         accepted: true,
                     });
                 }

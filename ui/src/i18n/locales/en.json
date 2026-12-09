@@ -157,6 +157,7 @@
     "downloadInstall": "Download & Install",
     "downloading": "Downloading & verifying...",
     "acceptCheckbox": "I review and accept running the downloaded llama.cpp binary from GitHub releases.",
+    "acceptDetails": "Tag: {{tag}} | Asset: {{asset}} | SHA-256: {{sha256}}",
     "launchHeading": "Server Launch & Lifecycle",
     "applyPlan": "Apply Memory Plan",
     "modelPathLabel": "Model (.gguf)",

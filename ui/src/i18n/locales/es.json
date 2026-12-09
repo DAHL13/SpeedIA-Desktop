@@ -157,6 +157,7 @@
     "downloadInstall": "Descargar e instalar",
     "downloading": "Descargando y verificando...",
     "acceptCheckbox": "Reviso y acepto ejecutar el binario de llama.cpp descargado desde GitHub Releases.",
+    "acceptDetails": "Tag: {{tag}} | Asset: {{asset}} | SHA-256: {{sha256}}",
     "launchHeading": "Lanzamiento y ciclo de vida",
     "applyPlan": "Aplicar plan de memoria",
     "modelPathLabel": "Modelo (.gguf)",

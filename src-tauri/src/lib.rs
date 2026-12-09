@@ -26,12 +26,13 @@ use speedia_core::tuner::{
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
-    AutoRestartConfig, DiscoveredEngine, EngineManager, EngineProbeResult, EngineRuntimeSnapshot,
-    EngineSettings, EngineStatus, InstalledEngineEntry, LifecycleOptions, LogSnapshot,
-    ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
+    AutoRestartConfig, DiscoveredEngine, EngineError, EngineManager, EngineProbeResult,
+    EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry, LifecycleOptions,
+    LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
     accept_installed_engine, discover_engines, discover_llama_binary, download_and_install_asset,
     fetch_llama_release_catalog, load_settings, probe_engine_devices, resolve_active_server_binary,
-    resolve_server_binary, run_autotune_with_engine, save_settings,
+    resolve_server_binary, run_autotune_with_engine, save_settings, validate_asset_name,
+    validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -51,6 +52,8 @@ pub struct AppEngineState {
     pub exiting: Arc<AtomicBool>,
     pub tray: Arc<Mutex<Option<TrayController>>>,
     pub tuner: Arc<TunerController>,
+    pub cached_release_catalog: Arc<Mutex<Option<ReleaseCatalog>>>,
+    pub download_lock: Arc<Mutex<()>>,
 }
 
 impl AppEngineState {
@@ -79,6 +82,8 @@ impl AppEngineState {
             exiting: Arc::new(AtomicBool::new(false)),
             tray: Arc::new(Mutex::new(None)),
             tuner: Arc::new(TunerController::new()),
+            cached_release_catalog: Arc::new(Mutex::new(None)),
+            download_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -679,12 +684,41 @@ async fn set_custom_engine_path(
     .map_err(|err| format!("Saving engine settings failed: {err}"))?
 }
 
+fn resolve_release_asset_from_catalog(
+    catalog: &ReleaseCatalog,
+    tag: &str,
+    asset_name: &str,
+) -> Result<ReleaseAssetOption, EngineError> {
+    validate_release_tag(tag)?;
+    validate_asset_name(asset_name)?;
+    if catalog.tag != tag {
+        return Err(EngineError::NotFound {
+            engine: format!("release tag '{tag}'"),
+        });
+    }
+    catalog
+        .assets
+        .iter()
+        .find(|opt| opt.tag == tag && opt.asset_name == asset_name)
+        .cloned()
+        .ok_or_else(|| EngineError::NotFound {
+            engine: format!("{tag}/{asset_name}"),
+        })
+}
+
 #[tauri::command]
-async fn fetch_llama_releases() -> Result<ReleaseCatalog, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn fetch_llama_releases(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<ReleaseCatalog, String> {
+    let cache = Arc::clone(&state.cached_release_catalog);
+    tauri::async_runtime::spawn_blocking(move || {
         let os = TargetOs::current().map_err(|err| err.to_string())?;
         let arch = TargetArch::current().map_err(|err| err.to_string())?;
-        fetch_llama_release_catalog(os, arch).map_err(|err| err.to_string())
+        let catalog = fetch_llama_release_catalog(os, arch).map_err(|err| err.to_string())?;
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(catalog.clone());
+        }
+        Ok(catalog)
     })
     .await
     .map_err(|err| format!("Release query task failed: {err}"))?
@@ -693,13 +727,41 @@ async fn fetch_llama_releases() -> Result<ReleaseCatalog, String> {
 #[tauri::command]
 async fn download_llama_release(
     state: tauri::State<'_, AppEngineState>,
-    option: ReleaseAssetOption,
-    accepted_by_user: bool,
+    tag: String,
+    asset_name: String,
 ) -> Result<InstalledEngineEntry, String> {
     let paths = state.paths.clone();
+    let cache = Arc::clone(&state.cached_release_catalog);
+    let download_lock = Arc::clone(&state.download_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let entry = download_and_install_asset(&paths, &option, accepted_by_user)
-            .map_err(|err| err.to_string())?;
+        validate_release_tag(&tag).map_err(|err| err.to_string())?;
+        validate_asset_name(&asset_name).map_err(|err| err.to_string())?;
+
+        let _dl_guard = download_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cached_match = cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+            .and_then(|cat| resolve_release_asset_from_catalog(&cat, &tag, &asset_name).ok());
+
+        let option = match cached_match {
+            Some(opt) => opt,
+            None => {
+                let os = TargetOs::current().map_err(|err| err.to_string())?;
+                let arch = TargetArch::current().map_err(|err| err.to_string())?;
+                let fresh = fetch_llama_release_catalog(os, arch).map_err(|err| err.to_string())?;
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some(fresh.clone());
+                }
+                resolve_release_asset_from_catalog(&fresh, &tag, &asset_name)
+                    .map_err(|err| err.to_string())?
+            }
+        };
+
+        let entry = download_and_install_asset(&paths, &option).map_err(|err| err.to_string())?;
         let mut settings = load_settings(&paths).unwrap_or_default();
         settings.selected_engine_id = Some(entry.id.clone());
         let _ = save_settings(&paths, &settings);
@@ -2088,5 +2150,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_release_asset_rejects_traversal_and_resolves_only_catalog_entries() {
+        let digest = "a".repeat(64);
+        let catalog = ReleaseCatalog {
+            tag: "b13090".to_owned(),
+            published_at: None,
+            prerelease: true,
+            os: TargetOs::Windows,
+            arch: TargetArch::X86_64,
+            assets: vec![ReleaseAssetOption {
+                tag: "b13090".to_owned(),
+                published_at: None,
+                prerelease: true,
+                asset_name: "llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
+                backend: speedia_engine::EngineBackend::Vulkan,
+                backend_detail: "vulkan".to_owned(),
+                size_bytes: 123_456,
+                sha256: Some(digest),
+                download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
+                companion_asset: None,
+            }],
+        };
+
+        assert!(
+            resolve_release_asset_from_catalog(
+                &catalog,
+                "b13090",
+                "llama-b13090-bin-win-vulkan-x64.zip"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            resolve_release_asset_from_catalog(&catalog, "b13090", "../evil.bat"),
+            Err(EngineError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            resolve_release_asset_from_catalog(
+                &catalog,
+                "b99999",
+                "llama-b13090-bin-win-vulkan-x64.zip"
+            ),
+            Err(EngineError::NotFound { .. })
+        ));
+        assert!(matches!(
+            resolve_release_asset_from_catalog(&catalog, "b13090", "other.zip"),
+            Err(EngineError::NotFound { .. })
+        ));
     }
 }

@@ -5,10 +5,13 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
+use reqwest::Url;
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use speedia_core::{APP_NAME, APP_VERSION, validate_schema};
@@ -22,10 +25,69 @@ use crate::paths::SpeediaPaths;
 pub const LLAMA_RELEASES_API_URL: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
 
+/// Official HTTPS hosts allowed for GitHub release API queries, asset downloads, and redirects.
+pub const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+const LLAMA_RELEASE_PATH_PREFIX: &str = "/ggml-org/llama.cpp/releases/download/";
+const MAX_REDIRECT_HOPS: usize = 10;
+
 /// Versioned schema identifier for [`InstalledEngineManifest`].
 pub const INSTALLED_ENGINES_SCHEMA_V1: &str = "speedia.installed_engines.v1";
 
 static INIT_TLS_PROVIDER: Once = Once::new();
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct FileCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl FileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FileCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct DirCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl DirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
 
 /// Ensures the `rustls` ring crypto provider is installed once per process.
 pub(crate) fn ensure_rustls_provider() {
@@ -254,7 +316,94 @@ fn strip_archive_extension(name: &str) -> Option<&str> {
     }
 }
 
+/// Validates that a release asset filename is a single safe path component
+/// (no separators, `..`, drive/ADS colons, control characters, or Windows reserved names).
+pub fn validate_asset_name(name: &str) -> Result<(), EngineError> {
+    if name.is_empty() || name.len() > 255 {
+        return Err(EngineError::VerificationFailed(
+            "asset name must be 1..=255 bytes".to_owned(),
+        ));
+    }
+    if name.trim() != name
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(char::is_control)
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(EngineError::VerificationFailed(format!(
+            "unsafe asset name '{name}'"
+        )));
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) if part.to_str() == Some(name) => {}
+        _ => {
+            return Err(EngineError::VerificationFailed(format!(
+                "asset name '{name}' must be a single path component"
+            )));
+        }
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        return Err(EngineError::VerificationFailed(format!(
+            "asset name '{name}' uses a reserved Windows device name"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that a release tag is a safe, bounded identifier with no path traversal tokens.
+pub fn validate_release_tag(tag: &str) -> Result<(), EngineError> {
+    if tag.is_empty() || tag.len() > 128 {
+        return Err(EngineError::VerificationFailed(
+            "release tag must be 1..=128 bytes".to_owned(),
+        ));
+    }
+    if tag.trim() != tag
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
+        || tag.contains('/')
+        || tag.contains('\\')
+        || tag.contains(':')
+        || tag.contains("..")
+    {
+        return Err(EngineError::VerificationFailed(format!(
+            "unsafe release tag '{tag}'"
+        )));
+    }
+    Ok(())
+}
+
 fn classify_asset(name: &str) -> Option<ClassifiedAsset> {
+    if validate_asset_name(name).is_err() {
+        return None;
+    }
     let stem = strip_archive_extension(name)?;
     let lower = stem.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split(['-', '_']).collect();
@@ -390,16 +539,69 @@ pub fn parse_sha256_digest(digest: Option<&str>) -> Option<String> {
     }
 }
 
-/// Validates that a remote URL strictly uses HTTPS.
+/// Validates that a remote URL strictly uses HTTPS with a valid host.
 pub fn ensure_https_url(url: &str) -> Result<(), EngineError> {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://") {
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| EngineError::VerificationFailed(format!("invalid URL '{trimmed}'")))?;
+    if parsed.scheme() == "https" && parsed.host_str().is_some() {
         Ok(())
     } else {
         Err(EngineError::VerificationFailed(format!(
             "refusing non-HTTPS URL '{trimmed}'"
         )))
     }
+}
+
+/// Validates that a URL uses HTTPS on an official GitHub / GitHub CDN host without userinfo.
+pub fn ensure_allowed_github_url(url: &str) -> Result<Url, EngineError> {
+    let trimmed = url.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| EngineError::VerificationFailed(format!("invalid URL '{trimmed}'")))?;
+    if parsed.scheme() != "https" {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing non-HTTPS URL '{trimmed}'"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing URL with embedded credentials '{trimmed}'"
+        )));
+    }
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing non-standard HTTPS port {port} in '{trimmed}'"
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| EngineError::VerificationFailed(format!("URL missing host '{trimmed}'")))?
+        .to_ascii_lowercase();
+    if !ALLOWED_GITHUB_HOSTS.contains(&host.as_str()) {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing download URL on untrusted host '{host}'"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Validates that an asset download URL points to an official `ggml-org/llama.cpp` GitHub release.
+pub fn ensure_llama_release_download_url(url: &str) -> Result<Url, EngineError> {
+    let parsed = ensure_allowed_github_url(url)?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "api.github.com" {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing GitHub API URL as binary download target '{url}'"
+        )));
+    }
+    if host == "github.com" && !parsed.path().starts_with(LLAMA_RELEASE_PATH_PREFIX) {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing github.com download outside {LLAMA_RELEASE_PATH_PREFIX}: '{url}'"
+        )));
+    }
+    Ok(parsed)
 }
 
 /// Selects the newest non-draft release containing compatible assets for `(os, arch)`.
@@ -457,6 +659,12 @@ fn extract_release_options(
     let mut companions = Vec::new();
 
     for asset in &release.assets {
+        if validate_asset_name(&asset.name).is_err()
+            || asset.size == 0
+            || ensure_llama_release_download_url(&asset.browser_download_url).is_err()
+        {
+            continue;
+        }
         let Some(class) = classify_asset(&asset.name) else {
             continue;
         };
@@ -535,14 +743,14 @@ pub fn fetch_llama_release_catalog(
     os: TargetOs,
     arch: TargetArch,
 ) -> Result<ReleaseCatalog, EngineError> {
-    ensure_https_url(LLAMA_RELEASES_API_URL)?;
+    ensure_allowed_github_url(LLAMA_RELEASES_API_URL)?;
     let client = build_https_client(Duration::from_secs(30))?;
 
     let response = client.get(LLAMA_RELEASES_API_URL).send().map_err(|err| {
         EngineError::Runtime(format!("failed to query llama.cpp releases: {err}"))
     })?;
 
-    ensure_https_url(response.url().as_str())?;
+    ensure_allowed_github_url(response.url().as_str())?;
     if !response.status().is_success() {
         return Err(EngineError::Runtime(format!(
             "GitHub Releases API returned HTTP {}",
@@ -618,123 +826,174 @@ pub fn accept_installed_engine(
     Ok(updated)
 }
 
-/// Downloads, verifies (HTTPS, size, SHA-256), and extracts a selected `llama.cpp` release asset.
+/// Downloads, verifies (official GitHub HTTPS, non-zero size, required SHA-256), and extracts
+/// a selected `llama.cpp` release asset.
 ///
+/// Always persists `accepted_by_user: false` (explicit acceptance is required in a separate step).
 /// If the asset has a companion runtime bundle (e.g. `cudart-*`), it is also downloaded, verified,
 /// and extracted into the same installation directory.
 pub fn download_and_install_asset(
     paths: &SpeediaPaths,
     option: &ReleaseAssetOption,
-    accepted_by_user: bool,
 ) -> Result<InstalledEngineEntry, EngineError> {
+    validate_release_tag(&option.tag)?;
+    validate_asset_name(&option.asset_name)?;
+    ensure_llama_release_download_url(&option.download_url)?;
+    if option.size_bytes == 0 {
+        return Err(EngineError::VerificationFailed(
+            "refusing release asset with size_bytes == 0".to_owned(),
+        ));
+    }
+    let expected_sha256 = option
+        .sha256
+        .as_deref()
+        .and_then(|s| parse_sha256_digest(Some(s)))
+        .ok_or_else(|| {
+            EngineError::VerificationFailed(format!(
+                "refusing release asset '{}' without a valid SHA-256 digest",
+                option.asset_name
+            ))
+        })?;
+
+    let companion_expected_sha256 = if let Some(companion) = &option.companion_asset {
+        validate_asset_name(&companion.asset_name)?;
+        ensure_llama_release_download_url(&companion.download_url)?;
+        if companion.size_bytes == 0 {
+            return Err(EngineError::VerificationFailed(
+                "refusing companion asset with size_bytes == 0".to_owned(),
+            ));
+        }
+        let sha = companion
+            .sha256
+            .as_deref()
+            .and_then(|s| parse_sha256_digest(Some(s)))
+            .ok_or_else(|| {
+                EngineError::VerificationFailed(format!(
+                    "refusing companion asset '{}' without a valid SHA-256 digest",
+                    companion.asset_name
+                ))
+            })?;
+        Some(sha)
+    } else {
+        None
+    };
+
     paths.ensure_dirs()?;
 
     let safe_dir_name = sanitize_id(&format!("{}-{}", option.tag, option.backend_detail));
     let install_dir = paths.engines_dir.join("llama.cpp").join(&safe_dir_name);
 
-    // Stage into a fresh temp directory first, then move/replace on success.
-    let staging_dir = paths
-        .cache_dir
-        .join(format!("extract_{safe_dir_name}_{}", now_unix_secs()));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
-    std::fs::create_dir_all(&staging_dir).map_err(|err| {
+    // Stage into a unique temp directory first, cleaned up automatically on any error.
+    let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = paths.cache_dir.join(format!(
+        "extract_{safe_dir_name}_{}_{}_{}",
+        std::process::id(),
+        now_unix_secs(),
+        nonce
+    ));
+    std::fs::create_dir(&staging_dir).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to create staging dir '{}': {err}",
             staging_dir.display()
         ))
     })?;
+    let mut staging_guard = DirCleanupGuard::new(staging_dir.clone());
 
-    let result = (|| -> Result<InstalledEngineEntry, EngineError> {
-        let archive_path = paths.cache_dir.join(&option.asset_name);
-        let sha256 = download_verified_file(
-            &option.download_url,
-            &archive_path,
-            option.size_bytes,
-            option.sha256.as_deref(),
+    let archive_path = paths.cache_dir.join(&option.asset_name);
+    let _archive_guard = FileCleanupGuard::new(archive_path.clone());
+    let sha256 = download_verified_file(
+        &option.download_url,
+        &archive_path,
+        option.size_bytes,
+        Some(&expected_sha256),
+    )?;
+    extract_archive_safe(&archive_path, &staging_dir)?;
+
+    if let (Some(companion), Some(comp_sha)) = (
+        &option.companion_asset,
+        companion_expected_sha256.as_deref(),
+    ) {
+        let comp_path = paths.cache_dir.join(&companion.asset_name);
+        let _comp_guard = FileCleanupGuard::new(comp_path.clone());
+        download_verified_file(
+            &companion.download_url,
+            &comp_path,
+            companion.size_bytes,
+            Some(comp_sha),
         )?;
-        extract_archive_safe(&archive_path, &staging_dir)?;
-        let _ = std::fs::remove_file(&archive_path);
-
-        if let Some(companion) = &option.companion_asset {
-            let comp_path = paths.cache_dir.join(&companion.asset_name);
-            download_verified_file(
-                &companion.download_url,
-                &comp_path,
-                companion.size_bytes,
-                companion.sha256.as_deref(),
-            )?;
-            extract_archive_safe(&comp_path, &staging_dir)?;
-            let _ = std::fs::remove_file(&comp_path);
-        }
-
-        if install_dir.exists() {
-            std::fs::remove_dir_all(&install_dir).map_err(|err| {
-                EngineError::Runtime(format!(
-                    "failed to replace existing engine dir '{}': {err}",
-                    install_dir.display()
-                ))
-            })?;
-        }
-        if let Some(parent) = install_dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                EngineError::Runtime(format!(
-                    "failed to create engines parent dir '{}': {err}",
-                    parent.display()
-                ))
-            })?;
-        }
-        move_dir_with_fallback(&staging_dir, &install_dir)?;
-
-        let server_name = if cfg!(target_os = "windows") {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
-        let binary_path = find_file_recursive(&install_dir, server_name).ok_or_else(|| {
-            EngineError::VerificationFailed(format!(
-                "archive '{}' did not contain '{server_name}'",
-                option.asset_name
-            ))
-        })?;
-
-        let entry = InstalledEngineEntry {
-            id: format!("managed:{safe_dir_name}"),
-            tag: option.tag.clone(),
-            backend: option.backend,
-            backend_detail: option.backend_detail.clone(),
-            asset_name: option.asset_name.clone(),
-            install_dir: install_dir.clone(),
-            binary_path,
-            sha256,
-            size_bytes: option.size_bytes,
-            accepted_by_user,
-            installed_at_unix: now_unix_secs(),
-        };
-
-        let mut manifest = load_installed_manifest(paths)?;
-        manifest.entries.retain(|e| e.id != entry.id);
-        manifest.entries.push(entry.clone());
-        save_installed_manifest(paths, &manifest)?;
-
-        Ok(entry)
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
+        extract_archive_safe(&comp_path, &staging_dir)?;
     }
 
-    result
+    if install_dir.exists() {
+        std::fs::remove_dir_all(&install_dir).map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to replace existing engine dir '{}': {err}",
+                install_dir.display()
+            ))
+        })?;
+    }
+    if let Some(parent) = install_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to create engines parent dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    move_dir_with_fallback(&staging_dir, &install_dir)?;
+    staging_guard.disarm();
+
+    let server_name = if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let binary_path = find_file_recursive(&install_dir, server_name).ok_or_else(|| {
+        EngineError::VerificationFailed(format!(
+            "archive '{}' did not contain '{server_name}'",
+            option.asset_name
+        ))
+    })?;
+
+    let entry = InstalledEngineEntry {
+        id: format!("managed:{safe_dir_name}"),
+        tag: option.tag.clone(),
+        backend: option.backend,
+        backend_detail: option.backend_detail.clone(),
+        asset_name: option.asset_name.clone(),
+        install_dir,
+        binary_path,
+        sha256,
+        size_bytes: option.size_bytes,
+        accepted_by_user: false,
+        installed_at_unix: now_unix_secs(),
+    };
+
+    let mut manifest = load_installed_manifest(paths)?;
+    manifest.entries.retain(|e| e.id != entry.id);
+    manifest.entries.push(entry.clone());
+    save_installed_manifest(paths, &manifest)?;
+
+    Ok(entry)
 }
 
 fn build_https_client(timeout: Duration) -> Result<Client, EngineError> {
     ensure_rustls_provider();
     let user_agent = format!("{APP_NAME}/{APP_VERSION}");
+    let redirect_policy = RedirectPolicy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("too many redirects");
+        }
+        if let Err(err) = ensure_allowed_github_url(attempt.url().as_str()) {
+            return attempt.error(err.to_string());
+        }
+        attempt.follow()
+    });
     Client::builder()
         .user_agent(user_agent)
         .timeout(timeout)
         .https_only(true)
+        .redirect(redirect_policy)
         .build()
         .map_err(|err| EngineError::Runtime(format!("failed to build HTTPS client: {err}")))
 }
@@ -745,7 +1004,18 @@ fn download_verified_file(
     expected_size: u64,
     expected_sha256: Option<&str>,
 ) -> Result<String, EngineError> {
-    ensure_https_url(url)?;
+    ensure_llama_release_download_url(url)?;
+    if expected_size == 0 {
+        return Err(EngineError::VerificationFailed(
+            "expected download size must be greater than 0".to_owned(),
+        ));
+    }
+    let normalized_expected_sha = expected_sha256
+        .and_then(|s| parse_sha256_digest(Some(s)))
+        .ok_or_else(|| {
+            EngineError::VerificationFailed("missing or invalid required SHA-256 digest".to_owned())
+        })?;
+
     let client = build_https_client(Duration::from_secs(600))?;
 
     let mut response = client
@@ -753,7 +1023,7 @@ fn download_verified_file(
         .send()
         .map_err(|err| EngineError::Runtime(format!("download failed for '{url}': {err}")))?;
 
-    ensure_https_url(response.url().as_str())?;
+    ensure_allowed_github_url(response.url().as_str())?;
     if !response.status().is_success() {
         return Err(EngineError::Runtime(format!(
             "download returned HTTP {} for '{url}'",
@@ -761,7 +1031,12 @@ fn download_verified_file(
         )));
     }
 
-    let tmp_path = dest_path.with_extension("part");
+    let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = dest_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.part", std::process::id(), nonce));
+    let tmp_path = PathBuf::from(tmp_os);
+    let mut tmp_guard = FileCleanupGuard::new(tmp_path.clone());
+
     let mut file = File::create(&tmp_path).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to create temp file '{}': {err}",
@@ -775,69 +1050,81 @@ fn download_verified_file(
 
     loop {
         let n = response.read(&mut buf).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_path);
             EngineError::Runtime(format!("stream read error downloading '{url}': {err}"))
         })?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp_path);
-            EngineError::Runtime(format!("disk write error: {err}"))
-        })?;
-        hasher.update(&buf[..n]);
         downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > expected_size {
+            return Err(EngineError::VerificationFailed(format!(
+                "download exceeded declared size of {expected_size} bytes"
+            )));
+        }
+        file.write_all(&buf[..n])
+            .map_err(|err| EngineError::Runtime(format!("disk write error: {err}")))?;
+        hasher.update(&buf[..n]);
     }
 
+    file.sync_all()
+        .map_err(|err| EngineError::Runtime(format!("failed to flush temp file: {err}")))?;
     drop(file);
 
     let digest = hasher.finalize();
     let actual_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
 
-    if let Err(err) =
-        verify_downloaded_bytes_and_hash(downloaded, expected_size, &actual_sha256, expected_sha256)
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    verify_downloaded_bytes_and_hash(
+        downloaded,
+        expected_size,
+        &actual_sha256,
+        Some(&normalized_expected_sha),
+    )?;
 
     if dest_path.exists() {
         let _ = std::fs::remove_file(dest_path);
     }
     std::fs::rename(&tmp_path, dest_path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp_path);
         EngineError::Runtime(format!(
             "failed to finalize downloaded file '{}': {err}",
             dest_path.display()
         ))
     })?;
+    tmp_guard.disarm();
 
     Ok(actual_sha256)
 }
 
-/// Verifies downloaded byte count and optional expected SHA-256 hex digest.
+/// Verifies downloaded byte count (non-zero, exact match) and required SHA-256 hex digest.
 pub fn verify_downloaded_bytes_and_hash(
     actual_size: u64,
     expected_size: u64,
     actual_sha256: &str,
     expected_sha256: Option<&str>,
 ) -> Result<(), EngineError> {
-    if expected_size > 0 && actual_size != expected_size {
+    if expected_size == 0 {
+        return Err(EngineError::VerificationFailed(
+            "expected download size must be greater than 0".to_owned(),
+        ));
+    }
+    if actual_size != expected_size {
         return Err(EngineError::VerificationFailed(format!(
             "size mismatch: expected {expected_size} bytes, downloaded {actual_size} bytes"
         )));
     }
-    if let Some(expected) = expected_sha256 {
-        let normalized_expected = parse_sha256_digest(Some(expected)).ok_or_else(|| {
-            EngineError::VerificationFailed(format!(
-                "invalid expected SHA-256 digest format '{expected}'"
-            ))
-        })?;
-        if !actual_sha256.eq_ignore_ascii_case(&normalized_expected) {
-            return Err(EngineError::VerificationFailed(format!(
-                "SHA-256 mismatch: expected {normalized_expected}, computed {actual_sha256}"
-            )));
-        }
+    let expected = expected_sha256.ok_or_else(|| {
+        EngineError::VerificationFailed(
+            "missing required SHA-256 digest for release verification".to_owned(),
+        )
+    })?;
+    let normalized_expected = parse_sha256_digest(Some(expected)).ok_or_else(|| {
+        EngineError::VerificationFailed(format!(
+            "invalid expected SHA-256 digest format '{expected}'"
+        ))
+    })?;
+    if !actual_sha256.eq_ignore_ascii_case(&normalized_expected) {
+        return Err(EngineError::VerificationFailed(format!(
+            "SHA-256 mismatch: expected {normalized_expected}, computed {actual_sha256}"
+        )));
     }
     Ok(())
 }
@@ -1154,55 +1441,55 @@ mod tests {
                     GithubAsset {
                         name: "cudart-llama-bin-win-cuda-13.5-x64.zip".to_owned(),
                         size: 426_314_199,
-                        browser_download_url: "https://example.com/cudart-13.5.zip".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/cudart-llama-bin-win-cuda-13.5-x64.zip".to_owned(),
                         digest: Some(format!("sha256:{}", "a".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-win-cpu-x64.zip".to_owned(),
                         size: 25_644_456,
-                        browser_download_url: "https://example.com/win-cpu.zip".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cpu-x64.zip".to_owned(),
                         digest: Some(format!("sha256:{}", "b".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
                         size: 38_726_362,
-                        browser_download_url: "https://example.com/win-vulkan.zip".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
                         digest: Some(format!("sha256:{}", "c".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-win-cuda-12.4-x64.zip".to_owned(),
                         size: 377_012_239,
-                        browser_download_url: "https://example.com/win-cuda-12.4.zip".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cuda-12.4-x64.zip".to_owned(),
                         digest: Some(format!("sha256:{}", "d".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-win-cuda-13.5-x64.zip".to_owned(),
                         size: 235_388_970,
-                        browser_download_url: "https://example.com/win-cuda-13.5.zip".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cuda-13.5-x64.zip".to_owned(),
                         digest: Some(format!("sha256:{}", "e".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-ubuntu-vulkan-x64.tar.gz".to_owned(),
                         size: 36_647_795,
-                        browser_download_url: "https://example.com/linux-vulkan.tar.gz".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-ubuntu-vulkan-x64.tar.gz".to_owned(),
                         digest: Some(format!("sha256:{}", "f".repeat(64))),
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-ubuntu-x64.tar.gz".to_owned(),
                         size: 23_834_990,
-                        browser_download_url: "https://example.com/linux-cpu.tar.gz".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-ubuntu-x64.tar.gz".to_owned(),
                         digest: None,
                     },
                     GithubAsset {
                         name: "llama-b13090-bin-macos-arm64.tar.gz".to_owned(),
                         size: 17_239_878,
-                        browser_download_url: "https://example.com/macos-arm64.tar.gz".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-macos-arm64.tar.gz".to_owned(),
                         digest: None,
                     },
                     GithubAsset {
                         name: "llama-b13090-ui.tar.gz".to_owned(),
                         size: 2_732_809,
-                        browser_download_url: "https://example.com/ui.tar.gz".to_owned(),
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-ui.tar.gz".to_owned(),
                         digest: None,
                     },
                 ],
@@ -1309,6 +1596,158 @@ mod tests {
             Err(EngineError::VerificationFailed(_))
         ));
         assert!(!root.join("evil.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_traversal_asset_names_zero_size_missing_sha256_and_untrusted_urls() {
+        let digest = "a".repeat(64);
+        assert!(matches!(
+            verify_downloaded_bytes_and_hash(0, 0, &digest, None),
+            Err(EngineError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            verify_downloaded_bytes_and_hash(100, 0, &digest, Some(&digest)),
+            Err(EngineError::VerificationFailed(_))
+        ));
+        assert!(matches!(
+            verify_downloaded_bytes_and_hash(100, 100, &digest, None),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        let poisoned = vec![GithubRelease {
+            tag_name: "b13090".to_owned(),
+            published_at: Some("2026-12-08T10:00:00Z".to_owned()),
+            prerelease: true,
+            draft: false,
+            assets: vec![
+                GithubAsset {
+                    name: "../../evil-bin-win-cpu-x64.zip".to_owned(),
+                    size: 1234,
+                    browser_download_url:
+                        "https://github.com/ggml-org/llama.cpp/releases/download/b13090/a.zip"
+                            .to_owned(),
+                    digest: Some(format!("sha256:{digest}")),
+                },
+                GithubAsset {
+                    name: "llama-b13090-bin-win-cpu-x64.zip".to_owned(),
+                    size: 1234,
+                    browser_download_url: "https://attacker.tld/fake.zip".to_owned(),
+                    digest: Some(format!("sha256:{digest}")),
+                },
+            ],
+        }];
+        assert!(list_compatible_assets(&poisoned, TargetOs::Windows, TargetArch::X86_64).is_err());
+
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.zip",
+            "a/b.zip",
+            "a\\b.zip",
+            "C:\\evil.zip",
+            "foo:bar.zip",
+            "CON",
+            "CON.zip",
+            "nul.tar.gz",
+            "com1.zip",
+            "lpt9.zip",
+            "trailing.",
+            " trailing.zip",
+            "bad\nname.zip",
+        ] {
+            assert!(
+                validate_asset_name(bad_name).is_err(),
+                "asset_name '{bad_name}' must be rejected"
+            );
+        }
+        assert!(validate_asset_name("llama-b13090-bin-win-vulkan-x64.zip").is_ok());
+
+        assert!(
+            ensure_llama_release_download_url(
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cpu-x64.zip"
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_llama_release_download_url(
+                "https://release-assets.githubusercontent.com/some/asset.zip"
+            )
+            .is_ok()
+        );
+        for bad_url in [
+            "http://github.com/ggml-org/llama.cpp/releases/download/b13090/a.zip",
+            "https://attacker.tld/a.zip",
+            "https://github.com@attacker.tld/ggml-org/llama.cpp/releases/download/b13090/a.zip",
+            "https://github.com/other/repo/releases/download/b13090/a.zip",
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases",
+            "https://github.com:8443/ggml-org/llama.cpp/releases/download/b13090/a.zip",
+        ] {
+            assert!(
+                ensure_llama_release_download_url(bad_url).is_err(),
+                "URL '{bad_url}' must be rejected"
+            );
+        }
+
+        // Verify download_and_install_asset fails early before any network or disk side effects
+        // on traversal names, zero size, missing SHA-256, or untrusted URLs.
+        let root = std::env::temp_dir().join(format!("speedia_h2_01_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let base_opt = ReleaseAssetOption {
+            tag: "b13090".to_owned(),
+            published_at: None,
+            prerelease: true,
+            asset_name: "llama-b13090-bin-win-cpu-x64.zip".to_owned(),
+            backend: EngineBackend::Cpu,
+            backend_detail: "cpu".to_owned(),
+            size_bytes: 100,
+            sha256: Some(digest.clone()),
+            download_url:
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cpu-x64.zip"
+                    .to_owned(),
+            companion_asset: None,
+        };
+
+        let mut traversal_opt = base_opt.clone();
+        traversal_opt.asset_name = "..\\escape.bat".to_owned();
+        assert!(matches!(
+            download_and_install_asset(&paths, &traversal_opt),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        let mut zero_size_opt = base_opt.clone();
+        zero_size_opt.size_bytes = 0;
+        assert!(matches!(
+            download_and_install_asset(&paths, &zero_size_opt),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        let mut no_sha_opt = base_opt.clone();
+        no_sha_opt.sha256 = None;
+        assert!(matches!(
+            download_and_install_asset(&paths, &no_sha_opt),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        let mut evil_url_opt = base_opt.clone();
+        evil_url_opt.download_url = "https://attacker.tld/evil.zip".to_owned();
+        assert!(matches!(
+            download_and_install_asset(&paths, &evil_url_opt),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        // Verify RAII guard removes temporary file when dropped armed.
+        std::fs::create_dir_all(&root).expect("create temp");
+        let guarded_file = root.join("temp_artifact.zip");
+        std::fs::write(&guarded_file, b"payload").expect("write temp");
+        {
+            let _guard = FileCleanupGuard::new(guarded_file.clone());
+        }
+        assert!(!guarded_file.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

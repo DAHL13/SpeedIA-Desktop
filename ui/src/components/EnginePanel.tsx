@@ -28,7 +28,6 @@ interface EnginePanelProps {
   onDownloadRelease: (
     catalog: ReleaseCatalog,
     assetName: string,
-    acceptedByUser: boolean,
   ) => Promise<InstalledEngineEntry | null>;
   idleMinutes: string;
   onIdleMinutesChange: (val: string) => void;
@@ -90,11 +89,15 @@ export function EnginePanel({
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
   const [fetchingReleases, setFetchingReleases] = useState(false);
   const [selectedAssetName, setSelectedAssetName] = useState("");
-  const [acceptDownload, setAcceptDownload] = useState(false);
+  const [confirmAccept, setConfirmAccept] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setConfirmAccept(false);
+  }, [selectedEngine?.id]);
 
   useEffect(() => {
     if (autoScroll && logBoxRef.current) {
@@ -121,7 +124,7 @@ export function EnginePanel({
     if (!releases || !selectedAssetName) return;
     setDownloading(true);
     try {
-      await onDownloadRelease(releases, selectedAssetName, acceptDownload);
+      await onDownloadRelease(releases, selectedAssetName);
     } finally {
       setDownloading(false);
     }
@@ -186,22 +189,42 @@ export function EnginePanel({
             <button
               type="button"
               className="btn btn-secondary"
-              disabled={!selectedEngine || probing}
+              disabled={!selectedEngine || !selectedEngine.accepted || probing}
               onClick={() => void onProbe()}
             >
               {probing ? t("engine.probing") : t("engine.probe")}
             </button>
-
-            {selectedEngine && !selectedEngine.accepted && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void onAcceptEngine(selectedEngine.id)}
-              >
-                {t("engine.acceptBinary")}
-              </button>
-            )}
           </div>
+
+          {selectedEngine && !selectedEngine.accepted && (
+            <div className="stack-sm engine-onboarding-box">
+              <p className="note-muted mono-text">
+                {t("engine.acceptDetails", {
+                  tag: selectedEngine.tag ?? t("common.unknown"),
+                  asset: selectedEngine.asset_name ?? t("common.unknown"),
+                  sha256: selectedEngine.sha256 ?? t("common.unknown"),
+                })}
+              </p>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={confirmAccept}
+                  onChange={(e) => setConfirmAccept(e.target.checked)}
+                />
+                <span>{t("engine.acceptCheckbox")}</span>
+              </label>
+              <div className="engine-actions-bar">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={!confirmAccept}
+                  onClick={() => void onAcceptEngine(selectedEngine.id)}
+                >
+                  {t("engine.acceptBinary")}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="form-row engine-custom-row">
             <label className="field-label" htmlFor="custom-engine-input">
@@ -300,7 +323,9 @@ export function EnginePanel({
                   type="button"
                   className="btn btn-primary"
                   disabled={
-                    downloading || !selectedReleaseAsset || !acceptDownload
+                    downloading ||
+                    !selectedReleaseAsset ||
+                    !selectedReleaseAsset.sha256
                   }
                   onClick={() => void handleDownload()}
                 >
@@ -315,15 +340,6 @@ export function EnginePanel({
                   SHA-256: {selectedReleaseAsset.sha256 ?? t("common.unknown")}
                 </p>
               )}
-
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={acceptDownload}
-                  onChange={(e) => setAcceptDownload(e.target.checked)}
-                />
-                <span>{t("engine.acceptCheckbox")}</span>
-              </label>
             </div>
           )}
         </div>

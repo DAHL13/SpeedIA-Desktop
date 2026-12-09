@@ -4,8 +4,8 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 
 | ID | Severidad | Fase | Estado | Commit | Nota |
 | --- | --- | :---: | --- | --- | --- |
-| `H-01` | Crítica | 1 | Corregido |  | Eliminado `extra_args` (`deny_unknown_fields`), host solo `127.0.0.1` (D3), rangos del catálogo y `override_tensors` validados; tests con env vars `SPEEDIA_FAKE_SRV_*` (D8). |
-| `H2-01` | Crítica | 1 | Pendiente |  |  |
+| `H-01` | Crítica | 1 | Corregido | `3b5f1b0` | Eliminado `extra_args` (`deny_unknown_fields`), host solo `127.0.0.1` (D3), rangos del catálogo y `override_tensors` validados; tests con env vars `SPEEDIA_FAKE_SRV_*` (D8). |
+| `H2-01` | Crítica | 1 | Corregido |  | IPC `download_llama_release(tag, asset_name)` resuelta en backend (D4); validación estricta de `asset_name`, `size_bytes > 0`, SHA-256 obligatorio, lista blanca de hosts GitHub + redirecciones, guardas RAII, y `accepted_by_user: false` siempre con paso separado mostrando tag/asset/SHA-256 (D5). |
 | `H2-02` | Alta | 1 | Pendiente |  |  |
 | `H-02` | Alta | 1 | Pendiente |  |  |
 | `H2-04` | Alta | 1 | Pendiente |  |  |

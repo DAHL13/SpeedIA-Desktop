@@ -198,6 +198,8 @@ export interface DiscoveredEngine {
   binary_path: string;
   tag: string | null;
   backend: string | null;
+  asset_name?: string | null;
+  sha256?: string | null;
   accepted: boolean;
 }
 

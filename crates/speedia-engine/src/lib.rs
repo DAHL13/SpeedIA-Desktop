@@ -22,11 +22,13 @@ pub use discovery::{
     verify_engine_execution_allowed,
 };
 pub use download::{
-    CompanionAsset, EngineBackend, GithubAsset, GithubRelease, INSTALLED_ENGINES_SCHEMA_V1,
-    InstalledEngineEntry, InstalledEngineManifest, LLAMA_RELEASES_API_URL, ReleaseAssetOption,
-    ReleaseCatalog, TargetArch, TargetOs, accept_installed_engine, download_and_install_asset,
-    ensure_https_url, fetch_llama_release_catalog, list_compatible_assets, load_installed_manifest,
-    parse_sha256_digest, save_installed_manifest, select_asset_for_backend,
+    ALLOWED_GITHUB_HOSTS, CompanionAsset, EngineBackend, GithubAsset, GithubRelease,
+    INSTALLED_ENGINES_SCHEMA_V1, InstalledEngineEntry, InstalledEngineManifest,
+    LLAMA_RELEASES_API_URL, ReleaseAssetOption, ReleaseCatalog, TargetArch, TargetOs,
+    accept_installed_engine, download_and_install_asset, ensure_allowed_github_url,
+    ensure_https_url, ensure_llama_release_download_url, fetch_llama_release_catalog,
+    list_compatible_assets, load_installed_manifest, parse_sha256_digest, save_installed_manifest,
+    select_asset_for_backend, validate_asset_name, validate_release_tag,
     verify_downloaded_bytes_and_hash,
 };
 pub use error::EngineError;

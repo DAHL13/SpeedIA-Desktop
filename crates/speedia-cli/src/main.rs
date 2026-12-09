@@ -261,14 +261,11 @@ enum EngineCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Download, verify (HTTPS, size, SHA-256), and extract a llama.cpp release.
+    /// Download, verify (HTTPS, size, SHA-256), and extract a llama.cpp release (unaccepted until `engine accept`).
     Download {
         /// Compute backend to download.
         #[arg(long, value_enum, default_value = "cpu")]
         backend: CliBackend,
-        /// Explicitly accept execution of the downloaded binary.
-        #[arg(long)]
-        accept: bool,
     },
     /// Mark a previously downloaded managed engine ID as accepted for execution.
     Accept {
@@ -968,7 +965,7 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
             } else if engines.is_empty() {
                 println!("No llama-server binaries discovered.");
                 println!(
-                    "Run `speedia-cli engine releases` and `speedia-cli engine download --backend vulkan --accept` to install one."
+                    "Run `speedia-cli engine releases`, `speedia-cli engine download --backend vulkan`, and `speedia-cli engine accept <id>` to install one."
                 );
             } else {
                 println!("Discovered llama.cpp engines ({}):", engines.len());
@@ -1023,7 +1020,7 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                 }
             }
         }
-        EngineCommand::Download { backend, accept } => {
+        EngineCommand::Download { backend } => {
             let (Ok(os), Ok(arch)) = (TargetOs::current(), TargetArch::current()) else {
                 eprintln!("Unsupported OS or CPU architecture for llama.cpp download.");
                 return ExitCode::FAILURE;
@@ -1049,20 +1046,20 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                 fmt_bytes(option.size_bytes),
                 option.backend_detail
             );
-            match download_and_install_asset(&paths, option, accept) {
+            match download_and_install_asset(&paths, option) {
                 Ok(entry) => {
                     println!(
                         "Installed '{}' -> {}",
                         entry.id,
                         entry.binary_path.display()
                     );
+                    println!("Tag: {}", entry.tag);
+                    println!("Asset: {}", entry.asset_name);
                     println!("SHA-256 verified: {}", entry.sha256);
-                    if !entry.accepted_by_user {
-                        println!(
-                            "Note: binary is NOT accepted for execution yet. Run `speedia-cli engine accept {}` to allow running it.",
-                            entry.id
-                        );
-                    }
+                    println!(
+                        "Note: binary is NOT accepted for execution yet. Review tag, asset, and SHA-256 above, then run `speedia-cli engine accept {}` to allow running it.",
+                        entry.id
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -1074,9 +1071,8 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
         EngineCommand::Accept { id } => match accept_installed_engine(&paths, &id) {
             Ok(entry) => {
                 println!(
-                    "Accepted managed engine '{}' ({}).",
-                    entry.id,
-                    entry.binary_path.display()
+                    "Accepted managed engine '{}' ({} | {} | SHA-256: {}).",
+                    entry.id, entry.tag, entry.asset_name, entry.sha256
                 );
                 ExitCode::SUCCESS
             }
@@ -1878,21 +1874,14 @@ mod tests {
             }
         ));
 
-        let eng_dl = Cli::try_parse_from([
-            "speedia-cli",
-            "engine",
-            "download",
-            "--backend",
-            "vulkan",
-            "--accept",
-        ])
-        .expect("engine download");
+        let eng_dl =
+            Cli::try_parse_from(["speedia-cli", "engine", "download", "--backend", "vulkan"])
+                .expect("engine download");
         assert!(matches!(
             eng_dl.command,
             Command::Engine {
                 action: EngineCommand::Download {
                     backend: CliBackend::Vulkan,
-                    accept: true
                 }
             }
         ));

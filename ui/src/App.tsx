@@ -578,17 +578,14 @@ function App() {
   const handleDownloadRelease = async (
     catalog: ReleaseCatalog,
     assetName: string,
-    acceptedByUser: boolean,
   ): Promise<InstalledEngineEntry | null> => {
-    const option = catalog.assets.find((a) => a.asset_name === assetName);
-    if (!option) return null;
     setEngineError(null);
     try {
       const entry = await invoke<InstalledEngineEntry>(
         "download_llama_release",
         {
-          option,
-          acceptedByUser,
+          tag: catalog.tag,
+          assetName,
         },
       );
       await loadEnginesAndStatus();

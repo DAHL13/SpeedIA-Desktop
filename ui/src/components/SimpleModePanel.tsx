@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -36,7 +36,6 @@ interface SimpleModePanelProps {
   onDownloadRelease: (
     catalog: ReleaseCatalog,
     assetName: string,
-    acceptedByUser: boolean,
   ) => Promise<InstalledEngineEntry | null>;
   profilesResponse: ProfileCatalogResponse | null;
   activeProfileId: string;
@@ -118,8 +117,15 @@ export function SimpleModePanel({
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
   const [selectedAssetName, setSelectedAssetName] = useState("");
-  const [acceptDownload, setAcceptDownload] = useState(true);
+  const [confirmAccept, setConfirmAccept] = useState(false);
   const [checkingReleases, setCheckingReleases] = useState(false);
+
+  useEffect(() => {
+    setConfirmAccept(false);
+  }, [selectedEngine?.id]);
+
+  const selectedReleaseAsset =
+    releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
   const [downloading, setDownloading] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
@@ -183,7 +189,7 @@ export function SimpleModePanel({
     if (!releases || !selectedAssetName) return;
     setDownloading(true);
     try {
-      await onDownloadRelease(releases, selectedAssetName, acceptDownload);
+      await onDownloadRelease(releases, selectedAssetName);
     } finally {
       setDownloading(false);
     }
@@ -252,14 +258,32 @@ export function SimpleModePanel({
         </div>
 
         {selectedEngine && !selectedEngine.accepted && (
-          <div className="engine-actions-bar">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void onAcceptEngine(selectedEngine.id)}
-            >
-              {t("engine.acceptBinary")}
-            </button>
+          <div className="stack-sm engine-onboarding-box">
+            <p className="note-muted mono-text">
+              {t("engine.acceptDetails", {
+                tag: selectedEngine.tag ?? t("common.unknown"),
+                asset: selectedEngine.asset_name ?? t("common.unknown"),
+                sha256: selectedEngine.sha256 ?? t("common.unknown"),
+              })}
+            </p>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={confirmAccept}
+                onChange={(e) => setConfirmAccept(e.target.checked)}
+              />
+              <span>{t("engine.acceptCheckbox")}</span>
+            </label>
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!confirmAccept}
+                onClick={() => void onAcceptEngine(selectedEngine.id)}
+              >
+                {t("engine.acceptBinary")}
+              </button>
+            </div>
           </div>
         )}
 
@@ -315,7 +339,11 @@ export function SimpleModePanel({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={downloading || !acceptDownload}
+                    disabled={
+                      downloading ||
+                      !selectedReleaseAsset ||
+                      !selectedReleaseAsset.sha256
+                    }
                     onClick={() => void handleDownload()}
                   >
                     {downloading
@@ -323,14 +351,11 @@ export function SimpleModePanel({
                       : t("engine.downloadInstall")}
                   </button>
                 </div>
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={acceptDownload}
-                    onChange={(e) => setAcceptDownload(e.target.checked)}
-                  />
-                  <span>{t("engine.acceptCheckbox")}</span>
-                </label>
+                {selectedReleaseAsset && (
+                  <p className="note-muted mono-text">
+                    SHA-256: {selectedReleaseAsset.sha256 ?? t("common.unknown")}
+                  </p>
+                )}
               </div>
             )}
           </div>
