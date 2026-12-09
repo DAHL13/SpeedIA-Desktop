@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 
 import "./App.css";
 import { EnginePanel } from "./components/EnginePanel";
+import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
@@ -13,6 +15,7 @@ import type {
   HardwareFingerprint,
   KvCacheType,
   PlanModelResponse,
+  SystemSafetySnapshot,
 } from "./types/speedia";
 import {
   formatBytes,
@@ -75,8 +78,19 @@ function App() {
   const [ctxOption, setCtxOption] = useState<string>("auto");
   const [kvType, setKvType] = useState<KvCacheType>("f16");
   const [planner, setPlanner] = useState<PlannerState>({ kind: "idle" });
+  const [safety, setSafety] = useState<SystemSafetySnapshot | null>(null);
+  const [trayStartNote, setTrayStartNote] = useState(false);
 
   const currentLang: SupportedLanguage = i18n.resolvedLanguage === "es" ? "es" : "en";
+
+  const loadSafety = useCallback(async () => {
+    try {
+      const snap = await invoke<SystemSafetySnapshot>("get_system_safety_status");
+      setSafety(snap);
+    } catch {
+      // Ignore in browser preview mode.
+    }
+  }, []);
 
   const loadHardware = useCallback(async () => {
     setHardware({ kind: "loading" });
@@ -99,6 +113,8 @@ function App() {
         if (!cancelled) {
           setBackend({ kind: "ready", info });
           void loadHardware();
+          void loadSafety();
+          void invoke("set_ui_language", { lang: currentLang }).catch(() => {});
         }
       })
       .catch(() => {
@@ -111,10 +127,42 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [loadHardware]);
+  }, [loadHardware, loadSafety, currentLang]);
+
+  useEffect(() => {
+    let unlistenSafety: (() => void) | undefined;
+    let unlistenTrayStart: (() => void) | undefined;
+
+    void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
+      setSafety(event.payload);
+    }).then((fn) => {
+      unlistenSafety = fn;
+    });
+
+    void listen("tray://start-requested", () => {
+      setTrayStartNote(true);
+    }).then((fn) => {
+      unlistenTrayStart = fn;
+    });
+
+    return () => {
+      if (unlistenSafety) unlistenSafety();
+      if (unlistenTrayStart) unlistenTrayStart();
+    };
+  }, []);
 
   const handleLanguageChange = (lang: SupportedLanguage) => {
     void i18n.changeLanguage(lang);
+    void invoke("set_ui_language", { lang }).catch(() => {});
+  };
+
+  const handleDismissRecovery = async () => {
+    try {
+      const next = await invoke<SystemSafetySnapshot>("dismiss_recovery_notice");
+      setSafety(next);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
   };
 
   const runPlan = useCallback(
@@ -192,6 +240,61 @@ function App() {
           ))}
         </div>
       </header>
+
+      {safety?.last_recovery?.found_pending_entries && !safety.recovery_dismissed && (
+        <section className="recovery-banner" role="alert">
+          <div className="recovery-banner-header">
+            <strong>{t("recovery.title")}</strong>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleDismissRecovery()}
+            >
+              {t("recovery.dismiss")}
+            </button>
+          </div>
+          <p className="recovery-banner-body">
+            {safety.last_recovery.dry_run
+              ? t("recovery.dryRunMessage")
+              : safety.last_recovery.recovered
+                ? t("recovery.recoveredMessage")
+                : t("recovery.pendingMessage")}
+          </p>
+          {safety.last_recovery.restored_actions.length > 0 && (
+            <ul className="warning-list">
+              {safety.last_recovery.restored_actions.map((act, idx) => (
+                <li key={`${act.kind}-${idx}`}>{act.summary}</li>
+              ))}
+            </ul>
+          )}
+          {safety.last_recovery.warnings.length > 0 && (
+            <ul className="warning-list">
+              {safety.last_recovery.warnings.map((w, idx) => (
+                <li key={`${w.code}-${idx}`}>
+                  {t(`safety.warningCodes.${w.code}`, {
+                    defaultValue: w.message,
+                  })}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {trayStartNote && (
+        <section className="warning-banner" role="status">
+          <div className="recovery-banner-header">
+            <span>{t("recovery.trayStartNotice")}</span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setTrayStartNote(false)}
+            >
+              {t("recovery.dismiss")}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="card" aria-labelledby="status-heading">
         <h2 id="status-heading" className="card-title">
@@ -734,7 +837,25 @@ function App() {
             modelPath={modelPath}
             onModelPathChange={setModelPath}
             latestPlan={planner.kind === "ready" ? planner.data.plan : null}
-            onEngineUpdated={() => void loadHardware()}
+            systemTuning={
+              safety
+                ? {
+                    switch_power_plan: safety.switch_power_plan,
+                    process_priority: safety.process_priority,
+                    dry_run: safety.dry_run,
+                  }
+                : undefined
+            }
+            onEngineUpdated={() => {
+              void loadHardware();
+              void loadSafety();
+            }}
+          />
+
+          <SystemSafetyPanel
+            safety={safety}
+            onSafetyChange={setSafety}
+            onRefresh={loadSafety}
           />
         </>
       )}

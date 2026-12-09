@@ -5,6 +5,7 @@ pub mod error;
 pub mod gguf;
 pub mod hardware;
 pub mod planner;
+pub mod restore;
 
 pub use error::CoreError;
 

@@ -19,6 +19,7 @@ import type {
   LogSnapshot,
   MemoryPlan,
   ReleaseCatalog,
+  SystemTuningOptions,
 } from "../types/speedia";
 import { formatBytes } from "../utils/format";
 
@@ -26,6 +27,7 @@ interface EnginePanelProps {
   modelPath: string;
   onModelPathChange: (path: string) => void;
   latestPlan: MemoryPlan | null;
+  systemTuning?: SystemTuningOptions;
   onEngineUpdated?: () => void;
 }
 
@@ -64,6 +66,7 @@ export function EnginePanel({
   modelPath,
   onModelPathChange,
   latestPlan,
+  systemTuning,
   onEngineUpdated,
 }: EnginePanelProps) {
   const { t } = useTranslation();
@@ -107,6 +110,9 @@ export function EnginePanel({
   const [busyAction, setBusyAction] = useState(false);
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const initialModelAppliedRef = useRef(false);
+  const modelPathRef = useRef(modelPath);
+  modelPathRef.current = modelPath;
 
   const selectedEngine = useMemo(
     () => engines.find((e) => e.id === selectedEngineId) ?? engines[0] ?? null,
@@ -138,13 +144,21 @@ export function EnginePanel({
       );
       setAutoRestart(listRes.settings.auto_restart);
       setMaxRestarts(String(listRes.settings.max_restart_attempts ?? 2));
+      if (
+        !initialModelAppliedRef.current &&
+        !modelPathRef.current &&
+        listRes.settings.last_model_path
+      ) {
+        initialModelAppliedRef.current = true;
+        onModelPathChange(listRes.settings.last_model_path);
+      }
       setSnapshot(statusRes);
       setLogs(logRes.lines);
       setLogFilePath(logRes.log_file_path);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [onModelPathChange]);
 
   useEffect(() => {
     void loadEnginesAndStatus();
@@ -381,9 +395,11 @@ export function EnginePanel({
             backoff_ms: 500,
           },
           startup_timeout_secs: 120,
+          ...(systemTuning ? { system_tuning: systemTuning } : {}),
         },
       });
       setSnapshot(snap);
+      onEngineUpdated?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -900,6 +916,18 @@ export function EnginePanel({
               <span className="muted-inline">{snapshot.last_note}</span>
             )}
           </div>
+
+          {snapshot?.safety_warnings && snapshot.safety_warnings.length > 0 && (
+            <ul className="warning-list">
+              {snapshot.safety_warnings.map((w, idx) => (
+                <li key={`${w.code}-${idx}`}>
+                  {t(`safety.warningCodes.${w.code}`, {
+                    defaultValue: w.message,
+                  })}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
 
         {/* 4. Generated Command */}

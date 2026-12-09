@@ -13,6 +13,7 @@ use speedia_core::planner::{
     FitStatus, KvCacheType, KvValidationComparison, MemoryPlan, PlanRequest, compare_kv_estimate,
     parse_llama_kv_cache_log, plan_memory,
 };
+use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
 use speedia_core::{APP_NAME, APP_VERSION};
 use speedia_engine::{
     AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
@@ -21,7 +22,7 @@ use speedia_engine::{
     fetch_llama_release_catalog, load_settings, probe_engine_devices, probe_fit_capability,
     probe_llama_server, resolve_active_server_binary, select_asset_for_backend,
 };
-use speedia_platform::{current_platform, detect_hardware};
+use speedia_platform::{RecoveryReport, SystemGuard, current_platform, detect_hardware};
 
 #[derive(Debug, Parser)]
 #[command(name = "speedia-cli", version, about = "SpeedIA development CLI")]
@@ -89,6 +90,42 @@ impl From<CliBackend> for EngineBackend {
             CliBackend::Metal => Self::Metal,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPriority {
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl From<CliPriority> for ProcessPriority {
+    fn from(value: CliPriority) -> Self {
+        match value {
+            CliPriority::Normal => Self::Normal,
+            CliPriority::AboveNormal => Self::AboveNormal,
+            CliPriority::High => Self::High,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Inspect active power plan, high-performance plan availability, and restore.json journal.
+    Status {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run Section 6.4 startup recovery on any orphaned entries in restore.json.
+    Recover {
+        /// Simulate recovery without changing OS settings or deleting restore.json.
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -185,9 +222,18 @@ struct RunArgs {
     /// Maximum automatic restart attempts.
     #[arg(long, default_value_t = 2)]
     max_restarts: u32,
-    /// Print the generated command without starting llama-server.
+    /// Print the generated command and simulate system changes without starting llama-server.
     #[arg(long)]
     dry_run: bool,
+    /// Do not switch the Windows power plan while the engine runs.
+    #[arg(long)]
+    no_power_plan: bool,
+    /// Scheduling priority applied to the running llama-server process (never realtime).
+    #[arg(long, value_enum, default_value = "above-normal")]
+    priority: CliPriority,
+    /// Launch llama-server while simulating OS power-plan and priority changes in dry-run mode.
+    #[arg(long)]
+    system_dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -235,6 +281,11 @@ enum Command {
     },
     /// Launch llama-server with a model on loopback and manage its lifecycle.
     Run(RunArgs),
+    /// Inspect or recover reversible OS integration state (power plans and restore.json).
+    System {
+        #[command(subcommand)]
+        action: SystemCommand,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -391,6 +442,102 @@ fn run_command(cli: Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Run(args) => handle_run_command(args),
+        Command::System { action } => handle_system_command(action),
+    }
+}
+
+fn handle_system_command(action: SystemCommand) -> ExitCode {
+    let paths = SpeediaPaths::resolve();
+    let platform: Arc<dyn speedia_platform::Platform> = Arc::from(current_platform());
+
+    match action {
+        SystemCommand::Status { json } => {
+            let guard = SystemGuard::new(paths.restore_journal_path(), platform, false);
+            let snap = guard.snapshot();
+            if json {
+                match serde_json::to_string_pretty(&snap) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize system safety status: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "Platform: {} (supported: {}, tray: {})",
+                    snap.platform_name, snap.platform_supported, snap.supports_tray
+                );
+                match &snap.active_power_plan {
+                    Some(plan) => println!("Active power plan: {} ({})", plan.name, plan.id),
+                    None => println!("Active power plan: unavailable"),
+                }
+                match &snap.high_performance_plan_id {
+                    Some(id) => println!("High-performance plan: {id}"),
+                    None => println!(
+                        "High-performance plan: not available on this host (Modern Standby or unsupported)"
+                    ),
+                }
+                if !snap.available_power_plans.is_empty() {
+                    println!(
+                        "Available power plans ({}):",
+                        snap.available_power_plans.len()
+                    );
+                    for plan in &snap.available_power_plans {
+                        println!("  - {} ({})", plan.name, plan.id);
+                    }
+                }
+                println!("Restore journal: {}", snap.journal_path.display());
+                println!(
+                    "Pending journal entries: {}",
+                    snap.pending_journal_entries.len()
+                );
+                for entry in &snap.pending_journal_entries {
+                    println!("  - [{}] {:?}", entry.id, entry.action);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        SystemCommand::Recover { dry_run, json } => {
+            let guard = SystemGuard::new(paths.restore_journal_path(), platform, dry_run);
+            let report = guard.recover_on_startup();
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize recovery report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print_recovery_report(&report);
+            }
+            if report.remaining_entries > 0 && !dry_run && report.skipped_active_pids.is_empty() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
+fn print_recovery_report(report: &RecoveryReport) {
+    if !report.found_pending_entries {
+        println!("Restore journal is clean; no pending entries to recover.");
+        return;
+    }
+
+    println!(
+        "Startup recovery (dry_run={}, recovered={}, remaining_entries={}):",
+        report.dry_run, report.recovered, report.remaining_entries
+    );
+    for action in &report.restored_actions {
+        println!("  [restored] {}", action.summary);
+    }
+    for rec in &report.dry_run_records {
+        println!("  {}", rec.description);
+    }
+    for warning in &report.warnings {
+        eprintln!("  Warning ({:?}): {}", warning.code, warning.message);
     }
 }
 
@@ -617,7 +764,26 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     config.cpu_moe = args.cpu_moe;
     config.n_cpu_moe = args.n_cpu_moe;
 
-    let manager = EngineManager::new(paths);
+    let tuning = SystemTuningOptions {
+        switch_power_plan: !args.no_power_plan,
+        process_priority: args.priority.into(),
+        dry_run: args.dry_run || args.system_dry_run,
+    };
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        Arc::from(current_platform()),
+        tuning.dry_run,
+    ));
+
+    let recovery = guard.recover_on_startup();
+    if recovery.found_pending_entries {
+        eprintln!(
+            "Notice: detected pending restore journal entries from a previous unexpected shutdown."
+        );
+        print_recovery_report(&recovery);
+    }
+
+    let manager = EngineManager::with_system_guard(paths, Arc::clone(&guard));
     let preview = match manager.preview_command(&binary, &config) {
         Ok(res) => res,
         Err(err) => {
@@ -635,6 +801,17 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     }
 
     if args.dry_run {
+        let sim_apply = guard.apply_for_engine(0, &tuning);
+        for rec in &sim_apply.dry_run_records {
+            println!("{}", rec.description);
+        }
+        for w in &sim_apply.warnings {
+            println!("Safety note ({:?}): {}", w.code, w.message);
+        }
+        let sim_restore = guard.restore_all();
+        for rec in &sim_restore.dry_run_records {
+            println!("{}", rec.description);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -646,6 +823,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
             backoff_ms: 500,
         },
         startup_timeout_secs: 120,
+        system_tuning: tuning,
     };
 
     if let Err(err) = manager.start(&binary, config, options) {
@@ -1054,5 +1232,52 @@ mod tests {
                 }
             }
         ));
+
+        let sys_status = Cli::try_parse_from(["speedia-cli", "system", "status", "--json"])
+            .expect("system status");
+        assert!(matches!(
+            sys_status.command,
+            Command::System {
+                action: SystemCommand::Status { json: true }
+            }
+        ));
+
+        let sys_recover = Cli::try_parse_from(["speedia-cli", "system", "recover", "--dry-run"])
+            .expect("system recover");
+        assert!(matches!(
+            sys_recover.command,
+            Command::System {
+                action: SystemCommand::Recover {
+                    dry_run: true,
+                    json: false
+                }
+            }
+        ));
+
+        let run_safety = Cli::try_parse_from([
+            "speedia-cli",
+            "run",
+            "model.gguf",
+            "--no-power-plan",
+            "--priority",
+            "high",
+            "--system-dry-run",
+        ])
+        .expect("run safety flags");
+        assert!(matches!(
+            run_safety.command,
+            Command::Run(RunArgs {
+                no_power_plan: true,
+                priority: CliPriority::High,
+                system_dry_run: true,
+                ..
+            })
+        ));
+
+        assert!(
+            Cli::try_parse_from(["speedia-cli", "run", "model.gguf", "--priority", "realtime"])
+                .is_err(),
+            "realtime priority must never be accepted"
+        );
     }
 }

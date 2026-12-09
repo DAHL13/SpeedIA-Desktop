@@ -47,6 +47,7 @@ fn main() {
     let mut port: u16 = 8080;
     let mut model = String::new();
     let mut simulate_loading = false;
+    let mut simulate_mlock_fail = false;
     let mut crash_after_ms: Option<u64> = None;
 
     let mut idx = 1;
@@ -68,12 +69,21 @@ fn main() {
                 simulate_loading = true;
                 idx += 1;
             }
+            "--simulate-mlock-fail" => {
+                simulate_mlock_fail = true;
+                idx += 1;
+            }
             "--crash-after-ms" if idx + 1 < args.len() => {
                 crash_after_ms = args[idx + 1].parse().ok();
                 idx += 2;
             }
             _ => idx += 1,
         }
+    }
+
+    if simulate_mlock_fail && has_mlock_flag(&args) {
+        eprintln!("error: failed to mlock model (insufficient working set quota)");
+        std::process::exit(1);
     }
 
     eprintln!("srv load_model: loading model '{model}'");
@@ -127,4 +137,21 @@ fn handle_connection(mut stream: TcpStream, simulate_loading: bool) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+fn has_mlock_flag(args: &[String]) -> bool {
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--mlock" {
+            return true;
+        }
+        if (args[i] == "-lm" || args[i] == "--load-mode")
+            && i + 1 < args.len()
+            && args[i + 1].contains("mlock")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }

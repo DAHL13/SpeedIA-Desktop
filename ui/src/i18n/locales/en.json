@@ -189,5 +189,54 @@
     "errors": {
       "modelRequired": "Please enter or select a .gguf model file before starting the engine."
     }
+  },
+  "recovery": {
+    "title": "Recovered system settings after unexpected shutdown",
+    "recoveredMessage": "SpeedIA detected pending changes from a previous session that did not close cleanly and restored your original system settings.",
+    "pendingMessage": "SpeedIA detected pending restore journal entries from a previous session. Check the safety status below.",
+    "dryRunMessage": "Dry-run mode is active: simulated startup recovery for pending entries from a previous session without modifying Windows.",
+    "trayStartNotice": "Select or confirm a GGUF model below to start the inference server.",
+    "dismiss": "Dismiss"
+  },
+  "safety": {
+    "heading": "System Safety & Power Integration",
+    "description": "Every temporary Windows adjustment (power plan and engine process priority) is written to restore.json before applying and reverted automatically on stop or crash recovery.",
+    "refresh": "Refresh",
+    "activePlan": "Active power plan",
+    "highPerfPlan": "High-performance plan",
+    "highPerfAvailable": "Available",
+    "highPerfMissing": "Not present (Modern Standby)",
+    "journalStatus": "Restore journal",
+    "journalClean": "Clean (no pending changes)",
+    "journalPendingCount": "{{count}} pending restoration(s)",
+    "journalPathLabel": "Journal file",
+    "controlsHeading": "Tuning & Dry-Run Controls",
+    "priorityLabel": "Engine process priority",
+    "priority": {
+      "normal": "Normal",
+      "above_normal": "Above Normal (Recommended)",
+      "high": "High"
+    },
+    "priorityRealtimeNote": "Realtime priority is intentionally disabled to protect OS stability.",
+    "switchPlanLabel": "Switch to High Performance power plan while running",
+    "dryRunLabel": "Dry-run mode (log changes without modifying Windows)",
+    "pendingEntriesHeading": "Pending Restore Entries",
+    "journalEntryPower": "Power plan: restore '{{originalName}}' ({{originalId}}) from {{targetId}}",
+    "journalEntryPriority": "Process priority: PID {{pid}} ({{original}} -> {{target}})",
+    "warningsHeading": "Safety Notes & Warnings",
+    "dryRunLogHeading": "Dry-Run Simulation Log",
+    "clearDryRunLog": "Clear Log",
+    "warningCodes": {
+      "power_plan_missing": "No High Performance power plan exists on this Modern Standby system; keeping the current power plan.",
+      "power_plan_unsupported": "Power plan switching is not supported on this operating system.",
+      "power_plan_already_optimal": "System is already running on the High Performance power plan.",
+      "power_plan_switch_failed": "Could not switch the Windows power plan; keeping the original plan.",
+      "power_plan_restore_failed": "Could not restore the original power plan; the entry remains in restore.json for retry.",
+      "process_priority_unsupported": "Process priority adjustment is not supported on this platform.",
+      "process_priority_failed": "Could not change the engine process priority.",
+      "mlock_fallback": "mlock failed due to permissions or working-set limits; restarted without mlock.",
+      "recovery_skipped_active_engine": "Skipped startup recovery because the recorded engine process is still running.",
+      "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing Windows or writing restore.json."
+    }
   }
 }

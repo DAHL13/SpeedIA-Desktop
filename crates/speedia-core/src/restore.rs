@@ -1,0 +1,425 @@
+//! Pure system restoration journal (`restore.json`), process priority enum, and safety reporting types.
+//!
+//! Implements the OS-independent domain model for Section 6.4 (system reversibility and safety).
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CoreError, validate_schema};
+
+/// Versioned schema identifier for persisted `restore.json` journals.
+pub const RESTORE_JOURNAL_SCHEMA_V1: &str = "speedia.restore_journal.v1";
+
+/// Returns the current wall-clock timestamp in Unix milliseconds.
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Process scheduling priority levels supported by SpeedIA.
+///
+/// `REALTIME` is omitted by design to avoid starving critical OS threads (safety rule 6.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessPriority {
+    #[default]
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl fmt::Display for ProcessPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Normal => f.write_str("normal"),
+            Self::AboveNormal => f.write_str("above_normal"),
+            Self::High => f.write_str("high"),
+        }
+    }
+}
+
+/// Reversible OS-level change modeled as an action and its inverse state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RestoreAction {
+    /// OS power scheme change storing both original and target scheme descriptors.
+    PowerPlan {
+        original_plan_id: String,
+        original_plan_name: String,
+        target_plan_id: String,
+        target_plan_name: Option<String>,
+    },
+    /// Engine process priority change storing original and target priorities.
+    ProcessPriority {
+        pid: u32,
+        original_priority: ProcessPriority,
+        target_priority: ProcessPriority,
+    },
+}
+
+/// Individual entry recorded in `restore.json` before mutating the host system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreEntry {
+    pub id: String,
+    pub created_at_unix_ms: u64,
+    pub owner_pid: u32,
+    pub engine_pid: Option<u32>,
+    pub action: RestoreAction,
+}
+
+/// Persistent journal (`restore.json`) guaranteeing every temporary OS change can be reverted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreJournal {
+    pub schema: String,
+    pub entries: Vec<RestoreEntry>,
+}
+
+impl Default for RestoreJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RestoreJournal {
+    /// Creates an empty v1 [`RestoreJournal`].
+    pub fn new() -> Self {
+        Self {
+            schema: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Validates the journal schema and invariants on all entries.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_schema(&self.schema, RESTORE_JOURNAL_SCHEMA_V1)?;
+        for entry in &self.entries {
+            if entry.id.trim().is_empty() {
+                return Err(CoreError::Validation(
+                    "restore journal entry id must not be empty".to_owned(),
+                ));
+            }
+            if let RestoreAction::PowerPlan {
+                original_plan_id,
+                target_plan_id,
+                ..
+            } = &entry.action
+                && (original_plan_id.trim().is_empty() || target_plan_id.trim().is_empty())
+            {
+                return Err(CoreError::Validation(
+                    "power plan restore entry GUIDs must not be empty".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when there are no pending restoration entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Appends a new restoration entry to the journal.
+    pub fn push(&mut self, entry: RestoreEntry) {
+        self.entries.push(entry);
+    }
+
+    /// Removes and returns the entry with matching `id`, if present.
+    pub fn remove_by_id(&mut self, id: &str) -> Option<RestoreEntry> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        Some(self.entries.remove(pos))
+    }
+
+    /// Removes any process-priority entries targeting `pid`, returning how many were removed.
+    pub fn remove_process_priority_for_pid(&mut self, pid: u32) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !matches!(
+                entry.action,
+                RestoreAction::ProcessPriority { pid: entry_pid, .. } if entry_pid == pid
+            )
+        });
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// Updates `engine_pid` across all existing journal entries (e.g., after auto-restart).
+    pub fn update_engine_pid(&mut self, engine_pid: Option<u32>) {
+        for entry in &mut self.entries {
+            entry.engine_pid = engine_pid;
+        }
+    }
+
+    /// Loads and validates `restore.json` from `path`, returning an empty journal if absent.
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let raw = fs::read_to_string(path)?;
+        let journal: Self = serde_json::from_str(&raw)?;
+        journal.validate()?;
+        Ok(journal)
+    }
+
+    /// Atomically persists the journal to `path`, or deletes `path` when no entries remain.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        let tmp_path = temp_journal_path(path);
+
+        if self.entries.is_empty() {
+            remove_if_exists(path)?;
+            remove_if_exists(&tmp_path)?;
+            return Ok(());
+        }
+
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let payload = serde_json::to_string_pretty(self)?;
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+}
+
+fn temp_journal_path(path: &Path) -> std::path::PathBuf {
+    let mut os_name = path.as_os_str().to_os_string();
+    os_name.push(".tmp");
+    std::path::PathBuf::from(os_name)
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::Io(err.to_string())),
+    }
+}
+
+/// Machine-readable warning codes emitted by system safety and restoration logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyWarningCode {
+    PowerPlanMissing,
+    PowerPlanUnsupported,
+    PowerPlanAlreadyOptimal,
+    PowerPlanSwitchFailed,
+    PowerPlanRestoreFailed,
+    ProcessPriorityUnsupported,
+    ProcessPriorityFailed,
+    MlockFallback,
+    RecoverySkippedActiveEngine,
+    DryRunSimulated,
+}
+
+/// Human-readable + i18n-keyed safety warning emitted during tuning or recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyWarning {
+    pub code: SafetyWarningCode,
+    pub message: String,
+}
+
+/// Lifecycle phase recorded in `dry-run` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DryRunPhase {
+    Apply,
+    Restore,
+    Recover,
+}
+
+/// Single simulated system action recorded in `dry-run` mode without touching the OS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunRecord {
+    pub timestamp_unix_ms: u64,
+    pub phase: DryRunPhase,
+    pub description: String,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_above_normal() -> ProcessPriority {
+    ProcessPriority::AboveNormal
+}
+
+/// User-configurable OS integration preferences applied while the engine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemTuningOptions {
+    #[serde(default = "default_true")]
+    pub switch_power_plan: bool,
+    #[serde(default = "default_above_normal")]
+    pub process_priority: ProcessPriority,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for SystemTuningOptions {
+    fn default() -> Self {
+        Self {
+            switch_power_plan: true,
+            process_priority: ProcessPriority::AboveNormal,
+            dry_run: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_journal_path(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_restore_core_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("restore.json");
+        (dir, path)
+    }
+
+    #[test]
+    fn schema_validation_accepts_v1_and_rejects_mismatch() {
+        let valid = RestoreJournal::new();
+        assert_eq!(valid.validate(), Ok(()));
+
+        let invalid_schema = RestoreJournal {
+            schema: "speedia.restore_journal.v0".to_owned(),
+            entries: Vec::new(),
+        };
+        assert!(matches!(
+            invalid_schema.validate(),
+            Err(CoreError::InvalidSchema { .. })
+        ));
+
+        let empty_guid = RestoreJournal {
+            schema: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+            entries: vec![RestoreEntry {
+                id: "entry-1".to_owned(),
+                created_at_unix_ms: 1,
+                owner_pid: 100,
+                engine_pid: Some(200),
+                action: RestoreAction::PowerPlan {
+                    original_plan_id: String::new(),
+                    original_plan_name: "Balanced".to_owned(),
+                    target_plan_id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
+                    target_plan_name: None,
+                },
+            }],
+        };
+        assert!(matches!(
+            empty_guid.validate(),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn process_priority_round_trip_and_rejects_realtime() {
+        for priority in [
+            ProcessPriority::Normal,
+            ProcessPriority::AboveNormal,
+            ProcessPriority::High,
+        ] {
+            let json = serde_json::to_string(&priority).expect("serialize priority");
+            let parsed: ProcessPriority = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(parsed, priority);
+        }
+
+        let err = serde_json::from_str::<ProcessPriority>("\"realtime\"").unwrap_err();
+        assert!(err.is_data());
+    }
+
+    #[test]
+    fn atomic_save_load_and_delete_when_empty() {
+        let (dir, path) = temp_journal_path("roundtrip");
+        assert_eq!(
+            RestoreJournal::load_from_path(&path).expect("missing returns empty"),
+            RestoreJournal::new()
+        );
+
+        let mut journal = RestoreJournal::new();
+        journal.push(RestoreEntry {
+            id: "power-1".to_owned(),
+            created_at_unix_ms: 12345,
+            owner_pid: 1000,
+            engine_pid: Some(2000),
+            action: RestoreAction::PowerPlan {
+                original_plan_id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
+                original_plan_name: "Balanced".to_owned(),
+                target_plan_id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
+                target_plan_name: Some("High performance".to_owned()),
+            },
+        });
+
+        journal.save_to_path(&path).expect("save journal");
+        assert!(path.is_file());
+        assert!(!temp_journal_path_check(&path).exists());
+
+        let loaded = RestoreJournal::load_from_path(&path).expect("load journal");
+        assert_eq!(loaded, journal);
+
+        journal.remove_by_id("power-1");
+        assert!(journal.is_empty());
+        journal
+            .save_to_path(&path)
+            .expect("empty save removes file");
+        assert!(!path.exists());
+
+        fs::write(&path, "{not valid json").expect("write corrupt json");
+        assert!(matches!(
+            RestoreJournal::load_from_path(&path),
+            Err(CoreError::Serialization(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_journal_path_check(path: &Path) -> std::path::PathBuf {
+        super::temp_journal_path(path)
+    }
+
+    #[test]
+    fn update_engine_pid_and_remove_priority_entries() {
+        let mut journal = RestoreJournal::new();
+        journal.push(RestoreEntry {
+            id: "power-1".to_owned(),
+            created_at_unix_ms: 1,
+            owner_pid: 10,
+            engine_pid: Some(200),
+            action: RestoreAction::PowerPlan {
+                original_plan_id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
+                original_plan_name: "Balanced".to_owned(),
+                target_plan_id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
+                target_plan_name: None,
+            },
+        });
+        journal.push(RestoreEntry {
+            id: "prio-200".to_owned(),
+            created_at_unix_ms: 2,
+            owner_pid: 10,
+            engine_pid: Some(200),
+            action: RestoreAction::ProcessPriority {
+                pid: 200,
+                original_priority: ProcessPriority::Normal,
+                target_priority: ProcessPriority::AboveNormal,
+            },
+        });
+
+        assert_eq!(journal.remove_process_priority_for_pid(200), 1);
+        assert_eq!(journal.entries.len(), 1);
+        journal.update_engine_pid(Some(300));
+        assert_eq!(journal.entries[0].engine_pid, Some(300));
+    }
+}

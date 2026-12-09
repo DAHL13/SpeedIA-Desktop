@@ -1,0 +1,279 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+
+import type {
+  ProcessPriority,
+  RestoreEntry,
+  SafetyWarning,
+  SystemSafetySnapshot,
+} from "../types/speedia";
+
+interface SystemSafetyPanelProps {
+  safety: SystemSafetySnapshot | null;
+  onSafetyChange: (next: SystemSafetySnapshot) => void;
+  onRefresh: () => Promise<void>;
+}
+
+function formatJournalEntry(entry: RestoreEntry, t: TFunction): string {
+  if (entry.action.kind === "power_plan") {
+    return t("safety.journalEntryPower", {
+      originalName: entry.action.original_plan_name,
+      originalId: entry.action.original_plan_id,
+      targetId: entry.action.target_plan_id,
+    });
+  }
+  return t("safety.journalEntryPriority", {
+    pid: entry.action.pid,
+    original: entry.action.original_priority,
+    target: entry.action.target_priority,
+  });
+}
+
+export function SystemSafetyPanel({
+  safety,
+  onSafetyChange,
+  onRefresh,
+}: SystemSafetyPanelProps) {
+  const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  if (!safety) {
+    return null;
+  }
+
+  const updateSettings = async (
+    switchPowerPlan: boolean,
+    processPriority: ProcessPriority,
+    dryRun: boolean,
+  ) => {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const updated = await invoke<SystemSafetySnapshot>(
+        "update_system_safety_settings",
+        {
+          switchPowerPlan,
+          processPriority,
+          dryRun,
+        },
+      );
+      onSafetyChange(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleClearDryRunLog = async () => {
+    setErrorMsg(null);
+    try {
+      const updated = await invoke<SystemSafetySnapshot>("clear_dry_run_log");
+      onSafetyChange(updated);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const combinedWarnings: SafetyWarning[] = [
+    ...(safety.last_applied?.warnings ?? []),
+    ...safety.runtime_warnings,
+  ];
+
+  return (
+    <section className="card" aria-labelledby="safety-heading">
+      <div className="card-header-row">
+        <div>
+          <h2 id="safety-heading" className="card-title">
+            {t("safety.heading")}
+          </h2>
+          <p className="card-muted">{t("safety.description")}</p>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={saving}
+          onClick={() => void onRefresh()}
+        >
+          {t("safety.refresh")}
+        </button>
+      </div>
+
+      {errorMsg && (
+        <p className="error-banner" role="alert">
+          {errorMsg}
+        </p>
+      )}
+
+      <div className="stack-md">
+        <dl className="status-grid">
+          <div className="status-item">
+            <dt>{t("safety.activePlan")}</dt>
+            <dd>
+              {safety.active_power_plan ? (
+                <>
+                  {safety.active_power_plan.name}{" "}
+                  <span className="muted-inline mono-text">
+                    ({safety.active_power_plan.id})
+                  </span>
+                </>
+              ) : (
+                t("common.unknown")
+              )}
+            </dd>
+          </div>
+
+          <div className="status-item">
+            <dt>{t("safety.highPerfPlan")}</dt>
+            <dd>
+              {safety.high_performance_plan_id ? (
+                <span className="badge badge-ok">{t("safety.highPerfAvailable")}</span>
+              ) : (
+                <span className="badge badge-warn">{t("safety.highPerfMissing")}</span>
+              )}
+            </dd>
+          </div>
+
+          <div className="status-item">
+            <dt>{t("safety.journalStatus")}</dt>
+            <dd>
+              {safety.pending_journal_entries.length === 0 ? (
+                <span className="badge badge-ok">{t("safety.journalClean")}</span>
+              ) : (
+                <span className="badge badge-warn">
+                  {t("safety.journalPendingCount", {
+                    count: safety.pending_journal_entries.length,
+                  })}
+                </span>
+              )}
+            </dd>
+          </div>
+        </dl>
+
+        <p className="note-muted mono-text">
+          {t("safety.journalPathLabel")}: {safety.journal_path}
+        </p>
+
+        <div className="subsection">
+          <h3 className="subsection-title">{t("safety.controlsHeading")}</h3>
+          <div className="controls-row">
+            <div className="control-field">
+              <label className="field-label" htmlFor="safety-priority-select">
+                {t("safety.priorityLabel")}
+              </label>
+              <select
+                id="safety-priority-select"
+                className="select-input"
+                disabled={saving}
+                value={safety.process_priority}
+                onChange={(e) =>
+                  void updateSettings(
+                    safety.switch_power_plan,
+                    e.target.value as ProcessPriority,
+                    safety.dry_run,
+                  )
+                }
+              >
+                <option value="normal">{t("safety.priority.normal")}</option>
+                <option value="above_normal">
+                  {t("safety.priority.above_normal")}
+                </option>
+                <option value="high">{t("safety.priority.high")}</option>
+              </select>
+            </div>
+
+            <div className="checkbox-group">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  disabled={saving}
+                  checked={safety.switch_power_plan}
+                  onChange={(e) =>
+                    void updateSettings(
+                      e.target.checked,
+                      safety.process_priority,
+                      safety.dry_run,
+                    )
+                  }
+                />
+                <span>{t("safety.switchPlanLabel")}</span>
+              </label>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  disabled={saving}
+                  checked={safety.dry_run}
+                  onChange={(e) =>
+                    void updateSettings(
+                      safety.switch_power_plan,
+                      safety.process_priority,
+                      e.target.checked,
+                    )
+                  }
+                />
+                <span>{t("safety.dryRunLabel")}</span>
+              </label>
+            </div>
+          </div>
+
+          <p className="note-muted">{t("safety.priorityRealtimeNote")}</p>
+        </div>
+
+        {safety.pending_journal_entries.length > 0 && (
+          <div className="subsection">
+            <h3 className="subsection-title">{t("safety.pendingEntriesHeading")}</h3>
+            <ul className="journal-list">
+              {safety.pending_journal_entries.map((entry) => (
+                <li key={entry.id} className="mono-text">
+                  {formatJournalEntry(entry, t)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {combinedWarnings.length > 0 && (
+          <div className="subsection">
+            <h3 className="subsection-title">{t("safety.warningsHeading")}</h3>
+            <ul className="warning-list">
+              {combinedWarnings.map((w, idx) => (
+                <li key={`${w.code}-${idx}`}>
+                  {t(`safety.warningCodes.${w.code}`, {
+                    defaultValue: w.message,
+                  })}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {safety.dry_run_log.length > 0 && (
+          <div className="subsection">
+            <div className="card-header-row">
+              <h3 className="subsection-title">{t("safety.dryRunLogHeading")}</h3>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleClearDryRunLog()}
+              >
+                {t("safety.clearDryRunLog")}
+              </button>
+            </div>
+            <div className="dry-run-log">
+              {safety.dry_run_log.map((rec, idx) => (
+                <div key={`${rec.timestamp_unix_ms}-${idx}`} className="log-line">
+                  {rec.description}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

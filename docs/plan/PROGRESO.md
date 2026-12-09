@@ -9,7 +9,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 0 — Base del repositorio | Completada |
 | 1 — Hardware, GGUF y planificador de memoria | Completada |
 | 2 — Gestión del motor | Completada |
-| 3 — Integración con Windows y seguridad | Pendiente |
+| 3 — Integración con Windows y seguridad | Completada |
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Pendiente |
 | 5 — Autoajuste | Pendiente |
 | 6 — Explorador de modelos y telemetría | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 2 — Gestión del motor (`llama.cpp`) (2026-12-08).
+Etapa 3 — Integración con Windows y seguridad (2026-12-09).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -49,7 +49,8 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- detect` (o `--json`, `--engine-bin <ruta>`)
      - `cargo run -p speedia-cli -- plan <modelo.gguf>` (acepta `--ctx`, `--kv-type f16|q8-0|q4-0`, `--json`, `--engine-bin`, `--compare-log`)
      - `cargo run -p speedia-cli -- engine {list|releases|download --backend vulkan --accept|accept <id>|probe}`
-     - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--dry-run`, etc.)
+     - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--priority normal|above-normal|high`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, etc.)
+     - `cargo run -p speedia-cli -- system {status|recover}` (acepta `--dry-run`, `--json`)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
 
 ## Verificaciones reales
@@ -97,6 +98,18 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - `ui/`: `npm run typecheck`, `npm run test` (5/5), `npm run build` en verde.
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (54/54: `speedia-core` 28 unit + 2 fixtures, `speedia-engine` 11 unit + 4 ciclo de vida, `speedia-platform` 4, `speedia-cli` 1, `speedia-app` 4) y `cargo build --workspace` en verde.
 
+### Etapa 3
+- **Crates y features verificados en `Cargo.lock`:** `tauri 2.13.0` con feature `"tray-icon"` (`tray-icon 0.27.0`), `windows 0.62.2` añadiendo `Win32_System_Threading` (`OpenProcess`, `SetPriorityClass`, `GetPriorityClass`, `GetExitCodeProcess`, `ABOVE_NORMAL_PRIORITY_CLASS`, `HIGH_PRIORITY_CLASS`, `NORMAL_PRIORITY_CLASS`, `STILL_ACTIVE`, `ERROR_ACCESS_DENIED`).
+- **Hallazgos reales verificados en Windows 11 (host Modern Standby en español):**
+  - `powercfg /getactivescheme` y `powercfg /list` devuelven salida en UTF-8 con etiquetas localizadas (`GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *`). El parser `parse_powercfg_line` extrae GUIDs de 36 caracteres independientemente del idioma del SO.
+  - El equipo solo tiene el plan `Equilibrado` (sin `Alto rendimiento`); `select_high_performance_plan_id` devuelve `None` sin mutar planes del SO y `SystemGuard` emite `SafetyWarningCode::PowerPlanMissing`.
+  - **Prioridad en vivo:** `speedia-cli run --priority high --idle-timeout 3` sobre `fake_llama_server.exe` elevó el proceso hijo a `PriorityClass=High` (`BasePriority=13`), creó `restore.json` (`speedia.restore_journal.v1`) mientras corría y lo eliminó limpiamente al descargarse por inactividad.
+  - **Recuperación tras crash simulado:** Con `restore.json` huérfano en `%LOCALAPPDATA%\SpeedIA\SpeedIA\config\restore.json` (`engine_pid: 999999`), `speedia-cli system recover` restauró `Equilibrado` (`381b4222-f694-41f0-9685-ff5bb260df2e`) y eliminó `restore.json`.
+  - **App Tauri con bandeja:** `target\debug\speedia.exe` con `tray-icon` abrió la ventana `SpeedIA — Local AI Tuner & Launcher` (`Responding=True`) y salió limpiamente al enviar `WM_CLOSE` a su HWND principal (`ExitedCleanly=True`); nota técnica: `tray-icon` crea HWNDs auxiliares ocultos (p. ej. `Tooltip`), por lo que la automatización de pruebas debe localizar la ventana visible por título en lugar de `Process.MainWindowHandle`.
+- **Resultados locales verificados (Etapa 3):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (5/5 incluyendo paridad `en`/`es`), `npm run build` limpio.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (76/76: `speedia-core` 32 unit + 2 fixtures, `speedia-platform` 14, `speedia-engine` 12 unit + 9 ciclo de vida, `speedia-cli` 1, `speedia-app` 6) y `cargo build --workspace` en verde.
+
 ## Decisiones tomadas durante la implementación
 
 - **Rust edition 2024 y resolver 3** · aprovechar la versión estable vigente (`1.100.1`) desde el inicio · Etapa 0.
@@ -111,6 +124,10 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **`reqwest 0.13.5` con `rustls-no-provider` + `rustls 0.23.48` (`ring`)** · evita requerir `cmake` y `nasm` (necesarios para `aws-lc-sys` en Windows MSVC) conservando HTTPS puro con `rustls` en todas las plataformas · Etapa 2.
 - **Selección dinámica de releases de `ggml-org/llama.cpp` sobre `/releases?per_page=15` con soporte de `cudart-*` y adaptación `-lm`** · `/releases/latest` solo contenía `nightly-tag.txt` y las builds recientes sustituyeron `--no-mmap`/`--mlock` por `-lm, --load-mode` · Etapa 2.
 - **Fixture `tests/fixtures/fake_llama_server.rs` compilado bajo demanda con `rustc`** · permite probar ciclo de vida completo (`/health`, `/slots`, auto-reinicio, descarga por inactividad, aceptación) sin dependencias extra ni binarios externos en CI · Etapa 2.
+- **Journal `restore.json` (`speedia.restore_journal.v1`) atómico con archivo temporal + `sync_all` + `rename` y borrado cuando queda vacío** · evita corrupción parcial ante apagado brusco y mantiene limpio el directorio de configuración · Etapa 3.
+- **No crear ni duplicar planes de energía en equipos Modern Standby sin `Alto rendimiento`** · `high_performance_plan_id()` devuelve `Ok(None)` y `SystemGuard` avisa con `PowerPlanMissing` conservando el plan original · Etapa 3.
+- **Sincronización de bandeja Tauri 2 (`tray-icon`) siempre en hilo secundario con guardia `exiting: AtomicBool`** · `MenuItem::set_text` y `TrayIcon::set_tooltip` usan `run_on_main_thread` + `rx.recv()` y bloquearían si se llaman síncronamente desde el hilo principal o en `RunEvent::Exit` · Etapa 3.
+- **Compatibilidad hacia atrás en `EngineSettings` mediante `#[serde(default)]`** · los `engine.json` existentes de Etapa 2 cargan sin error usando valores seguros por defecto (`switch_power_plan = true`, `process_priority = AboveNormal`, `system_dry_run = false`) · Etapa 3.
 
 ## Pendientes y problemas abiertos
 
@@ -122,3 +139,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-08 — Etapa 0:** Base del repositorio creada y verificada (workspace Rust, Tauri 2 + React/TS/Vite + i18n es/en, traits `Platform` y `Engine`, CLI stub, CI multiplataforma en GitHub Actions, documentación y plantillas).
 - **2026-12-08 — Etapa 1:** Detección de hardware (`HardwareFingerprint` + `sysinfo` + WMI RAM + DXGI GPUs + estado de energía), lector GGUF mínimo v2/v3 con fixtures, planificador de memoria RAM/VRAM con alternativas ordenadas, subcomandos `detect` y `plan` en `speedia-cli`, comandos IPC y pantalla mínima localizada en Tauri + React.
 - **2026-12-08 — Etapa 2:** Descubrimiento y descarga verificada (HTTPS/tamaño/SHA-256) de `llama.cpp` con aceptación explícita, detección de versión/flags y adaptación dinámica en `build_command`, ciclo de vida completo con `/health`, Job Object en Windows, rotación de logs, descarga por inactividad, subcomandos `engine`/`run` en CLI e interfaz completa en React/Tauri; validado en vivo con `b13091-vulkan` y `stories15M-q4_0.gguf`.
+- **2026-12-09 — Etapa 3:** Journal atómico `restore.json` (`speedia.restore_journal.v1`) y orquestador `SystemGuard` (sección 6.4) con modo `dry-run`, gestión de planes de energía (`powercfg`) con manejo de planes ausentes en Modern Standby, prioridad de proceso Win32 (`ABOVE_NORMAL`/`HIGH`, nunca `REALTIME`), fallback automático ante fallo de `mlock`, recuperación al iniciar tras cierre inesperado, subcomandos `system {status, recover}`, bandeja del sistema en Tauri 2 (`tray-icon`), panel y alerta de recuperación localizados (`en`/`es`), y suite de tests con `MockPlatform` y pruebas en vivo en Windows 11.

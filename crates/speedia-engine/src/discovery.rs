@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use speedia_core::engine_config::ENGINE_CONFIG_SCHEMA_V1;
+use speedia_core::restore::ProcessPriority;
 use speedia_core::validate_schema;
 
 use crate::EngineError;
@@ -36,7 +37,15 @@ pub struct DiscoveredEngine {
     pub accepted: bool,
 }
 
-/// Persisted user preferences for engine selection and lifecycle defaults.
+const fn default_switch_power_plan() -> bool {
+    true
+}
+
+const fn default_process_priority() -> ProcessPriority {
+    ProcessPriority::AboveNormal
+}
+
+/// Persisted user preferences for engine selection, lifecycle defaults, and OS safety settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub schema: String,
@@ -47,6 +56,14 @@ pub struct EngineSettings {
     pub idle_timeout_secs: Option<u64>,
     pub auto_restart: bool,
     pub max_restart_attempts: u32,
+    #[serde(default = "default_switch_power_plan")]
+    pub switch_power_plan: bool,
+    #[serde(default = "default_process_priority")]
+    pub process_priority: ProcessPriority,
+    #[serde(default)]
+    pub system_dry_run: bool,
+    #[serde(default)]
+    pub last_model_path: Option<PathBuf>,
 }
 
 impl Default for EngineSettings {
@@ -60,6 +77,10 @@ impl Default for EngineSettings {
             idle_timeout_secs: None,
             auto_restart: false,
             max_restart_attempts: 2,
+            switch_power_plan: true,
+            process_priority: ProcessPriority::AboveNormal,
+            system_dry_run: false,
+            last_model_path: None,
         }
     }
 }
@@ -316,5 +337,24 @@ mod tests {
         assert!(verify_engine_execution_allowed(&paths, &bin).is_ok());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_legacy_stage2_engine_settings_with_stage3_defaults() {
+        let legacy_json = r#"{
+            "schema": "speedia.engine_settings.v1",
+            "custom_binary_path": null,
+            "selected_engine_id": "managed:b13091-vulkan",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "idle_timeout_secs": null,
+            "auto_restart": false,
+            "max_restart_attempts": 2
+        }"#;
+        let parsed: EngineSettings = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(parsed.switch_power_plan);
+        assert_eq!(parsed.process_priority, ProcessPriority::AboveNormal);
+        assert!(!parsed.system_dry_run);
+        assert!(parsed.last_model_path.is_none());
     }
 }

@@ -9,8 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use speedia_core::engine_config::{
-    EngineConfig, OmittedFlagWarning, build_command, format_command_line,
+    EngineConfig, OmittedFlagWarning, SupportedFlags, build_command, format_command_line,
 };
+use speedia_core::restore::{SafetyWarning, SafetyWarningCode, SystemTuningOptions};
+use speedia_platform::{SystemGuard, SystemTuningOutcome, current_platform};
 
 use crate::EngineError;
 use crate::discovery::verify_engine_execution_allowed;
@@ -47,12 +49,14 @@ impl Default for AutoRestartConfig {
     }
 }
 
-/// Lifecycle options governing idle model unloading and automatic restarts.
+/// Lifecycle options governing idle model unloading, automatic restarts, and OS safety tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleOptions {
     pub idle_timeout_secs: Option<u64>,
     pub auto_restart: AutoRestartConfig,
     pub startup_timeout_secs: u64,
+    #[serde(default)]
+    pub system_tuning: SystemTuningOptions,
 }
 
 impl Default for LifecycleOptions {
@@ -61,6 +65,7 @@ impl Default for LifecycleOptions {
             idle_timeout_secs: None,
             auto_restart: AutoRestartConfig::default(),
             startup_timeout_secs: 120,
+            system_tuning: SystemTuningOptions::default(),
         }
     }
 }
@@ -83,6 +88,8 @@ pub struct EngineRuntimeSnapshot {
     pub idle_remaining_secs: Option<u64>,
     pub last_note: Option<String>,
     pub log_file_path: PathBuf,
+    #[serde(default)]
+    pub safety_warnings: Vec<SafetyWarning>,
 }
 
 type StatusListener = Arc<dyn Fn(&EngineRuntimeSnapshot) + Send + Sync>;
@@ -102,19 +109,23 @@ struct ManagerState {
     job_guard: Option<ProcessJobGuard>,
     active_binary: Option<PathBuf>,
     active_config: Option<EngineConfig>,
+    active_supported_flags: Option<SupportedFlags>,
     active_options: Option<LifecycleOptions>,
     command_args: Vec<String>,
     omitted_flags: Vec<OmittedFlagWarning>,
     restart_attempts: u32,
+    mlock_fallback_used: bool,
     last_activity: Instant,
     last_note: Option<String>,
+    safety_warnings: Vec<SafetyWarning>,
 }
 
 /// Thread-safe manager enforcing single-active-model lifecycle, Windows Job Object containment,
-/// health checks, optional auto-restart, idle unloading, and rotating log capture.
+/// health checks, optional auto-restart, idle unloading, rotating logs, and Section 6.4 restoration.
 pub struct EngineManager {
     paths: SpeediaPaths,
     logs: EngineLogStore,
+    system_guard: Arc<SystemGuard>,
     state: Arc<Mutex<ManagerState>>,
     wake: Arc<Condvar>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
@@ -131,13 +142,24 @@ impl std::fmt::Debug for EngineManager {
 }
 
 impl EngineManager {
-    /// Creates a new [`EngineManager`] storing logs under `paths.logs_dir`.
+    /// Creates a new [`EngineManager`] with a default [`SystemGuard`] for the current platform.
     pub fn new(paths: SpeediaPaths) -> Self {
+        let guard = Arc::new(SystemGuard::new(
+            paths.restore_journal_path(),
+            Arc::from(current_platform()),
+            false,
+        ));
+        Self::with_system_guard(paths, guard)
+    }
+
+    /// Creates a new [`EngineManager`] backed by an explicit [`SystemGuard`] (e.g., shared with Tauri or tests).
+    pub fn with_system_guard(paths: SpeediaPaths, system_guard: Arc<SystemGuard>) -> Self {
         crate::download::ensure_rustls_provider();
         let log_path = paths.default_log_path();
         Self {
             paths,
             logs: EngineLogStore::new(log_path),
+            system_guard,
             state: Arc::new(Mutex::new(ManagerState {
                 stop_requested: false,
                 status: EngineStatus::Stopped,
@@ -145,12 +167,15 @@ impl EngineManager {
                 job_guard: None,
                 active_binary: None,
                 active_config: None,
+                active_supported_flags: None,
                 active_options: None,
                 command_args: Vec::new(),
                 omitted_flags: Vec::new(),
                 restart_attempts: 0,
+                mlock_fallback_used: false,
                 last_activity: Instant::now(),
                 last_note: None,
+                safety_warnings: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
             supervisor: Mutex::new(None),
@@ -162,6 +187,11 @@ impl EngineManager {
     /// Returns the resolved [`SpeediaPaths`] used by this manager.
     pub fn paths(&self) -> &SpeediaPaths {
         &self.paths
+    }
+
+    /// Returns the [`SystemGuard`] coordinating reversible OS changes for this manager.
+    pub fn system_guard(&self) -> &Arc<SystemGuard> {
+        &self.system_guard
     }
 
     /// Registers a listener invoked whenever [`EngineRuntimeSnapshot`] changes.
@@ -268,6 +298,7 @@ impl EngineManager {
             ),
         );
 
+        let tuning_options = options.system_tuning;
         {
             let mut guard = self
                 .state
@@ -279,12 +310,23 @@ impl EngineManager {
             guard.job_guard = Some(job_guard);
             guard.active_binary = Some(binary_path.to_path_buf());
             guard.active_config = Some(config);
+            guard.active_supported_flags = Some(probe.supported_flags);
             guard.active_options = Some(options);
             guard.command_args = built.args;
             guard.omitted_flags = built.omitted_flags;
             guard.restart_attempts = 0;
+            guard.mlock_fallback_used = false;
             guard.last_activity = Instant::now();
             guard.last_note = None;
+            guard.safety_warnings.clear();
+        }
+
+        let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
+        log_tuning_outcome(&self.logs, &outcome);
+        if !outcome.warnings.is_empty()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.safety_warnings = outcome.warnings;
         }
 
         let snap = self.snapshot();
@@ -294,7 +336,8 @@ impl EngineManager {
         Ok(snap)
     }
 
-    /// Cleanly stops any running engine process and waits for the supervisor thread to exit.
+    /// Cleanly stops any running engine process, waits for the supervisor thread to exit,
+    /// and restores all reversible system changes via [`SystemGuard`].
     pub fn stop(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
         {
             let Ok(mut guard) = self.state.lock() else {
@@ -313,6 +356,8 @@ impl EngineManager {
             let _ = handle.join();
         }
 
+        let restore_warnings = restore_and_log(&self.system_guard, &self.logs);
+
         {
             let Ok(mut guard) = self.state.lock() else {
                 return Err(EngineError::Runtime(
@@ -321,6 +366,7 @@ impl EngineManager {
             };
             guard.status = EngineStatus::Stopped;
             guard.last_note = None;
+            guard.safety_warnings = restore_warnings;
         }
 
         let snap = self.snapshot();
@@ -384,6 +430,7 @@ impl EngineManager {
                 idle_remaining_secs: None,
                 last_note: None,
                 log_file_path: self.logs.log_file_path(),
+                safety_warnings: Vec::new(),
             };
         };
         build_snapshot_from_state(&guard, self.logs.log_file_path())
@@ -401,10 +448,11 @@ impl EngineManager {
         let state = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake);
         let logs = self.logs.clone();
+        let system_guard = Arc::clone(&self.system_guard);
         let status_listener = Arc::clone(&self.status_listener);
 
         let handle = std::thread::spawn(move || {
-            supervisor_loop(state, wake, logs, status_listener);
+            supervisor_loop(state, wake, logs, system_guard, status_listener);
         });
 
         if let Ok(mut sup_guard) = self.supervisor.lock() {
@@ -423,6 +471,7 @@ fn supervisor_loop(
     state: Arc<Mutex<ManagerState>>,
     wake: Arc<Condvar>,
     logs: EngineLogStore,
+    system_guard: Arc<SystemGuard>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
 ) {
     let emit = |guard: &ManagerState| {
@@ -447,6 +496,7 @@ fn supervisor_loop(
             startup_timeout_secs,
             idle_timeout_secs,
             auto_restart,
+            system_tuning,
             child_exit,
             pid,
         ) = {
@@ -475,6 +525,7 @@ fn supervisor_loop(
                 opts.startup_timeout_secs,
                 opts.idle_timeout_secs,
                 opts.auto_restart,
+                opts.system_tuning,
                 child_exit,
                 pid,
             )
@@ -487,6 +538,74 @@ fn supervisor_loop(
         if let Some(exit_status) = child_exit {
             let reason = format!("llama-server exited unexpectedly ({exit_status})");
             logs.append(LogStream::System, &reason);
+
+            let mlock_candidate = {
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                if !guard.stop_requested
+                    && !guard.mlock_fallback_used
+                    && guard.active_config.as_ref().is_some_and(|c| c.mlock)
+                {
+                    guard
+                        .active_binary
+                        .clone()
+                        .zip(guard.active_config.clone())
+                        .map(|(bin, cfg)| (bin, cfg, guard.active_supported_flags.clone()))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((bin, mut fallback_cfg, supported_flags)) = mlock_candidate {
+                // Give pipe reader threads a brief moment to flush stderr before scanning for mlock errors.
+                std::thread::sleep(Duration::from_millis(50));
+                if recent_logs_indicate_mlock_failure(&logs) {
+                    fallback_cfg.mlock = false;
+                    let bin_str = bin.to_string_lossy().into_owned();
+                    if let Ok(built) =
+                        build_command(&bin_str, &fallback_cfg, supported_flags.as_ref())
+                        && let Some((_, args)) = built.args.split_first()
+                        && let Ok((new_child, new_job)) = spawn_server_process(&bin, args, &logs)
+                    {
+                        let new_pid = new_child.id();
+                        let mut prio_warnings =
+                            system_guard.update_engine_process(pid, new_pid, &system_tuning);
+                        let mlock_warning = SafetyWarning {
+                            code: SafetyWarningCode::MlockFallback,
+                            message: "mlock failed (insufficient permissions or working set limit); continuing without mlock.".to_owned(),
+                        };
+                        system_guard.record_runtime_warning(mlock_warning.clone());
+                        logs.append(
+                            LogStream::System,
+                            format!("{} (respawned PID {new_pid})", mlock_warning.message),
+                        );
+
+                        let Ok(mut guard) = state.lock() else {
+                            return;
+                        };
+                        if guard.stop_requested {
+                            drop(new_job);
+                            return;
+                        }
+                        guard.child = Some(new_child);
+                        guard.job_guard = Some(new_job);
+                        guard.active_config = Some(fallback_cfg);
+                        guard.command_args = built.args;
+                        guard.omitted_flags = built.omitted_flags;
+                        guard.mlock_fallback_used = true;
+                        guard.status = EngineStatus::Starting;
+                        guard.last_activity = Instant::now();
+                        guard.last_note = Some("Retrying without --mlock".to_owned());
+                        guard.safety_warnings.push(mlock_warning);
+                        guard.safety_warnings.append(&mut prio_warnings);
+                        phase_started = Instant::now();
+                        last_health_check = Instant::now() - Duration::from_secs(10);
+                        emit(&guard);
+                        continue;
+                    }
+                }
+            }
 
             let should_restart = {
                 let Ok(mut guard) = state.lock() else {
@@ -507,13 +626,19 @@ fn supervisor_loop(
                     emit(&guard);
                     true
                 } else {
-                    guard.status = EngineStatus::Failed { reason };
-                    emit(&guard);
                     false
                 }
             };
 
             if !should_restart {
+                let restore_warnings = restore_and_log(&system_guard, &logs);
+                if let Ok(mut guard) = state.lock()
+                    && !guard.stop_requested
+                {
+                    guard.status = EngineStatus::Failed { reason };
+                    guard.safety_warnings.extend(restore_warnings);
+                    emit(&guard);
+                }
                 return;
             }
 
@@ -550,6 +675,8 @@ fn supervisor_loop(
                         LogStream::System,
                         format!("Respawned llama-server (PID {new_pid})"),
                     );
+                    let mut prio_warnings =
+                        system_guard.update_engine_process(pid, new_pid, &system_tuning);
                     let Ok(mut guard) = state.lock() else {
                         return;
                     };
@@ -560,17 +687,20 @@ fn supervisor_loop(
                     guard.child = Some(new_child);
                     guard.job_guard = Some(new_job);
                     guard.last_activity = Instant::now();
+                    guard.safety_warnings.append(&mut prio_warnings);
                     phase_started = Instant::now();
                     last_health_check = Instant::now() - Duration::from_secs(10);
                     emit(&guard);
                 }
                 Err(err) => {
+                    let restore_warnings = restore_and_log(&system_guard, &logs);
                     let Ok(mut guard) = state.lock() else {
                         return;
                     };
                     guard.status = EngineStatus::Failed {
                         reason: format!("auto-restart failed: {err}"),
                     };
+                    guard.safety_warnings.extend(restore_warnings);
                     emit(&guard);
                     return;
                 }
@@ -587,7 +717,11 @@ fn supervisor_loop(
                     logs.append(LogStream::System, &reason);
                     if let Ok(mut guard) = state.lock() {
                         terminate_process_locked(&mut guard);
+                    }
+                    let restore_warnings = restore_and_log(&system_guard, &logs);
+                    if let Ok(mut guard) = state.lock() {
                         guard.status = EngineStatus::Failed { reason };
+                        guard.safety_warnings.extend(restore_warnings);
                         emit(&guard);
                     }
                     return;
@@ -639,8 +773,12 @@ fn supervisor_loop(
                         );
                         if let Ok(mut guard) = state.lock() {
                             terminate_process_locked(&mut guard);
+                        }
+                        let restore_warnings = restore_and_log(&system_guard, &logs);
+                        if let Ok(mut guard) = state.lock() {
                             guard.status = EngineStatus::Stopped;
                             guard.last_note = Some("Unloaded due to inactivity".to_owned());
+                            guard.safety_warnings.extend(restore_warnings);
                             emit(&guard);
                         }
                         return;
@@ -775,7 +913,63 @@ fn build_snapshot_from_state(
         idle_remaining_secs,
         last_note: guard.last_note.clone(),
         log_file_path,
+        safety_warnings: guard.safety_warnings.clone(),
     }
+}
+
+fn log_tuning_outcome(logs: &EngineLogStore, outcome: &SystemTuningOutcome) {
+    if let Some(plan) = &outcome.applied_power_plan {
+        logs.append(
+            LogStream::System,
+            format!("Power plan: {} ({})", plan.name, plan.id),
+        );
+    }
+    if let Some(prio) = outcome.applied_priority {
+        logs.append(
+            LogStream::System,
+            format!("Engine process priority: {prio}"),
+        );
+    }
+    for rec in &outcome.dry_run_records {
+        logs.append(LogStream::System, &rec.description);
+    }
+    for warning in &outcome.warnings {
+        logs.append(
+            LogStream::System,
+            format!("Safety note: {}", warning.message),
+        );
+    }
+}
+
+fn restore_and_log(system_guard: &SystemGuard, logs: &EngineLogStore) -> Vec<SafetyWarning> {
+    let report = system_guard.restore_all();
+    for action in &report.restored_actions {
+        logs.append(LogStream::System, &action.summary);
+    }
+    for rec in &report.dry_run_records {
+        logs.append(LogStream::System, &rec.description);
+    }
+    for warning in &report.warnings {
+        logs.append(
+            LogStream::System,
+            format!("Safety note: {}", warning.message),
+        );
+    }
+    report.warnings
+}
+
+fn recent_logs_indicate_mlock_failure(logs: &EngineLogStore) -> bool {
+    let snap = logs.read_since(None, 100);
+    snap.lines.iter().any(|entry| {
+        let lower = entry.line.to_ascii_lowercase();
+        (lower.contains("mlock") || lower.contains("virtuallock") || lower.contains("working set"))
+            && (lower.contains("fail")
+                || lower.contains("error")
+                || lower.contains("unable")
+                || lower.contains("cannot")
+                || lower.contains("insufficient")
+                || lower.contains("limit"))
+    })
 }
 
 fn format_endpoint(host: &str, port: u16) -> String {

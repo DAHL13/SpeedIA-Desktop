@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Stage 3 — Windows Integration & Safety:**
+  - `speedia-core::restore`: Added pure versioned `RestoreJournal` (`speedia.restore_journal.v1`) persisted atomically via temp-file + `sync_all` + rename (and automatically deleted when empty), `ProcessPriority` (`normal`, `above_normal`, `high` — intentionally omitting `realtime`), `SystemTuningOptions`, `SafetyWarning` / `SafetyWarningCode`, and `DryRunRecord`.
+  - `speedia-platform`: Extended `Platform` trait with `list_power_plans`, `process_priority`, and `is_process_running`; implemented `WindowsPlatform` power-plan management (`powercfg /getactivescheme`, `/list`, `/setactive` with strict GUID validation and locale-agnostic parsing, gracefully skipping missing High Performance schemes on Modern Standby systems) and Win32 `SetPriorityClass` / `GetPriorityClass` / `GetExitCodeProcess`; added `MockPlatform` simulator and thread-safe Section 6.4 `SystemGuard` (`apply_for_engine`, `update_engine_process`, `restore_all`, `recover_on_startup`, and global `dry-run` mode).
+  - `speedia-engine`: Integrated `SystemGuard` and `restore.json` across `EngineManager` (`start`, `stop`, idle unload, startup timeout, crash, and auto-restart PID updates), added automatic `mlock` failure detection and retry without `--mlock` (`MlockFallback` warning), extended `tests/fixtures/fake_llama_server.rs` (`--simulate-mlock-fail`), and added 5 `MockPlatform` lifecycle safety integration tests.
+  - `speedia-cli`: Added `speedia-cli system {status, recover}` and `--no-power-plan`, `--priority`, and `--system-dry-run` flags on `speedia-cli run` with pre-launch crash recovery.
+  - `src-tauri` & `ui/`: Enabled Tauri 2 `tray-icon` (`src-tauri/src/tray.rs`) with live localized (`en`/`es`) status, start/stop toggle, open window, close-to-tray while engine is active, and safe quit cleanup; added 6 safety IPC commands, startup crash recovery banner, and `SystemSafetyPanel`.
+  - `docs/manual-testing.md`: Added Stage 3 manual verification checklist.
 - **Stage 2 — Engine Management (`llama.cpp`):**
   - `speedia-core::engine_config`: Pure `EngineConfig` (`speedia.engine_config.v1`), `--help` / `--version` runtime parsers (`parse_llama_help`, `parse_llama_version`), flag adaptation (including `-fa [on|off|auto]` vs boolean `-fa`, and `-lm`/`--load-mode` fallback for `--no-mmap`/`--mlock`), `build_command`, and `format_command_line`.
   - `speedia-engine::paths`: Standard (`directories`) and `portable.flag` (`data/`) path resolution.

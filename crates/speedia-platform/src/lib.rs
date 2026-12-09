@@ -1,9 +1,11 @@
-//! Cross-platform OS abstraction for SpeedIA.
+//! Cross-platform OS abstraction and Section 6.4 system safety orchestration for SpeedIA.
 
 pub mod error;
 pub mod hardware;
 pub mod linux;
 pub mod macos;
+pub mod mock;
+pub mod safety;
 pub mod traits;
 pub mod windows;
 
@@ -11,6 +13,11 @@ pub use error::PlatformError;
 pub use hardware::detect_hardware;
 pub use linux::LinuxPlatform;
 pub use macos::MacOsPlatform;
+pub use mock::{MockPlatform, MockPlatformCall};
+pub use safety::{
+    RecoveryReport, RestoreReport, RestoredActionSummary, SystemGuard, SystemSafetySnapshot,
+    SystemTuningOutcome,
+};
 pub use traits::{Platform, PowerPlan, PowerSource, ProcessPriority};
 pub use windows::WindowsPlatform;
 
@@ -47,6 +54,13 @@ impl Platform for UnsupportedPlatform {
         })
     }
 
+    fn list_power_plans(&self) -> Result<Vec<PowerPlan>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "list_power_plans",
+        })
+    }
+
     fn set_power_plan(&self, _plan_id: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported {
             platform: self.name(),
@@ -70,6 +84,17 @@ impl Platform for UnsupportedPlatform {
             platform: self.name(),
             operation: "set_process_priority",
         })
+    }
+
+    fn process_priority(&self, _pid: u32) -> Result<ProcessPriority, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "process_priority",
+        })
+    }
+
+    fn is_process_running(&self, _pid: u32) -> bool {
+        false
     }
 
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
@@ -130,6 +155,13 @@ mod tests {
             })
         );
         assert_eq!(
+            platform.list_power_plans(),
+            Err(PlatformError::Unsupported {
+                platform: expected_name,
+                operation: "list_power_plans",
+            })
+        );
+        assert_eq!(
             platform.set_power_plan("any"),
             Err(PlatformError::Unsupported {
                 platform: expected_name,
@@ -151,6 +183,14 @@ mod tests {
             })
         );
         assert_eq!(
+            platform.process_priority(1),
+            Err(PlatformError::Unsupported {
+                platform: expected_name,
+                operation: "process_priority",
+            })
+        );
+        assert!(!platform.is_process_running(1));
+        assert_eq!(
             platform.ram_hardware_details(),
             Err(PlatformError::Unsupported {
                 platform: expected_name,
@@ -167,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_platform_exposes_stage1_queries_and_stage3_stubs() {
+    fn windows_platform_implements_stage1_and_stage3_queries() {
         let win = WindowsPlatform::new();
         assert_eq!(win.name(), "windows");
         assert!(win.is_supported());
@@ -178,6 +218,36 @@ mod tests {
             assert!(win.power_source().is_ok());
             assert!(win.ram_hardware_details().is_ok());
             assert!(win.system_gpus().is_ok());
+
+            let active = win.active_power_plan().expect("active power plan");
+            assert!(windows::is_valid_power_guid(&active.id));
+            let plans = win.list_power_plans().expect("list power plans");
+            assert!(plans.iter().any(|p| p.id == active.id));
+            assert!(win.high_performance_plan_id().is_ok());
+            assert!(win.is_process_running(std::process::id()));
+
+            // Spawn a short-lived dummy process to test live SetPriorityClass & GetPriorityClass.
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "ping -n 10 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn dummy cmd");
+            let pid = child.id();
+            assert!(win.is_process_running(pid));
+            win.set_process_priority(pid, ProcessPriority::AboveNormal)
+                .expect("set above normal");
+            assert_eq!(
+                win.process_priority(pid).expect("read priority"),
+                ProcessPriority::AboveNormal
+            );
+            win.set_process_priority(pid, ProcessPriority::Normal)
+                .expect("restore normal");
+            assert_eq!(
+                win.process_priority(pid).expect("read restored priority"),
+                ProcessPriority::Normal
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(!win.is_process_running(pid));
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -185,36 +255,32 @@ mod tests {
                 win.power_source(),
                 Err(PlatformError::Unsupported { .. })
             ));
+            assert!(matches!(
+                win.active_power_plan(),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                win.list_power_plans(),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                win.set_power_plan("381b4222-f694-41f0-9685-ff5bb260df2e"),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                win.high_performance_plan_id(),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                win.set_process_priority(1234, ProcessPriority::High),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(matches!(
+                win.process_priority(1234),
+                Err(PlatformError::Unsupported { .. })
+            ));
+            assert!(!win.is_process_running(1234));
         }
-
-        assert_eq!(
-            win.active_power_plan(),
-            Err(PlatformError::NotImplemented {
-                platform: "windows",
-                operation: "active_power_plan",
-            })
-        );
-        assert_eq!(
-            win.set_power_plan("scheme-guid"),
-            Err(PlatformError::NotImplemented {
-                platform: "windows",
-                operation: "set_power_plan",
-            })
-        );
-        assert_eq!(
-            win.high_performance_plan_id(),
-            Err(PlatformError::NotImplemented {
-                platform: "windows",
-                operation: "high_performance_plan_id",
-            })
-        );
-        assert_eq!(
-            win.set_process_priority(1234, ProcessPriority::High),
-            Err(PlatformError::NotImplemented {
-                platform: "windows",
-                operation: "set_process_priority",
-            })
-        );
     }
 
     #[test]

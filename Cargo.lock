@@ -3457,6 +3457,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "speedia-core",
+ "speedia-platform",
  "tar",
  "thiserror 2.0.21",
  "tracing",
@@ -3472,6 +3473,7 @@ dependencies = [
  "speedia-core",
  "sysinfo",
  "thiserror 2.0.21",
+ "tracing",
  "windows",
  "wmi",
 ]

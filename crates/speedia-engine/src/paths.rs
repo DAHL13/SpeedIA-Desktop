@@ -101,6 +101,11 @@ impl SpeediaPaths {
         self.config_dir.join("engine.json")
     }
 
+    /// Path to the Section 6.4 system restoration journal (`restore.json`).
+    pub fn restore_journal_path(&self) -> PathBuf {
+        self.config_dir.join("restore.json")
+    }
+
     /// Default active log file path for `llama-server`.
     pub fn default_log_path(&self) -> PathBuf {
         self.logs_dir.join("llama-server.log")
@@ -129,6 +134,10 @@ mod tests {
         assert_eq!(resolved.cache_dir, root.join("data").join("cache"));
         assert_eq!(resolved.logs_dir, root.join("data").join("logs"));
         assert_eq!(resolved.engines_dir, root.join("data").join("engines"));
+        assert_eq!(
+            resolved.restore_journal_path(),
+            root.join("data").join("config").join("restore.json")
+        );
 
         resolved.ensure_dirs().expect("ensure dirs");
         assert!(resolved.engines_dir.is_dir());

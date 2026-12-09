@@ -201,6 +201,114 @@ export interface DiscoveredEngine {
   accepted: boolean;
 }
 
+export type ProcessPriority = "normal" | "above_normal" | "high";
+
+export type SafetyWarningCode =
+  | "power_plan_missing"
+  | "power_plan_unsupported"
+  | "power_plan_already_optimal"
+  | "power_plan_switch_failed"
+  | "power_plan_restore_failed"
+  | "process_priority_unsupported"
+  | "process_priority_failed"
+  | "mlock_fallback"
+  | "recovery_skipped_active_engine"
+  | "dry_run_simulated";
+
+export interface SafetyWarning {
+  code: SafetyWarningCode;
+  message: string;
+}
+
+export type DryRunPhase = "apply" | "restore" | "recover";
+
+export interface DryRunRecord {
+  timestamp_unix_ms: number;
+  phase: DryRunPhase;
+  description: string;
+}
+
+export interface PowerPlan {
+  id: string;
+  name: string;
+}
+
+export type RestoreAction =
+  | {
+      kind: "power_plan";
+      original_plan_id: string;
+      original_plan_name: string;
+      target_plan_id: string;
+      target_plan_name: string | null;
+    }
+  | {
+      kind: "process_priority";
+      pid: number;
+      original_priority: ProcessPriority;
+      target_priority: ProcessPriority;
+    };
+
+export interface RestoreEntry {
+  id: string;
+  created_at_unix_ms: number;
+  owner_pid: number;
+  engine_pid: number | null;
+  action: RestoreAction;
+}
+
+export interface SystemTuningOptions {
+  switch_power_plan: boolean;
+  process_priority: ProcessPriority;
+  dry_run: boolean;
+}
+
+export interface RestoredActionSummary {
+  kind: string;
+  summary: string;
+  original_plan_id: string | null;
+  original_plan_name: string | null;
+  pid: number | null;
+}
+
+export interface SystemTuningOutcome {
+  applied_power_plan: PowerPlan | null;
+  original_power_plan: PowerPlan | null;
+  applied_priority: ProcessPriority | null;
+  dry_run: boolean;
+  warnings: SafetyWarning[];
+  dry_run_records: DryRunRecord[];
+}
+
+export interface RecoveryReport {
+  found_pending_entries: boolean;
+  recovered: boolean;
+  dry_run: boolean;
+  restored_actions: RestoredActionSummary[];
+  skipped_active_pids: number[];
+  warnings: SafetyWarning[];
+  dry_run_records: DryRunRecord[];
+  remaining_entries: number;
+}
+
+export interface SystemSafetySnapshot {
+  platform_name: string;
+  platform_supported: boolean;
+  supports_tray: boolean;
+  active_power_plan: PowerPlan | null;
+  available_power_plans: PowerPlan[];
+  high_performance_plan_id: string | null;
+  switch_power_plan: boolean;
+  process_priority: ProcessPriority;
+  dry_run: boolean;
+  journal_path: string;
+  pending_journal_entries: RestoreEntry[];
+  last_applied: SystemTuningOutcome | null;
+  last_recovery: RecoveryReport | null;
+  recovery_dismissed: boolean;
+  dry_run_log: DryRunRecord[];
+  runtime_warnings: SafetyWarning[];
+}
+
 export interface EngineSettings {
   schema: string;
   custom_binary_path: string | null;
@@ -210,6 +318,10 @@ export interface EngineSettings {
   idle_timeout_secs: number | null;
   auto_restart: boolean;
   max_restart_attempts: number;
+  switch_power_plan?: boolean;
+  process_priority?: ProcessPriority;
+  system_dry_run?: boolean;
+  last_model_path?: string | null;
 }
 
 export interface EngineListResponse {
@@ -329,6 +441,7 @@ export interface LifecycleOptions {
   idle_timeout_secs: number | null;
   auto_restart: AutoRestartConfig;
   startup_timeout_secs: number;
+  system_tuning?: SystemTuningOptions;
 }
 
 export type EngineStatus =
@@ -354,6 +467,7 @@ export interface EngineRuntimeSnapshot {
   idle_remaining_secs: number | null;
   last_note: string | null;
   log_file_path: string;
+  safety_warnings?: SafetyWarning[];
 }
 
 export type LogStream = "stdout" | "stderr" | "system";

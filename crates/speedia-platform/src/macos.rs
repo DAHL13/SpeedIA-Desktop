@@ -40,6 +40,13 @@ impl Platform for MacOsPlatform {
         })
     }
 
+    fn list_power_plans(&self) -> Result<Vec<PowerPlan>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "list_power_plans",
+        })
+    }
+
     fn set_power_plan(&self, _plan_id: &str) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported {
             platform: self.name(),
@@ -63,6 +70,17 @@ impl Platform for MacOsPlatform {
             platform: self.name(),
             operation: "set_process_priority",
         })
+    }
+
+    fn process_priority(&self, _pid: u32) -> Result<ProcessPriority, PlatformError> {
+        Err(PlatformError::Unsupported {
+            platform: self.name(),
+            operation: "process_priority",
+        })
+    }
+
+    fn is_process_running(&self, _pid: u32) -> bool {
+        false
     }
 
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {

@@ -65,3 +65,39 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    - Verify the discovered/downloaded binary appears in the selector and **Probe Flags** displays version, backends, and flag count.
    - Verify **Generated Command** updates live and **Copy** copies the exact command line.
    - Click **Start Server**, confirm status transitions `Starting` -> `Running` with PID and `http://127.0.0.1:8080`, watch live logs stream, and click **Stop Server** to stop cleanly.
+
+---
+
+## Stage 3 — Windows Integration & Safety
+
+### 1. Power Plan & Journal Inspection (CLI)
+1. Inspect the active Windows power plan, High Performance plan availability, and `restore.json` status:
+   ```powershell
+   .\target\debug\speedia-cli.exe system status
+   ```
+   On Modern Standby laptops without a High Performance plan, verify SpeedIA lists the active plan (e.g., `Equilibrado`) and reports that High Performance is absent without modifying OS plans.
+2. Preview system adjustments in `dry-run` mode without touching Windows or creating `restore.json`:
+   ```powershell
+   .\target\debug\speedia-cli.exe run <path-to-model.gguf> --dry-run
+   ```
+
+### 2. Process Priority & Normal Restoration
+1. Launch the server with elevated priority (`--priority high`) and a short idle timeout:
+   ```powershell
+   .\target\debug\speedia-cli.exe run <path-to-model.gguf> --port 18080 --priority high --idle-timeout 15
+   ```
+2. While running, inspect `llama-server.exe` priority in PowerShell or Task Manager (`PriorityClass=High`) and confirm `%LOCALAPPDATA%\SpeedIA\SpeedIA\config\restore.json` exists.
+3. Stop with `Ctrl+C` (or wait for idle timeout) and confirm `restore.json` is deleted and the original Windows power plan is active.
+
+### 3. Simulated Crash Recovery
+1. With SpeedIA stopped, write an orphaned `restore.json` (`speedia.restore_journal.v1`) pointing to a dead PID (e.g., `999999`) and your original power scheme GUID (from `powercfg /getactivescheme`).
+2. Run CLI recovery or open the SpeedIA desktop app:
+   ```powershell
+   .\target\debug\speedia-cli.exe system recover
+   ```
+   Confirm SpeedIA restores the original power plan via `powercfg /setactive`, removes `restore.json`, and displays a recovery notice (top alert banner in the desktop UI).
+
+### 4. System Tray & Close-to-Tray
+1. Open the desktop app (`cd ui; npm run tauri dev`) and verify the **SpeedIA** icon appears in the Windows notification area.
+2. Start `llama-server` from the UI, then close the main window (`X`) — confirm the window hides while the server keeps running and the tray menu shows **Stop Engine** / **Detener motor**.
+3. Use **Open Window** / **Abrir ventana** from the tray menu to restore the window, and **Quit SpeedIA** / **Salir de SpeedIA** to stop the server and restore Windows settings cleanly.

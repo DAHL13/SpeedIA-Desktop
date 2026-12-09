@@ -189,5 +189,54 @@
     "errors": {
       "modelRequired": "Indica o selecciona un archivo de modelo .gguf antes de iniciar el motor."
     }
+  },
+  "recovery": {
+    "title": "Ajustes del sistema restaurados tras un cierre inesperado",
+    "recoveredMessage": "SpeedIA detectó cambios pendientes de una sesión anterior que no se cerró correctamente y restauró los ajustes originales del sistema.",
+    "pendingMessage": "SpeedIA detectó entradas pendientes en el journal de restauración de una sesión anterior. Revisa el estado de seguridad abajo.",
+    "dryRunMessage": "Modo dry-run activo: se simuló la recuperación de entradas pendientes sin modificar Windows.",
+    "trayStartNotice": "Elige o confirma un modelo GGUF abajo para iniciar el servidor de inferencia.",
+    "dismiss": "Entendido"
+  },
+  "safety": {
+    "heading": "Seguridad del sistema e integración con energía",
+    "description": "Cada ajuste temporal de Windows (plan de energía y prioridad del proceso) se guarda en restore.json antes de aplicarse y se revierte al detener el motor o tras un cierre inesperado.",
+    "refresh": "Actualizar",
+    "activePlan": "Plan de energía activo",
+    "highPerfPlan": "Plan de alto rendimiento",
+    "highPerfAvailable": "Disponible",
+    "highPerfMissing": "No disponible (Modern Standby)",
+    "journalStatus": "Journal de restauración",
+    "journalClean": "Limpio (sin cambios pendientes)",
+    "journalPendingCount": "{{count}} restauración(es) pendiente(s)",
+    "journalPathLabel": "Archivo de journal",
+    "controlsHeading": "Controles de ajuste y dry-run",
+    "priorityLabel": "Prioridad del proceso del motor",
+    "priority": {
+      "normal": "Normal",
+      "above_normal": "Por encima de lo normal (Recomendada)",
+      "high": "Alta"
+    },
+    "priorityRealtimeNote": "La prioridad en tiempo real está deshabilitada por seguridad para proteger la estabilidad del sistema.",
+    "switchPlanLabel": "Cambiar al plan de Alto rendimiento mientras el motor está activo",
+    "dryRunLabel": "Modo dry-run (registrar cambios sin modificar Windows)",
+    "pendingEntriesHeading": "Entradas pendientes de restauración",
+    "journalEntryPower": "Plan de energía: restaurar '{{originalName}}' ({{originalId}}) desde {{targetId}}",
+    "journalEntryPriority": "Prioridad de proceso: PID {{pid}} ({{original}} -> {{target}})",
+    "warningsHeading": "Notas y advertencias de seguridad",
+    "dryRunLogHeading": "Registro de simulación (dry-run)",
+    "clearDryRunLog": "Limpiar registro",
+    "warningCodes": {
+      "power_plan_missing": "Este equipo Modern Standby no tiene plan de Alto rendimiento; se conserva el plan actual.",
+      "power_plan_unsupported": "El cambio de plan de energía no está soportado en este sistema operativo.",
+      "power_plan_already_optimal": "El sistema ya está usando el plan de Alto rendimiento.",
+      "power_plan_switch_failed": "No se pudo cambiar el plan de energía de Windows; se mantiene el plan original.",
+      "power_plan_restore_failed": "No se pudo restaurar el plan de energía original; la entrada permanece en restore.json para reintentar.",
+      "process_priority_unsupported": "El ajuste de prioridad de proceso no está soportado en esta plataforma.",
+      "process_priority_failed": "No se pudo cambiar la prioridad del proceso del motor.",
+      "mlock_fallback": "mlock falló por permisos o límite de memoria bloqueada; se reinició sin mlock.",
+      "recovery_skipped_active_engine": "Se omitió la recuperación al iniciar porque el proceso del motor registrado sigue activo.",
+      "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar Windows ni escribir restore.json."
+    }
   }
 }

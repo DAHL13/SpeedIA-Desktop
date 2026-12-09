@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+pub use speedia_core::restore::ProcessPriority;
 
 use crate::PlatformError;
 
@@ -13,17 +14,6 @@ pub enum PowerSource {
     Battery,
     /// Power source could not be determined.
     Unknown,
-}
-
-/// Process scheduling priority levels supported by SpeedIA.
-///
-/// `REALTIME` is omitted by design to avoid starving critical OS threads (safety rule 6.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessPriority {
-    Normal,
-    AboveNormal,
-    High,
 }
 
 /// Operating system power plan descriptor.
@@ -50,6 +40,9 @@ pub trait Platform: Send + Sync {
     /// Reads the currently active OS power plan.
     fn active_power_plan(&self) -> Result<PowerPlan, PlatformError>;
 
+    /// Lists available OS power plans.
+    fn list_power_plans(&self) -> Result<Vec<PowerPlan>, PlatformError>;
+
     /// Switches the active OS power plan to `plan_id`.
     fn set_power_plan(&self, plan_id: &str) -> Result<(), PlatformError>;
 
@@ -62,6 +55,12 @@ pub trait Platform: Send + Sync {
         pid: u32,
         priority: ProcessPriority,
     ) -> Result<(), PlatformError>;
+
+    /// Reads the current scheduling priority of a running process.
+    fn process_priority(&self, pid: u32) -> Result<ProcessPriority, PlatformError>;
+
+    /// Returns whether an OS process with `pid` is currently alive.
+    fn is_process_running(&self, pid: u32) -> bool;
 
     /// Reads physical RAM hardware metadata (speed, channels, memory type) from the OS.
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError>;

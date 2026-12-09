@@ -3,10 +3,13 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use speedia_core::engine_config::EngineConfig;
+use speedia_core::restore::{
+    ProcessPriority, RestoreJournal, SafetyWarningCode, SystemTuningOptions,
+};
 use speedia_engine::download::{
     EngineBackend, INSTALLED_ENGINES_SCHEMA_V1, InstalledEngineEntry, InstalledEngineManifest,
     save_installed_manifest,
@@ -17,6 +20,7 @@ use speedia_engine::manager::{
 use speedia_engine::paths::SpeediaPaths;
 use speedia_engine::traits::EngineStatus;
 use speedia_engine::{EngineError, probe_llama_server};
+use speedia_platform::{MockPlatform, SystemGuard};
 
 static FAKE_SERVER_BIN: OnceLock<PathBuf> = OnceLock::new();
 
@@ -162,6 +166,7 @@ fn unloads_model_after_idle_timeout() {
         idle_timeout_secs: Some(1),
         auto_restart: AutoRestartConfig::default(),
         startup_timeout_secs: 10,
+        ..LifecycleOptions::default()
     };
 
     manager.start(bin, cfg, options).expect("start");
@@ -202,6 +207,7 @@ fn auto_restarts_up_to_limit_then_marks_failed() {
             backoff_ms: 100,
         },
         startup_timeout_secs: 10,
+        ..LifecycleOptions::default()
     };
 
     manager.start(bin, cfg, options).expect("start crashing");
@@ -255,6 +261,259 @@ fn blocks_starting_unaccepted_managed_binary() {
         .start(&copied_bin, cfg, LifecycleOptions::default())
         .expect_err("must reject unaccepted binary");
     assert!(matches!(err, EngineError::NotAccepted { .. }));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_start_and_stop_switches_and_restores_power_plan_and_priority() {
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("safety_normal");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard);
+
+    let mut cfg = EngineConfig::new("model.gguf");
+    cfg.port = free_loopback_port();
+
+    let snap = manager
+        .start(
+            bin,
+            cfg,
+            LifecycleOptions {
+                system_tuning: SystemTuningOptions {
+                    switch_power_plan: true,
+                    process_priority: ProcessPriority::High,
+                    dry_run: false,
+                },
+                ..LifecycleOptions::default()
+            },
+        )
+        .expect("start engine with safety tuning");
+
+    let pid = snap.pid.expect("running pid");
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+    );
+    assert_eq!(platform.recorded_priority(pid), Some(ProcessPriority::High));
+    assert!(paths.restore_journal_path().is_file());
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+
+    manager.stop().expect("stop engine");
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert!(!paths.restore_journal_path().exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_idle_unload_restores_power_plan_and_clears_journal() {
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("safety_idle");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard);
+
+    let mut cfg = EngineConfig::new("idle_safety.gguf");
+    cfg.port = free_loopback_port();
+    let options = LifecycleOptions {
+        idle_timeout_secs: Some(1),
+        ..LifecycleOptions::default()
+    };
+
+    manager.start(bin, cfg, options).expect("start");
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+    );
+
+    assert!(wait_until(Duration::from_secs(6), || {
+        manager.snapshot().status == EngineStatus::Stopped
+    }));
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert!(!paths.restore_journal_path().exists());
+
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("safety_restart");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard);
+
+    let mut cfg = EngineConfig::new("restart_safety.gguf");
+    cfg.port = free_loopback_port();
+    cfg.extra_args = vec!["--crash-after-ms".to_owned(), "200".to_owned()];
+
+    let options = LifecycleOptions {
+        idle_timeout_secs: None,
+        auto_restart: AutoRestartConfig {
+            enabled: true,
+            max_attempts: 1,
+            backoff_ms: 100,
+        },
+        startup_timeout_secs: 10,
+        system_tuning: SystemTuningOptions {
+            switch_power_plan: true,
+            process_priority: ProcessPriority::AboveNormal,
+            dry_run: false,
+        },
+    };
+
+    let first_snap = manager.start(bin, cfg, options).expect("start");
+    let first_pid = first_snap.pid.expect("first pid");
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        let s = manager.snapshot();
+        s.restart_attempts == 1 && s.pid.is_some() && s.pid != Some(first_pid)
+    }));
+
+    let journal =
+        RestoreJournal::load_from_path(&paths.restore_journal_path()).expect("load journal");
+    let second_pid = manager.snapshot().pid.expect("second pid");
+    assert!(
+        journal
+            .entries
+            .iter()
+            .all(|e| e.engine_pid == Some(second_pid))
+    );
+    assert_eq!(
+        platform.recorded_priority(second_pid),
+        Some(ProcessPriority::AboveNormal)
+    );
+
+    assert!(wait_until(Duration::from_secs(6), || {
+        matches!(manager.snapshot().status, EngineStatus::Failed { .. })
+    }));
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert!(!paths.restore_journal_path().exists());
+
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_mlock_failure_retries_without_mlock_and_warns() {
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("mlock_fallback");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard);
+
+    let mut cfg = EngineConfig::new("mlock_model.gguf");
+    cfg.port = free_loopback_port();
+    cfg.mlock = true;
+    cfg.extra_args = vec!["--simulate-mlock-fail".to_owned()];
+
+    manager
+        .start(bin, cfg, LifecycleOptions::default())
+        .expect("start with mlock");
+
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            let s = manager.snapshot();
+            matches!(s.status, EngineStatus::Running { .. })
+                && s.safety_warnings
+                    .iter()
+                    .any(|w| w.code == SafetyWarningCode::MlockFallback)
+        }),
+        "engine did not recover from mlock failure: {:?}",
+        manager.snapshot()
+    );
+
+    assert!(
+        !manager
+            .snapshot()
+            .command_args
+            .iter()
+            .any(|a| a == "--mlock")
+    );
+    manager.stop().expect("stop engine");
+    assert!(!paths.restore_journal_path().exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_simulated_crash_recovers_power_plan_on_reopen() {
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("crash_reopen");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+
+    // Simulate a previous crashed session by applying directly and dropping without stop().
+    let crashed_guard = SystemGuard::new(paths.restore_journal_path(), platform.clone(), false);
+    crashed_guard.apply_for_engine(999_999, &SystemTuningOptions::default());
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+    );
+    drop(crashed_guard);
+    platform.remove_running_pid(999_999);
+
+    // Reopen SpeedIA: startup recovery restores Balanced and notifies user.
+    let reopened_guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let recovery = reopened_guard.recover_on_startup();
+    assert!(recovery.found_pending_entries);
+    assert!(recovery.recovered);
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert!(!paths.restore_journal_path().exists());
+
+    // Subsequent engine launch works normally on the recovered state.
+    let manager = EngineManager::with_system_guard(paths.clone(), reopened_guard);
+    let mut cfg = EngineConfig::new("after_recovery.gguf");
+    cfg.port = free_loopback_port();
+    manager
+        .start(bin, cfg, LifecycleOptions::default())
+        .expect("start after recovery");
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+    manager.stop().expect("stop");
 
     let _ = std::fs::remove_dir_all(&root);
 }

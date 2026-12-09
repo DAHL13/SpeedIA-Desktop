@@ -1,0 +1,357 @@
+//! In-memory simulated [`Platform`] adapter for deterministic restoration and crash tests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+
+use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessPriority};
+
+/// Recorded mutating call executed against [`MockPlatform`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockPlatformCall {
+    SetPowerPlan(String),
+    SetProcessPriority(u32, ProcessPriority),
+}
+
+#[derive(Debug, Clone)]
+struct MockPlatformState {
+    name: &'static str,
+    supported: bool,
+    supports_tray: bool,
+    power_source: PowerSource,
+    active_plan_id: String,
+    plans: Vec<PowerPlan>,
+    high_performance_plan_id: Option<String>,
+    running_processes: HashMap<u32, ProcessPriority>,
+    fail_active_plan: bool,
+    fail_set_power_plan: bool,
+    fail_set_priority: bool,
+    auto_register_pids: bool,
+    calls: Vec<MockPlatformCall>,
+}
+
+/// Thread-safe simulated [`Platform`] used to test power plans, priorities, and crash recovery.
+#[derive(Debug, Clone)]
+pub struct MockPlatform {
+    state: Arc<Mutex<MockPlatformState>>,
+}
+
+impl MockPlatform {
+    /// Simulated Windows machine with both Balanced and High Performance power schemes.
+    pub fn windows_with_high_performance() -> Self {
+        let balanced = PowerPlan {
+            id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
+            name: "Balanced".to_owned(),
+        };
+        let high_perf = PowerPlan {
+            id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
+            name: "High performance".to_owned(),
+        };
+        Self {
+            state: Arc::new(Mutex::new(MockPlatformState {
+                name: "windows",
+                supported: true,
+                supports_tray: true,
+                power_source: PowerSource::Ac,
+                active_plan_id: balanced.id.clone(),
+                plans: vec![balanced, high_perf.clone()],
+                high_performance_plan_id: Some(high_perf.id),
+                running_processes: HashMap::new(),
+                fail_active_plan: false,
+                fail_set_power_plan: false,
+                fail_set_priority: false,
+                auto_register_pids: false,
+                calls: Vec::new(),
+            })),
+        }
+    }
+
+    /// Simulated Modern Standby Windows machine where only Balanced exists (no High Performance).
+    pub fn windows_modern_standby() -> Self {
+        let balanced = PowerPlan {
+            id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
+            name: "Equilibrado".to_owned(),
+        };
+        Self {
+            state: Arc::new(Mutex::new(MockPlatformState {
+                name: "windows",
+                supported: true,
+                supports_tray: true,
+                power_source: PowerSource::Ac,
+                active_plan_id: balanced.id.clone(),
+                plans: vec![balanced],
+                high_performance_plan_id: None,
+                running_processes: HashMap::new(),
+                fail_active_plan: false,
+                fail_set_power_plan: false,
+                fail_set_priority: false,
+                auto_register_pids: false,
+                calls: Vec::new(),
+            })),
+        }
+    }
+
+    /// Simulated unsupported platform returning `PlatformError::Unsupported`.
+    pub fn unsupported() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockPlatformState {
+                name: "linux",
+                supported: false,
+                supports_tray: false,
+                power_source: PowerSource::Unknown,
+                active_plan_id: String::new(),
+                plans: Vec::new(),
+                high_performance_plan_id: None,
+                running_processes: HashMap::new(),
+                fail_active_plan: false,
+                fail_set_power_plan: false,
+                fail_set_priority: false,
+                auto_register_pids: false,
+                calls: Vec::new(),
+            })),
+        }
+    }
+
+    pub fn set_auto_register_pids(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.auto_register_pids = enabled;
+        }
+    }
+
+    pub fn active_plan(&self) -> Option<PowerPlan> {
+        let guard = self.state.lock().ok()?;
+        guard
+            .plans
+            .iter()
+            .find(|p| p.id == guard.active_plan_id)
+            .cloned()
+    }
+
+    pub fn set_active_plan_direct(&self, plan_id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_plan_id = plan_id.to_owned();
+        }
+    }
+
+    pub fn add_running_pid(&self, pid: u32, priority: ProcessPriority) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.running_processes.insert(pid, priority);
+        }
+    }
+
+    pub fn remove_running_pid(&self, pid: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.running_processes.remove(&pid);
+        }
+    }
+
+    pub fn recorded_priority(&self, pid: u32) -> Option<ProcessPriority> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.running_processes.get(&pid).copied())
+    }
+
+    pub fn set_fail_power_plan(&self, fail: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_set_power_plan = fail;
+        }
+    }
+
+    pub fn set_fail_priority(&self, fail: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_set_priority = fail;
+        }
+    }
+
+    pub fn calls(&self) -> Vec<MockPlatformCall> {
+        self.state
+            .lock()
+            .map(|g| g.calls.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_calls(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.calls.clear();
+        }
+    }
+}
+
+impl Platform for MockPlatform {
+    fn name(&self) -> &'static str {
+        self.state.lock().map(|g| g.name).unwrap_or("mock")
+    }
+
+    fn is_supported(&self) -> bool {
+        self.state.lock().map(|g| g.supported).unwrap_or(false)
+    }
+
+    fn supports_tray(&self) -> bool {
+        self.state.lock().map(|g| g.supports_tray).unwrap_or(false)
+    }
+
+    fn power_source(&self) -> Result<PowerSource, PlatformError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "power_source",
+            });
+        }
+        Ok(guard.power_source)
+    }
+
+    fn active_power_plan(&self) -> Result<PowerPlan, PlatformError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "active_power_plan",
+            });
+        }
+        if guard.fail_active_plan {
+            return Err(PlatformError::CommandFailed(
+                "simulated active_power_plan failure".to_owned(),
+            ));
+        }
+        guard
+            .plans
+            .iter()
+            .find(|p| p.id == guard.active_plan_id)
+            .cloned()
+            .ok_or_else(|| PlatformError::InvalidState("missing active mock plan".to_owned()))
+    }
+
+    fn list_power_plans(&self) -> Result<Vec<PowerPlan>, PlatformError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "list_power_plans",
+            });
+        }
+        Ok(guard.plans.clone())
+    }
+
+    fn set_power_plan(&self, plan_id: &str) -> Result<(), PlatformError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "set_power_plan",
+            });
+        }
+        guard
+            .calls
+            .push(MockPlatformCall::SetPowerPlan(plan_id.to_owned()));
+        if guard.fail_set_power_plan {
+            return Err(PlatformError::CommandFailed(
+                "simulated powercfg /setactive failure".to_owned(),
+            ));
+        }
+        if !guard.plans.iter().any(|p| p.id == plan_id) {
+            return Err(PlatformError::InvalidState(format!(
+                "power plan '{plan_id}' does not exist"
+            )));
+        }
+        guard.active_plan_id = plan_id.to_owned();
+        Ok(())
+    }
+
+    fn high_performance_plan_id(&self) -> Result<Option<String>, PlatformError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "high_performance_plan_id",
+            });
+        }
+        Ok(guard.high_performance_plan_id.clone())
+    }
+
+    fn set_process_priority(
+        &self,
+        pid: u32,
+        priority: ProcessPriority,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "set_process_priority",
+            });
+        }
+        guard
+            .calls
+            .push(MockPlatformCall::SetProcessPriority(pid, priority));
+        if guard.fail_set_priority {
+            return Err(PlatformError::CommandFailed(
+                "simulated SetPriorityClass failure".to_owned(),
+            ));
+        }
+        if !guard.running_processes.contains_key(&pid) && (!guard.auto_register_pids || pid == 0) {
+            return Err(PlatformError::CommandFailed(format!(
+                "process {pid} is not running"
+            )));
+        }
+        guard.running_processes.insert(pid, priority);
+        Ok(())
+    }
+
+    fn process_priority(&self, pid: u32) -> Result<ProcessPriority, PlatformError> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
+        if !guard.supported {
+            return Err(PlatformError::Unsupported {
+                platform: guard.name,
+                operation: "process_priority",
+            });
+        }
+        if let Some(p) = guard.running_processes.get(&pid).copied() {
+            Ok(p)
+        } else if guard.auto_register_pids && pid > 0 {
+            Ok(ProcessPriority::Normal)
+        } else {
+            Err(PlatformError::CommandFailed(format!(
+                "process {pid} not found"
+            )))
+        }
+    }
+
+    fn is_process_running(&self, pid: u32) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.running_processes.contains_key(&pid))
+            .unwrap_or(false)
+    }
+
+    fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
+        Ok(RamHardwareDetails::default())
+    }
+
+    fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError> {
+        Ok(Vec::new())
+    }
+}
