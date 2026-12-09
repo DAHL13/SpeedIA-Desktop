@@ -32,6 +32,11 @@ impl ProcessJobGuard {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {}
+}
+
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::os::windows::io::AsRawHandle;
