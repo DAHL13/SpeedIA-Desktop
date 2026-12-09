@@ -1,0 +1,53 @@
+# SpeedIA — Estado de las correcciones de auditoría
+
+El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente · En curso · Corregido · No reproducible · Parcial · Sin acción.
+
+| ID | Severidad | Fase | Estado | Commit | Nota |
+| --- | --- | :---: | --- | --- | --- |
+| `H-01` | Crítica | 1 | Pendiente |  |  |
+| `H2-01` | Crítica | 1 | Pendiente |  |  |
+| `H2-02` | Alta | 1 | Pendiente |  |  |
+| `H-02` | Alta | 1 | Pendiente |  |  |
+| `H2-04` | Alta | 1 | Pendiente |  |  |
+| `H2-06` | Media | 1 | Pendiente |  |  |
+| `H2-05` | Alta | 1 | Pendiente |  |  |
+| `H3-08` | Alta | 1 | Pendiente |  |  |
+| `H2-08` | Media | 1 | Pendiente |  |  |
+| `H3-09` | Media | 1 | Pendiente |  |  |
+| `H2-07` | Media | 1 | Pendiente |  |  |
+| `H2-10` | Baja | 1 | Pendiente |  |  |
+| `H2-12` | Informativa | 1 | Pendiente |  |  |
+| `H-06` | Alta | 2 | Pendiente |  |  |
+| `H-05` | Alta | 2 | Pendiente |  |  |
+| `H-07` | Media | 2 | Pendiente |  |  |
+| `H-03` | Alta | 2 | Pendiente |  |  |
+| `H-04` | Alta | 2 | Pendiente |  |  |
+| `H-08` | Media | 2 | Pendiente |  |  |
+| `H-12` | Media | 2 | Pendiente |  |  |
+| `H-11` | Media | 2 | Pendiente |  |  |
+| `H-09` | Media | 2 | Pendiente |  |  |
+| `H-10` | Media | 2 | Pendiente |  |  |
+| `H-13` | Baja | 2 | Pendiente |  |  |
+| `H-14` | Baja | 2 | Pendiente |  |  |
+| `H-15` | Baja | 2 | Pendiente |  |  |
+| `H-16` | Informativa | 2 | Pendiente |  |  |
+| `H3-01` | Alta | 3 | Pendiente |  |  |
+| `H3-02` | Alta | 3 | Pendiente |  |  |
+| `H3-03` | Alta | 3 | Pendiente |  |  |
+| `H3-04` | Media | 3 | Pendiente |  |  |
+| `H3-12` | Media | 3 | Pendiente |  |  |
+| `H3-05` | Alta | 3 | Pendiente |  |  |
+| `H3-06` | Media | 3 | Pendiente |  |  |
+| `H3-07` | Media | 3 | Pendiente |  |  |
+| `H3-10` | Media | 3 | Pendiente |  |  |
+| `H2-03` | Alta | 3 | Pendiente |  |  |
+| `H2-09` | Media | 3 | Pendiente |  |  |
+| `H2-11` | Baja | 3 | Pendiente |  |  |
+| `H3-14` | Media | 3 | Pendiente |  |  |
+| `H3-15` | Baja | 3 | Pendiente |  |  |
+| `H3-13` | Media | 3 | Pendiente |  |  |
+| `H3-11` | Informativa | 3 | Pendiente |  |  |
+
+## Hallazgos de otras fases anotados durante el trabajo
+
+(Ninguno todavía.)
