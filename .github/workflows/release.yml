@@ -71,11 +71,12 @@ jobs:
             "SpeedIA $tagName release."
           }
 
-          $smartScreenNote = @"
-
-## Windows SmartScreen Notice
-Initial releases are not code-signed with a commercial certificate. Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run. Verify downloaded files against \`SHA256SUMS.txt\` before executing.
-"@
+          $smartScreenLines = @(
+            '',
+            '## Windows SmartScreen Notice',
+            'Initial releases are not code-signed with a commercial certificate. Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run. Verify downloaded files against `SHA256SUMS.txt` before executing.'
+          )
+          $smartScreenNote = $smartScreenLines -join "`n"
           [System.IO.File]::WriteAllText($notesFile, ($body + "`n" + $smartScreenNote), (New-Object System.Text.UTF8Encoding($false)))
 
           $files = Get-ChildItem "dist\release" -File | Select-Object -ExpandProperty FullName
