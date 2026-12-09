@@ -79,7 +79,6 @@ const EMPTY_CONFIG: EngineConfig = {
   cpu_moe: false,
   n_cpu_moe: null,
   override_tensors: [],
-  extra_args: [],
 };
 
 function renderDetected<T>(

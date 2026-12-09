@@ -82,7 +82,7 @@ mod tests {
 
         fn build_command(&self, request: &EngineLaunchRequest) -> Result<Vec<String>, EngineError> {
             request.validate()?;
-            let mut cmd = vec![
+            let cmd = vec![
                 "llama-server".to_owned(),
                 "-m".to_owned(),
                 request.model_path.to_string_lossy().into_owned(),
@@ -91,7 +91,6 @@ mod tests {
                 "--port".to_owned(),
                 request.port.to_string(),
             ];
-            cmd.extend(request.extra_args.iter().cloned());
             Ok(cmd)
         }
 
@@ -176,12 +175,14 @@ mod tests {
         let ok_req = EngineLaunchRequest::new("model.gguf");
         assert_eq!(ok_req.validate(), Ok(()));
 
-        let mut bad_host = EngineLaunchRequest::new("model.gguf");
-        bad_host.host = "0.0.0.0".to_owned();
-        assert!(matches!(
-            bad_host.validate(),
-            Err(EngineError::InvalidConfig(_))
-        ));
+        for forbidden in ["0.0.0.0", "localhost", "::1"] {
+            let mut bad_host = EngineLaunchRequest::new("model.gguf");
+            bad_host.host = forbidden.to_owned();
+            assert!(
+                matches!(bad_host.validate(), Err(EngineError::InvalidConfig(_))),
+                "host '{forbidden}' must be rejected"
+            );
+        }
 
         let mut zero_port = EngineLaunchRequest::new("model.gguf");
         zero_port.port = 0;

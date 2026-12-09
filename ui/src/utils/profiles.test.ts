@@ -27,7 +27,6 @@ const BASE_CONFIG: EngineConfig = {
   cpu_moe: false,
   n_cpu_moe: null,
   override_tensors: [],
-  extra_args: [],
 };
 
 function makeParam(

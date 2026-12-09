@@ -296,7 +296,7 @@ struct RunArgs {
     /// Optional profile ID or built-in shorthand (fast, long_context, lightweight).
     #[arg(long)]
     profile: Option<String>,
-    /// Loopback host to bind (127.0.0.1, localhost, or ::1).
+    /// Loopback host to bind (only 127.0.0.1 is allowed).
     #[arg(long)]
     host: Option<String>,
     /// Loopback TCP port.

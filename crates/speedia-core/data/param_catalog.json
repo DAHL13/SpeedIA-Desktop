@@ -337,14 +337,6 @@
         {
           "value": "127.0.0.1",
           "label": { "en": "127.0.0.1 (IPv4 loopback)", "es": "127.0.0.1 (loopback IPv4)" }
-        },
-        {
-          "value": "localhost",
-          "label": { "en": "localhost", "es": "localhost" }
-        },
-        {
-          "value": "::1",
-          "label": { "en": "::1 (IPv6 loopback)", "es": "::1 (loopback IPv6)" }
         }
       ],
       "default": "127.0.0.1",
@@ -357,8 +349,8 @@
         "es": "Host local (loopback)"
       },
       "description": {
-        "en": "Local loopback interface where llama-server listens. SpeedIA enforces loopback-only binding for privacy.",
-        "es": "Interfaz local en la que escucha llama-server. SpeedIA restringe la escucha solo a loopback por seguridad."
+        "en": "Local loopback interface where llama-server listens. SpeedIA enforces 127.0.0.1-only binding for privacy.",
+        "es": "Interfaz local en la que escucha llama-server. SpeedIA restringe la escucha únicamente a 127.0.0.1 por seguridad."
       }
     },
     {

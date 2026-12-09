@@ -417,7 +417,6 @@ export interface EngineConfig {
   cpu_moe: boolean;
   n_cpu_moe: number | null;
   override_tensors: string[];
-  extra_args: string[];
 }
 
 export interface OmittedFlagWarning {

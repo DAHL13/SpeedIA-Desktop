@@ -40,7 +40,6 @@ impl LlamaCppEngine {
         let mut cfg = EngineConfig::new(request.model_path.to_string_lossy().into_owned());
         cfg.host = request.host.clone();
         cfg.port = request.port;
-        cfg.extra_args = request.extra_args.clone();
         cfg
     }
 }

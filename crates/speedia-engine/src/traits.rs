@@ -39,11 +39,11 @@ pub struct EngineCapabilities {
 
 /// Request parameters passed to [`Engine::build_command`] and [`Engine::start`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineLaunchRequest {
     pub model_path: PathBuf,
     pub host: String,
     pub port: u16,
-    pub extra_args: Vec<String>,
 }
 
 impl EngineLaunchRequest {
@@ -53,17 +53,15 @@ impl EngineLaunchRequest {
             model_path: model_path.into(),
             host: DEFAULT_HOST.to_owned(),
             port: DEFAULT_PORT,
-            extra_args: Vec::new(),
         }
     }
 
-    /// Validates that the endpoint stays strictly on loopback and uses a non-zero port.
+    /// Validates that the endpoint stays strictly on `127.0.0.1` and uses a non-zero port.
     pub fn validate(&self) -> Result<(), EngineError> {
-        let host = self.host.trim();
-        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
-        if !is_loopback {
+        if self.host != DEFAULT_HOST {
             return Err(EngineError::InvalidConfig(format!(
-                "engine host must be loopback (127.0.0.1, localhost, or ::1), got '{host}'"
+                "engine host must be 127.0.0.1, got '{}'",
+                self.host
             )));
         }
         if self.port == 0 {

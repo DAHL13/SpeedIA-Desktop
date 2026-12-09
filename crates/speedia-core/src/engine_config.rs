@@ -59,6 +59,7 @@ impl SupportedFlags {
 
 /// Full engine launch configuration consumed by [`build_command`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     pub schema: String,
     pub model_path: String,
@@ -77,7 +78,6 @@ pub struct EngineConfig {
     pub cpu_moe: bool,
     pub n_cpu_moe: Option<u32>,
     pub override_tensors: Vec<String>,
-    pub extra_args: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -100,10 +100,15 @@ impl Default for EngineConfig {
             cpu_moe: false,
             n_cpu_moe: None,
             override_tensors: Vec::new(),
-            extra_args: Vec::new(),
         }
     }
 }
+
+/// Maximum number of `-ot` / `--override-tensor` rules accepted in one config.
+pub const MAX_OVERRIDE_TENSORS: usize = 32;
+
+/// Maximum byte length of a single `-ot` / `--override-tensor` rule.
+pub const MAX_OVERRIDE_TENSOR_LEN: usize = 256;
 
 impl EngineConfig {
     /// Creates a minimal configuration targeting `127.0.0.1:8080` for `model_path`.
@@ -114,45 +119,46 @@ impl EngineConfig {
         }
     }
 
-    /// Validates schema version, loopback host restriction, port, and numeric bounds
-    /// without requiring `model_path` (used when validating reusable profile templates).
+    /// Validates schema version, `127.0.0.1`-only host restriction, catalog numeric bounds,
+    /// and `override_tensors` syntax without requiring `model_path` (used for profile templates).
     pub fn validate_parameters(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, ENGINE_CONFIG_SCHEMA_V1)?;
 
-        let host = self.host.trim();
-        let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
-        if !is_loopback {
+        if self.host != "127.0.0.1" {
             return Err(CoreError::Validation(format!(
-                "engine host must be loopback (127.0.0.1, localhost, or ::1), got '{host}'"
+                "engine host must be 127.0.0.1, got '{}'",
+                self.host
             )));
         }
 
-        if self.port == 0 {
+        if self.model_path.chars().any(char::is_control) {
             return Err(CoreError::Validation(
-                "engine port must be greater than 0".to_owned(),
+                "model_path must not contain control characters".to_owned(),
             ));
         }
 
-        if self.threads == Some(0) {
-            return Err(CoreError::Validation(
-                "threads must be greater than 0".to_owned(),
-            ));
+        let catalog = ParamCatalog::default_catalog();
+        validate_catalog_int(catalog, "port", i64::from(self.port))?;
+        if let Some(threads) = self.threads {
+            validate_catalog_int(catalog, "threads", i64::from(threads))?;
         }
-        if self.ctx_size == Some(0) {
-            return Err(CoreError::Validation(
-                "ctx_size must be greater than 0".to_owned(),
-            ));
+        if let Some(gpu_layers) = self.gpu_layers {
+            validate_catalog_int(catalog, "gpu_layers", i64::from(gpu_layers))?;
         }
-        if self.batch_size == Some(0) {
-            return Err(CoreError::Validation(
-                "batch_size must be greater than 0".to_owned(),
-            ));
+        if let Some(ctx_size) = self.ctx_size {
+            validate_catalog_int(catalog, "ctx_size", i64::from(ctx_size))?;
         }
-        if self.ubatch_size == Some(0) {
-            return Err(CoreError::Validation(
-                "ubatch_size must be greater than 0".to_owned(),
-            ));
+        if let Some(batch_size) = self.batch_size {
+            validate_catalog_int(catalog, "batch_size", i64::from(batch_size))?;
         }
+        if let Some(ubatch_size) = self.ubatch_size {
+            validate_catalog_int(catalog, "ubatch_size", i64::from(ubatch_size))?;
+        }
+        if let Some(n_cpu_moe) = self.n_cpu_moe {
+            validate_catalog_int(catalog, "n_cpu_moe", i64::from(n_cpu_moe))?;
+        }
+
+        validate_override_tensors(&self.override_tensors)?;
 
         Ok(())
     }
@@ -476,15 +482,6 @@ pub fn build_command(
         }
     }
 
-    args.extend(
-        config
-            .extra_args
-            .iter()
-            .map(|a| a.trim())
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned),
-    );
-
     Ok(CommandBuildResult {
         args,
         omitted_flags,
@@ -508,6 +505,107 @@ pub fn format_command_line(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn validate_catalog_int(
+    catalog: &ParamCatalog,
+    param_id: &str,
+    value: i64,
+) -> Result<(), CoreError> {
+    let spec = catalog_spec(catalog, param_id);
+    if let Some(range) = &spec.range
+        && (value < range.min || value > range.max)
+    {
+        return Err(CoreError::Validation(format!(
+            "{param_id} must be within {}..={}, got {value}",
+            range.min, range.max
+        )));
+    }
+    Ok(())
+}
+
+fn validate_override_tensors(rules: &[String]) -> Result<(), CoreError> {
+    if rules.len() > MAX_OVERRIDE_TENSORS {
+        return Err(CoreError::Validation(format!(
+            "override_tensors supports at most {MAX_OVERRIDE_TENSORS} rules, got {}",
+            rules.len()
+        )));
+    }
+
+    for rule in rules {
+        if rule.is_empty() || rule.len() > MAX_OVERRIDE_TENSOR_LEN {
+            return Err(CoreError::Validation(format!(
+                "override_tensors rule must be 1..={MAX_OVERRIDE_TENSOR_LEN} bytes"
+            )));
+        }
+        if rule.starts_with('-') {
+            return Err(CoreError::Validation(
+                "override_tensors rule must not start with '-'".to_owned(),
+            ));
+        }
+        if rule.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(CoreError::Validation(
+                "override_tensors rule must not contain whitespace or control characters"
+                    .to_owned(),
+            ));
+        }
+        if rule.contains("$(") {
+            return Err(CoreError::Validation(
+                "override_tensors rule must not contain command substitution syntax".to_owned(),
+            ));
+        }
+
+        let Some((pattern, target)) = rule.rsplit_once('=') else {
+            return Err(CoreError::Validation(
+                "override_tensors rule must use '<pattern>=<buffer_type>' format".to_owned(),
+            ));
+        };
+        if pattern.is_empty() || target.is_empty() {
+            return Err(CoreError::Validation(
+                "override_tensors rule requires non-empty pattern and buffer target".to_owned(),
+            ));
+        }
+
+        let pattern_ok = pattern.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '_'
+                        | '-'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '^'
+                        | '$'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '|'
+                        | '\\'
+                        | '{'
+                        | '}'
+                        | ','
+                )
+        });
+        if !pattern_ok {
+            return Err(CoreError::Validation(format!(
+                "override_tensors pattern '{pattern}' contains unsupported characters"
+            )));
+        }
+
+        let mut target_chars = target.chars();
+        let target_ok = target.len() <= 32
+            && target_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && target_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'));
+        if !target_ok {
+            return Err(CoreError::Validation(format!(
+                "override_tensors target '{target}' must be a valid buffer device identifier"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn catalog_spec<'a>(catalog: &'a ParamCatalog, param_id: &str) -> &'a ParamDefinition {
@@ -686,7 +784,6 @@ usage: llama-server [options]
         full.cpu_moe = true;
         full.n_cpu_moe = Some(4);
         full.override_tensors = vec![".ffn_.*_exps.=CPU".to_owned()];
-        full.extra_args = vec!["--metrics".to_owned()];
 
         let supported = parse_llama_help(SAMPLE_HELP_MODERN);
         let built_full =
@@ -725,7 +822,6 @@ usage: llama-server [options]
                 "4",
                 "-ot",
                 ".ffn_.*_exps.=CPU",
-                "--metrics",
             ]
         );
     }
@@ -833,5 +929,91 @@ usage: llama-server [options]
         let json = serde_json::to_string(&cfg).expect("serialize");
         let decoded: EngineConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn validate_parameters_enforces_only_127_0_0_1_catalog_ranges_and_override_tensors() {
+        for forbidden_host in ["localhost", "::1", "0.0.0.0", "127.0.0.2", " 127.0.0.1 "] {
+            let mut cfg = EngineConfig::new("m.gguf");
+            cfg.host = forbidden_host.to_owned();
+            assert!(
+                cfg.validate_parameters().is_err(),
+                "host '{forbidden_host}' must be rejected"
+            );
+        }
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.threads = Some(257);
+        assert!(cfg.validate_parameters().is_err());
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.gpu_layers = Some(1000);
+        assert!(cfg.validate_parameters().is_err());
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.ctx_size = Some(64);
+        assert!(cfg.validate_parameters().is_err());
+        cfg.ctx_size = Some(1_048_577);
+        assert!(cfg.validate_parameters().is_err());
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.batch_size = Some(16_385);
+        assert!(cfg.validate_parameters().is_err());
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.ubatch_size = Some(8_193);
+        assert!(cfg.validate_parameters().is_err());
+
+        let mut cfg = EngineConfig::new("m.gguf");
+        cfg.n_cpu_moe = Some(257);
+        assert!(cfg.validate_parameters().is_err());
+
+        for bad_ot in [
+            "$(calc.exe)",
+            "$(calc.exe)=CPU",
+            "foo&calc.exe=CPU",
+            "--host=0.0.0.0",
+            "blk\\.0=CPU\n--host 0.0.0.0",
+            "=CPU",
+            ".ffn_.*=",
+            "foo=CPU;bar",
+        ] {
+            let mut cfg = EngineConfig::new("m.gguf");
+            cfg.override_tensors = vec![bad_ot.to_owned()];
+            assert!(
+                cfg.validate_parameters().is_err(),
+                "override_tensors '{bad_ot}' must be rejected"
+            );
+        }
+
+        let mut ok_cfg = EngineConfig::new("m.gguf");
+        ok_cfg.override_tensors = vec![
+            ".ffn_.*_exps.=CPU".to_owned(),
+            r"blk\.[0-9]+\.ffn_(gate|up|down)_exps\.weight=Vulkan0".to_owned(),
+        ];
+        assert!(ok_cfg.validate_parameters().is_ok());
+
+        // Unknown / extra_args fields must be rejected during JSON deserialization.
+        let payload_with_extra_args = r#"{
+            "schema": "speedia.engine_config.v1",
+            "model_path": "",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "threads": 4,
+            "gpu_layers": null,
+            "ctx_size": 4096,
+            "batch_size": null,
+            "ubatch_size": null,
+            "flash_attn": null,
+            "cache_type_k": null,
+            "cache_type_v": null,
+            "no_mmap": false,
+            "mlock": false,
+            "cpu_moe": false,
+            "n_cpu_moe": null,
+            "override_tensors": [],
+            "extra_args": ["--host", "0.0.0.0"]
+        }"#;
+        assert!(serde_json::from_str::<EngineConfig>(payload_with_extra_args).is_err());
     }
 }

@@ -299,7 +299,6 @@ pub fn suggest_config(
         cpu_moe,
         n_cpu_moe: None,
         override_tensors: Vec::new(),
-        extra_args: Vec::new(),
     };
 
     HeuristicResult {

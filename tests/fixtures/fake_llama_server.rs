@@ -46,9 +46,13 @@ fn main() {
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 8080;
     let mut model = String::new();
-    let mut simulate_loading = false;
-    let mut simulate_mlock_fail = false;
-    let mut crash_after_ms: Option<u64> = None;
+    let simulate_loading =
+        std::env::var("SPEEDIA_FAKE_SRV_SIMULATE_LOADING").ok().as_deref() == Some("1");
+    let simulate_mlock_fail =
+        std::env::var("SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL").ok().as_deref() == Some("1");
+    let crash_after_ms: Option<u64> = std::env::var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS")
+        .ok()
+        .and_then(|v| v.parse().ok());
 
     let mut idx = 1;
     while idx < args.len() {
@@ -63,18 +67,6 @@ fn main() {
             }
             "-m" | "--model" if idx + 1 < args.len() => {
                 model = args[idx + 1].clone();
-                idx += 2;
-            }
-            "--simulate-loading" => {
-                simulate_loading = true;
-                idx += 1;
-            }
-            "--simulate-mlock-fail" => {
-                simulate_mlock_fail = true;
-                idx += 1;
-            }
-            "--crash-after-ms" if idx + 1 < args.len() => {
-                crash_after_ms = args[idx + 1].parse().ok();
                 idx += 2;
             }
             _ => idx += 1,

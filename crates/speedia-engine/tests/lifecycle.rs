@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use speedia_core::engine_config::EngineConfig;
@@ -23,6 +23,18 @@ use speedia_engine::{EngineError, probe_llama_server};
 use speedia_platform::{MockPlatform, SystemGuard};
 
 static FAKE_SERVER_BIN: OnceLock<PathBuf> = OnceLock::new();
+static ENV_LOCK: RwLock<()> = RwLock::new(());
+
+struct EnvReset(&'static [&'static str]);
+
+impl Drop for EnvReset {
+    fn drop(&mut self) {
+        for key in self.0 {
+            // SAFETY: Tests mutating process env hold `ENV_LOCK.write()` while readers hold `.read()`.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+}
 
 fn fake_server_binary() -> &'static PathBuf {
     FAKE_SERVER_BIN.get_or_init(|| {
@@ -78,6 +90,8 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
 
 #[test]
 fn probes_starts_checks_health_switches_model_and_stops_cleanly() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_SIMULATE_LOADING"]);
     let bin = fake_server_binary();
     let probe = probe_llama_server(bin).expect("probe fake server");
     assert_eq!(probe.version.as_deref(), Some("13090 (fakebeef)"));
@@ -92,11 +106,14 @@ fn probes_starts_checks_health_switches_model_and_stops_cleanly() {
     let mut cfg1 = EngineConfig::new("model_a.gguf");
     cfg1.port = port1;
     cfg1.cpu_moe = true; // Fake server omits --cpu-moe, verifying flag adaptation warning.
-    cfg1.extra_args = vec!["--simulate-loading".to_owned()];
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_SIMULATE_LOADING", "1") };
 
     let snap = manager
         .start(bin, cfg1, LifecycleOptions::default())
         .expect("start model A");
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_SIMULATE_LOADING") };
     assert!(!snap.omitted_flags.is_empty());
 
     assert!(
@@ -154,6 +171,7 @@ fn probes_starts_checks_health_switches_model_and_stops_cleanly() {
 
 #[test]
 fn unloads_model_after_idle_timeout() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("idle");
     let manager = EngineManager::new(paths);
@@ -190,6 +208,8 @@ fn unloads_model_after_idle_timeout() {
 
 #[test]
 fn auto_restarts_up_to_limit_then_marks_failed() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_CRASH_AFTER_MS"]);
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("restart");
     let manager = EngineManager::new(paths);
@@ -197,7 +217,8 @@ fn auto_restarts_up_to_limit_then_marks_failed() {
     let port = free_loopback_port();
     let mut cfg = EngineConfig::new("crashing_model.gguf");
     cfg.port = port;
-    cfg.extra_args = vec!["--crash-after-ms".to_owned(), "250".to_owned()];
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS", "250") };
 
     let options = LifecycleOptions {
         idle_timeout_secs: None,
@@ -227,6 +248,7 @@ fn auto_restarts_up_to_limit_then_marks_failed() {
 
 #[test]
 fn blocks_starting_unaccepted_managed_binary() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("unaccepted");
 
@@ -267,6 +289,7 @@ fn blocks_starting_unaccepted_managed_binary() {
 
 #[test]
 fn engine_start_and_stop_switches_and_restores_power_plan_and_priority() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("safety_normal");
     let platform = Arc::new(MockPlatform::windows_with_high_performance());
@@ -320,6 +343,7 @@ fn engine_start_and_stop_switches_and_restores_power_plan_and_priority() {
 
 #[test]
 fn engine_idle_unload_restores_power_plan_and_clears_journal() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("safety_idle");
     let platform = Arc::new(MockPlatform::windows_with_high_performance());
@@ -359,6 +383,8 @@ fn engine_idle_unload_restores_power_plan_and_clears_journal() {
 
 #[test]
 fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_CRASH_AFTER_MS"]);
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("safety_restart");
     let platform = Arc::new(MockPlatform::windows_with_high_performance());
@@ -372,7 +398,8 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
 
     let mut cfg = EngineConfig::new("restart_safety.gguf");
     cfg.port = free_loopback_port();
-    cfg.extra_args = vec!["--crash-after-ms".to_owned(), "200".to_owned()];
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS", "200") };
 
     let options = LifecycleOptions {
         idle_timeout_secs: None,
@@ -426,6 +453,8 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
 
 #[test]
 fn engine_mlock_failure_retries_without_mlock_and_warns() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL"]);
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("mlock_fallback");
     let platform = Arc::new(MockPlatform::windows_with_high_performance());
@@ -440,7 +469,8 @@ fn engine_mlock_failure_retries_without_mlock_and_warns() {
     let mut cfg = EngineConfig::new("mlock_model.gguf");
     cfg.port = free_loopback_port();
     cfg.mlock = true;
-    cfg.extra_args = vec!["--simulate-mlock-fail".to_owned()];
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL", "1") };
 
     manager
         .start(bin, cfg, LifecycleOptions::default())
@@ -473,6 +503,7 @@ fn engine_mlock_failure_retries_without_mlock_and_warns() {
 
 #[test]
 fn engine_simulated_crash_recovers_power_plan_on_reopen() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let bin = fake_server_binary();
     let (root, paths) = temp_paths("crash_reopen");
     let platform = Arc::new(MockPlatform::windows_with_high_performance());

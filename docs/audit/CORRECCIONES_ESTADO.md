@@ -4,7 +4,7 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 
 | ID | Severidad | Fase | Estado | Commit | Nota |
 | --- | --- | :---: | --- | --- | --- |
-| `H-01` | Crítica | 1 | Pendiente |  |  |
+| `H-01` | Crítica | 1 | Corregido |  | Eliminado `extra_args` (`deny_unknown_fields`), host solo `127.0.0.1` (D3), rangos del catálogo y `override_tensors` validados; tests con env vars `SPEEDIA_FAKE_SRV_*` (D8). |
 | `H2-01` | Crítica | 1 | Pendiente |  |  |
 | `H2-02` | Alta | 1 | Pendiente |  |  |
 | `H-02` | Alta | 1 | Pendiente |  |  |

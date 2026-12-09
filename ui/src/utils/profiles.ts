@@ -60,7 +60,6 @@ export function setConfigParamValue(
   const next: EngineConfig = {
     ...config,
     override_tensors: [...config.override_tensors],
-    extra_args: [...config.extra_args],
   };
 
   switch (id) {

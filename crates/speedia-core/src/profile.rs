@@ -518,4 +518,47 @@ mod tests {
         assert_eq!(resolved[2].profile.id, BUILTIN_PROFILE_LIGHTWEIGHT_ID);
         assert!(resolved.iter().all(|r| r.profile.builtin));
     }
+
+    #[test]
+    fn profile_import_rejects_extra_args_and_non_127_hosts() {
+        let injected = r#"{
+            "schema": "speedia.profile.v1",
+            "id": "custom:evil",
+            "name": "Evil Profile",
+            "goal": "fast",
+            "builtin": false,
+            "description": null,
+            "config": {
+                "schema": "speedia.engine_config.v1",
+                "model_path": "",
+                "host": "127.0.0.1",
+                "port": 8080,
+                "threads": 4,
+                "gpu_layers": null,
+                "ctx_size": 4096,
+                "batch_size": null,
+                "ubatch_size": null,
+                "flash_attn": null,
+                "cache_type_k": null,
+                "cache_type_v": null,
+                "no_mmap": false,
+                "mlock": false,
+                "cpu_moe": false,
+                "n_cpu_moe": null,
+                "override_tensors": [],
+                "extra_args": ["--host", "0.0.0.0", "--path", "C:\\Users"]
+            }
+        }"#;
+        assert!(Profile::from_json_str(injected).is_err());
+
+        for host in ["localhost", "::1"] {
+            let mut p = custom_profile("custom:test", "Host Test");
+            p.config.host = host.to_owned();
+            let raw = serde_json::to_string(&p).expect("serialize");
+            assert!(
+                Profile::from_json_str(&raw).is_err(),
+                "profile with host '{host}' must be rejected"
+            );
+        }
+    }
 }
