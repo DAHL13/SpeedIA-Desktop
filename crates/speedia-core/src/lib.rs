@@ -9,6 +9,7 @@ pub mod heuristics;
 pub mod planner;
 pub mod profile;
 pub mod restore;
+pub mod tuner;
 
 pub use error::CoreError;
 

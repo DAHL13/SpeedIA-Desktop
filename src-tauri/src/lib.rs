@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use speedia_core::catalog::ParamCatalog;
 use speedia_core::engine_config::{
     CommandBuildResult, EngineConfig, OmittedFlagWarning, SupportedFlags, build_command,
@@ -16,10 +16,14 @@ use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::HardwareFingerprint;
 use speedia_core::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
 use speedia_core::profile::{
-    PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id,
-    builtin_id_for_goal, resolve_builtin_profiles,
+    BUILTIN_PROFILE_LIGHTWEIGHT_ID, PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile,
+    builtin_goal_for_id, builtin_id_for_goal, resolve_builtin_profiles,
 };
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions, now_unix_ms};
+use speedia_core::tuner::{
+    BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions,
+    TunerOutcome, TunerProgressEvent, TunerReport,
+};
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     AutoRestartConfig, DiscoveredEngine, EngineManager, EngineProbeResult, EngineRuntimeSnapshot,
@@ -27,7 +31,7 @@ use speedia_engine::{
     ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
     accept_installed_engine, discover_engines, discover_llama_binary, download_and_install_asset,
     fetch_llama_release_catalog, load_settings, probe_engine_devices, resolve_active_server_binary,
-    resolve_server_binary, save_settings,
+    resolve_server_binary, run_autotune_with_engine, save_settings,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -38,6 +42,7 @@ use tauri::{Emitter, Manager};
 use crate::tray::{TrayController, TrayLanguage, TrayProfileEntry};
 
 /// Shared engine lifecycle and system-safety state managed by Tauri.
+#[derive(Clone)]
 pub struct AppEngineState {
     pub paths: SpeediaPaths,
     pub platform: Arc<dyn Platform>,
@@ -45,6 +50,7 @@ pub struct AppEngineState {
     pub manager: Arc<EngineManager>,
     pub exiting: Arc<AtomicBool>,
     pub tray: Arc<Mutex<Option<TrayController>>>,
+    pub tuner: Arc<TunerController>,
 }
 
 impl AppEngineState {
@@ -72,6 +78,100 @@ impl AppEngineState {
             manager,
             exiting: Arc::new(AtomicBool::new(false)),
             tray: Arc::new(Mutex::new(None)),
+            tuner: Arc::new(TunerController::new()),
+        }
+    }
+}
+
+/// Lifecycle state of the background Stage 5 autotuner session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunerStateKind {
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// User options passed when invoking `start_autotune`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TunerStartOptions {
+    pub time_budget_secs: Option<u64>,
+    pub allow_kv_quality_loss: Option<bool>,
+    pub force_rerun: Option<bool>,
+    pub resume: Option<bool>,
+    pub extended_thermal_test: Option<bool>,
+}
+
+/// Summary of an interrupted checkpoint on disk for UI resume prompts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TunerCheckpointSummary {
+    pub model_path: String,
+    pub completed_trials: u32,
+    pub elapsed_secs: u64,
+    pub best_tg_tps: Option<f64>,
+    pub best_pp_tps: Option<f64>,
+    pub compatible: bool,
+}
+
+/// Complete autotuner state snapshot returned by IPC commands and emitted on updates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TunerRuntimeSnapshot {
+    pub state: TunerStateKind,
+    pub model_path: Option<String>,
+    pub goal: Option<OptimizationGoal>,
+    pub progress: Option<TunerProgressEvent>,
+    pub report: Option<TunerReport>,
+    pub cached_report_available: bool,
+    pub checkpoint: Option<TunerCheckpointSummary>,
+    pub error: Option<String>,
+}
+
+impl Default for TunerRuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            state: TunerStateKind::Idle,
+            model_path: None,
+            goal: None,
+            progress: None,
+            report: None,
+            cached_report_available: false,
+            checkpoint: None,
+            error: None,
+        }
+    }
+}
+
+/// Thread-safe coordinator guarding the single active autotuning run and its cancel signal.
+pub struct TunerController {
+    snapshot: Mutex<TunerRuntimeSnapshot>,
+    cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl Default for TunerController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TunerController {
+    pub fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(TunerRuntimeSnapshot::default()),
+            cancel_flag: Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> TunerRuntimeSnapshot {
+        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn cancel(&self) {
+        if let Ok(guard) = self.cancel_flag.lock()
+            && let Some(flag) = guard.as_ref()
+        {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -288,10 +388,11 @@ pub fn build_profile_catalog_for_state(
         Some(p) => resolve_server_binary(p),
         None => resolve_active_server_binary(&state.paths, None).ok(),
     };
-    let supported_flags = resolved_bin
+    let probed = resolved_bin
         .as_deref()
-        .and_then(|bin| state.manager.probe_cached(bin).ok())
-        .map(|probe| probe.supported_flags);
+        .and_then(|bin| state.manager.probe_cached(bin).ok());
+    let supported_flags = probed.as_ref().map(|p| p.supported_flags.clone());
+    let engine_version = probed.as_ref().and_then(|p| p.version.as_deref());
 
     let hardware = collect_hardware_for_platform(
         state.platform.as_ref(),
@@ -306,6 +407,28 @@ pub fn build_profile_catalog_for_state(
         &settings.host,
         settings.port,
     );
+
+    if let Some(model_info) = model.as_ref()
+        && let Some(cached_report) =
+            find_cached_tuner_report(&state.paths, &hardware, model_info, engine_version)
+    {
+        for resolved in &mut profiles {
+            if let Some(tuned) = cached_report
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == resolved.profile.goal)
+            {
+                let mut cfg = tuned.profile.config.clone();
+                cfg.host = settings.host.clone();
+                cfg.port = settings.port;
+                cfg.model_path = model_info.path.clone();
+                resolved.profile.config = cfg;
+                resolved.profile.bench_result = tuned.profile.bench_result.clone();
+                resolved.profile.updated_at_unix_ms = tuned.profile.updated_at_unix_ms;
+                resolved.plan = Some(tuned.plan.clone());
+            }
+        }
+    }
 
     for custom in &store.custom_profiles {
         let plan = model.as_ref().map(|m| {
@@ -352,13 +475,24 @@ fn resolve_profile_launch_config(
 
     if let Some(goal) = builtin_goal_for_id(&canonical_id) {
         let model = read_model_info(model_path).map_err(|err| err.to_string())?;
-        let supported = state
-            .manager
-            .probe_cached(binary_path)
-            .ok()
-            .map(|p| p.supported_flags);
+        let probed = state.manager.probe_cached(binary_path).ok();
+        let supported = probed.as_ref().map(|p| p.supported_flags.clone());
+        let engine_version = probed.as_ref().and_then(|p| p.version.as_deref());
         let hardware =
             collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(binary_path));
+        if let Some(cached_report) =
+            find_cached_tuner_report(&state.paths, &hardware, &model, engine_version)
+            && let Some(tuned) = cached_report
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == goal)
+        {
+            let mut cfg = tuned.profile.config.clone();
+            cfg.host = settings.host;
+            cfg.port = settings.port;
+            cfg.model_path = model_path.to_string_lossy().into_owned();
+            return Ok(cfg);
+        }
         let resolved = resolve_builtin_profiles(
             &hardware,
             Some(&model),
@@ -838,22 +972,9 @@ async fn list_profiles(
     model_path: Option<String>,
     binary_path: Option<String>,
 ) -> Result<ProfileCatalogResponse, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let model_buf = model_path
             .as_deref()
             .map(str::trim)
@@ -877,22 +998,9 @@ async fn set_active_profile(
     profile_id: String,
     apply_to_running: Option<bool>,
 ) -> Result<ProfileCatalogResponse, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
             .map_err(|err| err.to_string())?;
         let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
@@ -955,22 +1063,9 @@ async fn save_custom_profile(
     description: Option<String>,
     config: EngineConfig,
 ) -> Result<ProfileCatalogResponse, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
             .map_err(|err| err.to_string())?;
         let profile = Profile {
@@ -1011,22 +1106,9 @@ async fn delete_custom_profile(
     state: tauri::State<'_, AppEngineState>,
     profile_id: String,
 ) -> Result<ProfileCatalogResponse, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
             .map_err(|err| err.to_string())?;
         store
@@ -1057,22 +1139,9 @@ async fn export_profile_json(
     model_path: Option<String>,
     binary_path: Option<String>,
 ) -> Result<String, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let model_buf = model_path
             .as_deref()
             .map(str::trim)
@@ -1107,22 +1176,9 @@ async fn import_profile_json(
     state: tauri::State<'_, AppEngineState>,
     source_path: String,
 ) -> Result<ProfileCatalogResponse, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let imported =
             Profile::import_from_path(Path::new(&source_path)).map_err(|err| err.to_string())?;
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
@@ -1156,24 +1212,11 @@ async fn launch_with_profile(
     model_path: String,
     binary_path: Option<String>,
     config_override: Option<EngineConfig>,
-    options: LifecycleOptions,
+    mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    let paths = state.paths.clone();
-    let platform = Arc::clone(&state.platform);
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let exiting = Arc::clone(&state.exiting);
-    let tray = Arc::clone(&state.tray);
+    let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let temp_state = AppEngineState {
-            paths,
-            platform,
-            system_guard: guard,
-            manager,
-            exiting,
-            tray,
-        };
         let explicit_bin = binary_path
             .as_deref()
             .map(str::trim)
@@ -1196,6 +1239,7 @@ async fn launch_with_profile(
         store.active_profile_id = canonical.clone();
         let _ = store.save_to_path(&temp_state.paths.profiles_path());
 
+        let has_override = config_override.is_some();
         let config = match config_override {
             Some(mut cfg) => {
                 cfg.model_path = model.to_string_lossy().into_owned();
@@ -1203,6 +1247,32 @@ async fn launch_with_profile(
             }
             None => resolve_profile_launch_config(&temp_state, &canonical, &model, &bin)?,
         };
+
+        if !has_override
+            && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
+            && let Ok(model_info) = read_model_info(&model)
+        {
+            let engine_ver = temp_state
+                .manager
+                .probe_cached(&bin)
+                .ok()
+                .and_then(|p| p.version);
+            let hw = collect_hardware_for_platform(
+                temp_state.platform.as_ref(),
+                &temp_state.paths,
+                Some(&bin),
+            );
+            if let Some(report) =
+                find_cached_tuner_report(&temp_state.paths, &hw, &model_info, engine_ver.as_deref())
+                && let Some(light) = report
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+                && light.recommended_priority == ProcessPriority::Normal
+            {
+                options.system_tuning.process_priority = ProcessPriority::Normal;
+            }
+        }
 
         let bin_str = bin.to_string_lossy().into_owned();
         let snap = start_engine_blocking(
@@ -1230,6 +1300,379 @@ async fn launch_with_profile(
     })
     .await
     .map_err(|err| format!("Failed to launch with profile: {err}"))?
+}
+
+fn find_cached_tuner_report(
+    paths: &SpeediaPaths,
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    engine_version: Option<&str>,
+) -> Option<TunerReport> {
+    let store = BenchCacheStore::load_from_path(&paths.bench_cache_path()).ok()?;
+    let probe_key = BenchCacheKey::build(model, engine_version, hardware, false);
+    store.find_for_environment(&probe_key).map(|e| {
+        let mut rep = e.report.clone();
+        rep.from_cache = true;
+        rep
+    })
+}
+
+fn build_tuner_status_snapshot(
+    state: &AppEngineState,
+    model_path: Option<&Path>,
+    binary_path: Option<&Path>,
+) -> TunerRuntimeSnapshot {
+    let mut snap = state.tuner.snapshot();
+    if snap.state == TunerStateKind::Running {
+        return snap;
+    }
+
+    let resolved_bin = binary_path
+        .and_then(resolve_server_binary)
+        .or_else(|| resolve_active_server_binary(&state.paths, None).ok());
+    let engine_ver = resolved_bin
+        .as_deref()
+        .and_then(|bin| state.manager.probe_cached(bin).ok())
+        .and_then(|p| p.version);
+    let hardware = collect_hardware_for_platform(
+        state.platform.as_ref(),
+        &state.paths,
+        resolved_bin.as_deref(),
+    );
+
+    let model_info = model_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| read_model_info(p).ok());
+
+    let mut cached_report_available = false;
+    let mut compatible_key: Option<BenchCacheKey> = None;
+
+    if let Some(m) = model_info.as_ref() {
+        let key = BenchCacheKey::build(m, engine_ver.as_deref(), &hardware, false);
+        if let Some(cached) =
+            find_cached_tuner_report(&state.paths, &hardware, m, engine_ver.as_deref())
+        {
+            cached_report_available = true;
+            if snap.report.is_none() || snap.model_path.as_deref() != Some(m.path.as_str()) {
+                snap.report = Some(cached);
+                snap.model_path = Some(m.path.clone());
+                snap.state = TunerStateKind::Completed;
+            }
+        } else if snap.model_path.as_deref() != Some(m.path.as_str()) {
+            snap.report = None;
+            snap.progress = None;
+            snap.error = None;
+            snap.state = TunerStateKind::Idle;
+            snap.model_path = Some(m.path.clone());
+        }
+        compatible_key = Some(key);
+    }
+    snap.cached_report_available = cached_report_available;
+
+    snap.checkpoint = TunerCheckpoint::load_from_path(&state.paths.tuner_checkpoint_path())
+        .ok()
+        .flatten()
+        .map(|cp| {
+            let compatible = compatible_key
+                .as_ref()
+                .is_some_and(|k| cp.cache_key.matches_environment(k));
+            TunerCheckpointSummary {
+                model_path: cp.model_path,
+                completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
+                elapsed_secs: cp.elapsed_ms / 1000,
+                best_tg_tps: cp
+                    .current_best_measurement
+                    .as_ref()
+                    .map(|m| m.tg_tokens_per_sec),
+                best_pp_tps: cp
+                    .current_best_measurement
+                    .as_ref()
+                    .map(|m| m.pp_tokens_per_sec),
+                compatible,
+            }
+        });
+
+    snap
+}
+
+#[tauri::command]
+async fn get_tuner_status(
+    state: tauri::State<'_, AppEngineState>,
+    model_path: Option<String>,
+    binary_path: Option<String>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let model_buf = model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let bin_buf = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Ok(build_tuner_status_snapshot(
+            &temp_state,
+            model_buf.as_deref(),
+            bin_buf.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|err| format!("Failed to read tuner status: {err}"))?
+}
+
+#[tauri::command]
+async fn start_autotune(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+    model_path: String,
+    goal: OptimizationGoal,
+    binary_path: Option<String>,
+    options: Option<TunerStartOptions>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    let temp_state = state.inner().clone();
+    let trimmed_model = model_path.trim().to_owned();
+    if trimmed_model.is_empty() {
+        return Err("Please select a .gguf model file before running Optimize.".to_owned());
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut snap_guard = temp_state
+            .tuner
+            .snapshot
+            .lock()
+            .map_err(|_| "tuner state lock poisoned".to_owned())?;
+        if snap_guard.state == TunerStateKind::Running {
+            return Err("An optimization session is already running.".to_owned());
+        }
+        *snap_guard = TunerRuntimeSnapshot {
+            state: TunerStateKind::Running,
+            model_path: Some(trimmed_model.clone()),
+            goal: Some(goal),
+            progress: None,
+            report: None,
+            cached_report_available: false,
+            checkpoint: None,
+            error: None,
+        };
+        if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
+            *cf_guard = Some(Arc::clone(&cancel_flag));
+        }
+    }
+
+    let initial_snap = temp_state.tuner.snapshot();
+    let _ = app_handle.emit("tuner://progress", &initial_snap);
+
+    let start_opts = options.unwrap_or_default();
+    let app_for_thread = app_handle.clone();
+
+    std::thread::spawn(move || {
+        let mut stopped_active_engine = false;
+        let current_engine_status = temp_state.manager.snapshot().status;
+        if matches!(
+            current_engine_status,
+            EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
+        ) && temp_state.manager.stop().is_ok()
+        {
+            stopped_active_engine = true;
+            let _ = app_for_thread.emit("engine://status", temp_state.manager.snapshot());
+            let _ = app_for_thread.emit(
+                "system://safety-updated",
+                temp_state.system_guard.snapshot(),
+            );
+        }
+
+        let explicit_bin = binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let settings = load_settings(&temp_state.paths).unwrap_or_default();
+
+        let run_result: Result<TunerOutcome, String> = (|| {
+            let model = read_model_info(Path::new(&trimmed_model)).map_err(|e| e.to_string())?;
+            let server_bin =
+                resolve_active_server_binary(&temp_state.paths, explicit_bin.as_deref()).ok();
+            let supported_flags = server_bin
+                .as_deref()
+                .and_then(|b| temp_state.manager.probe_cached(b).ok())
+                .map(|p| p.supported_flags);
+            let hardware = collect_hardware_for_platform(
+                temp_state.platform.as_ref(),
+                &temp_state.paths,
+                server_bin.as_deref(),
+            );
+
+            let tuner_opts = TunerOptions {
+                goal,
+                time_budget_secs: start_opts
+                    .time_budget_secs
+                    .unwrap_or(DEFAULT_TIME_BUDGET_SECS)
+                    .max(5),
+                allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
+                force_rerun: start_opts.force_rerun.unwrap_or(false),
+                resume: start_opts.resume.unwrap_or(false),
+                extended_thermal_test: start_opts.extended_thermal_test.unwrap_or(false),
+                repetitions_override: None,
+                n_prompt_override: None,
+                n_gen_override: None,
+                host: settings.host.clone(),
+                port: settings.port,
+            };
+
+            let bench_target = explicit_bin.as_deref().or(server_bin.as_deref());
+            run_autotune_with_engine(
+                &temp_state.paths,
+                bench_target,
+                &hardware,
+                &model,
+                supported_flags.as_ref(),
+                tuner_opts,
+                Arc::clone(&cancel_flag),
+                |ev| {
+                    if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
+                        guard.progress = Some(ev);
+                        let snapshot = guard.clone();
+                        let _ = app_for_thread.emit("tuner://progress", &snapshot);
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())
+        })();
+
+        if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
+            *cf_guard = None;
+        }
+
+        let final_snapshot = match run_result {
+            Ok(TunerOutcome::Completed(mut report)) => {
+                if stopped_active_engine {
+                    report.warnings.push(
+                        "Stopped the running inference server before benchmarking so llama-bench could access full memory."
+                            .to_owned(),
+                    );
+                }
+                if let Ok(mut store) =
+                    ProfileStore::load_from_path(&temp_state.paths.profiles_path())
+                {
+                    let active = store.resolve_active_profile_id();
+                    let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
+                        builtin_id_for_goal(goal).to_owned()
+                    } else {
+                        active
+                    };
+                    store.active_profile_id = next_id.clone();
+                    let _ = store.save_to_path(&temp_state.paths.profiles_path());
+                    sync_tray_from_state(&temp_state, &store);
+                    let _ = app_for_thread.emit(
+                        "profiles://active-changed",
+                        ProfileChangedEvent {
+                            active_profile_id: next_id,
+                            restarted: false,
+                        },
+                    );
+                }
+                TunerRuntimeSnapshot {
+                    state: TunerStateKind::Completed,
+                    model_path: Some(trimmed_model.clone()),
+                    goal: Some(goal),
+                    progress: temp_state.tuner.snapshot().progress,
+                    report: Some(*report),
+                    cached_report_available: true,
+                    checkpoint: None,
+                    error: None,
+                }
+            }
+            Ok(TunerOutcome::Cancelled { checkpoint }) => TunerRuntimeSnapshot {
+                state: TunerStateKind::Cancelled,
+                model_path: Some(trimmed_model.clone()),
+                goal: Some(goal),
+                progress: temp_state.tuner.snapshot().progress,
+                report: None,
+                cached_report_available: false,
+                checkpoint: Some(TunerCheckpointSummary {
+                    model_path: checkpoint.model_path,
+                    completed_trials: u32::try_from(checkpoint.completed_trials.len()).unwrap_or(0),
+                    elapsed_secs: checkpoint.elapsed_ms / 1000,
+                    best_tg_tps: checkpoint
+                        .current_best_measurement
+                        .as_ref()
+                        .map(|m| m.tg_tokens_per_sec),
+                    best_pp_tps: checkpoint
+                        .current_best_measurement
+                        .as_ref()
+                        .map(|m| m.pp_tokens_per_sec),
+                    compatible: true,
+                }),
+                error: None,
+            },
+            Err(err_msg) => TunerRuntimeSnapshot {
+                state: TunerStateKind::Failed,
+                model_path: Some(trimmed_model.clone()),
+                goal: Some(goal),
+                progress: temp_state.tuner.snapshot().progress,
+                report: None,
+                cached_report_available: false,
+                checkpoint: None,
+                error: Some(err_msg),
+            },
+        };
+
+        if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
+            *guard = final_snapshot.clone();
+        }
+        let _ = app_for_thread.emit("tuner://finished", &final_snapshot);
+    });
+
+    Ok(initial_snap)
+}
+
+#[tauri::command]
+fn cancel_autotune(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    state.tuner.cancel();
+    let snap = state.tuner.snapshot();
+    let _ = app_handle.emit("tuner://progress", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn clear_tuner_checkpoint(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    let _ = TunerCheckpoint::remove_file(&state.paths.tuner_checkpoint_path());
+    if let Ok(mut guard) = state.tuner.snapshot.lock() {
+        guard.checkpoint = None;
+        if guard.state == TunerStateKind::Cancelled {
+            guard.state = TunerStateKind::Idle;
+        }
+    }
+    Ok(state.tuner.snapshot())
+}
+
+#[tauri::command]
+fn clear_bench_cache(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    let cache_path = state.paths.bench_cache_path();
+    let mut store = BenchCacheStore::load_from_path(&cache_path).unwrap_or_default();
+    store.clear();
+    store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.tuner.snapshot.lock() {
+        guard.cached_report_available = false;
+        if guard.report.as_ref().is_some_and(|r| r.from_cache) {
+            guard.report = None;
+            if guard.state == TunerStateKind::Completed {
+                guard.state = TunerStateKind::Idle;
+            }
+        }
+    }
+    Ok(state.tuner.snapshot())
 }
 
 /// Launches the SpeedIA Tauri desktop runtime.
@@ -1372,7 +1815,12 @@ pub fn run() {
             delete_custom_profile,
             export_profile_json,
             import_profile_json,
-            launch_with_profile
+            launch_with_profile,
+            get_tuner_status,
+            start_autotune,
+            cancel_autotune,
+            clear_tuner_checkpoint,
+            clear_bench_cache
         ])
         .build(tauri::generate_context!())
         .expect("error while building SpeedIA");
@@ -1381,6 +1829,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppEngineState>();
             state.exiting.store(true, Ordering::SeqCst);
+            state.tuner.cancel();
             let _ = state.manager.stop();
             let _ = state.system_guard.restore_all();
         }
@@ -1539,6 +1988,103 @@ mod tests {
                 .profiles
                 .iter()
                 .any(|p| p.profile.id == custom_id)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_profile_catalog_hydrates_builtin_profiles_from_bench_cache() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_tauri_bench_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("small_3b_q4_k_m.gguf");
+        let model = read_model_info(&fixture).expect("read fixture model");
+        let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
+
+        let key = BenchCacheKey::build(&model, None, &hw, false);
+        let mut fast_cfg = EngineConfig::new(fixture.to_string_lossy().into_owned());
+        fast_cfg.threads = Some(5);
+        fast_cfg.batch_size = Some(512);
+        let best_meas = speedia_core::tuner::BenchMeasurement {
+            pp_tokens_per_sec: 222.5,
+            tg_tokens_per_sec: 48.2,
+            pp_samples: vec![222.5],
+            tg_samples: vec![48.2],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 1000,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: None,
+        };
+        let tuned_profiles = speedia_core::tuner::generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            None,
+            &fast_cfg,
+            &best_meas,
+            &[],
+        );
+        let report = TunerReport {
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: key.clone(),
+            cache_key_digest: key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "Llama-3.2-3B".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: None,
+            power_state: hw.power.as_option().copied(),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 1000,
+            baseline_config: fast_cfg.clone(),
+            baseline_pp_tps: 180.0,
+            baseline_tg_tps: 35.0,
+            chosen_config: fast_cfg,
+            chosen_pp_tps: 222.5,
+            chosen_tg_tps: 48.2,
+            tg_improvement_percent: 37.7,
+            pp_improvement_percent: 23.6,
+            heuristic_was_already_best: false,
+            profiles: tuned_profiles,
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut cache_store = BenchCacheStore::new();
+        cache_store.upsert(key, report);
+        cache_store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save bench cache");
+
+        let catalog_res = build_profile_catalog_for_state(&state, Some(&fixture), None)
+            .expect("catalog hydrates from bench cache");
+        let fast = &catalog_res.profiles[0].profile;
+        assert_eq!(fast.config.threads, Some(5));
+        assert_eq!(fast.config.batch_size, Some(512));
+        assert_eq!(
+            fast.bench_result.as_ref().map(|b| b.tg_tokens_per_sec),
+            Some(48.2)
         );
 
         let _ = std::fs::remove_dir_all(&root);

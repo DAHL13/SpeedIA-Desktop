@@ -1,0 +1,451 @@
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import type {
+  OptimizationGoal,
+  TunerRuntimeSnapshot,
+  TunerStartOptions,
+} from "../types/speedia";
+import {
+  formatDeltaPercent,
+  formatDurationSecs,
+  formatTokensPerSec,
+} from "../utils/tuner";
+
+interface TunerPanelProps {
+  compact?: boolean;
+  modelPath: string;
+  hasAcceptedEngine: boolean;
+  goal: OptimizationGoal;
+  snapshot: TunerRuntimeSnapshot | null;
+  onStartOptimize: (options: TunerStartOptions) => Promise<void>;
+  onCancelOptimize: () => Promise<void>;
+  onDiscardCheckpoint: () => Promise<void>;
+  onClearCache: () => Promise<void>;
+  onSelectProfile: (profileId: string) => Promise<void>;
+}
+
+export function TunerPanel({
+  compact = false,
+  modelPath,
+  hasAcceptedEngine,
+  goal,
+  snapshot,
+  onStartOptimize,
+  onCancelOptimize,
+  onDiscardCheckpoint,
+  onClearCache,
+  onSelectProfile,
+}: TunerPanelProps) {
+  const { t } = useTranslation();
+  const [showOptions, setShowOptions] = useState(!compact);
+  const [showTrials, setShowTrials] = useState(false);
+  const [budgetMinutes, setBudgetMinutes] = useState("10");
+  const [allowKvQualityLoss, setAllowKvQualityLoss] = useState(false);
+  const [extendedThermal, setExtendedThermal] = useState(false);
+
+  const isRunning = snapshot?.state === "running";
+  const canStart =
+    !isRunning && modelPath.trim().length > 0 && hasAcceptedEngine;
+  const progress = snapshot?.progress ?? null;
+  const report = snapshot?.report ?? null;
+  const checkpoint = snapshot?.checkpoint ?? null;
+
+  const parsedBudgetSecs = Math.max(
+    60,
+    (Number.parseInt(budgetMinutes, 10) || 10) * 60,
+  );
+
+  const buildOptions = (
+    overrides?: Partial<TunerStartOptions>,
+  ): TunerStartOptions => ({
+    time_budget_secs: parsedBudgetSecs,
+    allow_kv_quality_loss: allowKvQualityLoss,
+    extended_thermal_test: extendedThermal,
+    force_rerun: false,
+    resume: false,
+    ...overrides,
+  });
+
+  const percent = progress ? Math.min(100, Math.max(0, progress.percent)) : 0;
+
+  return (
+    <section
+      className={compact ? "subsection tuner-embedded" : "card"}
+      aria-labelledby={compact ? undefined : "tuner-heading"}
+    >
+      <div className="card-header-row">
+        <div>
+          <h3
+            id={compact ? undefined : "tuner-heading"}
+            className={compact ? "subsection-title" : "card-title"}
+          >
+            {t("tuner.heading")}
+          </h3>
+          <p className={compact ? "note-muted" : "card-muted"}>
+            {t("tuner.description")}
+          </p>
+        </div>
+
+        <div className="badge-row">
+          {report?.from_cache && (
+            <span className="badge badge-ok">{t("tuner.fromCacheBadge")}</span>
+          )}
+          {snapshot?.state === "running" && (
+            <span className="badge badge-warn">{t("tuner.runningBadge")}</span>
+          )}
+        </div>
+      </div>
+
+      <div className="engine-actions-bar">
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={!canStart}
+          onClick={() => void onStartOptimize(buildOptions())}
+        >
+          {isRunning
+            ? t("tuner.optimizingButton")
+            : t("tuner.optimizeButton", {
+                goal: t(`profiles.builtinNames.${goal}`),
+              })}
+        </button>
+
+        {isRunning && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => void onCancelOptimize()}
+          >
+            {t("tuner.cancelButton")}
+          </button>
+        )}
+
+        {!isRunning && checkpoint && checkpoint.compatible && (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!canStart}
+              onClick={() =>
+                void onStartOptimize(buildOptions({ resume: true }))
+              }
+            >
+              {t("tuner.resumeButton", {
+                trials: checkpoint.completed_trials,
+              })}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void onDiscardCheckpoint()}
+            >
+              {t("tuner.discardCheckpointButton")}
+            </button>
+          </>
+        )}
+
+        {!isRunning && report && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={!canStart}
+            onClick={() =>
+              void onStartOptimize(buildOptions({ force_rerun: true }))
+            }
+          >
+            {t("tuner.rerunIgnoreCacheButton")}
+          </button>
+        )}
+
+        {compact && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            aria-expanded={showOptions}
+            onClick={() => setShowOptions((prev) => !prev)}
+          >
+            {showOptions ? t("tuner.hideOptions") : t("tuner.showOptions")}
+          </button>
+        )}
+      </div>
+
+      {!hasAcceptedEngine && (
+        <p className="note-muted">{t("tuner.requiresEngineHint")}</p>
+      )}
+      {hasAcceptedEngine && modelPath.trim().length === 0 && (
+        <p className="note-muted">{t("tuner.requiresModelHint")}</p>
+      )}
+
+      {showOptions && (
+        <div className="tuner-options-box">
+          <div className="controls-row">
+            <div className="control-field">
+              <label className="field-label" htmlFor="tuner-budget-minutes">
+                {t("tuner.budgetLabel")}
+              </label>
+              <input
+                id="tuner-budget-minutes"
+                type="number"
+                min={1}
+                max={60}
+                className="text-input"
+                value={budgetMinutes}
+                disabled={isRunning}
+                onChange={(e) => setBudgetMinutes(e.target.value)}
+              />
+            </div>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={allowKvQualityLoss}
+                disabled={isRunning}
+                onChange={(e) => setAllowKvQualityLoss(e.target.checked)}
+              />
+              <span>{t("tuner.allowKvLossLabel")}</span>
+            </label>
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={extendedThermal}
+                disabled={isRunning}
+                onChange={(e) => setExtendedThermal(e.target.checked)}
+              />
+              <span>{t("tuner.extendedThermalLabel")}</span>
+            </label>
+
+            {snapshot?.cached_report_available && !isRunning && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void onClearCache()}
+              >
+                {t("tuner.clearCacheButton")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {snapshot?.state === "failed" && snapshot.error && (
+        <p className="error-banner" role="alert">
+          {t("tuner.failedError")} {snapshot.error}
+        </p>
+      )}
+
+      {snapshot?.state === "cancelled" && !isRunning && (
+        <p className="note-muted">{t("tuner.cancelledMessage")}</p>
+      )}
+
+      {isRunning && (
+        <div className="tuner-progress-card" aria-live="polite">
+          <div className="tuner-progress-header">
+            <strong>
+              {progress
+                ? t(`tuner.steps.${progress.phase}`, {
+                    defaultValue: progress.phase,
+                  })
+                : t("tuner.steps.baseline")}
+            </strong>
+            <span className="mono-text">
+              {progress
+                ? `${progress.completed_trials}/${progress.estimated_total_trials} (${percent.toFixed(0)}%) · ${formatDurationSecs(progress.elapsed_secs)} / ${formatDurationSecs(progress.budget_secs)}`
+                : "0%"}
+            </span>
+          </div>
+          <div
+            className="tuner-progress-track"
+            role="progressbar"
+            aria-valuenow={Math.round(percent)}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={t("tuner.progressAriaLabel")}
+          >
+            <div
+              className="tuner-progress-fill"
+              style={{ width: `${percent}%` }}
+            />
+          </div>
+          {progress && (
+            <div className="tuner-progress-meta">
+              <span className="mono-text">
+                {progress.current_candidate_label}
+              </span>
+              {progress.best_tg !== null && (
+                <span className="mono-text">
+                  {t("tuner.liveBestSummary", {
+                    tg: formatTokensPerSec(progress.best_tg),
+                    pp: formatTokensPerSec(progress.best_pp),
+                  })}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {report && !isRunning && (
+        <div className="stack-sm tuner-report-card">
+          <div className="tuner-headline-row">
+            <div>
+              <div className="tuner-headline">
+                {t("tuner.headline", {
+                  tg: formatTokensPerSec(report.chosen_tg_tps),
+                })}
+              </div>
+              <p className="note-muted">
+                {t("tuner.subheadline", {
+                  pp: formatTokensPerSec(report.chosen_pp_tps),
+                  baselineTg: formatTokensPerSec(report.baseline_tg_tps),
+                  delta: formatDeltaPercent(report.tg_improvement_percent),
+                })}
+              </p>
+            </div>
+            <span
+              className={
+                report.heuristic_was_already_best
+                  ? "badge badge-neutral"
+                  : "badge badge-ok"
+              }
+            >
+              {report.heuristic_was_already_best
+                ? t("tuner.heuristicAlreadyBest")
+                : t("tuner.improvedBadge", {
+                    delta: formatDeltaPercent(report.tg_improvement_percent),
+                  })}
+            </span>
+          </div>
+
+          {report.warnings.length > 0 && (
+            <ul className="warning-list">
+              {report.warnings.map((w, idx) => (
+                <li key={`tw-${idx}`}>{w}</li>
+              ))}
+            </ul>
+          )}
+
+          {report.profiles.length > 0 && (
+            <div className="subsection">
+              <h4 className="subsection-title">
+                {t("tuner.generatedProfilesHeading")}
+              </h4>
+              <div className="tuner-mini-profiles">
+                {report.profiles.map((entry) => (
+                  <button
+                    key={entry.profile.id}
+                    type="button"
+                    className="tuner-mini-profile-btn"
+                    onClick={() => void onSelectProfile(entry.profile.id)}
+                  >
+                    <strong>
+                      {t(`profiles.builtinNames.${entry.profile.goal}`, {
+                        defaultValue: entry.profile.name,
+                      })}
+                    </strong>
+                    <span className="mono-text">
+                      {formatTokensPerSec(
+                        entry.profile.bench_result?.tg_tokens_per_sec,
+                      )}{" "}
+                      tok/s · pp{" "}
+                      {formatTokensPerSec(
+                        entry.profile.bench_result?.pp_tokens_per_sec,
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {report.alternatives.length > 0 && (
+            <div className="subsection">
+              <h4 className="subsection-title">
+                {t("tuner.alternativesHeading")}
+              </h4>
+              <ul className="alt-list">
+                {report.alternatives.map((alt, idx) => (
+                  <li key={`${alt.kind}-${idx}`} className="alt-item">
+                    <div className="alt-main">
+                      <span
+                        className={
+                          alt.is_measured
+                            ? "badge badge-ok"
+                            : "badge badge-neutral"
+                        }
+                      >
+                        {alt.is_measured
+                          ? t("tuner.measuredTag")
+                          : t("tuner.estimatedTag")}
+                      </span>
+                      <span>{alt.label}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {report.trials.length > 0 && (
+            <div className="subsection">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                aria-expanded={showTrials}
+                onClick={() => setShowTrials((prev) => !prev)}
+              >
+                {showTrials
+                  ? t("tuner.hideTrials")
+                  : t("tuner.showTrials", { count: report.trials.length })}
+              </button>
+
+              {showTrials && (
+                <div className="table-scroll">
+                  <table className="diff-table">
+                    <thead>
+                      <tr>
+                        <th>{t("tuner.trialCandidate")}</th>
+                        <th>{t("tuner.trialTg")}</th>
+                        <th>{t("tuner.trialPp")}</th>
+                        <th>{t("tuner.trialDelta")}</th>
+                        <th>{t("tuner.trialOutcome")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {report.trials.map((tr, idx) => (
+                        <tr key={`tr-${idx}`}>
+                          <td className="mono-text">{tr.candidate_label}</td>
+                          <td className="mono-text">
+                            {tr.measurement
+                              ? `${formatTokensPerSec(tr.measurement.tg_tokens_per_sec)} tok/s`
+                              : "-"}
+                          </td>
+                          <td className="mono-text">
+                            {tr.measurement
+                              ? `${formatTokensPerSec(tr.measurement.pp_tokens_per_sec)} tok/s`
+                              : "-"}
+                          </td>
+                          <td className="mono-text">
+                            {tr.tg_delta_percent !== null
+                              ? formatDeltaPercent(tr.tg_delta_percent)
+                              : "-"}
+                          </td>
+                          <td>
+                            {t(`tuner.outcomes.${tr.outcome}`, {
+                              defaultValue: tr.outcome,
+                            })}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

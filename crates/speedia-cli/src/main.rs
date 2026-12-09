@@ -20,13 +20,17 @@ use speedia_core::profile::{
     Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id, resolve_builtin_profiles,
 };
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
+use speedia_core::tuner::{
+    DEFAULT_TIME_BUDGET_SECS, TunerOptions, TunerOutcome, TunerReport, TunerStep,
+};
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
     LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
     discover_engines, discover_llama_binary, download_and_install_asset,
     fetch_llama_release_catalog, load_settings, probe_engine_devices, probe_fit_capability,
-    probe_llama_server, resolve_active_server_binary, select_asset_for_backend,
+    probe_llama_server, resolve_active_server_binary, run_autotune_with_engine,
+    select_asset_for_backend,
 };
 use speedia_platform::{RecoveryReport, SystemGuard, current_platform, detect_hardware};
 
@@ -130,6 +134,45 @@ impl From<CliGoal> for OptimizationGoal {
             CliGoal::Lightweight => Self::Lightweight,
         }
     }
+}
+
+#[derive(Debug, Args)]
+struct BenchArgs {
+    /// Path to the local GGUF model file.
+    model: PathBuf,
+    /// Target optimization goal.
+    #[arg(long, value_enum, default_value = "fast")]
+    goal: CliGoal,
+    /// Optional path to llama-bench binary, llama-server binary, or directory.
+    #[arg(long)]
+    bench_bin: Option<PathBuf>,
+    /// Maximum optimization time budget in seconds.
+    #[arg(long, default_value_t = DEFAULT_TIME_BUDGET_SECS)]
+    budget_secs: u64,
+    /// Allow testing q8_0 KV cache even when f16 already fits (may slightly reduce quality).
+    #[arg(long)]
+    allow_kv_quality_loss: bool,
+    /// Ignore cached benchmark results and re-run all trials.
+    #[arg(long)]
+    no_cache: bool,
+    /// Resume an interrupted optimization checkpoint when compatible.
+    #[arg(long)]
+    resume: bool,
+    /// Use longer prompt/generation runs to expose thermal throttling.
+    #[arg(long)]
+    extended_thermal: bool,
+    /// Override repetitions per trial after warmup.
+    #[arg(long)]
+    repetitions: Option<u32>,
+    /// Override prompt tokens per run (-p).
+    #[arg(long)]
+    n_prompt: Option<u32>,
+    /// Override generation tokens per run (-n).
+    #[arg(long)]
+    n_gen: Option<u32>,
+    /// Output machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -353,11 +396,8 @@ enum Command {
         #[command(subcommand)]
         action: EngineCommand,
     },
-    /// Benchmark engine configurations on a model (implemented in Stage 5).
-    Bench {
-        /// Path to the local GGUF model file.
-        model: PathBuf,
-    },
+    /// Run Section 6.5 coordinate-descent autotuning with llama-bench.
+    Bench(BenchArgs),
     /// Launch llama-server with a model on loopback and manage its lifecycle.
     Run(RunArgs),
     /// Inspect or recover reversible OS integration state (power plans and restore.json).
@@ -518,13 +558,7 @@ fn run_command(cli: Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Engine { action } => handle_engine_command(action),
-        Command::Bench { model } => {
-            println!(
-                "Auto-tuning benchmark for '{}' is scheduled for Stage 5.",
-                model.display()
-            );
-            ExitCode::SUCCESS
-        }
+        Command::Bench(args) => handle_bench_command(args),
         Command::Run(args) => handle_run_command(args),
         Command::System { action } => handle_system_command(action),
         Command::Profile { action } => handle_profile_command(action),
@@ -1584,6 +1618,194 @@ fn main() -> ExitCode {
     run_command(cli)
 }
 
+fn handle_bench_command(args: BenchArgs) -> ExitCode {
+    let paths = SpeediaPaths::resolve();
+    let model = match read_model_info(&args.model) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("Error reading model '{}': {err}", args.model.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let settings = load_settings(&paths).unwrap_or_default();
+    let hardware = gather_hardware(args.bench_bin.as_deref());
+    let supported_server_flags = resolve_supported_flags(&paths, args.bench_bin.as_deref());
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let ctrl_c_flag = Arc::clone(&cancel_flag);
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let _ = rt.block_on(tokio::signal::ctrl_c());
+            ctrl_c_flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let options = TunerOptions {
+        goal: args.goal.into(),
+        time_budget_secs: args.budget_secs.max(5),
+        allow_kv_quality_loss: args.allow_kv_quality_loss,
+        force_rerun: args.no_cache,
+        resume: args.resume,
+        extended_thermal_test: args.extended_thermal,
+        repetitions_override: args.repetitions,
+        n_prompt_override: args.n_prompt,
+        n_gen_override: args.n_gen,
+        host: settings.host,
+        port: settings.port,
+    };
+
+    if !args.json {
+        println!(
+            "Autotuning '{}' ({}) | goal: {:?} | budget: {}s",
+            model
+                .metadata
+                .name
+                .as_deref()
+                .unwrap_or(&model.metadata.architecture),
+            model.metadata.quantization.display_name(),
+            options.goal,
+            options.time_budget_secs
+        );
+        println!("Press Ctrl+C to cancel cleanly and save a resumable checkpoint.");
+    }
+
+    let json_mode = args.json;
+    let outcome = match run_autotune_with_engine(
+        &paths,
+        args.bench_bin.as_deref(),
+        &hardware,
+        &model,
+        supported_server_flags.as_ref(),
+        options,
+        cancel_flag,
+        |ev| {
+            if !json_mode && ev.phase != TunerStep::Completed {
+                let best_info = ev
+                    .best_tg
+                    .map(|tg| format!(" | best={tg:.1} tok/s"))
+                    .unwrap_or_default();
+                println!(
+                    "  [{}/{} {:>3.0}%] {}{best_info}",
+                    ev.completed_trials,
+                    ev.estimated_total_trials,
+                    ev.percent,
+                    ev.current_candidate_label
+                );
+            }
+        },
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("Autotuning failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match outcome {
+        TunerOutcome::Cancelled { checkpoint } => {
+            if args.json {
+                match serde_json::to_string_pretty(&checkpoint) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize checkpoint: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "\nAutotuning cancelled after {} trial(s). Checkpoint saved.",
+                    checkpoint.completed_trials.len()
+                );
+                println!("Run again with `--resume` to continue from the saved checkpoint.");
+            }
+            ExitCode::FAILURE
+        }
+        TunerOutcome::Completed(report) => {
+            if args.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize tuner report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print_tuner_report(&report);
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn print_tuner_report(report: &TunerReport) {
+    println!();
+    println!(
+        "Result: ~{:.1} tok/s gen | {:.1} tok/s prompt ({})",
+        report.chosen_tg_tps,
+        report.chosen_pp_tps,
+        if report.from_cache {
+            "loaded from cache"
+        } else {
+            "freshly benchmarked"
+        }
+    );
+    println!(
+        "Baseline (6.6 heuristic): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen ({})",
+        report.baseline_tg_tps,
+        report.baseline_pp_tps,
+        report.tg_improvement_percent,
+        if report.heuristic_was_already_best {
+            "heuristic was already optimal"
+        } else {
+            "tuned improvement"
+        }
+    );
+    if report.throttling_detected {
+        println!("Warning: thermal/power throttling detected across repetitions (>10% drop).");
+    }
+    for warn in &report.warnings {
+        println!("Note: {warn}");
+    }
+    println!();
+    println!("Generated Profiles:");
+    for entry in &report.profiles {
+        let br = entry.profile.bench_result.as_ref();
+        println!(
+            "  - [{}] {} | {:.1} tok/s gen | {:.1} tok/s pp | -t {:?} -c {:?} -ngl {:?} -b {:?} -ub {:?} | priority={}",
+            entry.profile.id,
+            entry.profile.name,
+            br.map_or(0.0, |b| b.tg_tokens_per_sec),
+            br.map_or(0.0, |b| b.pp_tokens_per_sec),
+            entry.profile.config.threads,
+            entry.profile.config.ctx_size,
+            entry.profile.config.gpu_layers,
+            entry.profile.config.batch_size,
+            entry.profile.config.ubatch_size,
+            entry.recommended_priority
+        );
+    }
+    if !report.alternatives.is_empty() {
+        println!();
+        println!("Alternatives:");
+        for alt in &report.alternatives {
+            println!(
+                "  - {} [{} | fits={}]",
+                alt.label,
+                if alt.is_measured {
+                    "measured"
+                } else {
+                    "estimated"
+                },
+                alt.fits
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1799,6 +2021,35 @@ mod tests {
             Command::Run(RunArgs {
                 profile: Some(_),
                 dry_run: true,
+                ..
+            })
+        ));
+
+        let bench_cmd = Cli::try_parse_from([
+            "speedia-cli",
+            "bench",
+            "model.gguf",
+            "--goal",
+            "long-context",
+            "--budget-secs",
+            "120",
+            "--allow-kv-quality-loss",
+            "--no-cache",
+            "--resume",
+            "--extended-thermal",
+            "--json",
+        ])
+        .expect("bench flags");
+        assert!(matches!(
+            bench_cmd.command,
+            Command::Bench(BenchArgs {
+                goal: CliGoal::LongContext,
+                budget_secs: 120,
+                allow_kv_quality_loss: true,
+                no_cache: true,
+                resume: true,
+                extended_thermal: true,
+                json: true,
                 ..
             })
         ));

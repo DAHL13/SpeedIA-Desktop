@@ -141,3 +141,30 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    ```
 2. Verify `dist\release\SHA256SUMS.txt` matches every generated artifact using `Get-FileHash`.
 3. Extract `dist\release\SpeedIA-0.1.0-windows-x64-portable.zip` to a temporary folder, run `speedia.exe`, and confirm `./data/` is created beside the executable.
+
+---
+
+## Stage 5 — Autotuner (`llama-bench`)
+
+### 1. Real Binary Probe & CLI Autotune
+1. Confirm `llama-bench.exe` is present alongside your accepted `llama-server.exe` (e.g., under `%LOCALAPPDATA%\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\`) and verify `--version` / `--help`:
+   ```powershell
+   & "$env:LOCALAPPDATA\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-bench.exe" --version
+   ```
+2. Run the autotuner with a real local `.gguf` model:
+   ```powershell
+   .\target\debug\speedia-cli.exe bench <path-to-model.gguf> --goal fast
+   ```
+   Verify step-by-step progress (`Baseline`, `Threads`, `GPU layers`, `Batch`, `Micro-batch`, `Flash Attention`), final measured `tok/s` vs heuristic baseline, the three generated profiles (`Fast`, `Long Context`, `Lightweight`), and estimated alternatives.
+3. Repeat the exact same command immediately:
+   ```powershell
+   .\target\debug\speedia-cli.exe bench <path-to-model.gguf> --goal fast
+   ```
+   Verify it returns instantaneously with `(loaded from cache)` from `bench_cache.json`.
+4. Test cancel & resume: start with `--no-cache`, press `Ctrl+C` after a couple of trials, confirm `tuner_checkpoint.json` is preserved, then re-run with `--resume` and verify it skips already-measured trials and completes cleanly.
+
+### 2. Desktop UI (**Optimize**)
+1. Launch the desktop app (`cd ui; npm run tauri dev`) in **Simple** mode.
+2. Select a local `.gguf` model and target goal (`Fast`, `Long Context`, or `Lightweight`).
+3. Click **Optimize** / **Optimizar**, watch the live progress bar and current candidate, and optionally test **Cancel** -> **Resume**.
+4. Upon completion, confirm the plain-language speed result (`Your PC reaches ~N tokens/s with this model` / `Tu equipo da ~N tokens/s con este modelo`), measured tok/s badges on the three built-in profile cards, estimated alternatives, and instant cache hit when repeating.

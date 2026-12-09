@@ -9,12 +9,17 @@ import type {
   FitStatus,
   InstalledEngineEntry,
   LogEntry,
+  OptimizationGoal,
   PlanModelResponse,
   ProfileCatalogResponse,
   ReleaseCatalog,
   ResolvedProfile,
+  TunerRuntimeSnapshot,
+  TunerStartOptions,
 } from "../types/speedia";
 import { formatBytes, formatTokens } from "../utils/format";
+import { formatTokensPerSec } from "../utils/tuner";
+import { TunerPanel } from "./TunerPanel";
 
 interface SimpleModePanelProps {
   modelPath: string;
@@ -46,6 +51,11 @@ interface SimpleModePanelProps {
   busyAction: boolean;
   errorMsg: string | null;
   onSwitchToAdvanced: () => void;
+  tunerSnapshot: TunerRuntimeSnapshot | null;
+  onStartOptimize: (options: TunerStartOptions) => Promise<void>;
+  onCancelOptimize: () => Promise<void>;
+  onDiscardCheckpoint: () => Promise<void>;
+  onClearBenchCache: () => Promise<void>;
 }
 
 function statusBadgeClass(status: EngineStatus): string {
@@ -99,6 +109,11 @@ export function SimpleModePanel({
   busyAction,
   errorMsg,
   onSwitchToAdvanced,
+  tunerSnapshot,
+  onStartOptimize,
+  onCancelOptimize,
+  onDiscardCheckpoint,
+  onClearBenchCache,
 }: SimpleModePanelProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -131,6 +146,9 @@ export function SimpleModePanel({
       list.find((r) => r.profile.id === activeProfileId) ?? list[0] ?? null
     );
   }, [profilesResponse, activeProfileId]);
+
+  const activeGoal: OptimizationGoal =
+    activeResolved?.profile.goal ?? "fast";
 
   const displayedCommand = useMemo(() => {
     if (isActive && snapshot?.command_line) {
@@ -424,11 +442,22 @@ export function SimpleModePanel({
               >
                 <div className="profile-card-top">
                   <strong>{getProfileTitle(entry)}</strong>
-                  {entry.plan && (
-                    <span className={fitBadgeClass(entry.plan.status)}>
-                      {t(`planner.verdict.${entry.plan.status}`)}
-                    </span>
-                  )}
+                  <div className="badge-row">
+                    {entry.profile.bench_result && (
+                      <span className="badge badge-ok">
+                        ~
+                        {formatTokensPerSec(
+                          entry.profile.bench_result.tg_tokens_per_sec,
+                        )}{" "}
+                        tok/s
+                      </span>
+                    )}
+                    {entry.plan && (
+                      <span className={fitBadgeClass(entry.plan.status)}>
+                        {t(`planner.verdict.${entry.plan.status}`)}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <p className="profile-card-desc">{getProfileDesc(entry)}</p>
                 <div className="profile-card-metrics mono-text">
@@ -491,6 +520,19 @@ export function SimpleModePanel({
             ))}
           </ul>
         )}
+
+        <TunerPanel
+          compact
+          modelPath={modelPath}
+          hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+          goal={activeGoal}
+          snapshot={tunerSnapshot}
+          onStartOptimize={onStartOptimize}
+          onCancelOptimize={onCancelOptimize}
+          onDiscardCheckpoint={onDiscardCheckpoint}
+          onClearCache={onClearBenchCache}
+          onSelectProfile={onSelectProfile}
+        />
       </section>
 
       {/* Step 3: Launch & Command Transparency */}

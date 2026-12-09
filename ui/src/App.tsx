@@ -9,6 +9,7 @@ import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
 import { EnginePanel } from "./components/EnginePanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
+import { TunerPanel } from "./components/TunerPanel";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
@@ -32,6 +33,8 @@ import type {
   ProfileChangedEvent,
   ReleaseCatalog,
   SystemSafetySnapshot,
+  TunerRuntimeSnapshot,
+  TunerStartOptions,
 } from "./types/speedia";
 import {
   formatBytes,
@@ -143,6 +146,8 @@ function App() {
   const [logFilePath, setLogFilePath] = useState("");
   const [busyAction, setBusyAction] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [tunerSnapshot, setTunerSnapshot] =
+    useState<TunerRuntimeSnapshot | null>(null);
 
   const initialModelAppliedRef = useRef(false);
   const modelPathRef = useRef(modelPath);
@@ -317,10 +322,32 @@ function App() {
     };
   }, [loadHardware, loadSafety, loadEnginesAndStatus, currentLang]);
 
+  const loadTunerStatus = useCallback(
+    async (targetModelPath: string, targetBinaryPath: string | null) => {
+      try {
+        const res = await invoke<TunerRuntimeSnapshot>("get_tuner_status", {
+          modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
+          binaryPath: targetBinaryPath,
+        });
+        setTunerSnapshot(res);
+      } catch {
+        // Ignore outside Tauri runtime.
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (backend.kind !== "ready") return;
     void loadProfiles(modelPath, selectedEngine?.binary_path ?? null, false);
-  }, [backend.kind, modelPath, selectedEngine?.binary_path, loadProfiles]);
+    void loadTunerStatus(modelPath, selectedEngine?.binary_path ?? null);
+  }, [
+    backend.kind,
+    modelPath,
+    selectedEngine?.binary_path,
+    loadProfiles,
+    loadTunerStatus,
+  ]);
 
   useEffect(() => {
     if (backend.kind !== "ready" || !modelPath.trim()) return;
@@ -359,6 +386,8 @@ function App() {
     let unlistenStatus: (() => void) | undefined;
     let unlistenLog: (() => void) | undefined;
     let unlistenProfile: (() => void) | undefined;
+    let unlistenTunerProgress: (() => void) | undefined;
+    let unlistenTunerFinished: (() => void) | undefined;
 
     void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
       setSafety(event.payload);
@@ -399,12 +428,33 @@ function App() {
       unlistenProfile = fn;
     });
 
+    void listen<TunerRuntimeSnapshot>("tuner://progress", (event) => {
+      setTunerSnapshot(event.payload);
+    }).then((fn) => {
+      unlistenTunerProgress = fn;
+    });
+
+    void listen<TunerRuntimeSnapshot>("tuner://finished", (event) => {
+      setTunerSnapshot(event.payload);
+      if (event.payload.state === "completed") {
+        void loadProfiles(
+          modelPathRef.current,
+          selectedEngine?.binary_path ?? null,
+          true,
+        );
+      }
+    }).then((fn) => {
+      unlistenTunerFinished = fn;
+    });
+
     return () => {
       if (unlistenSafety) unlistenSafety();
       if (unlistenTrayStart) unlistenTrayStart();
       if (unlistenStatus) unlistenStatus();
       if (unlistenLog) unlistenLog();
       if (unlistenProfile) unlistenProfile();
+      if (unlistenTunerProgress) unlistenTunerProgress();
+      if (unlistenTunerFinished) unlistenTunerFinished();
     };
   }, [loadProfiles, selectedEngine?.binary_path]);
 
@@ -776,6 +826,58 @@ function App() {
     }
   };
 
+  const activeGoal: OptimizationGoal = useMemo(() => {
+    const matched = profilesResponse?.profiles.find(
+      (p) => p.profile.id === activeProfileId,
+    );
+    return matched?.profile.goal ?? "fast";
+  }, [profilesResponse, activeProfileId]);
+
+  const handleStartOptimize = async (options: TunerStartOptions) => {
+    setEngineError(null);
+    try {
+      const snap = await invoke<TunerRuntimeSnapshot>("start_autotune", {
+        modelPath: modelPath.trim(),
+        goal: activeGoal,
+        binaryPath: selectedEngine?.binary_path ?? null,
+        options,
+      });
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelOptimize = async () => {
+    try {
+      const snap = await invoke<TunerRuntimeSnapshot>("cancel_autotune");
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDiscardCheckpoint = async () => {
+    try {
+      const snap = await invoke<TunerRuntimeSnapshot>(
+        "clear_tuner_checkpoint",
+      );
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearBenchCache = async () => {
+    try {
+      const snap = await invoke<TunerRuntimeSnapshot>("clear_bench_cache");
+      setTunerSnapshot(snap);
+      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void runPlan(modelPath, ctxOption, kvType);
@@ -933,6 +1035,11 @@ function App() {
           busyAction={busyAction}
           errorMsg={engineError}
           onSwitchToAdvanced={() => setMode("advanced")}
+          tunerSnapshot={tunerSnapshot}
+          onStartOptimize={handleStartOptimize}
+          onCancelOptimize={handleCancelOptimize}
+          onDiscardCheckpoint={handleDiscardCheckpoint}
+          onClearBenchCache={handleClearBenchCache}
         />
       )}
 
@@ -1532,6 +1639,18 @@ function App() {
               </div>
             )}
           </section>
+
+          <TunerPanel
+            modelPath={modelPath}
+            hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+            goal={activeGoal}
+            snapshot={tunerSnapshot}
+            onStartOptimize={handleStartOptimize}
+            onCancelOptimize={handleCancelOptimize}
+            onDiscardCheckpoint={handleDiscardCheckpoint}
+            onClearCache={handleClearBenchCache}
+            onSelectProfile={handleSelectProfile}
+          />
 
           <AdvancedParamsPanel
             lang={currentLang}

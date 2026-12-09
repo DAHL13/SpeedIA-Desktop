@@ -1,5 +1,6 @@
 //! Inference engine abstraction for SpeedIA (`llama.cpp`, and later `Ollama`).
 
+pub mod bench;
 pub mod discovery;
 pub mod download;
 pub mod error;
@@ -11,6 +12,10 @@ pub mod paths;
 pub mod probe;
 pub mod traits;
 
+pub use bench::{
+    BenchBinaryProbe, LlamaBenchDriver, probe_llama_bench, resolve_bench_binary,
+    run_autotune_with_engine,
+};
 pub use discovery::{
     DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings, EngineSource, discover_engines,
     load_settings, resolve_active_server_binary, resolve_server_binary, save_settings,

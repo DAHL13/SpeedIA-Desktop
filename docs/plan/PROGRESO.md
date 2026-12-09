@@ -11,7 +11,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 2 — Gestión del motor | Completada |
 | 3 — Integración con Windows y seguridad | Completada |
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Completada |
-| 5 — Autoajuste | Pendiente |
+| 5 — Autoajuste | Completada |
 | 6 — Explorador de modelos y telemetría | Pendiente |
 | 7 — Experiencia, panel web y documentación (release v0.2.0) | Pendiente |
 | 8 — Multiplataforma y Ollama | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 4 — Parámetros, perfiles y MVP (release v0.1.0) (2026-12-09).
+Etapa 5 — Autoajuste (2026-12-09).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -52,6 +52,7 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--profile <id>`, `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--priority normal|above-normal|high`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, etc.)
      - `cargo run -p speedia-cli -- system {status|recover}` (acepta `--dry-run`, `--json`)
      - `cargo run -p speedia-cli -- profile {list|suggest|use|export|import}`
+     - `cargo run -p speedia-cli -- bench <modelo.gguf>` (acepta `--goal fast|long-context|lightweight`, `--bench-bin <ruta>`, `--budget-secs <N>`, `--allow-kv-quality-loss`, `--no-cache`, `--resume`, `--extended-thermal`, `--repetitions`, `--n-prompt`, `--n-gen`, `--json`)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
    - Empaquetado Windows (instaladores NSIS/MSI, `.zip` portable y `SHA256SUMS.txt`): `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`
 
@@ -127,6 +128,18 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - `ui/`: `npm run typecheck` (0 errores), `npm run test` (7/7: `format.test.ts` 3, `profiles.test.ts` 2, `i18n/index.test.ts` 2), `npm run build` limpio.
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (85/85: `speedia-core` 40 unit + 2 fixtures, `speedia-platform` 14, `speedia-engine` 12 unit + 9 ciclo de vida, `speedia-cli` 1, `speedia-app` 7) y `cargo build --workspace` en verde.
 
+### Etapa 5
+- **Verificación real sobre `llama-bench.exe` (`b13091-vulkan`):**
+  - `--version`: `version: 1.1.1-dev (build 13091, commit 7c02357ab)` (idéntica a `llama-server.exe`), `--help`: expone `-o json`, `-r`, `-p`, `-n`, `-d`, `-b`, `-ub`, `-ctk`, `-ctv`, `-t`, `-ngl`, `-ncmoe`, `-fa <on|off|auto>`, `-lm <auto|none|mmap|mlock|mmap+mlock|dio>`, `-ot`, `--no-warmup`, `--offline`, `--list-devices` (sin `--cpu-moe`).
+  - Del binario `llama-bench-impl.dll` se confirmó el esquema JSON emitido con `-o json` (`avg_ts`, `samples_ts`, `avg_ns`, `samples_ns`, `n_prompt`, `n_gen`, `build_number`, `build_commit`, `backends`).
+- **Verificación CLI y caché con `fake_llama_bench`:**
+  - `speedia-cli bench tests\fixtures\small_3b_q4_k_m.gguf --bench-bin <fake_llama_bench.exe> --goal fast`: primera ejecución mejoró de `63.2 tok/s gen / 227.0 tok/s pp` a `67.7 tok/s gen / 302.0 tok/s pp` (`+7.1%`) generando los tres perfiles medidos (`builtin:fast`, `builtin:long_context`, `builtin:lightweight`) y alternativas estimadas/medidas; segunda ejecución devolvió inmediatamente `(loaded from cache)` desde `bench_cache.json`.
+  - No se descargaron modelos GGUF con pesos reales por regla 6.8 (sin red salvo releases o petición explícita del usuario).
+- **Resultados locales verificados (Etapa 5):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (10/10 en 4 archivos: `format.test.ts` 3, `profiles.test.ts` 2, `tuner.test.ts` 3, `i18n/index.test.ts` 2), `npm run build` limpio.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (95/95: `speedia-core` 46 unit + 2 fixtures, `speedia-platform` 14, `speedia-engine` 13 unit + 9 `lifecycle` + 2 `bench_integration`, `speedia-cli` 1, `speedia-app` 8) y `cargo build --workspace` en verde.
+  - Ventana Tauri `target\debug\speedia.exe`: `Title=SpeedIA — Local AI Tuner & Launcher | Responding=True | ExitedCleanly=True`.
+
 ## Decisiones tomadas durante la implementación
 
 - **Rust edition 2024 y resolver 3** · aprovechar la versión estable vigente (`1.100.1`) desde el inicio · Etapa 0.
@@ -148,11 +161,14 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **Catálogo único en `crates/speedia-core/data/param_catalog.json` embebido con `include_str!`** · elimina cualquier definición duplicada de flags entre `build_command`, modo Avanzado y futuro autoajuste (Etapa 5) · Etapa 4.
 - **Serialización explícita en `TrayController::sync_state` (`sync_lock`) y sanitización de `model_path` en exportación JSON** · evita carreras al reconstruir el submenú de perfiles de la bandeja y evita filtrar rutas locales al compartir perfiles · Etapa 4.
 - **Empaquetado Windows con NSIS (`currentUser`, selector EN/ES), MSI (WiX) y ZIP portable con `portable.flag`** · cubre tanto instalación guiada sin privilegios de administrador como ejecución portable sin instalador · Etapa 4.
+- **Autoajuste (`llama-bench` driver + caché y checkpoint atómicos en `cache_dir`)** · `bench_cache.json` (`speedia.bench_cache.v1`) indexado por `model_fast_hash + quantization + engine_version + hardware_hash (sin RAM/VRAM volátiles) + power_state` y `tuner_checkpoint.json` (`speedia.tuner_checkpoint.v1`) preservado en cancelación y cortes por presupuesto de tiempo; detección nativa de `--no-warmup` y respaldo `-r 1` en builds antiguas · Etapa 5.
+- **Uso compartido de `probe_cached` de `llama-server` para hidratar perfiles desde `bench_cache.json`** · verificado en vivo que `llama-bench.exe --version` y `llama-server.exe --version` devuelven la misma cadena en `b13091`, evitando subprocesos extra al listar o lanzar perfiles · Etapa 5.
 
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
 - `llama-server.exe` `b13091` no imprime el desglose de bytes de caché KV en stdout/stderr con el nivel de log por defecto (solo `kv_unified = 'true'`, `n_slots`, `n_ctx_slot`), por lo que `plan --compare-log` requiere ejecutar el servidor con `--verbose` o usar el contraste de `--fit` / `llama-fit-params` cuando se quiera validar KV contra logs en etapas posteriores.
+- La ejecución manual de **Optimizar** / `speedia-cli bench` sobre un `.gguf` con pesos reales queda pendiente de que el usuario suministre un modelo local (siguiendo 6.8 de no descargar modelos sin petición explícita), habiendo quedado validado el pipeline completo contra `llama-bench.exe` `b13091` (`--version`/`--help`) y `fake_llama_bench.rs`.
 
 ## Historial
 
@@ -161,3 +177,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-08 — Etapa 2:** Descubrimiento y descarga verificada (HTTPS/tamaño/SHA-256) de `llama.cpp` con aceptación explícita, detección de versión/flags y adaptación dinámica en `build_command`, ciclo de vida completo con `/health`, Job Object en Windows, rotación de logs, descarga por inactividad, subcomandos `engine`/`run` en CLI e interfaz completa en React/Tauri; validado en vivo con `b13091-vulkan` y `stories15M-q4_0.gguf`.
 - **2026-12-09 — Etapa 3:** Journal atómico `restore.json` (`speedia.restore_journal.v1`) y orquestador `SystemGuard` (sección 6.4) con modo `dry-run`, gestión de planes de energía (`powercfg`) con manejo de planes ausentes en Modern Standby, prioridad de proceso Win32 (`ABOVE_NORMAL`/`HIGH`, nunca `REALTIME`), fallback automático ante fallo de `mlock`, recuperación al iniciar tras cierre inesperado, subcomandos `system {status, recover}`, bandeja del sistema en Tauri 2 (`tray-icon`), panel y alerta de recuperación localizados (`en`/`es`), y suite de tests con `MockPlatform` y pruebas en vivo en Windows 11.
 - **2026-12-09 — Etapa 4:** Catálogo de parámetros como datos (`param_catalog.json`) gobernando `build_command` y la UI avanzada, heurísticas iniciales (sección 6.6) con perfiles `Rápido`/`Contexto largo`/`Ligero`, guardado/exportación/importación JSON (`profiles.json`), cambio de perfil desde la bandeja del sistema, modo Simple y modo Avanzado en UI, subcomandos `profile` y `--profile` en CLI, empaquetado Windows (NSIS, MSI, ZIP portable con `portable.flag` y `SHA256SUMS.txt`), workflow de release y publicación `v0.1.0`.
+- **2026-12-09 — Etapa 5:** Núcleo de autoajuste (`speedia-core::tuner`) con descenso coordinado de sección 6.5, mediana de `samples_ts`, regla de ruido del 3 %, caché (`bench_cache.json`), checkpoints reanudables (`tuner_checkpoint.json`), generación de los 3 perfiles medidos y alternativas estimadas; driver `llama-bench` (`speedia-engine::bench`) con Job Object, cancelación y OOM backoff; fixture `fake_llama_bench.rs` e integración; `speedia-cli bench`; `TunerController`, 5 comandos IPC e hidratación automática de perfiles en Tauri; panel **Optimizar** en UI (`en`/`es`) para modo Simple y Avanzado.

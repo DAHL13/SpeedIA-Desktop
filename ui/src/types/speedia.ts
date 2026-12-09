@@ -599,3 +599,165 @@ export interface LogSnapshot {
   next_seq: number;
   log_file_path: string;
 }
+
+export type TunerStep =
+  | "baseline"
+  | "threads"
+  | "gpu_layers"
+  | "batch_size"
+  | "ubatch_size"
+  | "flash_attn"
+  | "kv_cache"
+  | "generating_profiles"
+  | "completed"
+  | "cancelled";
+
+export type TrialOutcome =
+  | "baseline"
+  | "accepted"
+  | "rejected_noise"
+  | "rejected_slower"
+  | "out_of_memory"
+  | "failed";
+
+export interface BenchMeasurement {
+  pp_tokens_per_sec: number;
+  tg_tokens_per_sec: number;
+  pp_samples: number[];
+  tg_samples: number[];
+  repetitions: number;
+  n_prompt: number;
+  n_gen: number;
+  warmup_discarded: boolean;
+  elapsed_ms: number;
+  throttling_detected: boolean;
+  build_number: number | null;
+  build_commit: string | null;
+  backends: string | null;
+}
+
+export interface BenchTrial {
+  step: TunerStep;
+  candidate_label: string;
+  config: EngineConfig;
+  measurement: BenchMeasurement | null;
+  outcome: TrialOutcome;
+  tg_delta_percent: number | null;
+  pp_delta_percent: number | null;
+  note: string | null;
+}
+
+export interface TunedProfileEntry {
+  profile: Profile;
+  recommended_priority: ProcessPriority;
+  estimated_only: boolean;
+  plan: MemoryPlan;
+}
+
+export type EstimatedAlternativeKind =
+  | "lower_quantization"
+  | "quantized_kv_long_context"
+  | "lightweight_cooler"
+  | "cpu_only_fallback"
+  | "gpu_offload";
+
+export interface EstimatedAlternative {
+  kind: EstimatedAlternativeKind;
+  label: string;
+  quantization: string | null;
+  estimated_tg_tps: number;
+  estimated_pp_tps: number;
+  estimated_size_bytes: number | null;
+  max_context_tokens: number | null;
+  is_measured: boolean;
+  fits: boolean;
+}
+
+export interface BenchCacheKey {
+  model_fast_hash: string;
+  quantization: string;
+  engine_version: string;
+  hardware_hash: string;
+  power_state: string;
+  allow_kv_quality_loss: boolean;
+}
+
+export interface TunerReport {
+  schema: string;
+  cache_key: BenchCacheKey;
+  cache_key_digest: string;
+  from_cache: boolean;
+  completed: boolean;
+  budget_exhausted: boolean;
+  selected_goal: OptimizationGoal;
+  model_name: string;
+  quantization: string;
+  engine_version: string | null;
+  power_state: PowerState | null;
+  extended_thermal_test: boolean;
+  throttling_detected: boolean;
+  elapsed_ms: number;
+  baseline_config: EngineConfig;
+  baseline_pp_tps: number;
+  baseline_tg_tps: number;
+  chosen_config: EngineConfig;
+  chosen_pp_tps: number;
+  chosen_tg_tps: number;
+  tg_improvement_percent: number;
+  pp_improvement_percent: number;
+  heuristic_was_already_best: boolean;
+  profiles: TunedProfileEntry[];
+  trials: BenchTrial[];
+  alternatives: EstimatedAlternative[];
+  warnings: string[];
+}
+
+export interface TunerProgressEvent {
+  phase: TunerStep;
+  completed_trials: number;
+  estimated_total_trials: number;
+  percent: number;
+  elapsed_secs: number;
+  budget_secs: number;
+  current_candidate_label: string;
+  baseline_tg: number | null;
+  best_tg: number | null;
+  best_pp: number | null;
+  last_trial: BenchTrial | null;
+  resumed_from_checkpoint: boolean;
+}
+
+export interface TunerStartOptions {
+  time_budget_secs?: number;
+  allow_kv_quality_loss?: boolean;
+  force_rerun?: boolean;
+  resume?: boolean;
+  extended_thermal_test?: boolean;
+}
+
+export type TunerStateKind =
+  | "idle"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface TunerCheckpointSummary {
+  model_path: string;
+  completed_trials: number;
+  elapsed_secs: number;
+  best_tg_tps: number | null;
+  best_pp_tps: number | null;
+  compatible: boolean;
+}
+
+export interface TunerRuntimeSnapshot {
+  state: TunerStateKind;
+  model_path: string | null;
+  goal: OptimizationGoal | null;
+  progress: TunerProgressEvent | null;
+  report: TunerReport | null;
+  cached_report_available: boolean;
+  checkpoint: TunerCheckpointSummary | null;
+  error: string | null;
+}

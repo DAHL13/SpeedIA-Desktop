@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Stage 5 — Autotuner (`llama-bench` Coordinate Descent & Cache):**
+  - `speedia-core::tuner`: Added pure `llama-bench` argument builder (`build_llama_bench_args`), `-o json` parser with exact `samples_ts` median computation (`parse_llama_bench_json`, `compute_median`), multi-backend OOM detection (`is_oom_output`), Section 6.5 coordinate-descent optimizer (`run_autotune`) with 3% noise filtering, GPU OOM ceiling & backoff, battery/mobile extended thermal workloads & throttling detection, SHA-256 `bench_cache.json` (`speedia.bench_cache.v1`), atomic `tuner_checkpoint.json` (`speedia.tuner_checkpoint.v1`) for cancel/resume & time budget cutoffs, automatic generation of all three measured built-in profiles (`Fast`, `Long Context`, `Lightweight`), and estimated alternatives (`build_estimated_alternatives`).
+  - `speedia-engine::bench`: Added `resolve_bench_binary` (enforcing user acceptance on managed installs), `probe_llama_bench`, `LlamaBenchDriver` (`BenchRunner` implementation with Windows Job Object containment, cancellation, timeout enforcement, and fallback warmup handling), `run_autotune_with_engine`, and `SpeediaPaths::{bench_cache_path, tuner_checkpoint_path}`.
+  - `tests/fixtures/fake_llama_bench.rs` & `crates/speedia-engine/tests/bench_integration.rs`: Added pure-`std` fake `llama-bench` fixture and integration tests covering probing, optimization improvement over heuristics, cache hits, OOM backoff, throttling detection, heuristic-already-best confirmation, and mid-run cancel/resume.
+  - `speedia-cli`: Implemented `speedia-cli bench <model.gguf>` with `--goal`, `--bench-bin`, `--budget-secs`, `--allow-kv-quality-loss`, `--no-cache`, `--resume`, `--extended-thermal`, `--repetitions`, `--n-prompt`, `--n-gen`, `--json`, live progress output, and `Ctrl+C` checkpoint preservation.
+  - `src-tauri`: Added `TunerController`, 5 IPC commands (`get_tuner_status`, `start_autotune`, `cancel_autotune`, `clear_tuner_checkpoint`, `clear_bench_cache`), `tuner://progress` and `tuner://finished` events, automatic hydration of built-in profiles from `bench_cache.json`, and `Normal` process priority application for tuned `Lightweight` launches via `SystemGuard`.
+  - `ui/`: Added `TunerPanel` (**Optimize** button, progress bar, cancel/resume/discard checkpoint, budget & `q8_0` KV options, plain-language tok/s headline, measured profiles, estimated alternatives, and trial table) across both Simple and Advanced modes, measured tok/s badges on Simple Mode profile cards, and full `en`/`es` localization.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

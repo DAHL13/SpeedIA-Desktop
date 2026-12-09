@@ -1,0 +1,3042 @@
+//! Pure autotuner core: `llama-bench` argument building & JSON parsing,
+//! coordinate-descent optimization (Section 6.5), result caching, checkpointing
+//! for cancel/resume, automatic 3-profile generation, and estimated alternatives.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::engine_config::{
+    EngineConfig, FlashAttnFlagStyle, FlashAttnMode, SupportedFlags, parse_llama_help,
+};
+use crate::gguf::ModelInfo;
+use crate::hardware::{HardwareFingerprint, PowerState};
+use crate::heuristics::suggest_config;
+use crate::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
+use crate::profile::{
+    BENCH_RESULT_SCHEMA_V1, BUILTIN_PROFILE_FAST_ID, BUILTIN_PROFILE_LIGHTWEIGHT_ID,
+    BUILTIN_PROFILE_LONG_CONTEXT_ID, BenchResult, PROFILE_SCHEMA_V1, Profile,
+};
+use crate::restore::{ProcessPriority, now_unix_ms};
+use crate::{CoreError, OptimizationGoal, validate_schema};
+
+/// Versioned schema identifier for persisted [`BenchCacheStore`] (`bench_cache.json`).
+pub const BENCH_CACHE_SCHEMA_V1: &str = "speedia.bench_cache.v1";
+
+/// Versioned schema identifier for persisted [`TunerCheckpoint`] (`tuner_checkpoint.json`).
+pub const TUNER_CHECKPOINT_SCHEMA_V1: &str = "speedia.tuner_checkpoint.v1";
+
+/// Versioned schema identifier for [`TunerReport`].
+pub const TUNER_REPORT_SCHEMA_V1: &str = "speedia.tuner_report.v1";
+
+/// Default benchmark repetitions after the discarded warmup run.
+pub const DEFAULT_REPETITIONS: u32 = 3;
+
+/// Default autotuner time budget in seconds (10 minutes).
+pub const DEFAULT_TIME_BUDGET_SECS: u64 = 600;
+
+/// Improvements strictly below 3% are treated as measurement noise (Section 6.5).
+pub const NOISE_THRESHOLD_RATIO: f64 = 0.03;
+
+/// Runtime capabilities detected from `llama-bench --help`, `--version`, and `--list-devices`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchCapabilities {
+    pub version: Option<String>,
+    pub supported_flags: SupportedFlags,
+    pub has_no_warmup: bool,
+    pub has_offline: bool,
+    pub has_load_mode: bool,
+    pub has_mmap_flag: bool,
+    pub flash_attn_numeric: bool,
+    pub backends: Vec<String>,
+}
+
+impl BenchCapabilities {
+    /// Parses `llama-bench --help` output alongside optional `--version` and backend names.
+    pub fn from_help(help_text: &str, version: Option<String>, backends: Vec<String>) -> Self {
+        let supported_flags = parse_llama_help(help_text);
+        let flash_attn_numeric = help_text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('-')
+                && (trimmed.contains("-fa") || trimmed.contains("--flash-attn"))
+                && trimmed.contains("0|1")
+        });
+
+        Self {
+            version,
+            has_no_warmup: supported_flags.supports("--no-warmup"),
+            has_offline: supported_flags.supports("--offline"),
+            has_load_mode: supported_flags.supports("--load-mode")
+                || supported_flags.supports("-lm"),
+            has_mmap_flag: supported_flags.supports("--mmap")
+                || supported_flags.supports("--no-mmap"),
+            flash_attn_numeric,
+            supported_flags,
+            backends,
+        }
+    }
+
+    /// Returns `true` if `llama-bench` supports KV cache quantization flags (`-ctk`/`-ctv`).
+    pub fn supports_kv_cache_type(&self) -> bool {
+        (self.supported_flags.supports("-ctk") || self.supported_flags.supports("--cache-type-k"))
+            && (self.supported_flags.supports("-ctv")
+                || self.supported_flags.supports("--cache-type-v"))
+    }
+
+    /// Returns `true` if `llama-bench` supports Flash Attention (`-fa` / `--flash-attn`).
+    pub fn supports_flash_attn(&self) -> bool {
+        self.supported_flags.supports("-fa") || self.supported_flags.supports("--flash-attn")
+    }
+}
+
+/// Parameters for a single `llama-bench` invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchRunParams {
+    pub model_path: String,
+    pub threads: Option<u32>,
+    pub gpu_layers: Option<u32>,
+    pub batch_size: Option<u32>,
+    pub ubatch_size: Option<u32>,
+    pub flash_attn: Option<FlashAttnMode>,
+    pub cache_type_k: Option<KvCacheType>,
+    pub cache_type_v: Option<KvCacheType>,
+    pub no_mmap: bool,
+    pub mlock: bool,
+    pub n_cpu_moe: Option<u32>,
+    pub override_tensors: Vec<String>,
+    pub n_prompt: u32,
+    pub n_gen: u32,
+    pub repetitions: u32,
+    pub n_depth: u32,
+}
+
+impl BenchRunParams {
+    /// Builds [`BenchRunParams`] from an [`EngineConfig`] and workload parameters.
+    pub fn from_config(config: &EngineConfig, workload: &BenchWorkload) -> Self {
+        Self {
+            model_path: config.model_path.clone(),
+            threads: config.threads,
+            gpu_layers: config.gpu_layers,
+            batch_size: config.batch_size,
+            ubatch_size: config.ubatch_size,
+            flash_attn: config.flash_attn,
+            cache_type_k: config.cache_type_k,
+            cache_type_v: config.cache_type_v,
+            no_mmap: config.no_mmap,
+            mlock: config.mlock,
+            n_cpu_moe: config.n_cpu_moe,
+            override_tensors: config.override_tensors.clone(),
+            n_prompt: workload.n_prompt.max(1),
+            n_gen: workload.n_gen.max(1),
+            repetitions: workload.repetitions.max(1),
+            n_depth: 0,
+        }
+    }
+}
+
+/// Builds the argument vector (excluding binary path) for `llama-bench`.
+pub fn build_llama_bench_args(
+    params: &BenchRunParams,
+    caps: Option<&BenchCapabilities>,
+    skip_builtin_warmup: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_owned(),
+        params.model_path.clone(),
+        "-o".to_owned(),
+        "json".to_owned(),
+        "-r".to_owned(),
+        params.repetitions.max(1).to_string(),
+        "-p".to_owned(),
+        params.n_prompt.max(1).to_string(),
+        "-n".to_owned(),
+        params.n_gen.max(1).to_string(),
+    ];
+
+    if params.n_depth > 0 {
+        args.push("-d".to_owned());
+        args.push(params.n_depth.to_string());
+    }
+
+    if skip_builtin_warmup && caps.is_some_and(|c| c.has_no_warmup) {
+        args.push("--no-warmup".to_owned());
+    }
+    if caps.is_some_and(|c| c.has_offline) {
+        args.push("--offline".to_owned());
+    }
+
+    let supports = |short: &str, long: &str| -> Option<String> {
+        match caps {
+            None => Some(short.to_owned()),
+            Some(c) => {
+                if c.supported_flags.supports(short) {
+                    Some(short.to_owned())
+                } else if c.supported_flags.supports(long) {
+                    Some(long.to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some(t) = params.threads
+        && let Some(flag) = supports("-t", "--threads")
+    {
+        args.push(flag);
+        args.push(t.to_string());
+    }
+
+    if let Some(ngl) = params.gpu_layers
+        && let Some(flag) = supports("-ngl", "--n-gpu-layers")
+    {
+        args.push(flag);
+        args.push(ngl.to_string());
+    }
+
+    if let Some(b) = params.batch_size
+        && let Some(flag) = supports("-b", "--batch-size")
+    {
+        args.push(flag);
+        args.push(b.to_string());
+    }
+
+    if let Some(ub) = params.ubatch_size
+        && let Some(flag) = supports("-ub", "--ubatch-size")
+    {
+        args.push(flag);
+        args.push(ub.to_string());
+    }
+
+    if let Some(fa) = params.flash_attn
+        && let Some(flag) = supports("-fa", "--flash-attn")
+    {
+        let numeric = caps.is_some_and(|c| c.flash_attn_numeric);
+        if numeric {
+            match fa {
+                FlashAttnMode::On => {
+                    args.push(flag);
+                    args.push("1".to_owned());
+                }
+                FlashAttnMode::Off => {
+                    args.push(flag);
+                    args.push("0".to_owned());
+                }
+                FlashAttnMode::Auto => {}
+            }
+        } else if caps
+            .is_some_and(|c| c.supported_flags.flash_attn_style == FlashAttnFlagStyle::BooleanFlag)
+        {
+            if fa == FlashAttnMode::On {
+                args.push(flag);
+            }
+        } else {
+            args.push(flag);
+            args.push(fa.llama_flag_value().to_owned());
+        }
+    }
+
+    if let Some(ctk) = params.cache_type_k
+        && let Some(flag) = supports("-ctk", "--cache-type-k")
+    {
+        args.push(flag);
+        args.push(ctk.llama_flag_value().to_owned());
+    }
+    if let Some(ctv) = params.cache_type_v
+        && let Some(flag) = supports("-ctv", "--cache-type-v")
+    {
+        args.push(flag);
+        args.push(ctv.llama_flag_value().to_owned());
+    }
+
+    if params.no_mmap || params.mlock {
+        if let Some(lm_flag) = supports("-lm", "--load-mode") {
+            let mode = match (params.no_mmap, params.mlock) {
+                (true, true) => "mlock",
+                (true, false) => "none",
+                (false, true) => "mmap+mlock",
+                (false, false) => "auto",
+            };
+            args.push(lm_flag);
+            args.push(mode.to_owned());
+        } else if params.no_mmap && caps.is_some_and(|c| c.supported_flags.supports("--mmap")) {
+            args.push("--mmap".to_owned());
+            args.push("0".to_owned());
+        } else if params.no_mmap && caps.is_some_and(|c| c.supported_flags.supports("--no-mmap")) {
+            args.push("--no-mmap".to_owned());
+        }
+    }
+
+    if let Some(ncmoe) = params.n_cpu_moe
+        && let Some(flag) = supports("-ncmoe", "--n-cpu-moe")
+    {
+        args.push(flag);
+        args.push(ncmoe.to_string());
+    }
+
+    for rule in &params.override_tensors {
+        let trimmed = rule.trim();
+        if !trimmed.is_empty()
+            && let Some(flag) = supports("-ot", "--override-tensor")
+        {
+            args.push(flag);
+            args.push(trimmed.to_owned());
+        }
+    }
+
+    args
+}
+
+/// Computes the exact median of finite samples using `f64::total_cmp`.
+pub fn compute_median(samples: &[f64]) -> Option<f64> {
+    let mut clean: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(f64::total_cmp);
+    let mid = clean.len() / 2;
+    if clean.len() % 2 == 1 {
+        Some(clean[mid])
+    } else {
+        Some((clean[mid - 1] + clean[mid]) / 2.0)
+    }
+}
+
+/// Parsed single benchmark measurement combining prompt processing (pp) and generation (tg).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchMeasurement {
+    pub pp_tokens_per_sec: f64,
+    pub tg_tokens_per_sec: f64,
+    pub pp_samples: Vec<f64>,
+    pub tg_samples: Vec<f64>,
+    pub repetitions: u32,
+    pub n_prompt: u32,
+    pub n_gen: u32,
+    pub warmup_discarded: bool,
+    pub elapsed_ms: u64,
+    pub throttling_detected: bool,
+    pub build_number: Option<u64>,
+    pub build_commit: Option<String>,
+    pub backends: Option<String>,
+}
+
+/// Categorized failure from a `llama-bench` invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BenchFailureKind {
+    OutOfMemory { detail: String },
+    Cancelled,
+    Timeout,
+    ProcessError { detail: String },
+    InvalidOutput { detail: String },
+}
+
+impl std::fmt::Display for BenchFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfMemory { detail } => write!(f, "out of memory: {detail}"),
+            Self::Cancelled => f.write_str("benchmark cancelled"),
+            Self::Timeout => f.write_str("benchmark timed out"),
+            Self::ProcessError { detail } => write!(f, "llama-bench error: {detail}"),
+            Self::InvalidOutput { detail } => write!(f, "invalid llama-bench output: {detail}"),
+        }
+    }
+}
+
+/// Detects out-of-memory errors across CPU, Vulkan, CUDA, ROCm, SYCL, and Metal outputs.
+pub fn is_oom_output(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "out of memory",
+        "outofdevicememory",
+        "vk_error_out_of_device_memory",
+        "vk_error_out_of_host_memory",
+        "cudaerrormemoryallocation",
+        "cuda error: out of memory",
+        "hipoutofmemory",
+        "failed to allocate",
+        "memory allocation",
+        "std::bad_alloc",
+        "bad_alloc",
+        "insufficient memory",
+        "cannot allocate",
+        "not enough memory",
+    ];
+    PATTERNS.iter().any(|p| combined.contains(p))
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBenchRow {
+    #[serde(default)]
+    build_commit: Option<String>,
+    #[serde(default)]
+    build_number: Option<u64>,
+    #[serde(default)]
+    backends: Option<String>,
+    #[serde(default)]
+    n_prompt: u32,
+    #[serde(default)]
+    n_gen: u32,
+    #[serde(default)]
+    avg_ts: f64,
+    #[serde(default)]
+    samples_ts: Vec<f64>,
+}
+
+/// Parses `llama-bench -o json` (or JSONL) stdout into a [`BenchMeasurement`] using medians.
+pub fn parse_llama_bench_json(stdout: &str) -> Result<BenchMeasurement, BenchFailureKind> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err(BenchFailureKind::InvalidOutput {
+            detail: "llama-bench produced empty stdout".to_owned(),
+        });
+    }
+
+    let rows: Vec<RawBenchRow> = if let Some(array_slice) = extract_json_array_slice(trimmed) {
+        serde_json::from_str(array_slice).map_err(|err| BenchFailureKind::InvalidOutput {
+            detail: format!("failed to parse JSON array: {err}"),
+        })?
+    } else {
+        let mut parsed_lines = Vec::new();
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.starts_with('{')
+                && l.ends_with('}')
+                && let Ok(row) = serde_json::from_str::<RawBenchRow>(l)
+            {
+                parsed_lines.push(row);
+            }
+        }
+        if parsed_lines.is_empty() {
+            return Err(BenchFailureKind::InvalidOutput {
+                detail: "no JSON rows found in llama-bench stdout".to_owned(),
+            });
+        }
+        parsed_lines
+    };
+
+    let pp_row = rows
+        .iter()
+        .find(|r| r.n_prompt > 0 && r.n_gen == 0)
+        .ok_or_else(|| BenchFailureKind::InvalidOutput {
+            detail: "missing prompt-processing (pp) row in llama-bench output".to_owned(),
+        })?;
+
+    let tg_row = rows
+        .iter()
+        .find(|r| r.n_gen > 0 && r.n_prompt == 0)
+        .ok_or_else(|| BenchFailureKind::InvalidOutput {
+            detail: "missing token-generation (tg) row in llama-bench output".to_owned(),
+        })?;
+
+    let pp_samples: Vec<f64> = pp_row
+        .samples_ts
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let tg_samples: Vec<f64> = tg_row
+        .samples_ts
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+
+    let pp_tokens_per_sec = compute_median(&pp_samples)
+        .filter(|v| *v > 0.0)
+        .or_else(|| (pp_row.avg_ts.is_finite() && pp_row.avg_ts > 0.0).then_some(pp_row.avg_ts))
+        .ok_or_else(|| BenchFailureKind::InvalidOutput {
+            detail: "pp measurement had no positive finite tok/s value".to_owned(),
+        })?;
+
+    let tg_tokens_per_sec = compute_median(&tg_samples)
+        .filter(|v| *v > 0.0)
+        .or_else(|| (tg_row.avg_ts.is_finite() && tg_row.avg_ts > 0.0).then_some(tg_row.avg_ts))
+        .ok_or_else(|| BenchFailureKind::InvalidOutput {
+            detail: "tg measurement had no positive finite tok/s value".to_owned(),
+        })?;
+
+    let throttling_detected = tg_samples.len() >= 2
+        && tg_samples
+            .last()
+            .zip(tg_samples.first())
+            .is_some_and(|(last, first)| *first > 0.0 && *last < *first * 0.90);
+
+    let repetitions = u32::try_from(tg_samples.len().max(pp_samples.len()))
+        .unwrap_or(1)
+        .max(1);
+
+    Ok(BenchMeasurement {
+        pp_tokens_per_sec,
+        tg_tokens_per_sec,
+        pp_samples,
+        tg_samples,
+        repetitions,
+        n_prompt: pp_row.n_prompt,
+        n_gen: tg_row.n_gen,
+        warmup_discarded: true,
+        elapsed_ms: 0,
+        throttling_detected,
+        build_number: tg_row.build_number.or(pp_row.build_number),
+        build_commit: tg_row
+            .build_commit
+            .clone()
+            .or_else(|| pp_row.build_commit.clone()),
+        backends: tg_row.backends.clone().or_else(|| pp_row.backends.clone()),
+    })
+}
+
+fn extract_json_array_slice(text: &str) -> Option<&str> {
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
+    (end > start).then(|| &text[start..=end])
+}
+
+/// Workload sizing for `llama-bench` runs (longer runs on battery/laptops to expose throttling).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchWorkload {
+    pub n_prompt: u32,
+    pub n_gen: u32,
+    pub repetitions: u32,
+    pub extended_for_throttling: bool,
+}
+
+impl BenchWorkload {
+    /// Derives prompt/gen token counts and repetitions from hardware power/form-factor and options.
+    pub fn for_hardware(hardware: &HardwareFingerprint, options: &TunerOptions) -> Self {
+        let on_battery = matches!(
+            hardware.power.as_option().copied(),
+            Some(PowerState::Battery)
+        );
+        let mobile_cpu = hardware
+            .cpu
+            .model
+            .as_option()
+            .is_some_and(|name| is_likely_mobile_cpu(name));
+        let has_dedicated_gpu = hardware.best_dedicated_gpu().is_some();
+
+        let (default_p, default_n, extended) = if on_battery || options.extended_thermal_test {
+            (1024, 256, true)
+        } else if mobile_cpu && !has_dedicated_gpu {
+            (768, 192, true)
+        } else {
+            (512, 128, false)
+        };
+
+        Self {
+            n_prompt: options.n_prompt_override.unwrap_or(default_p).max(16),
+            n_gen: options.n_gen_override.unwrap_or(default_n).max(8),
+            repetitions: options
+                .repetitions_override
+                .unwrap_or(DEFAULT_REPETITIONS)
+                .max(1),
+            extended_for_throttling: extended,
+        }
+    }
+}
+
+fn is_likely_mobile_cpu(model: &str) -> bool {
+    let upper = model.to_ascii_uppercase();
+    if upper.contains("MOBILE") || upper.contains("LAPTOP") {
+        return true;
+    }
+    upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            if tok.len() >= 4 && tok.chars().any(|c| c.is_ascii_digit()) {
+                tok.ends_with('U')
+                    || tok.ends_with('P')
+                    || tok.ends_with('H')
+                    || tok.ends_with("HS")
+                    || tok.ends_with("HX")
+            } else {
+                false
+            }
+        })
+}
+
+/// Generates up to 6 thread candidates from `max(1, phys/2)` to `logical` in steps of 2.
+pub fn thread_candidates(hardware: &HardwareFingerprint) -> Vec<u32> {
+    let phys = hardware
+        .cpu
+        .physical_cores
+        .as_option()
+        .copied()
+        .map(|n| n as u32)
+        .filter(|&n| n > 0)
+        .unwrap_or(4);
+    let logical = hardware
+        .cpu
+        .logical_cores
+        .as_option()
+        .copied()
+        .map(|n| n as u32)
+        .filter(|&n| n >= phys)
+        .unwrap_or(phys);
+
+    let start = (phys / 2).max(1);
+    let end = logical.max(start);
+    let mut raw = Vec::new();
+    let mut cur = start;
+    while cur < end {
+        raw.push(cur);
+        cur = cur.saturating_add(2);
+    }
+    raw.push(end);
+    if phys >= start && phys <= end && !raw.contains(&phys) {
+        raw.push(phys);
+    }
+    raw.sort_unstable();
+    raw.dedup();
+
+    if raw.len() <= 6 {
+        return raw;
+    }
+
+    // Subsample evenly to <= 6 candidates while always retaining start, phys, and end.
+    let mut selected = BTreeSet::new();
+    selected.insert(start);
+    if phys >= start && phys <= end {
+        selected.insert(phys);
+    }
+    selected.insert(end);
+
+    let max_idx = raw.len() - 1;
+    let slots = 6_usize;
+    for i in 0..slots {
+        if selected.len() >= 6 {
+            break;
+        }
+        let idx = (i * max_idx) / (slots - 1);
+        selected.insert(raw[idx]);
+    }
+
+    selected.into_iter().collect()
+}
+
+/// Generates GPU layer candidates (`0`, `max_fitting / 2`, `max_fitting`) when a GPU backend exists.
+pub fn gpu_layers_candidates(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    plan: &MemoryPlan,
+    bench_backends: &[String],
+) -> Vec<u32> {
+    let has_gpu_backend = !bench_backends.is_empty()
+        && bench_backends
+            .iter()
+            .any(|b| !b.eq_ignore_ascii_case("cpu"));
+    let hw_has_gpu_backend = hardware.gpus.iter().any(|g| {
+        g.backend
+            .as_option()
+            .is_some_and(|b| !b.eq_ignore_ascii_case("cpu"))
+    });
+
+    if !has_gpu_backend && !hw_has_gpu_backend {
+        return Vec::new();
+    }
+
+    let max_fitting = match plan.recommendations.suggested_gpu_layers {
+        Some(n) if n > 0 => n,
+        Some(_) => 0,
+        None => {
+            if hardware.best_integrated_gpu().is_some() && plan.fits {
+                model.metadata.n_layer.max(1)
+            } else {
+                0
+            }
+        }
+    };
+
+    if max_fitting == 0 {
+        return Vec::new();
+    }
+
+    let mut out = vec![0, (max_fitting / 2).max(1), max_fitting];
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Generates batch/ubatch candidates (`128, 256, 512, 1024`) capped by `limit`.
+pub fn batch_candidates(limit: u32) -> Vec<u32> {
+    let base = [128_u32, 256, 512, 1024];
+    let filtered: Vec<u32> = base.into_iter().filter(|&v| v <= limit).collect();
+    if filtered.is_empty() {
+        vec![limit.clamp(1, 512)]
+    } else {
+        filtered
+    }
+}
+
+/// Computes a stable SHA-256 fingerprint over non-volatile host hardware fields.
+///
+/// Volatile metrics such as `available_bytes` and `vram_free_bytes` are intentionally excluded
+/// so cache entries remain valid across normal desktop memory fluctuations.
+pub fn compute_hardware_hash(hardware: &HardwareFingerprint) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(
+        hardware
+            .cpu
+            .model
+            .as_option()
+            .map_or("unknown", String::as_str)
+            .as_bytes(),
+    );
+    hasher.update(b"|");
+    hasher.update(hardware.cpu.arch.as_bytes());
+    hasher.update(b"|");
+    hasher.update(
+        hardware
+            .cpu
+            .physical_cores
+            .as_option()
+            .copied()
+            .unwrap_or(0)
+            .to_string()
+            .as_bytes(),
+    );
+    hasher.update(b"|");
+    hasher.update(
+        hardware
+            .cpu
+            .logical_cores
+            .as_option()
+            .copied()
+            .unwrap_or(0)
+            .to_string()
+            .as_bytes(),
+    );
+    let mut simd = hardware.cpu.instruction_sets.clone();
+    simd.sort();
+    for inst in simd {
+        hasher.update(b",");
+        hasher.update(inst.as_bytes());
+    }
+    hasher.update(b"|ram=");
+    hasher.update(
+        hardware
+            .ram
+            .total_bytes
+            .as_option()
+            .copied()
+            .unwrap_or(0)
+            .to_string()
+            .as_bytes(),
+    );
+    hasher.update(b",");
+    hasher.update(
+        hardware
+            .ram
+            .speed_mts
+            .as_option()
+            .copied()
+            .unwrap_or(0)
+            .to_string()
+            .as_bytes(),
+    );
+    hasher.update(b",");
+    hasher.update(
+        hardware
+            .ram
+            .channels
+            .as_option()
+            .copied()
+            .unwrap_or(0)
+            .to_string()
+            .as_bytes(),
+    );
+
+    let mut gpu_strs: Vec<String> = hardware
+        .gpus
+        .iter()
+        .map(|g| {
+            format!(
+                "{}:{:?}:{}:{}",
+                g.name,
+                g.kind,
+                g.vram_total_bytes.as_option().copied().unwrap_or(0),
+                g.backend.as_option().map_or("unknown", String::as_str)
+            )
+        })
+        .collect();
+    gpu_strs.sort();
+    for gs in gpu_strs {
+        hasher.update(b"|gpu=");
+        hasher.update(gs.as_bytes());
+    }
+    hasher.update(b"|os=");
+    hasher.update(hardware.os.family.as_bytes());
+
+    let digest = hasher.finalize();
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Cache key specified in Section 6.5:
+/// model fast hash + quantization + engine version + hardware hash + power state (+ KV policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchCacheKey {
+    pub model_fast_hash: String,
+    pub quantization: String,
+    pub engine_version: String,
+    pub hardware_hash: String,
+    pub power_state: String,
+    #[serde(default)]
+    pub allow_kv_quality_loss: bool,
+}
+
+impl BenchCacheKey {
+    /// Builds a [`BenchCacheKey`] from current model, engine, hardware, and options.
+    pub fn build(
+        model: &ModelInfo,
+        engine_version: Option<&str>,
+        hardware: &HardwareFingerprint,
+        allow_kv_quality_loss: bool,
+    ) -> Self {
+        let power_state = match hardware.power.as_option().copied() {
+            Some(PowerState::Ac) => "ac",
+            Some(PowerState::Battery) => "battery",
+            None => "unknown",
+        };
+        Self {
+            model_fast_hash: model.fast_hash.clone(),
+            quantization: model.metadata.quantization.display_name(),
+            engine_version: engine_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("unknown")
+                .to_owned(),
+            hardware_hash: compute_hardware_hash(hardware),
+            power_state: power_state.to_owned(),
+            allow_kv_quality_loss,
+        }
+    }
+
+    /// Returns `true` when the environment & model match (ignoring `allow_kv_quality_loss`).
+    pub fn matches_environment(&self, other: &Self) -> bool {
+        self.model_fast_hash == other.model_fast_hash
+            && self.quantization == other.quantization
+            && self.engine_version == other.engine_version
+            && self.hardware_hash == other.hardware_hash
+            && self.power_state == other.power_state
+    }
+
+    /// Deterministic SHA-256 hex digest of all cache key components.
+    pub fn digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.model_fast_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.quantization.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.engine_version.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.hardware_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.power_state.as_bytes());
+        hasher.update(b"|kv_loss=");
+        hasher.update(if self.allow_kv_quality_loss {
+            b"1"
+        } else {
+            b"0"
+        });
+        hex_encode(&hasher.finalize())
+    }
+}
+
+/// Persisted autotuner cache entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchCacheEntry {
+    pub key: BenchCacheKey,
+    pub key_digest: String,
+    pub created_at_unix_ms: u64,
+    pub report: TunerReport,
+}
+
+/// Persistent cache of autotuner benchmark reports (`bench_cache.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchCacheStore {
+    pub schema: String,
+    #[serde(default)]
+    pub entries: Vec<BenchCacheEntry>,
+}
+
+impl Default for BenchCacheStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BenchCacheStore {
+    /// Creates an empty v1 cache store.
+    pub fn new() -> Self {
+        Self {
+            schema: BENCH_CACHE_SCHEMA_V1.to_owned(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Validates cache schema version.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_schema(&self.schema, BENCH_CACHE_SCHEMA_V1)?;
+        for entry in &self.entries {
+            validate_schema(&entry.report.schema, TUNER_REPORT_SCHEMA_V1)?;
+        }
+        Ok(())
+    }
+
+    /// Loads `bench_cache.json` from `path`, returning an empty store when absent.
+    pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
+        if !path.is_file() {
+            return Ok(Self::new());
+        }
+        let raw = fs::read_to_string(path)?;
+        let store: Self = serde_json::from_str(&raw)?;
+        store.validate()?;
+        Ok(store)
+    }
+
+    /// Atomically persists `bench_cache.json` to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        self.validate()?;
+        let payload = serde_json::to_string_pretty(self)?;
+        write_atomic(path, payload.as_bytes())
+    }
+
+    /// Finds an exact match for `key`.
+    pub fn find(&self, key: &BenchCacheKey) -> Option<&BenchCacheEntry> {
+        let digest = key.digest();
+        self.entries
+            .iter()
+            .find(|e| e.key_digest == digest && &e.key == key)
+    }
+
+    /// Finds a matching entry for the same model + quantization + engine + hardware + power state.
+    pub fn find_for_environment(&self, key: &BenchCacheKey) -> Option<&BenchCacheEntry> {
+        self.find(key).or_else(|| {
+            self.entries
+                .iter()
+                .filter(|e| e.key.matches_environment(key))
+                .max_by_key(|e| e.created_at_unix_ms)
+        })
+    }
+
+    /// Inserts or updates a cache entry for `report`.
+    pub fn upsert(&mut self, key: BenchCacheKey, report: TunerReport) {
+        let digest = key.digest();
+        let entry = BenchCacheEntry {
+            key,
+            key_digest: digest.clone(),
+            created_at_unix_ms: now_unix_ms(),
+            report,
+        };
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.key_digest == digest) {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Clears all entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Phase/step of the Section 6.5 coordinate-descent autotuner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunerStep {
+    Baseline,
+    Threads,
+    GpuLayers,
+    BatchSize,
+    UbatchSize,
+    FlashAttn,
+    KvCache,
+    GeneratingProfiles,
+    Completed,
+    Cancelled,
+}
+
+/// Verdict of a single candidate trial inside coordinate descent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialOutcome {
+    Baseline,
+    Accepted,
+    RejectedNoise,
+    RejectedSlower,
+    OutOfMemory,
+    Failed,
+}
+
+/// Single evaluated candidate recorded in the final report and checkpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchTrial {
+    pub step: TunerStep,
+    pub candidate_label: String,
+    pub config: EngineConfig,
+    pub measurement: Option<BenchMeasurement>,
+    pub outcome: TrialOutcome,
+    pub tg_delta_percent: Option<f64>,
+    pub pp_delta_percent: Option<f64>,
+    pub note: Option<String>,
+}
+
+/// User-facing options controlling an autotuning session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunerOptions {
+    pub goal: OptimizationGoal,
+    pub time_budget_secs: u64,
+    pub allow_kv_quality_loss: bool,
+    pub force_rerun: bool,
+    pub resume: bool,
+    pub extended_thermal_test: bool,
+    pub repetitions_override: Option<u32>,
+    pub n_prompt_override: Option<u32>,
+    pub n_gen_override: Option<u32>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for TunerOptions {
+    fn default() -> Self {
+        Self {
+            goal: OptimizationGoal::Fast,
+            time_budget_secs: DEFAULT_TIME_BUDGET_SECS,
+            allow_kv_quality_loss: false,
+            force_rerun: false,
+            resume: false,
+            extended_thermal_test: false,
+            repetitions_override: None,
+            n_prompt_override: None,
+            n_gen_override: None,
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+        }
+    }
+}
+
+/// Live progress update emitted after each benchmark trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunerProgressEvent {
+    pub phase: TunerStep,
+    pub completed_trials: u32,
+    pub estimated_total_trials: u32,
+    pub percent: f64,
+    pub elapsed_secs: u64,
+    pub budget_secs: u64,
+    pub current_candidate_label: String,
+    pub baseline_tg: Option<f64>,
+    pub best_tg: Option<f64>,
+    pub best_pp: Option<f64>,
+    pub last_trial: Option<BenchTrial>,
+    pub resumed_from_checkpoint: bool,
+}
+
+/// Checkpoint persisted after each trial to allow clean cancellation and resumption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunerCheckpoint {
+    pub schema: String,
+    pub cache_key: BenchCacheKey,
+    pub model_path: String,
+    pub binary_path: String,
+    pub options: TunerOptions,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    pub elapsed_ms: u64,
+    pub baseline_config: Option<EngineConfig>,
+    pub baseline_measurement: Option<BenchMeasurement>,
+    pub current_best_config: Option<EngineConfig>,
+    pub current_best_measurement: Option<BenchMeasurement>,
+    pub current_step_index: u32,
+    pub completed_trials: Vec<BenchTrial>,
+    pub tested_signatures: Vec<String>,
+    pub oom_ngl_ceiling: Option<u32>,
+    pub warnings: Vec<String>,
+}
+
+impl TunerCheckpoint {
+    /// Validates the checkpoint schema.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V1)
+    }
+
+    /// Loads `tuner_checkpoint.json` if present.
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, CoreError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(path)?;
+        let cp: Self = serde_json::from_str(&raw)?;
+        cp.validate()?;
+        Ok(Some(cp))
+    }
+
+    /// Atomically persists the checkpoint to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        self.validate()?;
+        let payload = serde_json::to_string_pretty(self)?;
+        write_atomic(path, payload.as_bytes())
+    }
+
+    /// Removes the checkpoint file if it exists.
+    pub fn remove_file(path: &Path) -> Result<(), CoreError> {
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Generated profile entry backed by benchmark measurements and memory planning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunedProfileEntry {
+    pub profile: Profile,
+    pub recommended_priority: ProcessPriority,
+    pub estimated_only: bool,
+    pub plan: MemoryPlan,
+}
+
+/// Category of alternative recommendation included in the final autotuner report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimatedAlternativeKind {
+    LowerQuantization,
+    QuantizedKvLongContext,
+    LightweightCooler,
+    CpuOnlyFallback,
+    GpuOffload,
+}
+
+/// Estimated or measured alternative configuration shown in the final report (Section 6.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EstimatedAlternative {
+    pub kind: EstimatedAlternativeKind,
+    pub label: String,
+    pub quantization: Option<String>,
+    pub estimated_tg_tps: f64,
+    pub estimated_pp_tps: f64,
+    pub estimated_size_bytes: Option<u64>,
+    pub max_context_tokens: Option<u32>,
+    pub is_measured: bool,
+    pub fits: bool,
+}
+
+/// Final autotuner report returned upon completion (or cache hit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunerReport {
+    pub schema: String,
+    pub cache_key: BenchCacheKey,
+    pub cache_key_digest: String,
+    pub from_cache: bool,
+    pub completed: bool,
+    pub budget_exhausted: bool,
+    pub selected_goal: OptimizationGoal,
+    pub model_name: String,
+    pub quantization: String,
+    pub engine_version: Option<String>,
+    pub power_state: Option<PowerState>,
+    pub extended_thermal_test: bool,
+    pub throttling_detected: bool,
+    pub elapsed_ms: u64,
+    pub baseline_config: EngineConfig,
+    pub baseline_pp_tps: f64,
+    pub baseline_tg_tps: f64,
+    pub chosen_config: EngineConfig,
+    pub chosen_pp_tps: f64,
+    pub chosen_tg_tps: f64,
+    pub tg_improvement_percent: f64,
+    pub pp_improvement_percent: f64,
+    pub heuristic_was_already_best: bool,
+    pub profiles: Vec<TunedProfileEntry>,
+    pub trials: Vec<BenchTrial>,
+    pub alternatives: Vec<EstimatedAlternative>,
+    pub warnings: Vec<String>,
+}
+
+/// Final outcome of [`run_autotune`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TunerOutcome {
+    Completed(Box<TunerReport>),
+    Cancelled { checkpoint: Box<TunerCheckpoint> },
+}
+
+/// Input bundle passed to [`run_autotune`].
+#[derive(Debug, Clone)]
+pub struct TunerInput<'a> {
+    pub hardware: &'a HardwareFingerprint,
+    pub model: &'a ModelInfo,
+    pub supported_server_flags: Option<&'a SupportedFlags>,
+    pub engine_version: Option<&'a str>,
+    pub binary_path: &'a Path,
+    pub options: TunerOptions,
+    pub cache_path: Option<PathBuf>,
+    pub checkpoint_path: Option<PathBuf>,
+}
+
+/// Abstraction over `llama-bench` execution so core coordinate descent stays pure & testable.
+pub trait BenchRunner {
+    fn capabilities(&self) -> &BenchCapabilities;
+    fn run_bench(
+        &self,
+        params: &BenchRunParams,
+        remaining_budget: Duration,
+    ) -> Result<BenchMeasurement, BenchFailureKind>;
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Runs Section 6.5 coordinate-descent optimization using `runner`, cache, and checkpoints.
+pub fn run_autotune<F>(
+    input: &TunerInput<'_>,
+    runner: &dyn BenchRunner,
+    mut on_progress: F,
+) -> Result<TunerOutcome, CoreError>
+where
+    F: FnMut(TunerProgressEvent),
+{
+    let caps = runner.capabilities();
+    let engine_ver = input.engine_version.or(caps.version.as_deref());
+    let cache_key = BenchCacheKey::build(
+        input.model,
+        engine_ver,
+        input.hardware,
+        input.options.allow_kv_quality_loss,
+    );
+
+    // 1. Check cache unless forced or resuming.
+    if !input.options.force_rerun
+        && !input.options.resume
+        && let Some(cache_path) = input.cache_path.as_deref()
+        && let Ok(store) = BenchCacheStore::load_from_path(cache_path)
+        && let Some(entry) = store.find(&cache_key)
+    {
+        let mut cached = entry.report.clone();
+        cached.from_cache = true;
+        cached.selected_goal = input.options.goal;
+        if let Some(matched_profile) = cached
+            .profiles
+            .iter()
+            .find(|p| p.profile.goal == input.options.goal)
+        {
+            cached.chosen_config = matched_profile.profile.config.clone();
+            if let Some(br) = &matched_profile.profile.bench_result {
+                cached.chosen_pp_tps = br.pp_tokens_per_sec;
+                cached.chosen_tg_tps = br.tg_tokens_per_sec;
+            }
+        }
+        on_progress(TunerProgressEvent {
+            phase: TunerStep::Completed,
+            completed_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
+            estimated_total_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
+            percent: 100.0,
+            elapsed_secs: cached.elapsed_ms / 1000,
+            budget_secs: input.options.time_budget_secs,
+            current_candidate_label: "Loaded from cache".to_owned(),
+            baseline_tg: Some(cached.baseline_tg_tps),
+            best_tg: Some(cached.chosen_tg_tps),
+            best_pp: Some(cached.chosen_pp_tps),
+            last_trial: cached.trials.last().cloned(),
+            resumed_from_checkpoint: false,
+        });
+        return Ok(TunerOutcome::Completed(Box::new(cached)));
+    }
+
+    let workload = BenchWorkload::for_hardware(input.hardware, &input.options);
+    let budget_secs = input.options.time_budget_secs.max(5);
+    let budget_duration = Duration::from_secs(budget_secs);
+
+    // Initial heuristic baseline (6.6): start from Fast heuristic so baseline measures full speed.
+    let initial_heuristic = suggest_config(
+        input.hardware,
+        Some(input.model),
+        OptimizationGoal::Fast,
+        input.supported_server_flags,
+        &input.options.host,
+        input.options.port,
+    );
+    let mut base_config = initial_heuristic.config.clone();
+    base_config.model_path = input.model.path.clone();
+
+    let f16_plan = plan_memory(
+        input.hardware,
+        input.model,
+        &PlanRequest {
+            target_ctx: base_config.ctx_size,
+            kv_cache_type: KvCacheType::F16,
+            goal: Some(OptimizationGoal::Fast),
+        },
+    );
+    if !f16_plan.fits && caps.supports_kv_cache_type() {
+        let q8_plan = plan_memory(
+            input.hardware,
+            input.model,
+            &PlanRequest {
+                target_ctx: base_config.ctx_size,
+                kv_cache_type: KvCacheType::Q8_0,
+                goal: Some(OptimizationGoal::Fast),
+            },
+        );
+        if q8_plan.fits {
+            base_config.cache_type_k = Some(KvCacheType::Q8_0);
+            base_config.cache_type_v = Some(KvCacheType::Q8_0);
+        }
+    }
+
+    let thread_cands = thread_candidates(input.hardware);
+    let gpu_cands = gpu_layers_candidates(input.hardware, input.model, &f16_plan, &caps.backends);
+    let est_total_trials = u32::try_from(
+        1 + thread_cands.len()
+            + gpu_cands.len()
+            + 4 // batch
+            + 4 // ubatch
+            + usize::from(caps.supports_flash_attn())
+            + usize::from(caps.supports_kv_cache_type() && (!f16_plan.fits || input.options.allow_kv_quality_loss)),
+    )
+    .unwrap_or(16);
+
+    // 2. Resume checkpoint if requested & compatible.
+    let mut resumed_from_checkpoint = false;
+    let mut cp = if input.options.resume
+        && let Some(cp_path) = input.checkpoint_path.as_deref()
+        && let Some(loaded) = TunerCheckpoint::load_from_path(cp_path)?
+        && loaded.cache_key == cache_key
+    {
+        resumed_from_checkpoint = true;
+        loaded
+    } else {
+        let now = now_unix_ms();
+        TunerCheckpoint {
+            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            cache_key: cache_key.clone(),
+            model_path: input.model.path.clone(),
+            binary_path: input.binary_path.to_string_lossy().into_owned(),
+            options: input.options.clone(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+            elapsed_ms: 0,
+            baseline_config: None,
+            baseline_measurement: None,
+            current_best_config: None,
+            current_best_measurement: None,
+            current_step_index: 0,
+            completed_trials: Vec::new(),
+            tested_signatures: Vec::new(),
+            oom_ngl_ceiling: None,
+            warnings: Vec::new(),
+        }
+    };
+
+    let prior_elapsed_ms = cp.elapsed_ms;
+    let session_start = Instant::now();
+    let total_elapsed_ms = || -> u64 {
+        prior_elapsed_ms
+            .saturating_add(u64::try_from(session_start.elapsed().as_millis()).unwrap_or(u64::MAX))
+    };
+    let remaining_budget = || -> Option<Duration> {
+        let used = Duration::from_millis(total_elapsed_ms());
+        budget_duration.checked_sub(used).filter(|d| !d.is_zero())
+    };
+
+    let mut tested_set: HashSet<String> = cp.tested_signatures.iter().cloned().collect();
+    let mut budget_exhausted = false;
+
+    let save_cp = |cp: &mut TunerCheckpoint| {
+        cp.updated_at_unix_ms = now_unix_ms();
+        cp.elapsed_ms = total_elapsed_ms();
+        if let Some(path) = input.checkpoint_path.as_deref() {
+            let _ = cp.save_to_path(path);
+        }
+    };
+
+    let mut emit_progress = |phase: TunerStep,
+                             label: String,
+                             cp: &TunerCheckpoint,
+                             last: Option<BenchTrial>,
+                             on_progress: &mut F| {
+        let completed = u32::try_from(cp.completed_trials.len()).unwrap_or(u32::MAX);
+        let pct = if est_total_trials == 0 {
+            100.0
+        } else {
+            ((f64::from(completed) / f64::from(est_total_trials.max(completed))) * 100.0)
+                .clamp(0.0, 99.0)
+        };
+        on_progress(TunerProgressEvent {
+            phase,
+            completed_trials: completed,
+            estimated_total_trials: est_total_trials.max(completed),
+            percent: pct,
+            elapsed_secs: total_elapsed_ms() / 1000,
+            budget_secs,
+            current_candidate_label: label,
+            baseline_tg: cp
+                .baseline_measurement
+                .as_ref()
+                .map(|m| m.tg_tokens_per_sec),
+            best_tg: cp
+                .current_best_measurement
+                .as_ref()
+                .map(|m| m.tg_tokens_per_sec),
+            best_pp: cp
+                .current_best_measurement
+                .as_ref()
+                .map(|m| m.pp_tokens_per_sec),
+            last_trial: last,
+            resumed_from_checkpoint,
+        });
+    };
+
+    // Step 0: Baseline
+    if cp.baseline_measurement.is_none() {
+        let mut candidate = base_config.clone();
+        loop {
+            if runner.is_cancelled() {
+                save_cp(&mut cp);
+                return Ok(TunerOutcome::Cancelled {
+                    checkpoint: Box::new(cp),
+                });
+            }
+            let Some(rem) = remaining_budget() else {
+                return Err(CoreError::Validation(
+                    "autotuner time budget exhausted before baseline measurement".to_owned(),
+                ));
+            };
+            let label = format!("Baseline ({})", config_summary(&candidate));
+            emit_progress(
+                TunerStep::Baseline,
+                label.clone(),
+                &cp,
+                None,
+                &mut on_progress,
+            );
+
+            let sig = config_bench_signature(&candidate);
+            let params = BenchRunParams::from_config(&candidate, &workload);
+            match runner.run_bench(&params, rem) {
+                Ok(meas) => {
+                    tested_set.insert(sig.clone());
+                    cp.tested_signatures.push(sig);
+                    let trial = BenchTrial {
+                        step: TunerStep::Baseline,
+                        candidate_label: label.clone(),
+                        config: candidate.clone(),
+                        measurement: Some(meas.clone()),
+                        outcome: TrialOutcome::Baseline,
+                        tg_delta_percent: Some(0.0),
+                        pp_delta_percent: Some(0.0),
+                        note: None,
+                    };
+                    cp.baseline_config = Some(candidate.clone());
+                    cp.baseline_measurement = Some(meas.clone());
+                    cp.current_best_config = Some(candidate);
+                    cp.current_best_measurement = Some(meas);
+                    cp.current_step_index = 1;
+                    cp.completed_trials.push(trial.clone());
+                    save_cp(&mut cp);
+                    emit_progress(
+                        TunerStep::Baseline,
+                        label,
+                        &cp,
+                        Some(trial),
+                        &mut on_progress,
+                    );
+                    break;
+                }
+                Err(BenchFailureKind::Cancelled) => {
+                    save_cp(&mut cp);
+                    return Ok(TunerOutcome::Cancelled {
+                        checkpoint: Box::new(cp),
+                    });
+                }
+                Err(BenchFailureKind::OutOfMemory { detail }) => {
+                    tested_set.insert(sig.clone());
+                    cp.tested_signatures.push(sig);
+                    cp.completed_trials.push(BenchTrial {
+                        step: TunerStep::Baseline,
+                        candidate_label: label,
+                        config: candidate.clone(),
+                        measurement: None,
+                        outcome: TrialOutcome::OutOfMemory,
+                        tg_delta_percent: None,
+                        pp_delta_percent: None,
+                        note: Some(detail.clone()),
+                    });
+                    if let Some(ngl) = candidate.gpu_layers.filter(|&n| n > 0) {
+                        cp.oom_ngl_ceiling =
+                            Some(cp.oom_ngl_ceiling.map_or(ngl, |prev| prev.min(ngl)));
+                        let next_ngl = if ngl > 1 { ngl / 2 } else { 0 };
+                        candidate.gpu_layers = Some(next_ngl);
+                        cp.warnings.push(format!(
+                            "Baseline OOM with -ngl {ngl}; retrying baseline with -ngl {next_ngl}."
+                        ));
+                        save_cp(&mut cp);
+                        continue;
+                    } else if candidate.cache_type_k.is_none_or(|k| k == KvCacheType::F16)
+                        && caps.supports_kv_cache_type()
+                    {
+                        candidate.cache_type_k = Some(KvCacheType::Q8_0);
+                        candidate.cache_type_v = Some(KvCacheType::Q8_0);
+                        cp.warnings.push(
+                            "Baseline OOM with f16 KV cache; retrying with q8_0 KV cache."
+                                .to_owned(),
+                        );
+                        save_cp(&mut cp);
+                        continue;
+                    } else {
+                        save_cp(&mut cp);
+                        return Err(CoreError::Validation(format!(
+                            "model could not fit in memory during baseline benchmark: {detail}"
+                        )));
+                    }
+                }
+                Err(BenchFailureKind::Timeout) => {
+                    save_cp(&mut cp);
+                    return Err(CoreError::Validation(
+                        "autotuner timed out during baseline benchmark".to_owned(),
+                    ));
+                }
+                Err(err) => {
+                    save_cp(&mut cp);
+                    return Err(CoreError::Validation(err.to_string()));
+                }
+            }
+        }
+    }
+
+    let baseline_config = cp
+        .baseline_config
+        .clone()
+        .ok_or_else(|| CoreError::Validation("missing baseline config".to_owned()))?;
+    let baseline_meas = cp
+        .baseline_measurement
+        .clone()
+        .ok_or_else(|| CoreError::Validation("missing baseline measurement".to_owned()))?;
+
+    let mut best_config = cp
+        .current_best_config
+        .clone()
+        .unwrap_or_else(|| baseline_config.clone());
+    let mut best_meas = cp
+        .current_best_measurement
+        .clone()
+        .unwrap_or_else(|| baseline_meas.clone());
+
+    // Helper closure-style macro/function for executing a candidate trial with budget & cancel checks.
+    enum RunTrialAction {
+        Continue,
+        BudgetExhausted,
+        Cancelled,
+    }
+
+    type ProgressEmitter<'a, F> =
+        &'a mut dyn FnMut(TunerStep, String, &TunerCheckpoint, Option<BenchTrial>, &mut F);
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_candidate<F>(
+        step: TunerStep,
+        label: String,
+        candidate: EngineConfig,
+        accept_pred: fn(&BenchMeasurement, &BenchMeasurement) -> bool,
+        workload: &BenchWorkload,
+        runner: &dyn BenchRunner,
+        cp: &mut TunerCheckpoint,
+        best_config: &mut EngineConfig,
+        best_meas: &mut BenchMeasurement,
+        tested_set: &mut HashSet<String>,
+        remaining_budget: &dyn Fn() -> Option<Duration>,
+        save_cp: &dyn Fn(&mut TunerCheckpoint),
+        emit_progress: ProgressEmitter<'_, F>,
+        on_progress: &mut F,
+    ) -> (RunTrialAction, Option<BenchFailureKind>)
+    where
+        F: FnMut(TunerProgressEvent),
+    {
+        if runner.is_cancelled() {
+            save_cp(cp);
+            return (RunTrialAction::Cancelled, None);
+        }
+        let sig = config_bench_signature(&candidate);
+        if tested_set.contains(&sig) {
+            return (RunTrialAction::Continue, None);
+        }
+        let Some(rem) = remaining_budget() else {
+            return (RunTrialAction::BudgetExhausted, None);
+        };
+
+        emit_progress(step, label.clone(), cp, None, on_progress);
+        let params = BenchRunParams::from_config(&candidate, workload);
+        match runner.run_bench(&params, rem) {
+            Ok(meas) => {
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let tg_delta = pct_delta(meas.tg_tokens_per_sec, best_meas.tg_tokens_per_sec);
+                let pp_delta = pct_delta(meas.pp_tokens_per_sec, best_meas.pp_tokens_per_sec);
+                let accepted = accept_pred(&meas, best_meas);
+                let outcome = if accepted {
+                    *best_config = candidate.clone();
+                    *best_meas = meas.clone();
+                    cp.current_best_config = Some(best_config.clone());
+                    cp.current_best_measurement = Some(best_meas.clone());
+                    TrialOutcome::Accepted
+                } else if tg_delta > 0.0 || pp_delta > 0.0 {
+                    TrialOutcome::RejectedNoise
+                } else {
+                    TrialOutcome::RejectedSlower
+                };
+                let trial = BenchTrial {
+                    step,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: Some(meas),
+                    outcome,
+                    tg_delta_percent: Some(tg_delta),
+                    pp_delta_percent: Some(pp_delta),
+                    note: None,
+                };
+                cp.completed_trials.push(trial.clone());
+                save_cp(cp);
+                emit_progress(step, label, cp, Some(trial), on_progress);
+                (RunTrialAction::Continue, None)
+            }
+            Err(BenchFailureKind::Cancelled) => {
+                save_cp(cp);
+                (RunTrialAction::Cancelled, Some(BenchFailureKind::Cancelled))
+            }
+            Err(BenchFailureKind::Timeout) => {
+                save_cp(cp);
+                (
+                    RunTrialAction::BudgetExhausted,
+                    Some(BenchFailureKind::Timeout),
+                )
+            }
+            Err(BenchFailureKind::OutOfMemory { detail }) => {
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let trial = BenchTrial {
+                    step,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: None,
+                    outcome: TrialOutcome::OutOfMemory,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail.clone()),
+                };
+                cp.completed_trials.push(trial.clone());
+                save_cp(cp);
+                emit_progress(step, label, cp, Some(trial), on_progress);
+                (
+                    RunTrialAction::Continue,
+                    Some(BenchFailureKind::OutOfMemory { detail }),
+                )
+            }
+            Err(err) => {
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let detail = err.to_string();
+                let trial = BenchTrial {
+                    step,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: None,
+                    outcome: TrialOutcome::Failed,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                cp.completed_trials.push(trial.clone());
+                save_cp(cp);
+                emit_progress(step, label, cp, Some(trial), on_progress);
+                (RunTrialAction::Continue, Some(err))
+            }
+        }
+    }
+
+    // Acceptance predicates honoring the 3% noise threshold (Section 6.5).
+    fn accept_tg(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
+        cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
+            && cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * 0.70
+    }
+    fn accept_pp(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
+        cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
+            && cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * 0.97
+    }
+    fn accept_kv(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
+        cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
+            && cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * 0.85
+    }
+
+    // Step 1: Threads
+    if cp.current_step_index <= 1 && !budget_exhausted {
+        for t in thread_cands {
+            let mut cand = best_config.clone();
+            cand.threads = Some(t);
+            let (action, _) = try_candidate(
+                TunerStep::Threads,
+                format!("Threads: -t {t}"),
+                cand,
+                accept_tg,
+                &workload,
+                runner,
+                &mut cp,
+                &mut best_config,
+                &mut best_meas,
+                &mut tested_set,
+                &remaining_budget,
+                &save_cp,
+                &mut emit_progress,
+                &mut on_progress,
+            );
+            match action {
+                RunTrialAction::Continue => {}
+                RunTrialAction::BudgetExhausted => {
+                    budget_exhausted = true;
+                    break;
+                }
+                RunTrialAction::Cancelled => {
+                    return Ok(TunerOutcome::Cancelled {
+                        checkpoint: Box::new(cp),
+                    });
+                }
+            }
+        }
+        if !budget_exhausted {
+            cp.current_step_index = 2;
+            save_cp(&mut cp);
+        }
+    }
+
+    // Step 2: GPU Layers (0, half, max_fitting) with OOM ceiling & backoff
+    if cp.current_step_index <= 2 && !budget_exhausted {
+        let mut last_ok_ngl = best_config.gpu_layers.unwrap_or(0);
+        for ngl in gpu_cands {
+            if cp.oom_ngl_ceiling.is_some_and(|ceil| ngl >= ceil) {
+                continue;
+            }
+            let mut cand = best_config.clone();
+            cand.gpu_layers = Some(ngl);
+            let (action, err) = try_candidate(
+                TunerStep::GpuLayers,
+                format!("GPU layers: -ngl {ngl}"),
+                cand,
+                accept_tg,
+                &workload,
+                runner,
+                &mut cp,
+                &mut best_config,
+                &mut best_meas,
+                &mut tested_set,
+                &remaining_budget,
+                &save_cp,
+                &mut emit_progress,
+                &mut on_progress,
+            );
+            match action {
+                RunTrialAction::Continue => {
+                    if let Some(BenchFailureKind::OutOfMemory { .. }) = err {
+                        cp.oom_ngl_ceiling =
+                            Some(cp.oom_ngl_ceiling.map_or(ngl, |prev| prev.min(ngl)));
+                        cp.warnings.push(format!(
+                            "Discarded -ngl {ngl} after out-of-memory error; backing off."
+                        ));
+                        let mid = (last_ok_ngl + ngl) / 2;
+                        if mid > last_ok_ngl && mid < ngl {
+                            let mut backoff = best_config.clone();
+                            backoff.gpu_layers = Some(mid);
+                            let (b_action, _) = try_candidate(
+                                TunerStep::GpuLayers,
+                                format!("GPU layers backoff: -ngl {mid}"),
+                                backoff,
+                                accept_tg,
+                                &workload,
+                                runner,
+                                &mut cp,
+                                &mut best_config,
+                                &mut best_meas,
+                                &mut tested_set,
+                                &remaining_budget,
+                                &save_cp,
+                                &mut emit_progress,
+                                &mut on_progress,
+                            );
+                            match b_action {
+                                RunTrialAction::Continue => {}
+                                RunTrialAction::BudgetExhausted => {
+                                    budget_exhausted = true;
+                                    break;
+                                }
+                                RunTrialAction::Cancelled => {
+                                    return Ok(TunerOutcome::Cancelled {
+                                        checkpoint: Box::new(cp),
+                                    });
+                                }
+                            }
+                        }
+                    } else if err.is_none() {
+                        last_ok_ngl = ngl;
+                    }
+                }
+                RunTrialAction::BudgetExhausted => {
+                    budget_exhausted = true;
+                    break;
+                }
+                RunTrialAction::Cancelled => {
+                    return Ok(TunerOutcome::Cancelled {
+                        checkpoint: Box::new(cp),
+                    });
+                }
+            }
+        }
+        if !budget_exhausted {
+            cp.current_step_index = 3;
+            save_cp(&mut cp);
+        }
+    }
+
+    // Step 3: Batch (-b) and Ubatch (-ub)
+    if cp.current_step_index <= 3 && !budget_exhausted {
+        let ctx_cap = best_config.ctx_size.unwrap_or(8192);
+        let b_cands = batch_candidates(ctx_cap);
+        for b in b_cands {
+            let mut cand = best_config.clone();
+            cand.batch_size = Some(b);
+            if cand.ubatch_size.is_some_and(|ub| ub > b) {
+                cand.ubatch_size = Some(b);
+            }
+            let (action, _) = try_candidate(
+                TunerStep::BatchSize,
+                format!("Batch size: -b {b}"),
+                cand,
+                accept_pp,
+                &workload,
+                runner,
+                &mut cp,
+                &mut best_config,
+                &mut best_meas,
+                &mut tested_set,
+                &remaining_budget,
+                &save_cp,
+                &mut emit_progress,
+                &mut on_progress,
+            );
+            match action {
+                RunTrialAction::Continue => {}
+                RunTrialAction::BudgetExhausted => {
+                    budget_exhausted = true;
+                    break;
+                }
+                RunTrialAction::Cancelled => {
+                    return Ok(TunerOutcome::Cancelled {
+                        checkpoint: Box::new(cp),
+                    });
+                }
+            }
+        }
+
+        if !budget_exhausted {
+            let best_b = best_config.batch_size.unwrap_or(1024);
+            let ub_cands = batch_candidates(best_b);
+            for ub in ub_cands {
+                let mut cand = best_config.clone();
+                cand.ubatch_size = Some(ub);
+                let (action, _) = try_candidate(
+                    TunerStep::UbatchSize,
+                    format!("Micro-batch size: -ub {ub}"),
+                    cand,
+                    accept_pp,
+                    &workload,
+                    runner,
+                    &mut cp,
+                    &mut best_config,
+                    &mut best_meas,
+                    &mut tested_set,
+                    &remaining_budget,
+                    &save_cp,
+                    &mut emit_progress,
+                    &mut on_progress,
+                );
+                match action {
+                    RunTrialAction::Continue => {}
+                    RunTrialAction::BudgetExhausted => {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    RunTrialAction::Cancelled => {
+                        return Ok(TunerOutcome::Cancelled {
+                            checkpoint: Box::new(cp),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !budget_exhausted {
+            cp.current_step_index = 4;
+            save_cp(&mut cp);
+        }
+    }
+
+    // Step 4: Flash Attention (On vs Off)
+    if cp.current_step_index <= 4 && !budget_exhausted && caps.supports_flash_attn() {
+        let alt_fa = match best_config.flash_attn {
+            Some(FlashAttnMode::On) => FlashAttnMode::Off,
+            _ => FlashAttnMode::On,
+        };
+        let mut cand = best_config.clone();
+        cand.flash_attn = Some(alt_fa);
+        let fa_pred = if input.options.goal == OptimizationGoal::LongContext {
+            accept_pp
+        } else {
+            accept_tg
+        };
+        let (action, _) = try_candidate(
+            TunerStep::FlashAttn,
+            format!("Flash Attention: -fa {}", alt_fa.llama_flag_value()),
+            cand,
+            fa_pred,
+            &workload,
+            runner,
+            &mut cp,
+            &mut best_config,
+            &mut best_meas,
+            &mut tested_set,
+            &remaining_budget,
+            &save_cp,
+            &mut emit_progress,
+            &mut on_progress,
+        );
+        match action {
+            RunTrialAction::Continue => {
+                cp.current_step_index = 5;
+                save_cp(&mut cp);
+            }
+            RunTrialAction::BudgetExhausted => budget_exhausted = true,
+            RunTrialAction::Cancelled => {
+                return Ok(TunerOutcome::Cancelled {
+                    checkpoint: Box::new(cp),
+                });
+            }
+        }
+    }
+
+    // Step 5: KV Cache (f16 by default; q8_0 only if f16 didn't fit or user allowed quality trade-off)
+    if cp.current_step_index <= 5
+        && !budget_exhausted
+        && caps.supports_kv_cache_type()
+        && (!f16_plan.fits || input.options.allow_kv_quality_loss)
+    {
+        let current_kv = best_config.cache_type_k.unwrap_or(KvCacheType::F16);
+        let alt_kv = if current_kv == KvCacheType::Q8_0 {
+            KvCacheType::F16
+        } else {
+            KvCacheType::Q8_0
+        };
+        let mut cand = best_config.clone();
+        cand.cache_type_k = Some(alt_kv);
+        cand.cache_type_v = Some(alt_kv);
+        let (action, _) = try_candidate(
+            TunerStep::KvCache,
+            format!("KV Cache: -ctk/-ctv {}", alt_kv.llama_flag_value()),
+            cand,
+            accept_kv,
+            &workload,
+            runner,
+            &mut cp,
+            &mut best_config,
+            &mut best_meas,
+            &mut tested_set,
+            &remaining_budget,
+            &save_cp,
+            &mut emit_progress,
+            &mut on_progress,
+        );
+        match action {
+            RunTrialAction::Continue => {
+                cp.current_step_index = 6;
+                save_cp(&mut cp);
+            }
+            RunTrialAction::BudgetExhausted => budget_exhausted = true,
+            RunTrialAction::Cancelled => {
+                return Ok(TunerOutcome::Cancelled {
+                    checkpoint: Box::new(cp),
+                });
+            }
+        }
+    }
+
+    // Generate the 3 profiles & final report from measured trials.
+    emit_progress(
+        TunerStep::GeneratingProfiles,
+        "Generating Fast, Long Context, and Lightweight profiles".to_owned(),
+        &cp,
+        None,
+        &mut on_progress,
+    );
+
+    let elapsed_ms = total_elapsed_ms();
+    let power_state = input.hardware.power.as_option().copied();
+    let throttling_detected = cp
+        .completed_trials
+        .iter()
+        .filter_map(|t| t.measurement.as_ref())
+        .any(|m| m.throttling_detected);
+
+    let mut warnings = cp.warnings.clone();
+    if budget_exhausted {
+        warnings.push(format!(
+            "Time budget ({budget_secs}s) reached; finalized using best measured configuration so far."
+        ));
+    }
+    if throttling_detected {
+        warnings.push(
+            "Thermal or power throttling detected during benchmark repetitions (generation speed dropped >10% across runs)."
+                .to_owned(),
+        );
+    }
+
+    let profiles = generate_three_profiles(
+        input.hardware,
+        input.model,
+        input.supported_server_flags,
+        engine_ver,
+        &best_config,
+        &best_meas,
+        &cp.completed_trials,
+    );
+
+    let selected_profile = profiles
+        .iter()
+        .find(|p| p.profile.goal == input.options.goal)
+        .unwrap_or(&profiles[0]);
+    let chosen_config = selected_profile.profile.config.clone();
+    let chosen_pp_tps = selected_profile
+        .profile
+        .bench_result
+        .as_ref()
+        .map_or(best_meas.pp_tokens_per_sec, |b| b.pp_tokens_per_sec);
+    let chosen_tg_tps = selected_profile
+        .profile
+        .bench_result
+        .as_ref()
+        .map_or(best_meas.tg_tokens_per_sec, |b| b.tg_tokens_per_sec);
+
+    let tg_improvement_percent =
+        pct_delta(best_meas.tg_tokens_per_sec, baseline_meas.tg_tokens_per_sec);
+    let pp_improvement_percent =
+        pct_delta(best_meas.pp_tokens_per_sec, baseline_meas.pp_tokens_per_sec);
+    let heuristic_was_already_best =
+        config_bench_signature(&best_config) == config_bench_signature(&baseline_config);
+
+    let alternatives = build_estimated_alternatives(
+        input.hardware,
+        input.model,
+        &best_config,
+        &best_meas,
+        &cp.completed_trials,
+        &profiles,
+    );
+
+    let report = TunerReport {
+        schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+        cache_key: cache_key.clone(),
+        cache_key_digest: cache_key.digest(),
+        from_cache: false,
+        completed: !budget_exhausted,
+        budget_exhausted,
+        selected_goal: input.options.goal,
+        model_name: input
+            .model
+            .metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| input.model.metadata.architecture.clone()),
+        quantization: input.model.metadata.quantization.display_name(),
+        engine_version: engine_ver.map(str::to_owned),
+        power_state,
+        extended_thermal_test: workload.extended_for_throttling,
+        throttling_detected,
+        elapsed_ms,
+        baseline_config,
+        baseline_pp_tps: baseline_meas.pp_tokens_per_sec,
+        baseline_tg_tps: baseline_meas.tg_tokens_per_sec,
+        chosen_config,
+        chosen_pp_tps,
+        chosen_tg_tps,
+        tg_improvement_percent,
+        pp_improvement_percent,
+        heuristic_was_already_best,
+        profiles,
+        trials: cp.completed_trials.clone(),
+        alternatives,
+        warnings,
+    };
+
+    if !budget_exhausted {
+        if let Some(cache_path) = input.cache_path.as_deref() {
+            let mut store = BenchCacheStore::load_from_path(cache_path).unwrap_or_default();
+            store.upsert(cache_key, report.clone());
+            store.save_to_path(cache_path)?;
+        }
+
+        if let Some(cp_path) = input.checkpoint_path.as_deref() {
+            let _ = TunerCheckpoint::remove_file(cp_path);
+        }
+    }
+
+    on_progress(TunerProgressEvent {
+        phase: TunerStep::Completed,
+        completed_trials: u32::try_from(report.trials.len()).unwrap_or(0),
+        estimated_total_trials: u32::try_from(report.trials.len()).unwrap_or(0),
+        percent: 100.0,
+        elapsed_secs: elapsed_ms / 1000,
+        budget_secs,
+        current_candidate_label: "Optimization complete".to_owned(),
+        baseline_tg: Some(report.baseline_tg_tps),
+        best_tg: Some(report.chosen_tg_tps),
+        best_pp: Some(report.chosen_pp_tps),
+        last_trial: report.trials.last().cloned(),
+        resumed_from_checkpoint,
+    });
+
+    Ok(TunerOutcome::Completed(Box::new(report)))
+}
+
+/// Derives the three built-in profiles (`Fast`, `Long Context`, `Lightweight`) from real measurements.
+pub fn generate_three_profiles(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    supported_server_flags: Option<&SupportedFlags>,
+    engine_version: Option<&str>,
+    best_config: &EngineConfig,
+    best_meas: &BenchMeasurement,
+    trials: &[BenchTrial],
+) -> Vec<TunedProfileEntry> {
+    let power_state = hardware.power.as_option().copied();
+    let now = now_unix_ms();
+
+    let to_bench_result = |cfg: &EngineConfig, meas: &BenchMeasurement| BenchResult {
+        schema: BENCH_RESULT_SCHEMA_V1.to_owned(),
+        config: cfg.clone(),
+        pp_tokens_per_sec: meas.pp_tokens_per_sec,
+        tg_tokens_per_sec: meas.tg_tokens_per_sec,
+        repetitions: meas.repetitions,
+        power_state,
+        engine_version: engine_version.map(str::to_owned),
+    };
+
+    // 1. Fast profile
+    let fast_heur = suggest_config(
+        hardware,
+        Some(model),
+        OptimizationGoal::Fast,
+        supported_server_flags,
+        &best_config.host,
+        best_config.port,
+    );
+    let mut fast_cfg = best_config.clone();
+    fast_cfg.ctx_size = fast_heur.config.ctx_size;
+    fast_cfg.no_mmap = fast_heur.config.no_mmap;
+    fast_cfg.mlock = fast_heur.config.mlock;
+    fast_cfg.cpu_moe = fast_heur.config.cpu_moe;
+    let fast_plan = plan_memory(
+        hardware,
+        model,
+        &PlanRequest {
+            target_ctx: fast_cfg.ctx_size,
+            kv_cache_type: fast_cfg.cache_type_k.unwrap_or_default(),
+            goal: Some(OptimizationGoal::Fast),
+        },
+    );
+    let fast_entry = TunedProfileEntry {
+        profile: Profile {
+            schema: PROFILE_SCHEMA_V1.to_owned(),
+            id: BUILTIN_PROFILE_FAST_ID.to_owned(),
+            name: "Fast".to_owned(),
+            goal: OptimizationGoal::Fast,
+            builtin: true,
+            description: Some(
+                "Tuned for maximum token generation throughput within safe memory limits."
+                    .to_owned(),
+            ),
+            config: fast_cfg.clone(),
+            bench_result: Some(to_bench_result(&fast_cfg, best_meas)),
+            updated_at_unix_ms: now,
+        },
+        recommended_priority: ProcessPriority::AboveNormal,
+        estimated_only: false,
+        plan: fast_plan,
+    };
+
+    // 2. Long Context profile: pick highest-pp trial keeping >=85% of best tg, apply q8_0 KV if supported.
+    let long_heur = suggest_config(
+        hardware,
+        Some(model),
+        OptimizationGoal::LongContext,
+        supported_server_flags,
+        &best_config.host,
+        best_config.port,
+    );
+    let (lc_base_cfg, lc_meas) = trials
+        .iter()
+        .filter_map(|t| {
+            t.measurement
+                .as_ref()
+                .filter(|m| m.tg_tokens_per_sec >= best_meas.tg_tokens_per_sec * 0.85)
+                .map(|m| (&t.config, m))
+        })
+        .max_by(|(_, a), (_, b)| a.pp_tokens_per_sec.total_cmp(&b.pp_tokens_per_sec))
+        .map_or_else(|| (best_config.clone(), best_meas), |(c, m)| (c.clone(), m));
+
+    let mut lc_cfg = lc_base_cfg;
+    lc_cfg.cache_type_k = long_heur.config.cache_type_k;
+    lc_cfg.cache_type_v = long_heur.config.cache_type_v;
+    lc_cfg.ctx_size = long_heur.config.ctx_size;
+    if let Some(ctx) = lc_cfg.ctx_size {
+        if lc_cfg.batch_size.is_some_and(|b| b > ctx) {
+            lc_cfg.batch_size = Some(ctx);
+        }
+        if lc_cfg.ubatch_size.is_some_and(|ub| ub > ctx) {
+            lc_cfg.ubatch_size = Some(ctx);
+        }
+    }
+    lc_cfg.no_mmap = false;
+    lc_cfg.mlock = false;
+    let lc_plan = plan_memory(
+        hardware,
+        model,
+        &PlanRequest {
+            target_ctx: lc_cfg.ctx_size,
+            kv_cache_type: lc_cfg.cache_type_k.unwrap_or_default(),
+            goal: Some(OptimizationGoal::LongContext),
+        },
+    );
+    let lc_entry = TunedProfileEntry {
+        profile: Profile {
+            schema: PROFILE_SCHEMA_V1.to_owned(),
+            id: BUILTIN_PROFILE_LONG_CONTEXT_ID.to_owned(),
+            name: "Long Context".to_owned(),
+            goal: OptimizationGoal::LongContext,
+            builtin: true,
+            description: Some(
+                "Maximizes context window up to 32K using tuned batch/attention settings and q8_0 KV cache."
+                    .to_owned(),
+            ),
+            config: lc_cfg.clone(),
+            bench_result: Some(to_bench_result(&lc_cfg, lc_meas)),
+            updated_at_unix_ms: now,
+        },
+        recommended_priority: ProcessPriority::AboveNormal,
+        estimated_only: false,
+        plan: lc_plan,
+    };
+
+    // 3. Lightweight profile: cap threads near half physical cores, 2K context, no mlock, Normal priority.
+    let light_heur = suggest_config(
+        hardware,
+        Some(model),
+        OptimizationGoal::Lightweight,
+        supported_server_flags,
+        &best_config.host,
+        best_config.port,
+    );
+    let light_thread_cap = light_heur.config.threads.unwrap_or(2);
+    let measured_light = trials
+        .iter()
+        .filter_map(|t| {
+            let t_threads = t.config.threads.unwrap_or(light_thread_cap);
+            t.measurement
+                .as_ref()
+                .filter(|_| t_threads <= light_thread_cap)
+                .map(|m| (&t.config, m))
+        })
+        .max_by(|(_, a), (_, b)| a.tg_tokens_per_sec.total_cmp(&b.tg_tokens_per_sec));
+
+    let (mut light_cfg, light_meas, light_estimated) = match measured_light {
+        Some((cfg, meas)) => (cfg.clone(), meas.clone(), false),
+        None => {
+            let mut est_meas = best_meas.clone();
+            let base_t = best_config.threads.unwrap_or(light_thread_cap).max(1) as f64;
+            let scale = ((light_thread_cap as f64) / base_t).clamp(0.45, 1.0);
+            est_meas.tg_tokens_per_sec *= 0.85 + 0.15 * scale;
+            est_meas.pp_tokens_per_sec *= 0.65 + 0.35 * scale;
+            (best_config.clone(), est_meas, true)
+        }
+    };
+    light_cfg.threads = Some(light_thread_cap);
+    light_cfg.ctx_size = light_heur.config.ctx_size;
+    light_cfg.batch_size = Some(light_cfg.batch_size.unwrap_or(512).min(512));
+    light_cfg.ubatch_size = Some(light_cfg.ubatch_size.unwrap_or(256).min(256));
+    light_cfg.cache_type_k = light_heur.config.cache_type_k;
+    light_cfg.cache_type_v = light_heur.config.cache_type_v;
+    light_cfg.no_mmap = false;
+    light_cfg.mlock = false;
+    let light_plan = plan_memory(
+        hardware,
+        model,
+        &PlanRequest {
+            target_ctx: light_cfg.ctx_size,
+            kv_cache_type: light_cfg.cache_type_k.unwrap_or_default(),
+            goal: Some(OptimizationGoal::Lightweight),
+        },
+    );
+    let light_entry = TunedProfileEntry {
+        profile: Profile {
+            schema: PROFILE_SCHEMA_V1.to_owned(),
+            id: BUILTIN_PROFILE_LIGHTWEIGHT_ID.to_owned(),
+            name: "Lightweight".to_owned(),
+            goal: OptimizationGoal::Lightweight,
+            builtin: true,
+            description: Some(
+                "Limits threads, context (2K), and memory locking for cooler, quieter multitasking."
+                    .to_owned(),
+            ),
+            config: light_cfg.clone(),
+            bench_result: Some(to_bench_result(&light_cfg, &light_meas)),
+            updated_at_unix_ms: now,
+        },
+        recommended_priority: ProcessPriority::Normal,
+        estimated_only: light_estimated,
+        plan: light_plan,
+    };
+
+    vec![fast_entry, lc_entry, light_entry]
+}
+
+/// Builds estimated and measured alternatives for the final autotuner report (Section 6.5).
+pub fn build_estimated_alternatives(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    best_config: &EngineConfig,
+    best_meas: &BenchMeasurement,
+    trials: &[BenchTrial],
+    profiles: &[TunedProfileEntry],
+) -> Vec<EstimatedAlternative> {
+    let mut alts = Vec::new();
+    let cur_bpw = model
+        .metadata
+        .quantization
+        .approx_bits_per_weight()
+        .unwrap_or(4.85);
+
+    // 1. Lower quantization projections (up to 2).
+    for lower_q in model
+        .metadata
+        .quantization
+        .next_lower_candidates()
+        .into_iter()
+        .take(2)
+    {
+        let alt_bpw = lower_q.approx_bits_per_weight().unwrap_or(cur_bpw);
+        if alt_bpw <= 0.0 || alt_bpw >= cur_bpw {
+            continue;
+        }
+        let ratio = cur_bpw / alt_bpw;
+        let tg_scale = (1.0 + (ratio - 1.0) * 0.78).clamp(1.05, 2.5);
+        let pp_scale = (1.0 + (ratio - 1.0) * 0.45).clamp(1.02, 1.8);
+        let est_size = ((model.file_size_bytes as f64) * (alt_bpw / cur_bpw)).round() as u64;
+        let est_tg = best_meas.tg_tokens_per_sec * tg_scale;
+        let est_pp = best_meas.pp_tokens_per_sec * pp_scale;
+
+        let mut scaled_model = model.clone();
+        scaled_model.file_size_bytes = est_size.max(1);
+        scaled_model.metadata.quantization = lower_q;
+        let alt_plan = plan_memory(
+            hardware,
+            &scaled_model,
+            &PlanRequest {
+                target_ctx: best_config.ctx_size,
+                kv_cache_type: best_config.cache_type_k.unwrap_or_default(),
+                goal: Some(OptimizationGoal::Fast),
+            },
+        );
+
+        alts.push(EstimatedAlternative {
+            kind: EstimatedAlternativeKind::LowerQuantization,
+            label: format!(
+                "With {} quantization: ~{:.1} tok/s gen (~{:.0} tok/s prompt)",
+                lower_q.display_name(),
+                est_tg,
+                est_pp
+            ),
+            quantization: Some(lower_q.display_name()),
+            estimated_tg_tps: est_tg,
+            estimated_pp_tps: est_pp,
+            estimated_size_bytes: Some(est_size),
+            max_context_tokens: Some(alt_plan.max_context_tokens),
+            is_measured: false,
+            fits: alt_plan.fits,
+        });
+    }
+
+    // 2. Long context with q8_0 KV cache if Fast uses f16 and Long Context expands context.
+    if let Some(lc) = profiles
+        .iter()
+        .find(|p| p.profile.goal == OptimizationGoal::LongContext)
+        && let Some(lc_br) = &lc.profile.bench_result
+        && best_config.cache_type_k.unwrap_or(KvCacheType::F16) == KvCacheType::F16
+    {
+        alts.push(EstimatedAlternative {
+            kind: EstimatedAlternativeKind::QuantizedKvLongContext,
+            label: format!(
+                "Long Context (q8_0 KV, max {} ctx): {:.1} tok/s gen",
+                lc.plan.max_context_tokens, lc_br.tg_tokens_per_sec
+            ),
+            quantization: None,
+            estimated_tg_tps: lc_br.tg_tokens_per_sec,
+            estimated_pp_tps: lc_br.pp_tokens_per_sec,
+            estimated_size_bytes: Some(model.file_size_bytes),
+            max_context_tokens: Some(lc.plan.max_context_tokens),
+            is_measured: !lc.estimated_only,
+            fits: lc.plan.fits,
+        });
+    }
+
+    // 3. Lightweight cooler mode
+    if let Some(light) = profiles
+        .iter()
+        .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+        && let Some(light_br) = &light.profile.bench_result
+    {
+        alts.push(EstimatedAlternative {
+            kind: EstimatedAlternativeKind::LightweightCooler,
+            label: format!(
+                "Lightweight ({} threads, 2K ctx): {:.1} tok/s gen",
+                light.profile.config.threads.unwrap_or(1),
+                light_br.tg_tokens_per_sec
+            ),
+            quantization: None,
+            estimated_tg_tps: light_br.tg_tokens_per_sec,
+            estimated_pp_tps: light_br.pp_tokens_per_sec,
+            estimated_size_bytes: Some(model.file_size_bytes),
+            max_context_tokens: light.profile.config.ctx_size,
+            is_measured: !light.estimated_only,
+            fits: light.plan.fits,
+        });
+    }
+
+    // 4. CPU-only vs GPU-offload measured comparison if both were tested in Step 2.
+    if best_config.gpu_layers.unwrap_or(0) > 0 {
+        if let Some(cpu_trial) = trials.iter().find(|t| {
+            t.step == TunerStep::GpuLayers
+                && t.config.gpu_layers == Some(0)
+                && t.measurement.is_some()
+        }) && let Some(cpu_meas) = &cpu_trial.measurement
+        {
+            alts.push(EstimatedAlternative {
+                kind: EstimatedAlternativeKind::CpuOnlyFallback,
+                label: format!(
+                    "CPU-only (-ngl 0): {:.1} tok/s gen ({:.0} tok/s prompt)",
+                    cpu_meas.tg_tokens_per_sec, cpu_meas.pp_tokens_per_sec
+                ),
+                quantization: None,
+                estimated_tg_tps: cpu_meas.tg_tokens_per_sec,
+                estimated_pp_tps: cpu_meas.pp_tokens_per_sec,
+                estimated_size_bytes: Some(model.file_size_bytes),
+                max_context_tokens: best_config.ctx_size,
+                is_measured: true,
+                fits: true,
+            });
+        }
+    } else if let Some(gpu_trial) = trials
+        .iter()
+        .filter(|t| t.config.gpu_layers.unwrap_or(0) > 0 && t.measurement.is_some())
+        .max_by(|a, b| {
+            a.measurement
+                .as_ref()
+                .map_or(0.0, |m| m.tg_tokens_per_sec)
+                .total_cmp(&b.measurement.as_ref().map_or(0.0, |m| m.tg_tokens_per_sec))
+        })
+        && let Some(gpu_meas) = &gpu_trial.measurement
+    {
+        alts.push(EstimatedAlternative {
+            kind: EstimatedAlternativeKind::GpuOffload,
+            label: format!(
+                "With GPU offload (-ngl {}): {:.1} tok/s gen",
+                gpu_trial.config.gpu_layers.unwrap_or(0),
+                gpu_meas.tg_tokens_per_sec
+            ),
+            quantization: None,
+            estimated_tg_tps: gpu_meas.tg_tokens_per_sec,
+            estimated_pp_tps: gpu_meas.pp_tokens_per_sec,
+            estimated_size_bytes: Some(model.file_size_bytes),
+            max_context_tokens: best_config.ctx_size,
+            is_measured: true,
+            fits: true,
+        });
+    }
+
+    alts
+}
+
+fn pct_delta(candidate: f64, reference: f64) -> f64 {
+    if reference <= 0.0 {
+        0.0
+    } else {
+        ((candidate - reference) / reference) * 100.0
+    }
+}
+
+fn config_summary(cfg: &EngineConfig) -> String {
+    format!(
+        "t={}, ngl={}, b={}, ub={}, fa={}, kv={}",
+        cfg.threads
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        cfg.gpu_layers
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        cfg.batch_size
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        cfg.ubatch_size
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        cfg.flash_attn
+            .map_or("auto", FlashAttnMode::llama_flag_value),
+        cfg.cache_type_k
+            .unwrap_or(KvCacheType::F16)
+            .llama_flag_value(),
+    )
+}
+
+fn config_bench_signature(cfg: &EngineConfig) -> String {
+    format!(
+        "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|ncmoe={:?}",
+        cfg.threads,
+        cfg.gpu_layers,
+        cfg.batch_size,
+        cfg.ubatch_size,
+        cfg.flash_attn,
+        cfg.cache_type_k,
+        cfg.cache_type_v,
+        cfg.no_mmap,
+        cfg.mlock,
+        cfg.n_cpu_moe
+    )
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut os_name = path.as_os_str().to_os_string();
+    os_name.push(".tmp");
+    let tmp_path = PathBuf::from(os_name);
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::gguf::{GgufMetadata, QuantizationType};
+    use crate::hardware::{CpuInfo, Detected, GpuInfo, GpuKind, GpuSource, OsInfo, RamInfo};
+
+    const REAL_BENCH_HELP_B13091: &str = "\
+usage: llama-bench.exe [options]
+  -h, --help
+  --version
+  -r, --repetitions <n>
+  -o, --output <csv|json|jsonl|md|sql>
+  --no-warmup
+  --offline
+  -m, --model <filename>
+  -p, --n-prompt <n>
+  -n, --n-gen <n>
+  -d, --n-depth <n>
+  -b, --batch-size <n>
+  -ub, --ubatch-size <n>
+  -ctk, --cache-type-k <t>
+  -ctv, --cache-type-v <t>
+  -t, --threads <n>
+  -ngl, --n-gpu-layers <n>
+  -ncmoe, --n-cpu-moe <n>
+  -fa, --flash-attn <on|off|auto>
+  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>
+  -ot --override-tensor <expr>
+";
+
+    fn sample_hw(power: PowerState, dedicated_vram_gib: Option<u64>) -> HardwareFingerprint {
+        let mut gpus = Vec::new();
+        if let Some(vram) = dedicated_vram_gib {
+            gpus.push(GpuInfo {
+                name: "NVIDIA GeForce RTX 4070".to_owned(),
+                vendor: Some("NVIDIA".to_owned()),
+                kind: GpuKind::Dedicated,
+                vram_total_bytes: Detected::known(vram * 1024 * 1024 * 1024),
+                vram_free_bytes: Detected::known(vram * 1024 * 1024 * 1024),
+                shared_memory_bytes: Detected::known(8 * 1024 * 1024 * 1024),
+                backend: Detected::known("cuda".to_owned()),
+                engine_device_id: Some("CUDA0".to_owned()),
+                source: GpuSource::Merged,
+            });
+        }
+        HardwareFingerprint {
+            schema: crate::hardware::HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: CpuInfo {
+                model: Detected::known("AMD Ryzen 5 7530U".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: Detected::known(6),
+                logical_cores: Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned()],
+            },
+            ram: RamInfo {
+                total_bytes: Detected::known(32 * 1024 * 1024 * 1024),
+                available_bytes: Detected::known(20 * 1024 * 1024 * 1024),
+                speed_mts: Detected::known(3200),
+                channels: Detected::known(2),
+                memory_type: Detected::known("DDR4".to_owned()),
+                module_count: Detected::known(2),
+            },
+            gpus,
+            gpu_detection_note: None,
+            os: OsInfo {
+                family: "windows".to_owned(),
+                name: Detected::known("Windows 11".to_owned()),
+                version: Detected::known("26300".to_owned()),
+            },
+            power: Detected::known(power),
+        }
+    }
+
+    fn sample_model() -> ModelInfo {
+        ModelInfo {
+            schema: crate::gguf::MODEL_SCHEMA_V1.to_owned(),
+            path: "C:\\models\\llama-3.2-3b-q4_k_m.gguf".to_owned(),
+            file_size_bytes: 2 * 1024 * 1024 * 1024,
+            fast_hash: "deadbeef1234".to_owned(),
+            metadata: GgufMetadata {
+                version: 3,
+                tensor_count: 255,
+                metadata_kv_count: 20,
+                architecture: "llama".to_owned(),
+                name: Some("Llama-3.2-3B".to_owned()),
+                file_type: Some(15),
+                quantization: QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 28,
+                n_embd: 3072,
+                n_head: 24,
+                n_head_kv: 8,
+                key_length: Some(128),
+                value_length: Some(128),
+                context_length: 131072,
+                sliding_window: None,
+                expert_count: None,
+                expert_used_count: None,
+            },
+        }
+    }
+
+    struct MockBenchRunner {
+        caps: BenchCapabilities,
+        cancelled: AtomicBool,
+        calls: RefCell<Vec<BenchRunParams>>,
+        oom_above_ngl: Option<u32>,
+        cancel_after_calls: Option<usize>,
+        heuristic_best: bool,
+        throttling: bool,
+    }
+
+    impl MockBenchRunner {
+        fn new(caps: BenchCapabilities) -> Self {
+            Self {
+                caps,
+                cancelled: AtomicBool::new(false),
+                calls: RefCell::new(Vec::new()),
+                oom_above_ngl: None,
+                cancel_after_calls: None,
+                heuristic_best: false,
+                throttling: false,
+            }
+        }
+    }
+
+    impl BenchRunner for MockBenchRunner {
+        fn capabilities(&self) -> &BenchCapabilities {
+            &self.caps
+        }
+
+        fn run_bench(
+            &self,
+            params: &BenchRunParams,
+            _remaining_budget: Duration,
+        ) -> Result<BenchMeasurement, BenchFailureKind> {
+            let call_num = {
+                let mut guard = self.calls.borrow_mut();
+                guard.push(params.clone());
+                guard.len()
+            };
+
+            if let Some(limit) = self.cancel_after_calls
+                && call_num > limit
+            {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(BenchFailureKind::Cancelled);
+            }
+
+            if let Some(oom_ngl) = self.oom_above_ngl
+                && params.gpu_layers.unwrap_or(0) >= oom_ngl
+            {
+                return Err(BenchFailureKind::OutOfMemory {
+                    detail: "vk::OutOfDeviceMemoryError".to_owned(),
+                });
+            }
+
+            let threads = params.threads.unwrap_or(6);
+            let ngl = params.gpu_layers.unwrap_or(0);
+            let batch = params.batch_size.unwrap_or(512);
+            let ubatch = params.ubatch_size.unwrap_or(256);
+            let fa_on = params.flash_attn == Some(FlashAttnMode::On);
+            let q8_kv = params.cache_type_k == Some(KvCacheType::Q8_0);
+
+            let (tg, pp) = if self.heuristic_best {
+                let t_score = if threads == 6 { 30.0 } else { 28.0 };
+                let ngl_score = if ngl >= 28 { 10.0 } else { 2.0 };
+                let pp_score = if batch == 2048 && ubatch == 512 {
+                    180.0
+                } else {
+                    160.0
+                };
+                (
+                    t_score + ngl_score + if fa_on { 2.0 } else { 0.0 },
+                    pp_score,
+                )
+            } else {
+                // Make -t 5 (step from 3..12) or -t 4 faster than baseline -t 6, -b 512 faster than 2048, -fa off faster, etc.
+                let t_bonus = match threads {
+                    3 => 36.0,
+                    5 => 38.0,
+                    7 => 34.0,
+                    _ => 30.0,
+                };
+                let ngl_bonus = if ngl >= 28 {
+                    16.0
+                } else if ngl >= 14 {
+                    12.0
+                } else {
+                    0.0
+                };
+                let kv_bonus = if q8_kv { 3.5 } else { 0.0 };
+                let fa_bonus = if fa_on { 0.0 } else { 3.0 };
+                let pp_base = match (batch, ubatch) {
+                    (512, 256) => 240.0,
+                    (512, _) => 210.0,
+                    (1024, _) => 195.0,
+                    _ => 170.0,
+                };
+                (
+                    t_bonus + ngl_bonus + kv_bonus + fa_bonus,
+                    pp_base + (ngl as f64) * 2.0,
+                )
+            };
+
+            let tg_samples = if self.throttling {
+                vec![tg * 1.15, tg, tg * 0.85]
+            } else {
+                vec![tg * 0.99, tg, tg * 1.01]
+            };
+
+            Ok(BenchMeasurement {
+                pp_tokens_per_sec: pp,
+                tg_tokens_per_sec: tg,
+                pp_samples: vec![pp * 0.99, pp, pp * 1.01],
+                tg_samples,
+                repetitions: params.repetitions,
+                n_prompt: params.n_prompt,
+                n_gen: params.n_gen,
+                warmup_discarded: true,
+                elapsed_ms: 25,
+                throttling_detected: self.throttling,
+                build_number: Some(13091),
+                build_commit: Some("7c02357ab".to_owned()),
+                backends: Some("Vulkan".to_owned()),
+            })
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn computes_exact_median_and_parses_llama_bench_json() {
+        assert_eq!(compute_median(&[10.0, 30.0, 20.0]), Some(20.0));
+        assert_eq!(compute_median(&[10.0, 20.0, 30.0, 40.0]), Some(25.0));
+        assert_eq!(compute_median(&[]), None);
+
+        let raw_json = r#"
+[
+  {
+    "build_commit": "7c02357ab",
+    "build_number": 13091,
+    "backends": "Vulkan",
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 152.5,
+    "samples_ts": [150.0, 160.0, 151.0]
+  },
+  {
+    "build_commit": "7c02357ab",
+    "build_number": 13091,
+    "backends": "Vulkan",
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 25.0,
+    "samples_ts": [28.0, 25.0, 23.0]
+  }
+]
+"#;
+        let parsed = parse_llama_bench_json(raw_json).expect("parse json");
+        assert_eq!(parsed.pp_tokens_per_sec, 151.0);
+        assert_eq!(parsed.tg_tokens_per_sec, 25.0);
+        assert_eq!(parsed.repetitions, 3);
+        assert!(parsed.throttling_detected);
+        assert_eq!(parsed.build_number, Some(13091));
+    }
+
+    #[test]
+    fn detects_oom_and_builds_bench_args_from_b13091_help() {
+        assert!(is_oom_output("ggml_vulkan: vk::OutOfDeviceMemoryError", ""));
+        assert!(is_oom_output("", "CUDA error: out of memory"));
+        assert!(!is_oom_output("model loaded successfully", ""));
+
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        assert!(caps.has_no_warmup);
+        assert!(caps.has_offline);
+        assert!(caps.has_load_mode);
+        assert!(!caps.flash_attn_numeric);
+
+        let params = BenchRunParams {
+            model_path: "model.gguf".to_owned(),
+            threads: Some(6),
+            gpu_layers: Some(28),
+            batch_size: Some(512),
+            ubatch_size: Some(256),
+            flash_attn: Some(FlashAttnMode::On),
+            cache_type_k: Some(KvCacheType::Q8_0),
+            cache_type_v: Some(KvCacheType::Q8_0),
+            no_mmap: true,
+            mlock: true,
+            n_cpu_moe: None,
+            override_tensors: Vec::new(),
+            n_prompt: 512,
+            n_gen: 128,
+            repetitions: 3,
+            n_depth: 0,
+        };
+        let args = build_llama_bench_args(&params, Some(&caps), false);
+        assert!(args.contains(&"--offline".to_owned()));
+        assert!(!args.contains(&"--no-warmup".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-lm", "mlock"]));
+        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(args.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+    }
+
+    #[test]
+    fn thread_and_gpu_candidates_respect_section_6_5_rules() {
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let threads = thread_candidates(&hw);
+        // 6 physical, 12 logical -> [3, 5, 6, 7, 9, 11, 12] capped <= 6
+        assert!(threads.len() <= 6);
+        assert!(threads.contains(&3));
+        assert!(threads.contains(&6));
+        assert!(threads.contains(&12));
+
+        let model = sample_model();
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        let gpus = gpu_layers_candidates(&hw, &model, &plan, &["cuda".to_owned()]);
+        assert_eq!(gpus, vec![0, 14, 28]);
+
+        let cpu_only = gpu_layers_candidates(&hw, &model, &plan, &["cpu".to_owned()]);
+        assert!(cpu_only.is_empty() || !hw.gpus.is_empty());
+    }
+
+    #[test]
+    fn autotuner_improves_config_caches_and_generates_three_profiles() {
+        let dir = std::env::temp_dir().join(format!("speedia_tuner_core_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("bench_cache.json");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cuda".to_owned()],
+        );
+        let runner = MockBenchRunner::new(caps);
+        let mut progress_count = 0_u32;
+
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: Some(cache_path.clone()),
+            checkpoint_path: Some(cp_path.clone()),
+        };
+
+        let outcome = run_autotune(&input, &runner, |_| progress_count += 1).expect("run autotune");
+        let report = match outcome {
+            TunerOutcome::Completed(r) => r,
+            TunerOutcome::Cancelled { .. } => panic!("expected completion"),
+        };
+
+        assert!(!report.from_cache);
+        assert!(!report.heuristic_was_already_best);
+        assert!(report.chosen_tg_tps > report.baseline_tg_tps);
+        assert!(report.tg_improvement_percent >= 3.0);
+        assert_eq!(report.profiles.len(), 3);
+        assert!(!report.alternatives.is_empty());
+        assert!(cache_path.is_file());
+        assert!(!cp_path.exists());
+        assert!(progress_count > 0);
+        // KV f16 fits comfortably and allow_kv_quality_loss is false -> KvCache step skipped.
+        assert!(!report.trials.iter().any(|t| t.step == TunerStep::KvCache));
+
+        // Second run hits cache without invoking MockBenchRunner.
+        let calls_before = runner.calls.borrow().len();
+        let cached_outcome = run_autotune(&input, &runner, |_| {}).expect("cached run");
+        let cached_report = match cached_outcome {
+            TunerOutcome::Completed(r) => r,
+            TunerOutcome::Cancelled { .. } => panic!("expected cached completion"),
+        };
+        assert!(cached_report.from_cache);
+        assert_eq!(runner.calls.borrow().len(), calls_before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autotuner_handles_oom_backoff_cancel_resume_and_battery_throttling() {
+        let dir = std::env::temp_dir().join(format!("speedia_tuner_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("bench_cache.json");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Battery, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cuda".to_owned()],
+        );
+
+        let mut runner1 = MockBenchRunner::new(caps.clone());
+        runner1.oom_above_ngl = Some(28);
+        runner1.cancel_after_calls = Some(4);
+
+        let input1 = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                allow_kv_quality_loss: true,
+                ..TunerOptions::default()
+            },
+            cache_path: Some(cache_path.clone()),
+            checkpoint_path: Some(cp_path.clone()),
+        };
+
+        let cancelled = run_autotune(&input1, &runner1, |_| {}).expect("cancel mid-run");
+        assert!(matches!(cancelled, TunerOutcome::Cancelled { .. }));
+        assert!(cp_path.is_file());
+
+        // Resume with no cancellation and throttling enabled.
+        let mut runner2 = MockBenchRunner::new(caps);
+        runner2.oom_above_ngl = Some(28);
+        runner2.throttling = true;
+
+        let input2 = TunerInput {
+            options: TunerOptions {
+                resume: true,
+                allow_kv_quality_loss: true,
+                ..TunerOptions::default()
+            },
+            ..input1
+        };
+
+        let resumed = run_autotune(&input2, &runner2, |_| {}).expect("resume autotune");
+        let report = match resumed {
+            TunerOutcome::Completed(r) => r,
+            TunerOutcome::Cancelled { .. } => panic!("expected completion after resume"),
+        };
+
+        assert!(report.extended_thermal_test);
+        assert!(report.throttling_detected);
+        assert_eq!(report.power_state, Some(PowerState::Battery));
+        assert!(report.trials.iter().any(|t| t.step == TunerStep::KvCache));
+        assert!(
+            report
+                .trials
+                .iter()
+                .any(|t| t.outcome == TrialOutcome::OutOfMemory)
+        );
+        assert!(!cp_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autotuner_confirms_when_heuristic_is_already_best() {
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cuda".to_owned()],
+        );
+        let mut runner = MockBenchRunner::new(caps);
+        runner.heuristic_best = true;
+
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let outcome = run_autotune(&input, &runner, |_| {}).expect("heuristic best");
+        let TunerOutcome::Completed(report) = outcome else {
+            panic!("expected completion");
+        };
+        assert!(report.heuristic_was_already_best);
+        assert_eq!(report.tg_improvement_percent, 0.0);
+    }
+}

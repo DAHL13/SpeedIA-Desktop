@@ -111,6 +111,16 @@ impl SpeediaPaths {
         self.config_dir.join("profiles.json")
     }
 
+    /// Path to persisted autotuner benchmark cache (`bench_cache.json`).
+    pub fn bench_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("bench_cache.json")
+    }
+
+    /// Path to resumable autotuner checkpoint (`tuner_checkpoint.json`).
+    pub fn tuner_checkpoint_path(&self) -> PathBuf {
+        self.cache_dir.join("tuner_checkpoint.json")
+    }
+
     /// Default active log file path for `llama-server`.
     pub fn default_log_path(&self) -> PathBuf {
         self.logs_dir.join("llama-server.log")
@@ -146,6 +156,16 @@ mod tests {
         assert_eq!(
             resolved.profiles_path(),
             root.join("data").join("config").join("profiles.json")
+        );
+        assert_eq!(
+            resolved.bench_cache_path(),
+            root.join("data").join("cache").join("bench_cache.json")
+        );
+        assert_eq!(
+            resolved.tuner_checkpoint_path(),
+            root.join("data")
+                .join("cache")
+                .join("tuner_checkpoint.json")
         );
 
         resolved.ensure_dirs().expect("ensure dirs");
