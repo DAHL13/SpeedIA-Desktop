@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Stage 2 — Engine Management (`llama.cpp`):**
+  - `speedia-core::engine_config`: Pure `EngineConfig` (`speedia.engine_config.v1`), `--help` / `--version` runtime parsers (`parse_llama_help`, `parse_llama_version`), flag adaptation (including `-fa [on|off|auto]` vs boolean `-fa`, and `-lm`/`--load-mode` fallback for `--no-mmap`/`--mlock`), `build_command`, and `format_command_line`.
+  - `speedia-engine::paths`: Standard (`directories`) and `portable.flag` (`data/`) path resolution.
+  - `speedia-engine::download`: Runtime `ggml-org/llama.cpp` GitHub Releases API discovery with dynamic OS/arch/backend classification, HTTPS enforcement, byte-size and SHA-256 verification, Zip-Slip/path-traversal safe `.zip` and `.tar.gz` extraction, and companion `cudart-*` bundle installation.
+  - `speedia-engine::discovery`: Engine discovery across custom user paths, managed downloads, and `PATH`, plus explicit user-acceptance enforcement before executing downloaded binaries.
+  - `speedia-engine::job_object`: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) containment ensuring `llama-server` dies if SpeedIA exits or is force-killed.
+  - `speedia-engine::logs`: Thread-safe rotating file logger (`llama-server.log` + `.1`..`.3`) and bounded in-memory log buffer for UI streaming.
+  - `speedia-engine::manager` & `llama_cpp`: `EngineManager` and `LlamaCppEngine` (`Engine` trait) supporting single active model enforcement, `/health` and `/slots` polling, configurable idle unloading, optional auto-restart with attempt limit, and `tests/fixtures/fake_llama_server.rs` lifecycle integration tests.
+  - `speedia-cli`: Implemented `speedia-cli engine {list,releases,download,accept,probe}` and `speedia-cli run <model.gguf>` with `--dry-run`, lifecycle flags, and `Ctrl+C` cleanup.
+  - `src-tauri` & `ui/`: Added 13 engine IPC commands, live `engine://status` and `engine://log` events, `RunEvent::Exit` shutdown cleanup, and localized (`en`/`es`) `EnginePanel` with selector, release downloader, command preview/copy, lifecycle controls, and live log viewer.
+  - `docs/manual-testing.md`: Added Stage 2 manual integration testing guide.
 - **Stage 1 — Hardware Detection, GGUF Reader, and Memory Planner:**
   - `speedia-core::hardware`: Serializable `HardwareFingerprint` (`speedia.hardware.v1`) with `Detected<T>`, WMI `Win32_PhysicalMemory` interpreter, integrated/dedicated GPU classifier, `llama.cpp --list-devices` parser, and device merging logic.
   - `speedia-core::gguf`: Streaming GGUF v2/v3 header and metadata KV reader (`ModelInfo`, `speedia.model.v1`, `QuantizationType`, SHA-256 fast hash) that never reads tensor payloads, verified against binary fixtures in `tests/fixtures/`.

@@ -1,0 +1,355 @@
+//! Rotating file logger and bounded in-memory log buffer for `llama-server` stdout/stderr.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStderr, ChildStdout};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Default maximum log file size before rotation (5 MiB).
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Default number of rotated backup files (`llama-server.log.1` .. `.3`).
+pub const DEFAULT_MAX_ROTATED_FILES: usize = 3;
+
+/// Default in-memory ring buffer capacity for UI streaming.
+pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 2000;
+
+/// Source stream for a captured log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    System,
+}
+
+impl LogStream {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Single captured engine log line with monotonic sequence ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp_unix_ms: u64,
+    pub stream: LogStream,
+    pub line: String,
+}
+
+/// Paginated snapshot of buffered engine logs plus active log file location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSnapshot {
+    pub lines: Vec<LogEntry>,
+    pub next_seq: u64,
+    pub log_file_path: PathBuf,
+}
+
+type LogListener = Arc<dyn Fn(&LogEntry) + Send + Sync>;
+
+struct Inner {
+    log_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    current_size: u64,
+    max_file_bytes: u64,
+    max_rotated_files: usize,
+    buffer: VecDeque<LogEntry>,
+    buffer_capacity: usize,
+    next_seq: u64,
+    listener: Option<LogListener>,
+}
+
+/// Thread-safe rotating file + ring-buffer log store for the inference engine.
+#[derive(Clone)]
+pub struct EngineLogStore {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl std::fmt::Debug for EngineLogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineLogStore").finish()
+    }
+}
+
+impl EngineLogStore {
+    /// Creates a new log store writing to `log_path` with default rotation limits.
+    pub fn new(log_path: PathBuf) -> Self {
+        Self::with_limits(
+            log_path,
+            DEFAULT_MAX_LOG_BYTES,
+            DEFAULT_MAX_ROTATED_FILES,
+            DEFAULT_LOG_BUFFER_CAPACITY,
+        )
+    }
+
+    /// Creates a new log store with explicit file rotation and buffer limits.
+    pub fn with_limits(
+        log_path: PathBuf,
+        max_file_bytes: u64,
+        max_rotated_files: usize,
+        buffer_capacity: usize,
+    ) -> Self {
+        let current_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                log_path,
+                writer: None,
+                current_size,
+                max_file_bytes: max_file_bytes.max(128),
+                max_rotated_files,
+                buffer: VecDeque::with_capacity(buffer_capacity.min(256)),
+                buffer_capacity: buffer_capacity.max(16),
+                next_seq: 1,
+                listener: None,
+            })),
+        }
+    }
+
+    /// Registers a callback invoked for each newly appended log line.
+    pub fn set_listener(&self, listener: LogListener) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.listener = Some(listener);
+        }
+    }
+
+    /// Returns the active log file path.
+    pub fn log_file_path(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.log_path.clone())
+            .unwrap_or_default()
+    }
+
+    /// Appends a single log line to both the in-memory ring buffer and rotating log file.
+    pub fn append(&self, stream: LogStream, line: impl Into<String>) {
+        let line = line.into();
+        let ts_ms = now_unix_ms();
+
+        let (entry, listener) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let seq = guard.next_seq;
+            guard.next_seq += 1;
+
+            let entry = LogEntry {
+                seq,
+                timestamp_unix_ms: ts_ms,
+                stream,
+                line,
+            };
+
+            if guard.buffer.len() >= guard.buffer_capacity {
+                guard.buffer.pop_front();
+            }
+            guard.buffer.push_back(entry.clone());
+
+            write_entry_to_file(&mut guard, &entry);
+            (entry, guard.listener.clone())
+        };
+
+        if let Some(cb) = listener {
+            cb(&entry);
+        }
+    }
+
+    /// Reads buffered log entries with `seq >= since_seq` (up to `limit` entries).
+    pub fn read_since(&self, since_seq: Option<u64>, limit: usize) -> LogSnapshot {
+        let Ok(guard) = self.inner.lock() else {
+            return LogSnapshot {
+                lines: Vec::new(),
+                next_seq: 1,
+                log_file_path: PathBuf::new(),
+            };
+        };
+
+        let min_seq = since_seq.unwrap_or(0);
+        let matching: Vec<LogEntry> = guard
+            .buffer
+            .iter()
+            .filter(|e| e.seq >= min_seq)
+            .cloned()
+            .collect();
+
+        let lines = if limit > 0 && matching.len() > limit {
+            matching[matching.len() - limit..].to_vec()
+        } else {
+            matching
+        };
+
+        LogSnapshot {
+            lines,
+            next_seq: guard.next_seq,
+            log_file_path: guard.log_path.clone(),
+        }
+    }
+
+    /// Clears the in-memory ring buffer (preserving on-disk log files).
+    pub fn clear_buffer(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.buffer.clear();
+        }
+    }
+}
+
+/// Spawns two daemon reader threads draining `stdout` and `stderr` pipes into `store`.
+pub fn spawn_pipe_readers(
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    store: EngineLogStore,
+) {
+    if let Some(out) = stdout {
+        let store_out = store.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(out);
+            let mut line = String::new();
+            while let Ok(bytes) = reader.read_line(&mut line) {
+                if bytes == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                store_out.append(LogStream::Stdout, trimmed);
+                line.clear();
+            }
+        });
+    }
+
+    if let Some(err) = stderr {
+        let store_err = store;
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(err);
+            let mut line = String::new();
+            while let Ok(bytes) = reader.read_line(&mut line) {
+                if bytes == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                store_err.append(LogStream::Stderr, trimmed);
+                line.clear();
+            }
+        });
+    }
+}
+
+fn write_entry_to_file(inner: &mut Inner, entry: &LogEntry) {
+    let formatted = format!(
+        "[{}] [{}] {}\n",
+        entry.timestamp_unix_ms,
+        entry.stream.tag(),
+        entry.line
+    );
+    let bytes = formatted.as_bytes();
+
+    if inner.current_size.saturating_add(bytes.len() as u64) > inner.max_file_bytes {
+        rotate_files(inner);
+    }
+
+    if inner.writer.is_none()
+        && let Some(writer) = open_log_writer(&inner.log_path)
+    {
+        inner.writer = Some(writer);
+    }
+
+    if let Some(writer) = inner.writer.as_mut()
+        && writer.write_all(bytes).is_ok()
+    {
+        let _ = writer.flush();
+        inner.current_size = inner.current_size.saturating_add(bytes.len() as u64);
+    }
+}
+
+fn open_log_writer(path: &Path) -> Option<BufWriter<File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    Some(BufWriter::new(file))
+}
+
+fn rotate_files(inner: &mut Inner) {
+    if let Some(mut w) = inner.writer.take() {
+        let _ = w.flush();
+    }
+
+    if inner.max_rotated_files == 0 {
+        let _ = std::fs::remove_file(&inner.log_path);
+        inner.current_size = 0;
+        return;
+    }
+
+    let oldest = rotated_path(&inner.log_path, inner.max_rotated_files);
+    let _ = std::fs::remove_file(&oldest);
+
+    for idx in (1..inner.max_rotated_files).rev() {
+        let src = rotated_path(&inner.log_path, idx);
+        let dst = rotated_path(&inner.log_path, idx + 1);
+        if src.exists() {
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+
+    if inner.log_path.exists() {
+        let first = rotated_path(&inner.log_path, 1);
+        let _ = std::fs::rename(&inner.log_path, &first);
+    }
+
+    inner.current_size = 0;
+}
+
+fn rotated_path(base: &Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{index}", base.display()))
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotates_log_files_and_supports_since_pagination() {
+        let root = std::env::temp_dir().join(format!("speedia_logs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log_path = root.join("llama-server.log");
+
+        let store = EngineLogStore::with_limits(log_path.clone(), 128, 2, 16);
+        for i in 0..10 {
+            store.append(
+                LogStream::Stdout,
+                format!("line {i} with enough padding to trigger rotation"),
+            );
+        }
+
+        assert!(log_path.is_file());
+        assert!(rotated_path(&log_path, 1).is_file());
+        assert!(rotated_path(&log_path, 2).is_file());
+        assert!(!rotated_path(&log_path, 3).is_file());
+
+        let snap = store.read_since(Some(8), 10);
+        assert_eq!(snap.lines.len(), 3);
+        assert_eq!(snap.lines[0].seq, 8);
+        assert_eq!(snap.lines[2].seq, 10);
+        assert_eq!(snap.next_seq, 11);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

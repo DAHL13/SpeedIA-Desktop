@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use speedia_core::engine_config::{EngineConfig, FlashAttnMode, format_command_line};
 use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::{Detected, GpuKind, HardwareFingerprint, PowerState};
 use speedia_core::planner::{
@@ -10,7 +14,13 @@ use speedia_core::planner::{
     parse_llama_kv_cache_log, plan_memory,
 };
 use speedia_core::{APP_NAME, APP_VERSION};
-use speedia_engine::{discover_llama_binary, probe_engine_devices, probe_fit_capability};
+use speedia_engine::{
+    AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
+    LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
+    discover_engines, discover_llama_binary, download_and_install_asset,
+    fetch_llama_release_catalog, load_settings, probe_engine_devices, probe_fit_capability,
+    probe_llama_server, resolve_active_server_binary, select_asset_for_backend,
+};
 use speedia_platform::{current_platform, detect_hardware};
 
 #[derive(Debug, Parser)]
@@ -35,6 +45,149 @@ impl From<CliKvType> for KvCacheType {
             CliKvType::Q4_0 => Self::Q4_0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliFlashAttn {
+    Auto,
+    On,
+    Off,
+}
+
+impl From<CliFlashAttn> for FlashAttnMode {
+    fn from(value: CliFlashAttn) -> Self {
+        match value {
+            CliFlashAttn::Auto => Self::Auto,
+            CliFlashAttn::On => Self::On,
+            CliFlashAttn::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBackend {
+    Cpu,
+    Vulkan,
+    Cuda,
+    Rocm,
+    Sycl,
+    Opencl,
+    Openvino,
+    Metal,
+}
+
+impl From<CliBackend> for EngineBackend {
+    fn from(value: CliBackend) -> Self {
+        match value {
+            CliBackend::Cpu => Self::Cpu,
+            CliBackend::Vulkan => Self::Vulkan,
+            CliBackend::Cuda => Self::Cuda,
+            CliBackend::Rocm => Self::Rocm,
+            CliBackend::Sycl => Self::Sycl,
+            CliBackend::Opencl => Self::OpenCl,
+            CliBackend::Openvino => Self::OpenVino,
+            CliBackend::Metal => Self::Metal,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum EngineCommand {
+    /// List discovered and managed llama.cpp server binaries.
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query live GitHub releases of ggml-org/llama.cpp compatible with this host.
+    Releases {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download, verify (HTTPS, size, SHA-256), and extract a llama.cpp release.
+    Download {
+        /// Compute backend to download.
+        #[arg(long, value_enum, default_value = "cpu")]
+        backend: CliBackend,
+        /// Explicitly accept execution of the downloaded binary.
+        #[arg(long)]
+        accept: bool,
+    },
+    /// Mark a previously downloaded managed engine ID as accepted for execution.
+    Accept {
+        /// Managed engine ID (e.g., managed:b13090-vulkan).
+        id: String,
+    },
+    /// Probe version, supported flags (--help), and devices of a llama-server binary.
+    Probe {
+        /// Optional path to llama-server binary or directory.
+        #[arg(long)]
+        engine_bin: Option<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Path to the local GGUF model file.
+    model: PathBuf,
+    /// Path to llama-server binary or directory.
+    #[arg(long)]
+    engine_bin: Option<PathBuf>,
+    /// Loopback host to bind (127.0.0.1, localhost, or ::1).
+    #[arg(long, default_value = DEFAULT_HOST)]
+    host: String,
+    /// Loopback TCP port.
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+    /// Context size in tokens (-c).
+    #[arg(long)]
+    ctx: Option<u32>,
+    /// Number of generation threads (-t).
+    #[arg(long)]
+    threads: Option<u32>,
+    /// Number of GPU layers (-ngl).
+    #[arg(long)]
+    ngl: Option<u32>,
+    /// Logical batch size (-b).
+    #[arg(long)]
+    batch: Option<u32>,
+    /// Physical micro-batch size (-ub).
+    #[arg(long)]
+    ubatch: Option<u32>,
+    /// Flash Attention mode (-fa).
+    #[arg(long, value_enum)]
+    flash_attn: Option<CliFlashAttn>,
+    /// KV cache type for both K and V (--cache-type-k / --cache-type-v).
+    #[arg(long, value_enum)]
+    kv_type: Option<CliKvType>,
+    /// Disable mmap (--no-mmap).
+    #[arg(long)]
+    no_mmap: bool,
+    /// Lock model in RAM (--mlock).
+    #[arg(long)]
+    mlock: bool,
+    /// Keep MoE experts on CPU (--cpu-moe).
+    #[arg(long)]
+    cpu_moe: bool,
+    /// Number of MoE layers kept on CPU (--n-cpu-moe).
+    #[arg(long)]
+    n_cpu_moe: Option<u32>,
+    /// Unload the model after N seconds of inactivity.
+    #[arg(long)]
+    idle_timeout: Option<u64>,
+    /// Automatically restart llama-server on unexpected exit.
+    #[arg(long)]
+    auto_restart: bool,
+    /// Maximum automatic restart attempts.
+    #[arg(long, default_value_t = 2)]
+    max_restarts: u32,
+    /// Print the generated command without starting llama-server.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -70,16 +223,18 @@ enum Command {
         #[arg(long)]
         compare_log: Option<PathBuf>,
     },
+    /// Discover, download, verify, and probe llama.cpp binaries.
+    Engine {
+        #[command(subcommand)]
+        action: EngineCommand,
+    },
     /// Benchmark engine configurations on a model (implemented in Stage 5).
     Bench {
         /// Path to the local GGUF model file.
         model: PathBuf,
     },
-    /// Launch the inference engine with a model (implemented in Stage 2).
-    Run {
-        /// Path to the local GGUF model file.
-        model: PathBuf,
-    },
+    /// Launch llama-server with a model on loopback and manage its lifecycle.
+    Run(RunArgs),
 }
 
 #[derive(Debug, Serialize)]
@@ -227,6 +382,7 @@ fn run_command(cli: Cli) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Command::Engine { action } => handle_engine_command(action),
         Command::Bench { model } => {
             println!(
                 "Auto-tuning benchmark for '{}' is scheduled for Stage 5.",
@@ -234,14 +390,330 @@ fn run_command(cli: Cli) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Command::Run { model } => {
-            println!(
-                "Engine launch for '{}' is scheduled for Stage 2.",
-                model.display()
-            );
+        Command::Run(args) => handle_run_command(args),
+    }
+}
+
+fn handle_engine_command(action: EngineCommand) -> ExitCode {
+    let paths = SpeediaPaths::resolve();
+    match action {
+        EngineCommand::List { json } => {
+            let settings = load_settings(&paths).unwrap_or_default();
+            let engines = discover_engines(&paths, &settings);
+            if json {
+                match serde_json::to_string_pretty(&engines) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize engines: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if engines.is_empty() {
+                println!("No llama-server binaries discovered.");
+                println!(
+                    "Run `speedia-cli engine releases` and `speedia-cli engine download --backend vulkan --accept` to install one."
+                );
+            } else {
+                println!("Discovered llama.cpp engines ({}):", engines.len());
+                for eng in engines {
+                    println!(
+                        "  [{}] {} | accepted={} | {}",
+                        eng.id,
+                        eng.label,
+                        eng.accepted,
+                        eng.binary_path.display()
+                    );
+                }
+            }
             ExitCode::SUCCESS
         }
+        EngineCommand::Releases { json } => {
+            let (Ok(os), Ok(arch)) = (TargetOs::current(), TargetArch::current()) else {
+                eprintln!("Unsupported OS or CPU architecture for llama.cpp releases.");
+                return ExitCode::FAILURE;
+            };
+            match fetch_llama_release_catalog(os, arch) {
+                Ok(catalog) => {
+                    if json {
+                        match serde_json::to_string_pretty(&catalog) {
+                            Ok(out) => println!("{out}"),
+                            Err(err) => {
+                                eprintln!("Failed to serialize release catalog: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!(
+                            "Latest compatible llama.cpp release: {} (prerelease={})",
+                            catalog.tag, catalog.prerelease
+                        );
+                        for opt in &catalog.assets {
+                            println!(
+                                "  - {:<8} ({}) | {} | {} | sha256={}",
+                                opt.backend.as_str(),
+                                opt.backend_detail,
+                                opt.asset_name,
+                                fmt_bytes(opt.size_bytes),
+                                opt.sha256.as_deref().unwrap_or("none")
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Failed to query llama.cpp releases: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        EngineCommand::Download { backend, accept } => {
+            let (Ok(os), Ok(arch)) = (TargetOs::current(), TargetArch::current()) else {
+                eprintln!("Unsupported OS or CPU architecture for llama.cpp download.");
+                return ExitCode::FAILURE;
+            };
+            let catalog = match fetch_llama_release_catalog(os, arch) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Failed to fetch release catalog: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target_backend: EngineBackend = backend.into();
+            let Some(option) = select_asset_for_backend(&catalog, target_backend) else {
+                eprintln!(
+                    "No compatible asset found for backend '{target_backend}' in release {}.",
+                    catalog.tag
+                );
+                return ExitCode::FAILURE;
+            };
+            println!(
+                "Downloading {} ({}, {})...",
+                option.asset_name,
+                fmt_bytes(option.size_bytes),
+                option.backend_detail
+            );
+            match download_and_install_asset(&paths, option, accept) {
+                Ok(entry) => {
+                    println!(
+                        "Installed '{}' -> {}",
+                        entry.id,
+                        entry.binary_path.display()
+                    );
+                    println!("SHA-256 verified: {}", entry.sha256);
+                    if !entry.accepted_by_user {
+                        println!(
+                            "Note: binary is NOT accepted for execution yet. Run `speedia-cli engine accept {}` to allow running it.",
+                            entry.id
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Download/install failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        EngineCommand::Accept { id } => match accept_installed_engine(&paths, &id) {
+            Ok(entry) => {
+                println!(
+                    "Accepted managed engine '{}' ({}).",
+                    entry.id,
+                    entry.binary_path.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Failed to accept engine '{id}': {err}");
+                ExitCode::FAILURE
+            }
+        },
+        EngineCommand::Probe { engine_bin, json } => {
+            let binary = match resolve_active_server_binary(&paths, engine_bin.as_deref()) {
+                Ok(bin) => bin,
+                Err(err) => {
+                    eprintln!("Could not locate engine binary: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match probe_llama_server(&binary) {
+                Ok(result) => {
+                    if json {
+                        match serde_json::to_string_pretty(&result) {
+                            Ok(out) => println!("{out}"),
+                            Err(err) => {
+                                eprintln!("Failed to serialize probe result: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        println!("Binary: {}", result.binary_path.display());
+                        println!(
+                            "Version: {}",
+                            result.version.as_deref().unwrap_or("unknown")
+                        );
+                        println!("Backends: {}", result.backends.join(", "));
+                        println!(
+                            "Supported flags: {} (flash-attn style: {:?})",
+                            result.supported_flags.flags.len(),
+                            result.supported_flags.flash_attn_style
+                        );
+                        println!(
+                            "Fit support: --fit={} | llama-fit-params={}",
+                            result.fit.has_fit_flag,
+                            result
+                                .fit
+                                .fit_params_binary
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "not found".to_owned())
+                        );
+                        for dev in &result.devices {
+                            let vram = dev
+                                .vram_total_bytes
+                                .map(fmt_bytes)
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            println!(
+                                "  Device [{} | {}]: {} (VRAM: {vram})",
+                                dev.id, dev.backend, dev.name
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Probe failed for '{}': {err}", binary.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
+}
+
+fn handle_run_command(args: RunArgs) -> ExitCode {
+    let paths = SpeediaPaths::resolve();
+    let binary = match resolve_active_server_binary(&paths, args.engine_bin.as_deref()) {
+        Ok(bin) => bin,
+        Err(err) => {
+            eprintln!("Cannot launch engine: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let kv = args.kv_type.map(KvCacheType::from);
+    let mut config = EngineConfig::new(args.model.to_string_lossy().into_owned());
+    config.host = args.host;
+    config.port = args.port;
+    config.ctx_size = args.ctx;
+    config.threads = args.threads;
+    config.gpu_layers = args.ngl;
+    config.batch_size = args.batch;
+    config.ubatch_size = args.ubatch;
+    config.flash_attn = args.flash_attn.map(FlashAttnMode::from);
+    config.cache_type_k = kv;
+    config.cache_type_v = kv;
+    config.no_mmap = args.no_mmap;
+    config.mlock = args.mlock;
+    config.cpu_moe = args.cpu_moe;
+    config.n_cpu_moe = args.n_cpu_moe;
+
+    let manager = EngineManager::new(paths);
+    let preview = match manager.preview_command(&binary, &config) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Invalid command configuration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("Command: {}", format_command_line(&preview.args));
+    for omitted in &preview.omitted_flags {
+        eprintln!(
+            "Warning: omitted unsupported flag '{}' ({}): {}",
+            omitted.flag, omitted.param, omitted.reason
+        );
+    }
+
+    if args.dry_run {
+        return ExitCode::SUCCESS;
+    }
+
+    let options = LifecycleOptions {
+        idle_timeout_secs: args.idle_timeout,
+        auto_restart: AutoRestartConfig {
+            enabled: args.auto_restart,
+            max_attempts: args.max_restarts,
+            backoff_ms: 500,
+        },
+        startup_timeout_secs: 120,
+    };
+
+    if let Err(err) = manager.start(&binary, config, options) {
+        eprintln!("Failed to start engine: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let ctrl_c_pressed = Arc::new(AtomicBool::new(false));
+    let ctrl_c_flag = Arc::clone(&ctrl_c_pressed);
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let _ = rt.block_on(tokio::signal::ctrl_c());
+            ctrl_c_flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let mut next_seq = 1_u64;
+    let mut announced_running = false;
+    let mut exit_code = ExitCode::SUCCESS;
+
+    loop {
+        let log_snap = manager.logs_since(Some(next_seq), 200);
+        next_seq = log_snap.next_seq;
+        for entry in log_snap.lines {
+            println!("[{:?}] {}", entry.stream, entry.line);
+        }
+
+        let snap = manager.snapshot();
+        match &snap.status {
+            EngineStatus::Running { pid, endpoint } if !announced_running => {
+                announced_running = true;
+                println!(
+                    "Engine ready at {endpoint} (PID: {}). Press Ctrl+C to stop.",
+                    pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
+                );
+            }
+            EngineStatus::Stopped => {
+                if let Some(note) = &snap.last_note {
+                    println!("Engine stopped: {note}");
+                }
+                break;
+            }
+            EngineStatus::Failed { reason } => {
+                eprintln!("Engine failed: {reason}");
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+            _ => {}
+        }
+
+        if ctrl_c_pressed.load(Ordering::SeqCst) {
+            println!("Stopping engine...");
+            let _ = manager.stop();
+            break;
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let final_logs = manager.logs_since(Some(next_seq), 200);
+    for entry in final_logs.lines {
+        println!("[{:?}] {}", entry.stream, entry.line);
+    }
+
+    exit_code
 }
 
 fn print_hardware(hw: &HardwareFingerprint) {
@@ -536,7 +1008,51 @@ mod tests {
             Cli::try_parse_from(["speedia-cli", "bench", "model.gguf"]).expect("parse bench");
         assert!(matches!(bench.command, Command::Bench { .. }));
 
-        let run = Cli::try_parse_from(["speedia-cli", "run", "model.gguf"]).expect("parse run");
-        assert!(matches!(run.command, Command::Run { .. }));
+        let run = Cli::try_parse_from([
+            "speedia-cli",
+            "run",
+            "model.gguf",
+            "--port",
+            "8090",
+            "--ctx",
+            "4096",
+            "--ngl",
+            "20",
+            "--flash-attn",
+            "on",
+            "--idle-timeout",
+            "300",
+            "--dry-run",
+        ])
+        .expect("parse run");
+        assert!(matches!(run.command, Command::Run(_)));
+
+        let eng_list =
+            Cli::try_parse_from(["speedia-cli", "engine", "list", "--json"]).expect("engine list");
+        assert!(matches!(
+            eng_list.command,
+            Command::Engine {
+                action: EngineCommand::List { json: true }
+            }
+        ));
+
+        let eng_dl = Cli::try_parse_from([
+            "speedia-cli",
+            "engine",
+            "download",
+            "--backend",
+            "vulkan",
+            "--accept",
+        ])
+        .expect("engine download");
+        assert!(matches!(
+            eng_dl.command,
+            Command::Engine {
+                action: EngineCommand::Download {
+                    backend: CliBackend::Vulkan,
+                    accept: true
+                }
+            }
+        ));
     }
 }

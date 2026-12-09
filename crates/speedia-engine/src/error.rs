@@ -29,4 +29,12 @@ pub enum EngineError {
         engine: String,
         operation: &'static str,
     },
+
+    /// Downloaded asset failed HTTPS, size, checksum, or archive safety checks.
+    #[error("verification failed: {0}")]
+    VerificationFailed(String),
+
+    /// Attempted to execute a downloaded binary without explicit user acceptance.
+    #[error("downloaded engine '{path}' must be accepted by the user before execution")]
+    NotAccepted { path: String },
 }

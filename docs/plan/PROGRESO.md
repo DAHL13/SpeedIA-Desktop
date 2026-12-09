@@ -8,7 +8,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | --- | --- |
 | 0 — Base del repositorio | Completada |
 | 1 — Hardware, GGUF y planificador de memoria | Completada |
-| 2 — Gestión del motor | Pendiente |
+| 2 — Gestión del motor | Completada |
 | 3 — Integración con Windows y seguridad | Pendiente |
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Pendiente |
 | 5 — Autoajuste | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 1 — Hardware, GGUF y planificador de memoria (2026-12-08).
+Etapa 2 — Gestión del motor (`llama.cpp`) (2026-12-08).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -48,6 +48,8 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- info`
      - `cargo run -p speedia-cli -- detect` (o `--json`, `--engine-bin <ruta>`)
      - `cargo run -p speedia-cli -- plan <modelo.gguf>` (acepta `--ctx`, `--kv-type f16|q8-0|q4-0`, `--json`, `--engine-bin`, `--compare-log`)
+     - `cargo run -p speedia-cli -- engine {list|releases|download --backend vulkan --accept|accept <id>|probe}`
+     - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--dry-run`, etc.)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
 
 ## Verificaciones reales
@@ -81,6 +83,20 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - `ui/`: `npm run typecheck` (0 errores), `npm run test` (5/5 en 2 archivos: `format.test.ts` 3, `i18n/index.test.ts` 2), `npm run build` limpio.
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (33/33: `speedia-core` 19 unit + 2 fixtures, `speedia-platform` 4, `speedia-engine` 4, `speedia-cli` 1, `speedia-app` 3) y `cargo build --workspace` en verde.
 
+### Etapa 2
+- **Crates añadidos/verificados en `Cargo.lock`:** `directories 6.0.0`, `reqwest 0.13.5` (`default-features = false`, `rustls-no-provider` + `rustls 0.23.48` con backend `ring` para compilar en Windows/Linux/macOS sin `cmake`/`nasm`), `zip 9.9.0` (`deflate`), `flate2 1.1.11`, `tar 0.4.46`, `tokio 1.54.1` (con `signal`), `windows 0.62.2` (`Win32_System_JobObjects`, `Win32_System_Threading`, `Win32_Security`).
+- **Hallazgos verificados en vivo contra `ggml-org/llama.cpp` (`b13091`):**
+  - `/releases/latest` (`v1.1.1`) contiene únicamente `nightly-tag.txt`; los binarios reales se publican en `/releases?per_page=15` (p. ej. `b13091`, marcado `prerelease: true`, con `digest: "sha256:..."` por asset). Además existen assets `cudart-llama-*` (librerías CUDA compañeras) y `openvino-*` que se clasifican dinámicamente sin confundirlos con el binario CPU.
+  - En `llama-server.exe` `b13091`: `--version` devuelve `version: 1.1.1-dev (build 13091, commit 7c02357ab)`; `--help` expone 425 flags incluyendo `-fa, --flash-attn [on|off|auto]` (modo valor, no booleano), `-ngl, --gpu-layers, --n-gpu-layers`, `-cmoe, --cpu-moe`, `-ncmoe, --n-cpu-moe` y **reemplaza `--no-mmap` / `--mlock` por `-lm, --load-mode [auto|none|mmap|mlock|mmap+mlock]`**. `build_command` se adaptó para emitir `-lm` automáticamente cuando `--no-mmap`/`--mlock` no existen en el `--help` del binario.
+  - `--list-devices` reportó `Vulkan0: AMD Radeon (TM) Graphics (VRAM: 16.67 GiB)` y `speedia-cli detect` lo fusionó con DXGI (`Backend: vulkan`, `--fit=true`, `llama-fit-params.exe` detectado).
+- **Prueba de aceptación en vivo con modelo real (`stories15M-q4_0.gguf`, 19,077,344 B):**
+  - Descarga verificada (HTTPS, tamaño y SHA-256 `c47ca17d...`) de `llama-b13091-bin-win-vulkan-x64.zip`.
+  - Inicio en `127.0.0.1:18080`, `GET /health` -> `{"status":"ok"}` HTTP 200, `POST /completion` -> generación real (`63.82 tokens/s`), descarga limpia por inactividad (`--idle-timeout 5`, puerto `18080` cerrado).
+  - Force-kill de `speedia-cli.exe` (`PID 26272`) con `Stop-Process -Force`: el Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) terminó inmediatamente al proceso hijo `llama-server.exe` (`PID 10164`) y cerró el puerto `18081` en <500 ms.
+- **Resultados locales verificados (Etapa 2):**
+  - `ui/`: `npm run typecheck`, `npm run test` (5/5), `npm run build` en verde.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (54/54: `speedia-core` 28 unit + 2 fixtures, `speedia-engine` 11 unit + 4 ciclo de vida, `speedia-platform` 4, `speedia-cli` 1, `speedia-app` 4) y `cargo build --workspace` en verde.
+
 ## Decisiones tomadas durante la implementación
 
 - **Rust edition 2024 y resolver 3** · aprovechar la versión estable vigente (`1.100.1`) desde el inicio · Etapa 0.
@@ -92,13 +108,17 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **Enumeración DXGI (`IDXGIFactory1`) para GPUs del sistema en Windows + hilo dedicado para WMI (`Win32_PhysicalMemory`)** · DXGI reporta exactamente memoria dedicada vs compartida y `VendorId`/`DeviceId` sin desbordar los 4 GiB de `Win32_VideoController.AdapterRAM`; aislar WMI en un hilo propio evita colisiones COM STA/MTA con Tauri WebView2 · Etapa 1.
 - **Tipo `Detected<T>` (`known` / `unknown` con motivo) en `HardwareFingerprint`** · garantiza serialización explícita y cero panics en toda detección de hardware · Etapa 1.
 - **Dependencias Windows (`windows`, `wmi`) bajo `target.'cfg(target_os = "windows")'`** · mantiene compilando y pasando tests el workspace en Linux y macOS en CI · Etapa 1.
+- **`reqwest 0.13.5` con `rustls-no-provider` + `rustls 0.23.48` (`ring`)** · evita requerir `cmake` y `nasm` (necesarios para `aws-lc-sys` en Windows MSVC) conservando HTTPS puro con `rustls` en todas las plataformas · Etapa 2.
+- **Selección dinámica de releases de `ggml-org/llama.cpp` sobre `/releases?per_page=15` con soporte de `cudart-*` y adaptación `-lm`** · `/releases/latest` solo contenía `nightly-tag.txt` y las builds recientes sustituyeron `--no-mmap`/`--mlock` por `-lm, --load-mode` · Etapa 2.
+- **Fixture `tests/fixtures/fake_llama_server.rs` compilado bajo demanda con `rustc`** · permite probar ciclo de vida completo (`/health`, `/slots`, auto-reinicio, descarga por inactividad, aceptación) sin dependencias extra ni binarios externos en CI · Etapa 2.
 
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
-- No hay un binario real de `llama.cpp` ni un archivo GGUF completo con tensores instalado en el equipo todavía: en la Etapa 2 (gestión/descarga del motor) se deberá validar en vivo `--list-devices`, el contraste de tamaño KV en logs (`compare_kv_estimate`) y `--fit` / `llama-fit-params` con un modelo pequeño real.
+- `llama-server.exe` `b13091` no imprime el desglose de bytes de caché KV en stdout/stderr con el nivel de log por defecto (solo `kv_unified = 'true'`, `n_slots`, `n_ctx_slot`), por lo que `plan --compare-log` requiere ejecutar el servidor con `--verbose` o usar el contraste de `--fit` / `llama-fit-params` cuando se quiera validar KV contra logs en etapas posteriores.
 
 ## Historial
 
 - **2026-12-08 — Etapa 0:** Base del repositorio creada y verificada (workspace Rust, Tauri 2 + React/TS/Vite + i18n es/en, traits `Platform` y `Engine`, CLI stub, CI multiplataforma en GitHub Actions, documentación y plantillas).
 - **2026-12-08 — Etapa 1:** Detección de hardware (`HardwareFingerprint` + `sysinfo` + WMI RAM + DXGI GPUs + estado de energía), lector GGUF mínimo v2/v3 con fixtures, planificador de memoria RAM/VRAM con alternativas ordenadas, subcomandos `detect` y `plan` en `speedia-cli`, comandos IPC y pantalla mínima localizada en Tauri + React.
+- **2026-12-08 — Etapa 2:** Descubrimiento y descarga verificada (HTTPS/tamaño/SHA-256) de `llama.cpp` con aceptación explícita, detección de versión/flags y adaptación dinámica en `build_command`, ciclo de vida completo con `/health`, Job Object en Windows, rotación de logs, descarga por inactividad, subcomandos `engine`/`run` en CLI e interfaz completa en React/Tauri; validado en vivo con `b13091-vulkan` y `stories15M-q4_0.gguf`.

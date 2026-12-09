@@ -1,0 +1,852 @@
+//! Process lifecycle, health checks, auto-restart, and idle model unloading for `llama-server`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use speedia_core::engine_config::{
+    EngineConfig, OmittedFlagWarning, build_command, format_command_line,
+};
+
+use crate::EngineError;
+use crate::discovery::verify_engine_execution_allowed;
+use crate::job_object::ProcessJobGuard;
+use crate::logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream, spawn_pipe_readers};
+use crate::paths::SpeediaPaths;
+use crate::probe::{EngineProbeResult, configure_background_command, probe_llama_server};
+use crate::traits::EngineStatus;
+
+/// Result of polling `llama-server`'s `/health` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HealthCheckResult {
+    Ready,
+    Loading { message: String },
+    Unhealthy { reason: String },
+}
+
+/// Optional automatic restart configuration when `llama-server` crashes unexpectedly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRestartConfig {
+    pub enabled: bool,
+    pub max_attempts: u32,
+    pub backoff_ms: u64,
+}
+
+impl Default for AutoRestartConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_attempts: 2,
+            backoff_ms: 500,
+        }
+    }
+}
+
+/// Lifecycle options governing idle model unloading and automatic restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleOptions {
+    pub idle_timeout_secs: Option<u64>,
+    pub auto_restart: AutoRestartConfig,
+    pub startup_timeout_secs: u64,
+}
+
+impl Default for LifecycleOptions {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: None,
+            auto_restart: AutoRestartConfig::default(),
+            startup_timeout_secs: 120,
+        }
+    }
+}
+
+/// Serializable runtime snapshot exposed to the UI and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineRuntimeSnapshot {
+    pub status: EngineStatus,
+    pub binary_path: Option<PathBuf>,
+    pub active_model: Option<PathBuf>,
+    pub endpoint: Option<String>,
+    pub pid: Option<u32>,
+    pub command_args: Vec<String>,
+    pub command_line: Option<String>,
+    pub omitted_flags: Vec<OmittedFlagWarning>,
+    pub restart_attempts: u32,
+    pub max_restart_attempts: u32,
+    pub auto_restart_enabled: bool,
+    pub idle_timeout_secs: Option<u64>,
+    pub idle_remaining_secs: Option<u64>,
+    pub last_note: Option<String>,
+    pub log_file_path: PathBuf,
+}
+
+type StatusListener = Arc<dyn Fn(&EngineRuntimeSnapshot) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct CachedProbe {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    result: EngineProbeResult,
+}
+
+struct ManagerState {
+    stop_requested: bool,
+    status: EngineStatus,
+    child: Option<Child>,
+    job_guard: Option<ProcessJobGuard>,
+    active_binary: Option<PathBuf>,
+    active_config: Option<EngineConfig>,
+    active_options: Option<LifecycleOptions>,
+    command_args: Vec<String>,
+    omitted_flags: Vec<OmittedFlagWarning>,
+    restart_attempts: u32,
+    last_activity: Instant,
+    last_note: Option<String>,
+}
+
+/// Thread-safe manager enforcing single-active-model lifecycle, Windows Job Object containment,
+/// health checks, optional auto-restart, idle unloading, and rotating log capture.
+pub struct EngineManager {
+    paths: SpeediaPaths,
+    logs: EngineLogStore,
+    state: Arc<Mutex<ManagerState>>,
+    wake: Arc<Condvar>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+    probe_cache: Mutex<Option<CachedProbe>>,
+    status_listener: Arc<Mutex<Option<StatusListener>>>,
+}
+
+impl std::fmt::Debug for EngineManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineManager")
+            .field("paths", &self.paths)
+            .finish()
+    }
+}
+
+impl EngineManager {
+    /// Creates a new [`EngineManager`] storing logs under `paths.logs_dir`.
+    pub fn new(paths: SpeediaPaths) -> Self {
+        crate::download::ensure_rustls_provider();
+        let log_path = paths.default_log_path();
+        Self {
+            paths,
+            logs: EngineLogStore::new(log_path),
+            state: Arc::new(Mutex::new(ManagerState {
+                stop_requested: false,
+                status: EngineStatus::Stopped,
+                child: None,
+                job_guard: None,
+                active_binary: None,
+                active_config: None,
+                active_options: None,
+                command_args: Vec::new(),
+                omitted_flags: Vec::new(),
+                restart_attempts: 0,
+                last_activity: Instant::now(),
+                last_note: None,
+            })),
+            wake: Arc::new(Condvar::new()),
+            supervisor: Mutex::new(None),
+            probe_cache: Mutex::new(None),
+            status_listener: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Returns the resolved [`SpeediaPaths`] used by this manager.
+    pub fn paths(&self) -> &SpeediaPaths {
+        &self.paths
+    }
+
+    /// Registers a listener invoked whenever [`EngineRuntimeSnapshot`] changes.
+    pub fn set_status_listener(&self, listener: StatusListener) {
+        if let Ok(mut guard) = self.status_listener.lock() {
+            *guard = Some(listener);
+        }
+    }
+
+    /// Registers a listener invoked whenever a new engine log line is captured.
+    pub fn set_log_listener(&self, listener: Arc<dyn Fn(&LogEntry) + Send + Sync>) {
+        self.logs.set_listener(listener);
+    }
+
+    /// Returns buffered log entries with `seq >= since_seq`.
+    pub fn logs_since(&self, since_seq: Option<u64>, limit: usize) -> LogSnapshot {
+        self.logs.read_since(since_seq, limit)
+    }
+
+    /// Clears the in-memory log ring buffer.
+    pub fn clear_log_buffer(&self) {
+        self.logs.clear_buffer();
+    }
+
+    /// Probes `binary_path` (using a metadata-keyed cache) to inspect version and supported flags.
+    pub fn probe_cached(&self, binary_path: &Path) -> Result<EngineProbeResult, EngineError> {
+        let meta = std::fs::metadata(binary_path).map_err(|_| EngineError::NotFound {
+            engine: binary_path.display().to_string(),
+        })?;
+        let file_len = meta.len();
+        let modified = meta.modified().ok();
+
+        if let Ok(guard) = self.probe_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.path == binary_path
+            && cached.file_len == file_len
+            && cached.modified == modified
+        {
+            return Ok(cached.result.clone());
+        }
+
+        let probed = probe_llama_server(binary_path)?;
+        if let Ok(mut guard) = self.probe_cache.lock() {
+            *guard = Some(CachedProbe {
+                path: binary_path.to_path_buf(),
+                file_len,
+                modified,
+                result: probed.clone(),
+            });
+        }
+        Ok(probed)
+    }
+
+    /// Previews the exact command line built for `(binary_path, config)` without starting it.
+    pub fn preview_command(
+        &self,
+        binary_path: &Path,
+        config: &EngineConfig,
+    ) -> Result<speedia_core::engine_config::CommandBuildResult, EngineError> {
+        let probe = self.probe_cached(binary_path)?;
+        let bin_str = binary_path.to_string_lossy();
+        build_command(&bin_str, config, Some(&probe.supported_flags))
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))
+    }
+
+    /// Starts `llama-server` with `config`, cleanly stopping any previously active model first.
+    pub fn start(
+        &self,
+        binary_path: &Path,
+        config: EngineConfig,
+        options: LifecycleOptions,
+    ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        verify_engine_execution_allowed(&self.paths, binary_path)?;
+        config
+            .validate()
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+        // Enforce single active model at a time.
+        let _ = self.stop();
+
+        let probe = self.probe_cached(binary_path)?;
+        let bin_str = binary_path.to_string_lossy().into_owned();
+        let built = build_command(&bin_str, &config, Some(&probe.supported_flags))
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+        for omitted in &built.omitted_flags {
+            self.logs.append(
+                LogStream::System,
+                format!(
+                    "Omitted unsupported flag '{}' ({}): {}",
+                    omitted.flag, omitted.param, omitted.reason
+                ),
+            );
+        }
+
+        let (child, job_guard) = spawn_server_process(binary_path, &built.args[1..], &self.logs)?;
+        let pid = child.id();
+
+        self.logs.append(
+            LogStream::System,
+            format!(
+                "Started llama-server (PID {pid}): {}",
+                format_command_line(&built.args)
+            ),
+        );
+
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            guard.stop_requested = false;
+            guard.status = EngineStatus::Starting;
+            guard.child = Some(child);
+            guard.job_guard = Some(job_guard);
+            guard.active_binary = Some(binary_path.to_path_buf());
+            guard.active_config = Some(config);
+            guard.active_options = Some(options);
+            guard.command_args = built.args;
+            guard.omitted_flags = built.omitted_flags;
+            guard.restart_attempts = 0;
+            guard.last_activity = Instant::now();
+            guard.last_note = None;
+        }
+
+        let snap = self.snapshot();
+        self.emit_status(&snap);
+
+        self.spawn_supervisor();
+        Ok(snap)
+    }
+
+    /// Cleanly stops any running engine process and waits for the supervisor thread to exit.
+    pub fn stop(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return Err(EngineError::Runtime(
+                    "engine manager mutex poisoned".to_owned(),
+                ));
+            };
+            guard.stop_requested = true;
+            terminate_process_locked(&mut guard);
+        }
+        self.wake.notify_all();
+
+        if let Ok(mut sup_guard) = self.supervisor.lock()
+            && let Some(handle) = sup_guard.take()
+        {
+            let _ = handle.join();
+        }
+
+        {
+            let Ok(mut guard) = self.state.lock() else {
+                return Err(EngineError::Runtime(
+                    "engine manager mutex poisoned".to_owned(),
+                ));
+            };
+            guard.status = EngineStatus::Stopped;
+            guard.last_note = None;
+        }
+
+        let snap = self.snapshot();
+        self.emit_status(&snap);
+        Ok(snap)
+    }
+
+    /// Restarts the engine using the last active binary, configuration, and lifecycle options.
+    pub fn restart(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let (binary, config, options) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            let binary = guard
+                .active_binary
+                .clone()
+                .ok_or_else(|| EngineError::NotRunning {
+                    engine: "llama_cpp".to_owned(),
+                })?;
+            let config = guard
+                .active_config
+                .clone()
+                .ok_or_else(|| EngineError::NotRunning {
+                    engine: "llama_cpp".to_owned(),
+                })?;
+            let options = guard.active_options.clone().unwrap_or_default();
+            (binary, config, options)
+        };
+
+        self.logs
+            .append(LogStream::System, "Restarting llama-server...");
+        self.start(&binary, config, options)
+    }
+
+    /// Resets the inactivity timer (for example when inference activity is detected).
+    pub fn record_activity(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.last_activity = Instant::now();
+        }
+    }
+
+    /// Returns a point-in-time [`EngineRuntimeSnapshot`] for UI/CLI polling.
+    pub fn snapshot(&self) -> EngineRuntimeSnapshot {
+        let Ok(guard) = self.state.lock() else {
+            return EngineRuntimeSnapshot {
+                status: EngineStatus::Failed {
+                    reason: "engine manager mutex poisoned".to_owned(),
+                },
+                binary_path: None,
+                active_model: None,
+                endpoint: None,
+                pid: None,
+                command_args: Vec::new(),
+                command_line: None,
+                omitted_flags: Vec::new(),
+                restart_attempts: 0,
+                max_restart_attempts: 0,
+                auto_restart_enabled: false,
+                idle_timeout_secs: None,
+                idle_remaining_secs: None,
+                last_note: None,
+                log_file_path: self.logs.log_file_path(),
+            };
+        };
+        build_snapshot_from_state(&guard, self.logs.log_file_path())
+    }
+
+    fn emit_status(&self, snap: &EngineRuntimeSnapshot) {
+        if let Ok(guard) = self.status_listener.lock()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb(snap);
+        }
+    }
+
+    fn spawn_supervisor(&self) {
+        let state = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake);
+        let logs = self.logs.clone();
+        let status_listener = Arc::clone(&self.status_listener);
+
+        let handle = std::thread::spawn(move || {
+            supervisor_loop(state, wake, logs, status_listener);
+        });
+
+        if let Ok(mut sup_guard) = self.supervisor.lock() {
+            *sup_guard = Some(handle);
+        }
+    }
+}
+
+impl Drop for EngineManager {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn supervisor_loop(
+    state: Arc<Mutex<ManagerState>>,
+    wake: Arc<Condvar>,
+    logs: EngineLogStore,
+    status_listener: Arc<Mutex<Option<StatusListener>>>,
+) {
+    let emit = |guard: &ManagerState| {
+        let snap = build_snapshot_from_state(guard, logs.log_file_path());
+        if let Ok(cb_guard) = status_listener.lock()
+            && let Some(cb) = cb_guard.as_ref()
+        {
+            cb(&snap);
+        }
+    };
+
+    let mut last_health_check = Instant::now() - Duration::from_secs(10);
+    let mut last_slots_check = Instant::now() - Duration::from_secs(10);
+    let mut phase_started = Instant::now();
+
+    loop {
+        let (
+            stop_requested,
+            status,
+            host,
+            port,
+            startup_timeout_secs,
+            idle_timeout_secs,
+            auto_restart,
+            child_exit,
+            pid,
+        ) = {
+            let Ok(mut guard) = state.lock() else {
+                return;
+            };
+            if guard.stop_requested {
+                return;
+            }
+            let pid = guard.child.as_ref().map(Child::id);
+            let child_exit = guard
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            let (host, port) = guard
+                .active_config
+                .as_ref()
+                .map(|c| (c.host.clone(), c.port))
+                .unwrap_or_else(|| ("127.0.0.1".to_owned(), 8080));
+            let opts = guard.active_options.clone().unwrap_or_default();
+            (
+                guard.stop_requested,
+                guard.status.clone(),
+                host,
+                port,
+                opts.startup_timeout_secs,
+                opts.idle_timeout_secs,
+                opts.auto_restart,
+                child_exit,
+                pid,
+            )
+        };
+
+        if stop_requested {
+            return;
+        }
+
+        if let Some(exit_status) = child_exit {
+            let reason = format!("llama-server exited unexpectedly ({exit_status})");
+            logs.append(LogStream::System, &reason);
+
+            let should_restart = {
+                let Ok(mut guard) = state.lock() else {
+                    return;
+                };
+                guard.child = None;
+                guard.job_guard = None;
+                if !guard.stop_requested
+                    && auto_restart.enabled
+                    && guard.restart_attempts < auto_restart.max_attempts
+                {
+                    guard.restart_attempts += 1;
+                    guard.status = EngineStatus::Starting;
+                    guard.last_note = Some(format!(
+                        "Restarting automatically (attempt {}/{})",
+                        guard.restart_attempts, auto_restart.max_attempts
+                    ));
+                    emit(&guard);
+                    true
+                } else {
+                    guard.status = EngineStatus::Failed { reason };
+                    emit(&guard);
+                    false
+                }
+            };
+
+            if !should_restart {
+                return;
+            }
+
+            // Backoff sleep, interruptible by stop().
+            let backoff = Duration::from_millis(auto_restart.backoff_ms.max(50));
+            {
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                let (guard, _) = wake
+                    .wait_timeout(guard, backoff)
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.stop_requested {
+                    return;
+                }
+            }
+
+            let respawn_result = {
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                match (&guard.active_binary, guard.command_args.split_first()) {
+                    (Some(bin), Some((_, args))) => spawn_server_process(bin, args, &logs),
+                    _ => Err(EngineError::Runtime(
+                        "missing launch config for auto-restart".to_owned(),
+                    )),
+                }
+            };
+
+            match respawn_result {
+                Ok((new_child, new_job)) => {
+                    let new_pid = new_child.id();
+                    logs.append(
+                        LogStream::System,
+                        format!("Respawned llama-server (PID {new_pid})"),
+                    );
+                    let Ok(mut guard) = state.lock() else {
+                        return;
+                    };
+                    if guard.stop_requested {
+                        drop(new_job);
+                        return;
+                    }
+                    guard.child = Some(new_child);
+                    guard.job_guard = Some(new_job);
+                    guard.last_activity = Instant::now();
+                    phase_started = Instant::now();
+                    last_health_check = Instant::now() - Duration::from_secs(10);
+                    emit(&guard);
+                }
+                Err(err) => {
+                    let Ok(mut guard) = state.lock() else {
+                        return;
+                    };
+                    guard.status = EngineStatus::Failed {
+                        reason: format!("auto-restart failed: {err}"),
+                    };
+                    emit(&guard);
+                    return;
+                }
+            }
+            continue;
+        }
+
+        match status {
+            EngineStatus::Starting => {
+                if phase_started.elapsed() > Duration::from_secs(startup_timeout_secs) {
+                    let reason = format!(
+                        "llama-server failed to become healthy within {startup_timeout_secs}s"
+                    );
+                    logs.append(LogStream::System, &reason);
+                    if let Ok(mut guard) = state.lock() {
+                        terminate_process_locked(&mut guard);
+                        guard.status = EngineStatus::Failed { reason };
+                        emit(&guard);
+                    }
+                    return;
+                }
+
+                if last_health_check.elapsed() >= Duration::from_millis(150) {
+                    last_health_check = Instant::now();
+                    if let HealthCheckResult::Ready =
+                        check_llama_health(&host, port, Duration::from_millis(500))
+                        && let Ok(mut guard) = state.lock()
+                        && !guard.stop_requested
+                    {
+                        let endpoint = format_endpoint(&host, port);
+                        guard.status = EngineStatus::Running { pid, endpoint };
+                        guard.last_activity = Instant::now();
+                        guard.last_note = None;
+                        logs.append(
+                            LogStream::System,
+                            format!("Engine healthy at {}", format_endpoint(&host, port)),
+                        );
+                        emit(&guard);
+                    }
+                }
+            }
+            EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. } => {
+                if let Some(idle_secs) = idle_timeout_secs {
+                    if last_slots_check.elapsed() >= Duration::from_millis(500) {
+                        last_slots_check = Instant::now();
+                        if check_llama_slots_busy(&host, port) == Some(true)
+                            && let Ok(mut guard) = state.lock()
+                        {
+                            guard.last_activity = Instant::now();
+                        }
+                    }
+
+                    let idle_expired = {
+                        let Ok(guard) = state.lock() else {
+                            return;
+                        };
+                        guard.last_activity.elapsed() >= Duration::from_secs(idle_secs)
+                    };
+
+                    if idle_expired {
+                        logs.append(
+                            LogStream::System,
+                            format!(
+                                "Inactivity timeout ({idle_secs}s) reached; unloading active model."
+                            ),
+                        );
+                        if let Ok(mut guard) = state.lock() {
+                            terminate_process_locked(&mut guard);
+                            guard.status = EngineStatus::Stopped;
+                            guard.last_note = Some("Unloaded due to inactivity".to_owned());
+                            emit(&guard);
+                        }
+                        return;
+                    }
+                }
+
+                if last_health_check.elapsed() >= Duration::from_secs(2) {
+                    last_health_check = Instant::now();
+                    let health = check_llama_health(&host, port, Duration::from_millis(800));
+                    if let Ok(mut guard) = state.lock()
+                        && !guard.stop_requested
+                    {
+                        match health {
+                            HealthCheckResult::Ready => {
+                                if !matches!(guard.status, EngineStatus::Running { .. }) {
+                                    guard.status = EngineStatus::Running {
+                                        pid,
+                                        endpoint: format_endpoint(&host, port),
+                                    };
+                                    emit(&guard);
+                                }
+                            }
+                            HealthCheckResult::Loading { message } => {
+                                if !matches!(guard.status, EngineStatus::Unhealthy { .. }) {
+                                    guard.status = EngineStatus::Unhealthy { reason: message };
+                                    emit(&guard);
+                                }
+                            }
+                            HealthCheckResult::Unhealthy { reason } => {
+                                if !matches!(guard.status, EngineStatus::Unhealthy { .. }) {
+                                    guard.status = EngineStatus::Unhealthy { reason };
+                                    emit(&guard);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            EngineStatus::Stopped | EngineStatus::Failed { .. } => return,
+        }
+
+        if let Ok(guard) = state.lock() {
+            let _ = wake.wait_timeout(guard, Duration::from_millis(200));
+        }
+    }
+}
+
+fn spawn_server_process(
+    binary_path: &Path,
+    args: &[String],
+    logs: &EngineLogStore,
+) -> Result<(Child, ProcessJobGuard), EngineError> {
+    let mut cmd = Command::new(binary_path);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(parent) = binary_path.parent() {
+        cmd.current_dir(parent);
+    }
+    configure_background_command(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        EngineError::Runtime(format!(
+            "failed to spawn '{}': {err}",
+            binary_path.display()
+        ))
+    })?;
+
+    let job_guard = match ProcessJobGuard::attach(&child) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    spawn_pipe_readers(stdout, stderr, logs.clone());
+
+    Ok((child, job_guard))
+}
+
+fn terminate_process_locked(guard: &mut ManagerState) {
+    if let Some(mut child) = guard.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Dropping the Job Object handle guarantees any descendants also terminate on Windows.
+    guard.job_guard.take();
+}
+
+fn build_snapshot_from_state(
+    guard: &ManagerState,
+    log_file_path: PathBuf,
+) -> EngineRuntimeSnapshot {
+    let opts = guard.active_options.as_ref();
+    let idle_timeout_secs = opts.and_then(|o| o.idle_timeout_secs);
+    let idle_remaining_secs = match (&guard.status, idle_timeout_secs) {
+        (EngineStatus::Running { .. }, Some(timeout)) => {
+            let elapsed = guard.last_activity.elapsed().as_secs();
+            Some(timeout.saturating_sub(elapsed))
+        }
+        _ => None,
+    };
+
+    let endpoint = guard
+        .active_config
+        .as_ref()
+        .map(|c| format_endpoint(&c.host, c.port));
+
+    EngineRuntimeSnapshot {
+        status: guard.status.clone(),
+        binary_path: guard.active_binary.clone(),
+        active_model: guard
+            .active_config
+            .as_ref()
+            .map(|c| PathBuf::from(&c.model_path)),
+        endpoint,
+        pid: guard.child.as_ref().map(Child::id),
+        command_args: guard.command_args.clone(),
+        command_line: (!guard.command_args.is_empty())
+            .then(|| format_command_line(&guard.command_args)),
+        omitted_flags: guard.omitted_flags.clone(),
+        restart_attempts: guard.restart_attempts,
+        max_restart_attempts: opts.map_or(0, |o| o.auto_restart.max_attempts),
+        auto_restart_enabled: opts.is_some_and(|o| o.auto_restart.enabled),
+        idle_timeout_secs,
+        idle_remaining_secs,
+        last_note: guard.last_note.clone(),
+        log_file_path,
+    }
+}
+
+fn format_endpoint(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed == "::1" {
+        format!("http://[::1]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
+/// Polls `llama-server`'s `/health` endpoint on loopback.
+pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthCheckResult {
+    crate::download::ensure_rustls_provider();
+    let url = format!("{}/health", format_endpoint(host, port));
+    let Ok(client) = Client::builder().no_proxy().timeout(timeout).build() else {
+        return HealthCheckResult::Unhealthy {
+            reason: "failed to build loopback HTTP client".to_owned(),
+        };
+    };
+
+    match client.get(&url).send() {
+        Ok(resp) => {
+            let code = resp.status();
+            if code.is_success() {
+                HealthCheckResult::Ready
+            } else if code.as_u16() == 503 {
+                let body = resp.text().unwrap_or_default();
+                let msg =
+                    parse_health_message(&body).unwrap_or_else(|| "model is loading".to_owned());
+                HealthCheckResult::Loading { message: msg }
+            } else {
+                HealthCheckResult::Unhealthy {
+                    reason: format!("health endpoint returned HTTP {code}"),
+                }
+            }
+        }
+        Err(err) => HealthCheckResult::Unhealthy {
+            reason: format!("health check failed: {err}"),
+        },
+    }
+}
+
+/// Best-effort query to `llama-server`'s `/slots` endpoint to detect active generation.
+pub fn check_llama_slots_busy(host: &str, port: u16) -> Option<bool> {
+    crate::download::ensure_rustls_provider();
+    let url = format!("{}/slots", format_endpoint(host, port));
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .ok()?;
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().ok()?;
+    let slots = json.as_array()?;
+    let busy = slots.iter().any(|slot| {
+        slot.get("is_processing")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    });
+    Some(busy)
+}
+
+fn parse_health_message(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    val.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| val.get("status").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+}

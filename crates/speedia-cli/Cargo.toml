@@ -13,3 +13,4 @@ serde_json.workspace = true
 speedia-core.workspace = true
 speedia-engine.workspace = true
 speedia-platform.workspace = true
+tokio.workspace = true

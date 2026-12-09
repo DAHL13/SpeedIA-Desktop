@@ -1,12 +1,41 @@
 //! Inference engine abstraction for SpeedIA (`llama.cpp`, and later `Ollama`).
 
+pub mod discovery;
+pub mod download;
 pub mod error;
+pub mod job_object;
+pub mod llama_cpp;
+pub mod logs;
+pub mod manager;
+pub mod paths;
 pub mod probe;
 pub mod traits;
 
+pub use discovery::{
+    DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings, EngineSource, discover_engines,
+    load_settings, resolve_active_server_binary, resolve_server_binary, save_settings,
+    verify_engine_execution_allowed,
+};
+pub use download::{
+    CompanionAsset, EngineBackend, GithubAsset, GithubRelease, INSTALLED_ENGINES_SCHEMA_V1,
+    InstalledEngineEntry, InstalledEngineManifest, LLAMA_RELEASES_API_URL, ReleaseAssetOption,
+    ReleaseCatalog, TargetArch, TargetOs, accept_installed_engine, download_and_install_asset,
+    ensure_https_url, fetch_llama_release_catalog, list_compatible_assets, load_installed_manifest,
+    parse_sha256_digest, save_installed_manifest, select_asset_for_backend,
+    verify_downloaded_bytes_and_hash,
+};
 pub use error::EngineError;
+pub use job_object::ProcessJobGuard;
+pub use llama_cpp::LlamaCppEngine;
+pub use logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream};
+pub use manager::{
+    AutoRestartConfig, EngineManager, EngineRuntimeSnapshot, HealthCheckResult, LifecycleOptions,
+    check_llama_health, check_llama_slots_busy,
+};
+pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
 pub use probe::{
-    EngineFitCapability, discover_llama_binary, probe_engine_devices, probe_fit_capability,
+    EngineFitCapability, EngineProbeResult, discover_llama_binary, probe_engine_devices,
+    probe_fit_capability, probe_llama_server,
 };
 pub use traits::{
     DEFAULT_HOST, DEFAULT_PORT, Engine, EngineCapabilities, EngineKind, EngineLaunchRequest,

@@ -6,6 +6,7 @@ export type GpuKind = "integrated" | "dedicated" | "unknown";
 export type GpuSource = "engine" | "system" | "merged";
 export type PowerState = "ac" | "battery";
 export type KvCacheType = "f16" | "q8_0" | "q4_0";
+export type FlashAttnMode = "auto" | "on" | "off";
 export type FitStatus = "fits" | "fits_tight" | "does_not_fit";
 export type AlternativeKind =
   | "lower_context"
@@ -177,4 +178,195 @@ export interface PlanModelResponse {
   hardware: HardwareFingerprint;
   model: ModelInfo;
   plan: MemoryPlan;
+}
+
+export type EngineSource = "user_path" | "managed_download" | "system_path";
+export type EngineBackend =
+  | "vulkan"
+  | "metal"
+  | "cuda"
+  | "rocm"
+  | "sycl"
+  | "opencl"
+  | "openvino"
+  | "cpu";
+
+export interface DiscoveredEngine {
+  id: string;
+  label: string;
+  source: EngineSource;
+  binary_path: string;
+  tag: string | null;
+  backend: string | null;
+  accepted: boolean;
+}
+
+export interface EngineSettings {
+  schema: string;
+  custom_binary_path: string | null;
+  selected_engine_id: string | null;
+  host: string;
+  port: number;
+  idle_timeout_secs: number | null;
+  auto_restart: boolean;
+  max_restart_attempts: number;
+}
+
+export interface EngineListResponse {
+  engines: DiscoveredEngine[];
+  settings: EngineSettings;
+}
+
+export interface CompanionAsset {
+  asset_name: string;
+  size_bytes: number;
+  sha256: string | null;
+  download_url: string;
+}
+
+export interface ReleaseAssetOption {
+  tag: string;
+  published_at: string | null;
+  prerelease: boolean;
+  asset_name: string;
+  backend: EngineBackend;
+  backend_detail: string;
+  size_bytes: number;
+  sha256: string | null;
+  download_url: string;
+  companion_asset: CompanionAsset | null;
+}
+
+export interface ReleaseCatalog {
+  tag: string;
+  published_at: string | null;
+  prerelease: boolean;
+  os: string;
+  arch: string;
+  assets: ReleaseAssetOption[];
+}
+
+export interface InstalledEngineEntry {
+  id: string;
+  tag: string;
+  backend: EngineBackend;
+  backend_detail: string;
+  asset_name: string;
+  install_dir: string;
+  binary_path: string;
+  sha256: string;
+  size_bytes: number;
+  accepted_by_user: boolean;
+  installed_at_unix: number;
+}
+
+export interface SupportedFlags {
+  flags: string[];
+  flash_attn_style: "boolean_flag" | "value_flag" | "unknown";
+}
+
+export interface EngineDeviceInfo {
+  id: string;
+  backend: string;
+  name: string;
+  vram_total_bytes: number | null;
+  vram_free_bytes: number | null;
+}
+
+export interface EngineFitCapability {
+  has_fit_flag: boolean;
+  fit_params_binary: string | null;
+}
+
+export interface EngineProbeResult {
+  binary_path: string;
+  version: string | null;
+  supported_flags: SupportedFlags;
+  devices: EngineDeviceInfo[];
+  backends: string[];
+  fit: EngineFitCapability;
+}
+
+export interface EngineConfig {
+  schema: string;
+  model_path: string;
+  host: string;
+  port: number;
+  threads: number | null;
+  gpu_layers: number | null;
+  ctx_size: number | null;
+  batch_size: number | null;
+  ubatch_size: number | null;
+  flash_attn: FlashAttnMode | null;
+  cache_type_k: KvCacheType | null;
+  cache_type_v: KvCacheType | null;
+  no_mmap: boolean;
+  mlock: boolean;
+  cpu_moe: boolean;
+  n_cpu_moe: number | null;
+  override_tensors: string[];
+  extra_args: string[];
+}
+
+export interface OmittedFlagWarning {
+  param: string;
+  flag: string;
+  reason: string;
+}
+
+export interface CommandBuildResult {
+  args: string[];
+  omitted_flags: OmittedFlagWarning[];
+}
+
+export interface AutoRestartConfig {
+  enabled: boolean;
+  max_attempts: number;
+  backoff_ms: number;
+}
+
+export interface LifecycleOptions {
+  idle_timeout_secs: number | null;
+  auto_restart: AutoRestartConfig;
+  startup_timeout_secs: number;
+}
+
+export type EngineStatus =
+  | { state: "stopped" }
+  | { state: "starting" }
+  | { state: "running"; pid: number | null; endpoint: string }
+  | { state: "unhealthy"; reason: string }
+  | { state: "failed"; reason: string };
+
+export interface EngineRuntimeSnapshot {
+  status: EngineStatus;
+  binary_path: string | null;
+  active_model: string | null;
+  endpoint: string | null;
+  pid: number | null;
+  command_args: string[];
+  command_line: string | null;
+  omitted_flags: OmittedFlagWarning[];
+  restart_attempts: number;
+  max_restart_attempts: number;
+  auto_restart_enabled: boolean;
+  idle_timeout_secs: number | null;
+  idle_remaining_secs: number | null;
+  last_note: string | null;
+  log_file_path: string;
+}
+
+export type LogStream = "stdout" | "stderr" | "system";
+
+export interface LogEntry {
+  seq: number;
+  timestamp_unix_ms: number;
+  stream: LogStream;
+  line: string;
+}
+
+export interface LogSnapshot {
+  lines: LogEntry[];
+  next_seq: number;
+  log_file_path: string;
 }

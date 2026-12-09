@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 
 import "./App.css";
+import { EnginePanel } from "./components/EnginePanel";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
@@ -728,6 +729,13 @@ function App() {
               </div>
             )}
           </section>
+
+          <EnginePanel
+            modelPath={modelPath}
+            onModelPathChange={setModelPath}
+            latestPlan={planner.kind === "ready" ? planner.data.plan : null}
+            onEngineUpdated={() => void loadHardware()}
+          />
         </>
       )}
     </main>

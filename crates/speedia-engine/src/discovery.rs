@@ -1,0 +1,320 @@
+//! Engine discovery across user-specified paths, managed downloads, and system `PATH`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use speedia_core::engine_config::ENGINE_CONFIG_SCHEMA_V1;
+use speedia_core::validate_schema;
+
+use crate::EngineError;
+use crate::download::load_installed_manifest;
+use crate::paths::SpeediaPaths;
+use crate::traits::{DEFAULT_HOST, DEFAULT_PORT};
+
+/// Versioned schema identifier for [`EngineSettings`].
+pub const ENGINE_SETTINGS_SCHEMA_V1: &str = "speedia.engine_settings.v1";
+
+/// Origin of a discovered `llama-server` executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineSource {
+    UserPath,
+    ManagedDownload,
+    SystemPath,
+}
+
+/// Discovered `llama-server` installation candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredEngine {
+    pub id: String,
+    pub label: String,
+    pub source: EngineSource,
+    pub binary_path: PathBuf,
+    pub tag: Option<String>,
+    pub backend: Option<String>,
+    pub accepted: bool,
+}
+
+/// Persisted user preferences for engine selection and lifecycle defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineSettings {
+    pub schema: String,
+    pub custom_binary_path: Option<PathBuf>,
+    pub selected_engine_id: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub idle_timeout_secs: Option<u64>,
+    pub auto_restart: bool,
+    pub max_restart_attempts: u32,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            schema: ENGINE_SETTINGS_SCHEMA_V1.to_owned(),
+            custom_binary_path: None,
+            selected_engine_id: None,
+            host: DEFAULT_HOST.to_owned(),
+            port: DEFAULT_PORT,
+            idle_timeout_secs: None,
+            auto_restart: false,
+            max_restart_attempts: 2,
+        }
+    }
+}
+
+/// Loads persisted [`EngineSettings`], returning defaults if not yet saved.
+pub fn load_settings(paths: &SpeediaPaths) -> Result<EngineSettings, EngineError> {
+    let path = paths.engine_settings_path();
+    if !path.is_file() {
+        return Ok(EngineSettings::default());
+    }
+    let content = std::fs::read_to_string(&path).map_err(|err| {
+        EngineError::Runtime(format!(
+            "failed to read engine settings '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let settings: EngineSettings = serde_json::from_str(&content).map_err(|err| {
+        EngineError::Runtime(format!(
+            "failed to parse engine settings '{}': {err}",
+            path.display()
+        ))
+    })?;
+    validate_schema(&settings.schema, ENGINE_SETTINGS_SCHEMA_V1)
+        .or_else(|_| validate_schema(&settings.schema, ENGINE_CONFIG_SCHEMA_V1))
+        .map_err(|err| EngineError::Runtime(err.to_string()))?;
+    Ok(settings)
+}
+
+/// Saves [`EngineSettings`] to `<config_dir>/engine.json`.
+pub fn save_settings(paths: &SpeediaPaths, settings: &EngineSettings) -> Result<(), EngineError> {
+    paths.ensure_dirs()?;
+    let path = paths.engine_settings_path();
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|err| EngineError::Runtime(format!("failed to serialize settings: {err}")))?;
+    std::fs::write(&path, json).map_err(|err| {
+        EngineError::Runtime(format!(
+            "failed to write engine settings '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Resolves a user-supplied file or directory path to a `llama-server` executable if valid.
+pub fn resolve_server_binary(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let exe_name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let direct = path.join(exe_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let in_bin = path.join("build").join("bin").join(exe_name);
+        if in_bin.is_file() {
+            return Some(in_bin);
+        }
+    }
+    None
+}
+
+/// Discovers all available `llama-server` installations:
+/// (a) user-specified path, (b) SpeedIA-managed downloads, and (c) system `PATH`.
+pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<DiscoveredEngine> {
+    let mut engines = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+
+    if let Some(custom_path) = &settings.custom_binary_path
+        && let Some(resolved) = resolve_server_binary(custom_path)
+    {
+        let canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        if seen_paths.insert(canonical) {
+            engines.push(DiscoveredEngine {
+                id: "custom:user".to_owned(),
+                label: format!("Custom ({})", resolved.display()),
+                source: EngineSource::UserPath,
+                binary_path: resolved,
+                tag: None,
+                backend: None,
+                accepted: true,
+            });
+        }
+    }
+
+    if let Ok(manifest) = load_installed_manifest(paths) {
+        for entry in manifest.entries.into_iter().rev() {
+            if !entry.binary_path.is_file() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&entry.binary_path)
+                .unwrap_or_else(|_| entry.binary_path.clone());
+            if seen_paths.insert(canonical) {
+                engines.push(DiscoveredEngine {
+                    id: entry.id,
+                    label: format!("llama.cpp {} ({})", entry.tag, entry.backend_detail),
+                    source: EngineSource::ManagedDownload,
+                    binary_path: entry.binary_path,
+                    tag: Some(entry.tag),
+                    backend: Some(entry.backend_detail),
+                    accepted: entry.accepted_by_user,
+                });
+            }
+        }
+    }
+
+    let server_name = if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(server_name);
+            if candidate.is_file() {
+                let canonical =
+                    std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if seen_paths.insert(canonical) {
+                    engines.push(DiscoveredEngine {
+                        id: format!("path:{}", candidate.display()),
+                        label: format!("System PATH ({})", candidate.display()),
+                        source: EngineSource::SystemPath,
+                        binary_path: candidate,
+                        tag: None,
+                        backend: None,
+                        accepted: true,
+                    });
+                }
+            }
+        }
+    }
+
+    engines
+}
+
+/// Selects the active server binary from an explicit path, persisted selection, or first accepted discovery.
+pub fn resolve_active_server_binary(
+    paths: &SpeediaPaths,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, EngineError> {
+    if let Some(path) = explicit {
+        let resolved = resolve_server_binary(path).ok_or_else(|| EngineError::NotFound {
+            engine: path.display().to_string(),
+        })?;
+        verify_engine_execution_allowed(paths, &resolved)?;
+        return Ok(resolved);
+    }
+
+    let settings = load_settings(paths).unwrap_or_default();
+    let engines = discover_engines(paths, &settings);
+
+    if let Some(selected_id) = &settings.selected_engine_id
+        && let Some(found) = engines.iter().find(|e| &e.id == selected_id)
+    {
+        if !found.accepted {
+            return Err(EngineError::NotAccepted {
+                path: found.binary_path.display().to_string(),
+            });
+        }
+        return Ok(found.binary_path.clone());
+    }
+
+    if let Some(accepted) = engines.iter().find(|e| e.accepted) {
+        return Ok(accepted.binary_path.clone());
+    }
+
+    if let Some(unaccepted) = engines.first() {
+        return Err(EngineError::NotAccepted {
+            path: unaccepted.binary_path.display().to_string(),
+        });
+    }
+
+    Err(EngineError::NotFound {
+        engine: "llama-server".to_owned(),
+    })
+}
+
+/// Ensures no downloaded binary is executed unless `accepted_by_user == true` in the manifest.
+pub fn verify_engine_execution_allowed(
+    paths: &SpeediaPaths,
+    binary_path: &Path,
+) -> Result<(), EngineError> {
+    if !binary_path.is_file() {
+        return Err(EngineError::NotFound {
+            engine: binary_path.display().to_string(),
+        });
+    }
+
+    let Ok(manifest) = load_installed_manifest(paths) else {
+        return Ok(());
+    };
+
+    let target_canon =
+        std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+
+    for entry in &manifest.entries {
+        let entry_canon =
+            std::fs::canonicalize(&entry.binary_path).unwrap_or_else(|_| entry.binary_path.clone());
+        if entry_canon == target_canon && !entry.accepted_by_user {
+            return Err(EngineError::NotAccepted {
+                path: binary_path.display().to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::{
+        EngineBackend, InstalledEngineEntry, InstalledEngineManifest, save_installed_manifest,
+    };
+
+    #[test]
+    fn unaccepted_managed_binary_is_blocked_from_execution() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_discovery_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let bin = paths.engines_dir.join("llama-server.exe");
+        std::fs::write(&bin, b"dummy").expect("write dummy");
+
+        let manifest = InstalledEngineManifest {
+            schema: crate::download::INSTALLED_ENGINES_SCHEMA_V1.to_owned(),
+            entries: vec![InstalledEngineEntry {
+                id: "managed:test".to_owned(),
+                tag: "b13090".to_owned(),
+                backend: EngineBackend::Cpu,
+                backend_detail: "cpu".to_owned(),
+                asset_name: "test.zip".to_owned(),
+                install_dir: paths.engines_dir.clone(),
+                binary_path: bin.clone(),
+                sha256: "0".repeat(64),
+                size_bytes: 5,
+                accepted_by_user: false,
+                installed_at_unix: 1,
+            }],
+        };
+        save_installed_manifest(&paths, &manifest).expect("save manifest");
+
+        assert!(matches!(
+            verify_engine_execution_allowed(&paths, &bin),
+            Err(EngineError::NotAccepted { .. })
+        ));
+
+        crate::download::accept_installed_engine(&paths, "managed:test").expect("accept");
+        assert!(verify_engine_execution_allowed(&paths, &bin).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
