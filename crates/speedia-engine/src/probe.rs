@@ -47,8 +47,24 @@ pub struct EngineProbeResult {
 
 /// Locates a `llama.cpp` executable from an explicit path, accepted managed installs, or `PATH`.
 pub fn discover_llama_binary(explicit_path: Option<&Path>) -> Option<PathBuf> {
+    let candidates = if cfg!(target_os = "windows") {
+        &["llama-server.exe", "llama-cli.exe", "llama-bench.exe"][..]
+    } else {
+        &["llama-server", "llama-cli", "llama-bench"][..]
+    };
+
     if let Some(path) = explicit_path {
-        return path.is_file().then(|| path.to_path_buf());
+        if crate::discovery::validate_local_path(path).is_err() {
+            return None;
+        }
+        if path.is_file()
+            && candidates
+                .iter()
+                .any(|name| crate::discovery::matches_exe_name(path, name))
+        {
+            return Some(path.to_path_buf());
+        }
+        return None;
     }
 
     let paths = SpeediaPaths::resolve();
@@ -59,12 +75,6 @@ pub fn discover_llama_binary(explicit_path: Option<&Path>) -> Option<PathBuf> {
     {
         return Some(found.binary_path);
     }
-
-    let candidates = if cfg!(target_os = "windows") {
-        &["llama-server.exe", "llama-cli.exe", "llama-bench.exe"][..]
-    } else {
-        &["llama-server", "llama-cli", "llama-bench"][..]
-    };
 
     find_first_in_path(candidates)
 }

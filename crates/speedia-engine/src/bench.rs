@@ -83,12 +83,11 @@ pub fn resolve_bench_binary(
 }
 
 fn find_bench_near(path: &Path, bench_name: &str) -> Option<PathBuf> {
+    if crate::discovery::validate_local_path(path).is_err() {
+        return None;
+    }
     if path.is_file() {
-        let is_bench = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("llama-bench"));
-        if is_bench {
+        if crate::discovery::matches_exe_name(path, bench_name) {
             return Some(path.to_path_buf());
         }
         if let Some(parent) = path.parent() {

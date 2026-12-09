@@ -31,14 +31,15 @@ use speedia_engine::{
     LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
     accept_installed_engine, discover_engines, discover_llama_binary, download_and_install_asset,
     fetch_llama_release_catalog, load_settings, probe_engine_devices, resolve_active_server_binary,
-    resolve_server_binary, run_autotune_with_engine, save_settings, validate_asset_name,
-    validate_release_tag,
+    resolve_server_binary, run_autotune_with_engine, save_settings, server_exe_name,
+    validate_asset_name, validate_local_path, validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
     detect_hardware as platform_detect_hardware,
 };
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::tray::{TrayController, TrayLanguage, TrayProfileEntry};
 
@@ -260,12 +261,97 @@ pub fn collect_hardware_fingerprint() -> HardwareFingerprint {
     platform_detect_hardware(platform.as_ref(), engine_devices.as_deref())
 }
 
+fn validate_ipc_local_path(path: &Path, label: &str) -> Result<(), String> {
+    validate_local_path(path).map_err(|err| format!("Invalid {label}: {err}"))
+}
+
+fn validate_optional_model_path(model_path: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(trimmed) = model_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(trimmed);
+    validate_ipc_local_path(&path, "model_path")?;
+    Ok(Some(path))
+}
+
+fn has_json_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut remainder = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        remainder.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for seg in remainder.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
+}
+
+fn validate_profile_export_path(paths: &SpeediaPaths, dest: &Path) -> Result<(), String> {
+    validate_ipc_local_path(dest, "export destination")?;
+    if !has_json_extension(dest) {
+        return Err("Profile export destination must have a .json extension.".to_owned());
+    }
+    let dest_norm = canonicalize_with_existing_ancestor(dest);
+    for internal_dir in [
+        &paths.config_dir,
+        &paths.cache_dir,
+        &paths.logs_dir,
+        &paths.engines_dir,
+    ] {
+        let dir_norm = canonicalize_with_existing_ancestor(internal_dir);
+        if dest_norm == dir_norm || dest_norm.starts_with(&dir_norm) {
+            return Err(
+                "Refusing to export a profile into SpeedIA's internal data directories.".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn safe_export_file_name(profile_id: &str) -> String {
+    let sanitized: String = profile_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let collapsed = sanitized
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let stem = if collapsed.is_empty() {
+        "speedia-profile".to_owned()
+    } else {
+        collapsed.chars().take(64).collect()
+    };
+    format!("{stem}.json")
+}
+
 /// Parses a GGUF file and computes its memory fit plan against the current host hardware.
 pub fn plan_model_for_path(
     model_path: &Path,
     target_ctx: Option<u32>,
     kv_cache_type: Option<KvCacheType>,
 ) -> Result<PlanModelResponse, String> {
+    validate_ipc_local_path(model_path, "model_path")?;
     let model = read_model_info(model_path).map_err(|err| err.to_string())?;
     let hardware = collect_hardware_fingerprint();
     let request = PlanRequest {
@@ -657,31 +743,110 @@ async fn list_engines(
 }
 
 #[tauri::command]
-async fn set_custom_engine_path(
+async fn pick_model_file(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = app_handle
+            .dialog()
+            .file()
+            .add_filter("GGUF Models", &["gguf"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_ipc_local_path(&path, "model_path")?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+    .map_err(|err| format!("Model picker task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn select_engine(
     state: tauri::State<'_, AppEngineState>,
-    path: Option<String>,
     selected_id: Option<String>,
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut settings = load_settings(&paths).unwrap_or_default();
-        if let Some(custom) = path {
-            let trimmed = custom.trim();
-            settings.custom_binary_path = if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            };
+        let trimmed_id = selected_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(id) = &trimmed_id {
+            let discovered = discover_engines(&paths, &settings);
+            if !discovered.iter().any(|e| &e.id == id) {
+                return Err(format!("Engine '{id}' was not found."));
+            }
         }
-        if selected_id.is_some() {
-            settings.selected_engine_id = selected_id.filter(|s| !s.trim().is_empty());
+        settings.selected_engine_id = trimmed_id;
+        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
+        let engines = discover_engines(&paths, &settings);
+        Ok(EngineListResponse { engines, settings })
+    })
+    .await
+    .map_err(|err| format!("Saving engine selection failed: {err}"))?
+}
+
+#[tauri::command]
+async fn pick_custom_engine_binary(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<Option<EngineListResponse>, String> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = if cfg!(target_os = "windows") {
+            app_handle
+                .dialog()
+                .file()
+                .add_filter("llama-server executable", &["exe"])
+        } else {
+            app_handle.dialog().file()
+        };
+        let Some(selected) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_ipc_local_path(&path, "binary_path")?;
+        let resolved = resolve_server_binary(&path).ok_or_else(|| {
+            format!(
+                "Selected file must be a local '{}' executable.",
+                server_exe_name()
+            )
+        })?;
+        let mut settings = load_settings(&paths).unwrap_or_default();
+        settings.custom_binary_path = Some(resolved);
+        settings.selected_engine_id = Some("custom:user".to_owned());
+        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
+        let engines = discover_engines(&paths, &settings);
+        Ok(Some(EngineListResponse { engines, settings }))
+    })
+    .await
+    .map_err(|err| format!("Selecting custom engine binary failed: {err}"))?
+}
+
+#[tauri::command]
+async fn clear_custom_engine_path(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<EngineListResponse, String> {
+    let paths = state.paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut settings = load_settings(&paths).unwrap_or_default();
+        settings.custom_binary_path = None;
+        if settings.selected_engine_id.as_deref() == Some("custom:user") {
+            settings.selected_engine_id = None;
         }
         save_settings(&paths, &settings).map_err(|err| err.to_string())?;
         let engines = discover_engines(&paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
     .await
-    .map_err(|err| format!("Saving engine settings failed: {err}"))?
+    .map_err(|err| format!("Clearing custom engine path failed: {err}"))?
 }
 
 fn resolve_release_asset_from_catalog(
@@ -787,18 +952,11 @@ async fn accept_managed_engine(
 #[tauri::command]
 async fn probe_engine(
     state: tauri::State<'_, AppEngineState>,
-    binary_path: Option<String>,
 ) -> Result<EngineProbeResult, String> {
     let paths = state.paths.clone();
     let manager = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        let explicit = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let bin =
-            resolve_active_server_binary(&paths, explicit.as_deref()).map_err(|e| e.to_string())?;
+        let bin = resolve_active_server_binary(&paths, None).map_err(|e| e.to_string())?;
         manager.probe_cached(&bin).map_err(|e| e.to_string())
     })
     .await
@@ -808,18 +966,15 @@ async fn probe_engine(
 #[tauri::command]
 async fn preview_engine_command(
     state: tauri::State<'_, AppEngineState>,
-    binary_path: Option<String>,
     config: EngineConfig,
 ) -> Result<CommandPreviewResponse, String> {
     let paths = state.paths.clone();
     let manager = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        let explicit = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        preview_command_with_manager(&paths, &manager, explicit.as_deref(), &config)
+        if !config.model_path.trim().is_empty() {
+            validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
+        }
+        preview_command_with_manager(&paths, &manager, None, &config)
             .map(CommandPreviewResponse::from)
     })
     .await
@@ -830,16 +985,12 @@ fn start_engine_blocking(
     paths: &SpeediaPaths,
     manager: &EngineManager,
     guard: &SystemGuard,
-    binary_path: Option<&str>,
     config: EngineConfig,
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    let explicit = binary_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let bin =
-        resolve_active_server_binary(paths, explicit.as_deref()).map_err(|e| e.to_string())?;
+    config.validate().map_err(|err| err.to_string())?;
+    validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
+    let bin = resolve_active_server_binary(paths, None).map_err(|e| e.to_string())?;
 
     let mut settings = load_settings(paths).unwrap_or_default();
     settings.host = config.host.clone();
@@ -875,7 +1026,6 @@ fn start_engine_blocking(
 async fn start_engine(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
-    binary_path: Option<String>,
     config: EngineConfig,
     options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
@@ -883,14 +1033,7 @@ async fn start_engine(
     let manager = Arc::clone(&state.manager);
     let guard = Arc::clone(&state.system_guard);
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = start_engine_blocking(
-            &paths,
-            &manager,
-            &guard,
-            binary_path.as_deref(),
-            config,
-            options,
-        )?;
+        let snap = start_engine_blocking(&paths, &manager, &guard, config, options)?;
         let _ = app_handle.emit("system://safety-updated", guard.snapshot());
         Ok(snap)
     })
@@ -1032,22 +1175,12 @@ fn get_param_catalog() -> ParamCatalog {
 async fn list_profiles(
     state: tauri::State<'_, AppEngineState>,
     model_path: Option<String>,
-    binary_path: Option<String>,
 ) -> Result<ProfileCatalogResponse, String> {
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let model_buf = model_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let bin_buf = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        build_profile_catalog_for_state(&temp_state, model_buf.as_deref(), bin_buf.as_deref())
+        let model_buf = validate_optional_model_path(model_path.as_deref())?;
+        build_profile_catalog_for_state(&temp_state, model_buf.as_deref(), None)
     })
     .await
     .map_err(|err| format!("Failed to list profiles: {err}"))?
@@ -1195,38 +1328,40 @@ async fn delete_custom_profile(
 
 #[tauri::command]
 async fn export_profile_json(
+    app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
     profile_id: String,
-    destination_path: String,
     model_path: Option<String>,
-    binary_path: Option<String>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let model_buf = model_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let bin_buf = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let catalog_res =
-            build_profile_catalog_for_state(&temp_state, model_buf.as_deref(), bin_buf.as_deref())?;
+        let model_buf = validate_optional_model_path(model_path.as_deref())?;
+        let catalog_res = build_profile_catalog_for_state(&temp_state, model_buf.as_deref(), None)?;
         let resolved = catalog_res
             .profiles
             .into_iter()
             .find(|r| r.profile.id == profile_id)
             .ok_or_else(|| format!("Profile '{profile_id}' was not found."))?;
-        let dest = PathBuf::from(destination_path);
+        let default_name = safe_export_file_name(&resolved.profile.id);
+        let Some(selected) = app_handle
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("SpeedIA Profile JSON", &["json"])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let dest = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_profile_export_path(&temp_state.paths, &dest)?;
         resolved
             .profile
             .export_to_path(&dest)
             .map_err(|err| err.to_string())?;
-        Ok(dest.display().to_string())
+        Ok(Some(dest.display().to_string()))
     })
     .await
     .map_err(|err| format!("Failed to export profile: {err}"))?
@@ -1236,13 +1371,26 @@ async fn export_profile_json(
 async fn import_profile_json(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
-    source_path: String,
-) -> Result<ProfileCatalogResponse, String> {
+) -> Result<Option<ProfileCatalogResponse>, String> {
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let imported =
-            Profile::import_from_path(Path::new(&source_path)).map_err(|err| err.to_string())?;
+        let Some(selected) = app_handle
+            .dialog()
+            .file()
+            .add_filter("SpeedIA Profile JSON", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let source_path = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_ipc_local_path(&source_path, "profile import path")?;
+        if !has_json_extension(&source_path) {
+            return Err("Profile import file must have a .json extension.".to_owned());
+        }
+        let imported = Profile::import_from_path(&source_path).map_err(|err| err.to_string())?;
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
             .map_err(|err| err.to_string())?;
         let assigned_id = store
@@ -1260,7 +1408,7 @@ async fn import_profile_json(
                 restarted: false,
             },
         );
-        build_profile_catalog_for_state(&temp_state, None, None)
+        build_profile_catalog_for_state(&temp_state, None, None).map(Some)
     })
     .await
     .map_err(|err| format!("Failed to import profile: {err}"))?
@@ -1272,24 +1420,19 @@ async fn launch_with_profile(
     state: tauri::State<'_, AppEngineState>,
     profile_id: String,
     model_path: String,
-    binary_path: Option<String>,
     config_override: Option<EngineConfig>,
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let explicit_bin = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let bin = resolve_active_server_binary(&temp_state.paths, explicit_bin.as_deref())
-            .map_err(|e| e.to_string())?;
+        let bin =
+            resolve_active_server_binary(&temp_state.paths, None).map_err(|e| e.to_string())?;
         let model = PathBuf::from(model_path.trim());
         if model.as_os_str().is_empty() {
             return Err("Please select a .gguf model file before launching.".to_owned());
         }
+        validate_ipc_local_path(&model, "model_path")?;
 
         let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
             .map_err(|err| err.to_string())?;
@@ -1336,12 +1479,10 @@ async fn launch_with_profile(
             }
         }
 
-        let bin_str = bin.to_string_lossy().into_owned();
         let snap = start_engine_blocking(
             &temp_state.paths,
             &temp_state.manager,
             &temp_state.system_guard,
-            Some(&bin_str),
             config,
             options,
         )?;
@@ -1461,24 +1602,14 @@ fn build_tuner_status_snapshot(
 async fn get_tuner_status(
     state: tauri::State<'_, AppEngineState>,
     model_path: Option<String>,
-    binary_path: Option<String>,
 ) -> Result<TunerRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let model_buf = model_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let bin_buf = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let model_buf = validate_optional_model_path(model_path.as_deref())?;
         Ok(build_tuner_status_snapshot(
             &temp_state,
             model_buf.as_deref(),
-            bin_buf.as_deref(),
+            None,
         ))
     })
     .await
@@ -1491,7 +1622,6 @@ async fn start_autotune(
     state: tauri::State<'_, AppEngineState>,
     model_path: String,
     goal: OptimizationGoal,
-    binary_path: Option<String>,
     options: Option<TunerStartOptions>,
 ) -> Result<TunerRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
@@ -1499,6 +1629,7 @@ async fn start_autotune(
     if trimmed_model.is_empty() {
         return Err("Please select a .gguf model file before running Optimize.".to_owned());
     }
+    validate_ipc_local_path(Path::new(&trimmed_model), "model_path")?;
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
@@ -1547,17 +1678,11 @@ async fn start_autotune(
             );
         }
 
-        let explicit_bin = binary_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
         let settings = load_settings(&temp_state.paths).unwrap_or_default();
 
         let run_result: Result<TunerOutcome, String> = (|| {
             let model = read_model_info(Path::new(&trimmed_model)).map_err(|e| e.to_string())?;
-            let server_bin =
-                resolve_active_server_binary(&temp_state.paths, explicit_bin.as_deref()).ok();
+            let server_bin = resolve_active_server_binary(&temp_state.paths, None).ok();
             let supported_flags = server_bin
                 .as_deref()
                 .and_then(|b| temp_state.manager.probe_cached(b).ok())
@@ -1585,10 +1710,9 @@ async fn start_autotune(
                 port: settings.port,
             };
 
-            let bench_target = explicit_bin.as_deref().or(server_bin.as_deref());
             run_autotune_with_engine(
                 &temp_state.paths,
-                bench_target,
+                server_bin.as_deref(),
                 &hardware,
                 &model,
                 supported_flags.as_ref(),
@@ -1851,8 +1975,11 @@ pub fn run() {
             get_app_info,
             detect_hardware,
             plan_model,
+            pick_model_file,
             list_engines,
-            set_custom_engine_path,
+            select_engine,
+            pick_custom_engine_binary,
+            clear_custom_engine_path,
             fetch_llama_releases,
             download_llama_release,
             accept_managed_engine,
@@ -2199,5 +2326,89 @@ mod tests {
             resolve_release_asset_from_catalog(&catalog, "b13090", "other.zip"),
             Err(EngineError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn start_engine_does_not_persist_unvalidated_host_to_engine_json() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_02_host_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let valid_name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let fake_bin = root.join(valid_name);
+        std::fs::write(&fake_bin, b"dummy").expect("write dummy bin");
+
+        let init_settings = EngineSettings {
+            custom_binary_path: Some(fake_bin.clone()),
+            selected_engine_id: Some("custom:user".to_owned()),
+            ..EngineSettings::default()
+        };
+        save_settings(&paths, &init_settings).expect("save init settings");
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let mut bad_cfg = EngineConfig::new("model.gguf");
+        bad_cfg.host = "0.0.0.0".to_owned();
+
+        let res = start_engine_blocking(
+            &state.paths,
+            &state.manager,
+            &state.system_guard,
+            bad_cfg,
+            LifecycleOptions::default(),
+        );
+        assert!(res.is_err());
+
+        let saved = load_settings(&paths).expect("load settings");
+        assert_eq!(
+            saved.host, "127.0.0.1",
+            "unvalidated host must never be persisted to engine.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_profile_export_path_and_model_path_reject_unc_and_internal_dirs() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_02_exp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // UNC paths rejected everywhere
+        assert!(
+            plan_model_for_path(Path::new(r"\\attacker\share\model.gguf"), None, None).is_err()
+        );
+        assert!(
+            validate_profile_export_path(&paths, Path::new(r"\\attacker\share\p.json")).is_err()
+        );
+
+        // Non-.json export destination rejected
+        assert!(validate_profile_export_path(&paths, &root.join("evil.bat")).is_err());
+
+        // Writing inside SpeedIA internal directories rejected
+        assert!(
+            validate_profile_export_path(&paths, &paths.config_dir.join("installed_engines.json"))
+                .is_err()
+        );
+        assert!(validate_profile_export_path(&paths, &paths.engines_dir.join("p.json")).is_err());
+        assert!(
+            validate_profile_export_path(&paths, &paths.cache_dir.join("../config/engine.json"))
+                .is_err()
+        );
+
+        // External .json destination accepted
+        let external = std::env::temp_dir().join("speedia_exported_profile_test.json");
+        assert!(validate_profile_export_path(&paths, &external).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

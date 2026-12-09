@@ -146,6 +146,7 @@
     "customPathPlaceholder": "C:\\herramientas\\llama.cpp\\llama-server.exe",
     "browse": "Examinar",
     "applyPath": "Usar ruta",
+    "clearPath": "Limpiar",
     "versionLabel": "Versión",
     "backendsLabel": "Backends",
     "flagsLabel": "Flags soportados",

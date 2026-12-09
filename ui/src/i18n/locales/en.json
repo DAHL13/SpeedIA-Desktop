@@ -146,6 +146,7 @@
     "customPathPlaceholder": "C:\\tools\\llama.cpp\\llama-server.exe",
     "browse": "Browse",
     "applyPath": "Use Path",
+    "clearPath": "Clear",
     "versionLabel": "Version",
     "backendsLabel": "Backends",
     "flagsLabel": "Supported flags",

@@ -16,9 +16,8 @@ interface EnginePanelProps {
   engines: DiscoveredEngine[];
   selectedEngine: DiscoveredEngine | null;
   customPathInput: string;
-  onCustomPathInputChange: (value: string) => void;
   onSelectEngine: (id: string) => Promise<void>;
-  onSaveCustomPath: (overridePath?: string) => Promise<void>;
+  onClearCustomPath: () => Promise<void>;
   onBrowseBinary: () => Promise<void>;
   onAcceptEngine: (id: string) => Promise<void>;
   probe: EngineProbeResult | null;
@@ -61,9 +60,8 @@ export function EnginePanel({
   engines,
   selectedEngine,
   customPathInput,
-  onCustomPathInputChange,
   onSelectEngine,
-  onSaveCustomPath,
+  onClearCustomPath,
   onBrowseBinary,
   onAcceptEngine,
   probe,
@@ -234,9 +232,9 @@ export function EnginePanel({
               <input
                 id="custom-engine-input"
                 type="text"
+                readOnly
                 className="text-input"
                 value={customPathInput}
-                onChange={(e) => onCustomPathInputChange(e.target.value)}
                 placeholder={t("engine.customPathPlaceholder")}
               />
               <button
@@ -249,9 +247,10 @@ export function EnginePanel({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => void onSaveCustomPath()}
+                disabled={!customPathInput}
+                onClick={() => void onClearCustomPath()}
               >
-                {t("engine.applyPath")}
+                {t("engine.clearPath")}
               </button>
             </div>
           </div>

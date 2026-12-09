@@ -19,7 +19,7 @@ pub use bench::{
 pub use discovery::{
     DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings, EngineSource, discover_engines,
     load_settings, resolve_active_server_binary, resolve_server_binary, save_settings,
-    verify_engine_execution_allowed,
+    server_exe_name, validate_local_path, verify_engine_execution_allowed,
 };
 pub use download::{
     ALLOWED_GITHUB_HOSTS, CompanionAsset, EngineBackend, GithubAsset, GithubRelease,

@@ -1,7 +1,7 @@
 //! Engine discovery across user-specified paths, managed downloads, and system `PATH`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use speedia_core::engine_config::ENGINE_CONFIG_SCHEMA_V1;
@@ -127,17 +127,74 @@ pub fn save_settings(paths: &SpeediaPaths, settings: &EngineSettings) -> Result<
     })
 }
 
-/// Resolves a user-supplied file or directory path to a `llama-server` executable if valid.
+/// Expected `llama-server` executable filename on the current platform.
+pub fn server_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// Validates that a user-supplied filesystem path is strictly local (no UNC/network shares,
+/// Windows device namespace paths, or control characters).
+pub fn validate_local_path(path: &Path) -> Result<(), EngineError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(EngineError::InvalidConfig(
+            "path must not be empty".to_owned(),
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(EngineError::InvalidConfig(
+            "path must not contain control characters".to_owned(),
+        ));
+    }
+    let normalized = raw.trim_start();
+    if normalized.starts_with(r"\\") || normalized.starts_with("//") {
+        return Err(EngineError::InvalidConfig(format!(
+            "network (UNC) or Windows device paths are not allowed: '{raw}'"
+        )));
+    }
+    for component in path.components() {
+        if let Component::Prefix(prefix) = component {
+            match prefix.kind() {
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "network (UNC) or Windows device paths are not allowed: '{raw}'"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `path`'s filename matches `expected_name` (case-insensitive on Windows).
+pub(crate) fn matches_exe_name(path: &Path, expected_name: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if cfg!(target_os = "windows") {
+        name.eq_ignore_ascii_case(expected_name)
+    } else {
+        name == expected_name
+    }
+}
+
+/// Resolves a user-supplied local file or directory path to a `llama-server` executable if valid.
+///
+/// Rejects UNC/device paths and arbitrary executables whose filename is not `llama-server(.exe)`.
 pub fn resolve_server_binary(path: &Path) -> Option<PathBuf> {
+    if validate_local_path(path).is_err() {
+        return None;
+    }
+    let exe_name = server_exe_name();
     if path.is_file() {
-        return Some(path.to_path_buf());
+        return matches_exe_name(path, exe_name).then(|| path.to_path_buf());
     }
     if path.is_dir() {
-        let exe_name = if cfg!(target_os = "windows") {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
         let direct = path.join(exe_name);
         if direct.is_file() {
             return Some(direct);
@@ -366,5 +423,37 @@ mod tests {
         assert_eq!(parsed.process_priority, ProcessPriority::AboveNormal);
         assert!(!parsed.system_dry_run);
         assert!(parsed.last_model_path.is_none());
+    }
+
+    #[test]
+    fn resolve_server_binary_rejects_arbitrary_executables_and_unc_paths() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_02_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp");
+
+        let evil = root.join("calc.exe");
+        std::fs::write(&evil, b"not-llama").expect("write evil");
+        assert!(
+            resolve_server_binary(&evil).is_none(),
+            "arbitrary executable must be rejected"
+        );
+
+        let valid_name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let valid = root.join(valid_name);
+        std::fs::write(&valid, b"ok").expect("write valid");
+        assert_eq!(resolve_server_binary(&valid), Some(valid.clone()));
+
+        assert!(resolve_server_binary(Path::new(r"\\attacker\share\llama-server.exe")).is_none());
+        assert!(validate_local_path(Path::new(r"\\attacker\share\model.gguf")).is_err());
+        assert!(validate_local_path(Path::new("//attacker/share/model.gguf")).is_err());
+        assert!(validate_local_path(Path::new(r"\\.\PhysicalDrive0")).is_err());
+        assert!(validate_local_path(Path::new(r"\\?\UNC\attacker\share\file.gguf")).is_err());
+        assert!(validate_local_path(&valid).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 
 import "./App.css";
@@ -192,9 +191,7 @@ function App() {
         invoke<LogSnapshot>("get_engine_logs", { sinceSeq: null, limit: 300 }),
       ]);
       setEngines(listRes.engines);
-      if (listRes.settings.custom_binary_path) {
-        setCustomPathInput(listRes.settings.custom_binary_path);
-      }
+      setCustomPathInput(listRes.settings.custom_binary_path ?? "");
       if (listRes.settings.selected_engine_id) {
         setSelectedEngineId(listRes.settings.selected_engine_id);
       } else if (listRes.engines.length > 0) {
@@ -229,15 +226,10 @@ function App() {
   }, []);
 
   const loadProfiles = useCallback(
-    async (
-      targetModelPath: string,
-      targetBinaryPath: string | null,
-      forceSyncDraft = false,
-    ) => {
+    async (targetModelPath: string, forceSyncDraft = false) => {
       try {
         const res = await invoke<ProfileCatalogResponse>("list_profiles", {
           modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
-          binaryPath: targetBinaryPath,
         });
         setProfilesResponse(res);
         setActiveProfileId(res.active_profile_id);
@@ -321,29 +313,26 @@ function App() {
     };
   }, [loadHardware, loadSafety, loadEnginesAndStatus, currentLang]);
 
-  const loadTunerStatus = useCallback(
-    async (targetModelPath: string, targetBinaryPath: string | null) => {
-      try {
-        const res = await invoke<TunerRuntimeSnapshot>("get_tuner_status", {
-          modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
-          binaryPath: targetBinaryPath,
-        });
-        setTunerSnapshot(res);
-      } catch {
-        // Ignore outside Tauri runtime.
-      }
-    },
-    [],
-  );
+  const loadTunerStatus = useCallback(async (targetModelPath: string) => {
+    try {
+      const res = await invoke<TunerRuntimeSnapshot>("get_tuner_status", {
+        modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
+      });
+      setTunerSnapshot(res);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, []);
 
   useEffect(() => {
     if (backend.kind !== "ready") return;
-    void loadProfiles(modelPath, selectedEngine?.binary_path ?? null, false);
-    void loadTunerStatus(modelPath, selectedEngine?.binary_path ?? null);
+    void loadProfiles(modelPath, false);
+    void loadTunerStatus(modelPath);
   }, [
     backend.kind,
     modelPath,
-    selectedEngine?.binary_path,
+    selectedEngine?.id,
+    selectedEngine?.accepted,
     loadProfiles,
     loadTunerStatus,
   ]);
@@ -361,7 +350,6 @@ function App() {
     };
     let cancelled = false;
     invoke<CommandPreviewResponse>("preview_engine_command", {
-      binaryPath: selectedEngine?.binary_path ?? null,
       config: effectiveConfig,
     })
       .then((res) => {
@@ -377,7 +365,13 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [backend.kind, selectedEngine?.binary_path, draftConfig, modelPath]);
+  }, [
+    backend.kind,
+    selectedEngine?.id,
+    selectedEngine?.accepted,
+    draftConfig,
+    modelPath,
+  ]);
 
   useEffect(() => {
     let unlistenSafety: (() => void) | undefined;
@@ -418,11 +412,7 @@ function App() {
     void listen<ProfileChangedEvent>("profiles://active-changed", (event) => {
       setActiveProfileId(event.payload.active_profile_id);
       setDraftDirty(false);
-      void loadProfiles(
-        modelPathRef.current,
-        selectedEngine?.binary_path ?? null,
-        true,
-      );
+      void loadProfiles(modelPathRef.current, true);
     }).then((fn) => {
       unlistenProfile = fn;
     });
@@ -436,11 +426,7 @@ function App() {
     void listen<TunerRuntimeSnapshot>("tuner://finished", (event) => {
       setTunerSnapshot(event.payload);
       if (event.payload.state === "completed") {
-        void loadProfiles(
-          modelPathRef.current,
-          selectedEngine?.binary_path ?? null,
-          true,
-        );
+        void loadProfiles(modelPathRef.current, true);
       }
     }).then((fn) => {
       unlistenTunerFinished = fn;
@@ -455,7 +441,7 @@ function App() {
       if (unlistenTunerProgress) unlistenTunerProgress();
       if (unlistenTunerFinished) unlistenTunerFinished();
     };
-  }, [loadProfiles, selectedEngine?.binary_path]);
+  }, [loadProfiles]);
 
   const handleLanguageChange = (lang: SupportedLanguage) => {
     void i18n.changeLanguage(lang);
@@ -473,11 +459,7 @@ function App() {
 
   const handleBrowseModel = async () => {
     try {
-      const selected = await open({
-        multiple: false,
-        directory: false,
-        filters: [{ name: "GGUF Models", extensions: ["gguf"] }],
-      });
+      const selected = await invoke<string | null>("pick_model_file");
       if (typeof selected === "string" && selected.length > 0) {
         setModelPath(selected);
         setDraftDirty(false);
@@ -495,8 +477,7 @@ function App() {
     setProbe(null);
     setEngineError(null);
     try {
-      const res = await invoke<EngineListResponse>("set_custom_engine_path", {
-        path: null,
+      const res = await invoke<EngineListResponse>("select_engine", {
         selectedId: id,
       });
       setEngines(res.engines);
@@ -505,18 +486,15 @@ function App() {
     }
   };
 
-  const handleSaveCustomPath = async (overridePath?: string) => {
-    const pathToSave = overridePath ?? customPathInput;
+  const handleClearCustomPath = async () => {
     setEngineError(null);
     try {
-      const res = await invoke<EngineListResponse>("set_custom_engine_path", {
-        path: pathToSave,
-        selectedId: pathToSave.trim() ? "custom:user" : null,
-      });
+      const res = await invoke<EngineListResponse>("clear_custom_engine_path");
       setEngines(res.engines);
-      if (res.settings.selected_engine_id) {
-        setSelectedEngineId(res.settings.selected_engine_id);
-      }
+      setCustomPathInput("");
+      setSelectedEngineId(
+        res.settings.selected_engine_id ?? res.engines[0]?.id ?? "",
+      );
       await loadHardware();
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -524,14 +502,18 @@ function App() {
   };
 
   const handleBrowseBinary = async () => {
+    setEngineError(null);
     try {
-      const selected = await open({
-        multiple: false,
-        directory: false,
-      });
-      if (typeof selected === "string" && selected.length > 0) {
-        setCustomPathInput(selected);
-        await handleSaveCustomPath(selected);
+      const res = await invoke<EngineListResponse | null>(
+        "pick_custom_engine_binary",
+      );
+      if (res) {
+        setEngines(res.engines);
+        setCustomPathInput(res.settings.custom_binary_path ?? "");
+        if (res.settings.selected_engine_id) {
+          setSelectedEngineId(res.settings.selected_engine_id);
+        }
+        await loadHardware();
       }
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -553,11 +535,9 @@ function App() {
     setProbing(true);
     setEngineError(null);
     try {
-      const res = await invoke<EngineProbeResult>("probe_engine", {
-        binaryPath: selectedEngine?.binary_path ?? null,
-      });
+      const res = await invoke<EngineProbeResult>("probe_engine");
       setProbe(res);
-      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, false);
+      await loadProfiles(modelPath, false);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -664,7 +644,7 @@ function App() {
       setProfilesResponse(res);
       setActiveProfileId(res.active_profile_id);
       setDraftDirty(false);
-      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+      await loadProfiles(modelPath, true);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
@@ -680,7 +660,7 @@ function App() {
       setProfilesResponse(res);
       setActiveProfileId(res.active_profile_id);
       setDraftDirty(false);
-      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+      await loadProfiles(modelPath, true);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
@@ -689,16 +669,9 @@ function App() {
   const handleExportProfile = async (profileId: string) => {
     setEngineError(null);
     try {
-      const destinationPath = await save({
-        defaultPath: `${profileId.replace(/[:/\\]/g, "-")}.json`,
-        filters: [{ name: "SpeedIA Profile JSON", extensions: ["json"] }],
-      });
-      if (!destinationPath) return;
-      await invoke<string>("export_profile_json", {
+      await invoke<string | null>("export_profile_json", {
         profileId,
-        destinationPath,
         modelPath: modelPath.trim() ? modelPath.trim() : null,
-        binaryPath: selectedEngine?.binary_path ?? null,
       });
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -708,17 +681,12 @@ function App() {
   const handleImportProfile = async () => {
     setEngineError(null);
     try {
-      const selected = await open({
-        multiple: false,
-        directory: false,
-        filters: [{ name: "SpeedIA Profile JSON", extensions: ["json"] }],
-      });
-      if (typeof selected !== "string" || !selected) return;
-      await invoke<ProfileCatalogResponse>("import_profile_json", {
-        sourcePath: selected,
-      });
+      const imported = await invoke<ProfileCatalogResponse | null>(
+        "import_profile_json",
+      );
+      if (!imported) return;
       setDraftDirty(false);
-      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+      await loadProfiles(modelPath, true);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
@@ -757,7 +725,6 @@ function App() {
       const snap = await invoke<EngineRuntimeSnapshot>("launch_with_profile", {
         profileId: activeProfileId,
         modelPath: modelPath.trim(),
-        binaryPath: selectedEngine?.binary_path ?? null,
         configOverride: useDraftOverride
           ? { ...draftConfig, model_path: modelPath.trim() }
           : null,
@@ -835,7 +802,6 @@ function App() {
       const snap = await invoke<TunerRuntimeSnapshot>("start_autotune", {
         modelPath: modelPath.trim(),
         goal: activeGoal,
-        binaryPath: selectedEngine?.binary_path ?? null,
         options,
       });
       setTunerSnapshot(snap);
@@ -868,7 +834,7 @@ function App() {
     try {
       const snap = await invoke<TunerRuntimeSnapshot>("clear_bench_cache");
       setTunerSnapshot(snap);
-      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+      await loadProfiles(modelPath, true);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
@@ -1683,9 +1649,8 @@ function App() {
             engines={engines}
             selectedEngine={selectedEngine}
             customPathInput={customPathInput}
-            onCustomPathInputChange={setCustomPathInput}
             onSelectEngine={handleSelectEngine}
-            onSaveCustomPath={handleSaveCustomPath}
+            onClearCustomPath={handleClearCustomPath}
             onBrowseBinary={handleBrowseBinary}
             onAcceptEngine={handleAcceptEngine}
             probe={probe}
