@@ -1,0 +1,660 @@
+import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import type {
+  CommandPreviewResponse,
+  DiscoveredEngine,
+  EngineRuntimeSnapshot,
+  EngineStatus,
+  FitStatus,
+  InstalledEngineEntry,
+  LogEntry,
+  PlanModelResponse,
+  ProfileCatalogResponse,
+  ReleaseCatalog,
+  ResolvedProfile,
+} from "../types/speedia";
+import { formatBytes, formatTokens } from "../utils/format";
+
+interface SimpleModePanelProps {
+  modelPath: string;
+  onModelPathChange: (path: string) => void;
+  onBrowseModel: () => Promise<void>;
+  onAnalyzeModel: () => Promise<void>;
+  plannerLoading: boolean;
+  plannerError: string | null;
+  plannerResult: PlanModelResponse | null;
+  selectedEngine: DiscoveredEngine | null;
+  onAcceptEngine: (id: string) => Promise<void>;
+  onBrowseEngineBinary: () => Promise<void>;
+  onCheckReleases: () => Promise<ReleaseCatalog | null>;
+  onDownloadRelease: (
+    catalog: ReleaseCatalog,
+    assetName: string,
+    acceptedByUser: boolean,
+  ) => Promise<InstalledEngineEntry | null>;
+  profilesResponse: ProfileCatalogResponse | null;
+  activeProfileId: string;
+  onSelectProfile: (profileId: string) => Promise<void>;
+  preview: CommandPreviewResponse | null;
+  snapshot: EngineRuntimeSnapshot | null;
+  logs: LogEntry[];
+  onClearLogs: () => Promise<void>;
+  onLaunch: () => Promise<void>;
+  onStop: () => Promise<void>;
+  onRestart: () => Promise<void>;
+  busyAction: boolean;
+  errorMsg: string | null;
+  onSwitchToAdvanced: () => void;
+}
+
+function statusBadgeClass(status: EngineStatus): string {
+  switch (status.state) {
+    case "running":
+      return "badge badge-ok";
+    case "starting":
+    case "unhealthy":
+      return "badge badge-warn";
+    case "failed":
+      return "badge badge-err";
+    case "stopped":
+      return "badge badge-neutral";
+  }
+}
+
+function fitBadgeClass(status: FitStatus): string {
+  switch (status) {
+    case "fits":
+      return "badge badge-ok";
+    case "fits_tight":
+      return "badge badge-warn";
+    case "does_not_fit":
+      return "badge badge-err";
+  }
+}
+
+export function SimpleModePanel({
+  modelPath,
+  onModelPathChange,
+  onBrowseModel,
+  onAnalyzeModel,
+  plannerLoading,
+  plannerError,
+  plannerResult,
+  selectedEngine,
+  onAcceptEngine,
+  onBrowseEngineBinary,
+  onCheckReleases,
+  onDownloadRelease,
+  profilesResponse,
+  activeProfileId,
+  onSelectProfile,
+  preview,
+  snapshot,
+  logs,
+  onClearLogs,
+  onLaunch,
+  onStop,
+  onRestart,
+  busyAction,
+  errorMsg,
+  onSwitchToAdvanced,
+}: SimpleModePanelProps) {
+  const { t } = useTranslation();
+  const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
+  const [selectedAssetName, setSelectedAssetName] = useState("");
+  const [acceptDownload, setAcceptDownload] = useState(true);
+  const [checkingReleases, setCheckingReleases] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState(false);
+  const [copiedEndpoint, setCopiedEndpoint] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+
+  const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
+  const isActive =
+    currentStatus.state === "running" ||
+    currentStatus.state === "starting" ||
+    currentStatus.state === "unhealthy";
+
+  const builtinProfiles = useMemo(
+    () => (profilesResponse?.profiles ?? []).filter((r) => r.profile.builtin),
+    [profilesResponse],
+  );
+  const customProfiles = useMemo(
+    () => (profilesResponse?.profiles ?? []).filter((r) => !r.profile.builtin),
+    [profilesResponse],
+  );
+
+  const activeResolved: ResolvedProfile | null = useMemo(() => {
+    const list = profilesResponse?.profiles ?? [];
+    return (
+      list.find((r) => r.profile.id === activeProfileId) ?? list[0] ?? null
+    );
+  }, [profilesResponse, activeProfileId]);
+
+  const displayedCommand = useMemo(() => {
+    if (isActive && snapshot?.command_line) {
+      return snapshot.command_line;
+    }
+    return preview?.command_line ?? "";
+  }, [isActive, snapshot?.command_line, preview?.command_line]);
+
+  const commandMatchesExecuted = Boolean(
+    isActive &&
+      snapshot?.command_line &&
+      preview?.command_line &&
+      snapshot.command_line === preview.command_line,
+  );
+
+  const handleCheck = async () => {
+    setCheckingReleases(true);
+    try {
+      const cat = await onCheckReleases();
+      if (cat) {
+        setReleases(cat);
+        if (cat.assets.length > 0) {
+          setSelectedAssetName(cat.assets[0].asset_name);
+        }
+      }
+    } finally {
+      setCheckingReleases(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!releases || !selectedAssetName) return;
+    setDownloading(true);
+    try {
+      await onDownloadRelease(releases, selectedAssetName, acceptDownload);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleCopy = async (text: string, which: "command" | "endpoint") => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (which === "command") {
+        setCopiedCommand(true);
+        setTimeout(() => setCopiedCommand(false), 1800);
+      } else {
+        setCopiedEndpoint(true);
+        setTimeout(() => setCopiedEndpoint(false), 1800);
+      }
+    } catch {
+      // Ignore clipboard failure in restricted views.
+    }
+  };
+
+  const getProfileTitle = (entry: ResolvedProfile) =>
+    entry.profile.builtin
+      ? t(`profiles.builtinNames.${entry.profile.goal}`, {
+          defaultValue: entry.profile.name,
+        })
+      : entry.profile.name;
+
+  const getProfileDesc = (entry: ResolvedProfile) =>
+    entry.profile.builtin
+      ? t(`profiles.builtinDescriptions.${entry.profile.goal}`, {
+          defaultValue: entry.profile.description ?? "",
+        })
+      : (entry.profile.description ?? t("profiles.customDescription"));
+
+  return (
+    <div className="stack-md">
+      {/* Engine Readiness Bar */}
+      <section className="card" aria-labelledby="simple-engine-heading">
+        <div className="card-header-row">
+          <div>
+            <h2 id="simple-engine-heading" className="card-title">
+              {t("simple.engineReadyHeading")}
+            </h2>
+            <p className="card-muted">
+              {selectedEngine
+                ? selectedEngine.label
+                : t("simple.engineMissingDescription")}
+            </p>
+          </div>
+          <span
+            className={
+              selectedEngine?.accepted
+                ? "badge badge-ok"
+                : selectedEngine
+                  ? "badge badge-warn"
+                  : "badge badge-err"
+            }
+          >
+            {selectedEngine?.accepted
+              ? t("simple.engineReadyBadge")
+              : selectedEngine
+                ? t("simple.engineNeedsAcceptBadge")
+                : t("simple.engineMissingBadge")}
+          </span>
+        </div>
+
+        {selectedEngine && !selectedEngine.accepted && (
+          <div className="engine-actions-bar">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void onAcceptEngine(selectedEngine.id)}
+            >
+              {t("engine.acceptBinary")}
+            </button>
+          </div>
+        )}
+
+        {!selectedEngine && (
+          <div className="stack-sm engine-onboarding-box">
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={checkingReleases}
+                onClick={() => void handleCheck()}
+              >
+                {checkingReleases
+                  ? t("engine.checkingReleases")
+                  : t("simple.downloadEngineAction")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void onBrowseEngineBinary()}
+              >
+                {t("simple.browseEngineAction")}
+              </button>
+            </div>
+
+            {releases && (
+              <div className="stack-sm">
+                <p className="note-muted">
+                  {t("engine.releaseTag", { tag: releases.tag })}
+                </p>
+                <div className="controls-row">
+                  <div className="control-field control-grow">
+                    <label
+                      className="field-label"
+                      htmlFor="simple-release-asset"
+                    >
+                      {t("engine.backendSelectLabel")}
+                    </label>
+                    <select
+                      id="simple-release-asset"
+                      className="select-input"
+                      value={selectedAssetName}
+                      onChange={(e) => setSelectedAssetName(e.target.value)}
+                    >
+                      {releases.assets.map((opt) => (
+                        <option key={opt.asset_name} value={opt.asset_name}>
+                          {opt.backend_detail.toUpperCase()} — {opt.asset_name}{" "}
+                          ({formatBytes(opt.size_bytes)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={downloading || !acceptDownload}
+                    onClick={() => void handleDownload()}
+                  >
+                    {downloading
+                      ? t("engine.downloading")
+                      : t("engine.downloadInstall")}
+                  </button>
+                </div>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={acceptDownload}
+                    onChange={(e) => setAcceptDownload(e.target.checked)}
+                  />
+                  <span>{t("engine.acceptCheckbox")}</span>
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Step 1: Choose Model */}
+      <section className="card" aria-labelledby="simple-step1-heading">
+        <div className="card-header-row">
+          <div>
+            <h2 id="simple-step1-heading" className="card-title">
+              {t("simple.step1Heading")}
+            </h2>
+            <p className="card-muted">{t("simple.step1Description")}</p>
+          </div>
+          {plannerResult && (
+            <span className={fitBadgeClass(plannerResult.plan.status)}>
+              {t(`planner.verdict.${plannerResult.plan.status}`)}
+            </span>
+          )}
+        </div>
+
+        <div className="path-input-group simple-model-row">
+          <input
+            id="simple-model-input"
+            type="text"
+            className="text-input"
+            aria-label={t("planner.pathLabel")}
+            value={modelPath}
+            onChange={(e) => onModelPathChange(e.target.value)}
+            placeholder={t("planner.pathPlaceholder")}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void onBrowseModel()}
+          >
+            {t("planner.chooseFile")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={plannerLoading || modelPath.trim().length === 0}
+            onClick={() => void onAnalyzeModel()}
+          >
+            {plannerLoading ? t("planner.analyzing") : t("planner.analyze")}
+          </button>
+        </div>
+
+        {plannerError && (
+          <p className="error-banner" role="alert">
+            {t("planner.error")} {plannerError}
+          </p>
+        )}
+
+        {plannerResult && (
+          <div className="simple-model-summary">
+            <span>
+              <strong>
+                {plannerResult.model.metadata.name ??
+                  plannerResult.model.metadata.architecture}
+              </strong>{" "}
+              ({formatBytes(plannerResult.model.file_size_bytes)})
+            </span>
+            <span className="muted-inline">
+              {t("planner.maxContext")}:{" "}
+              {formatTokens(plannerResult.plan.max_context_tokens)}
+            </span>
+            {plannerResult.plan.status === "does_not_fit" && (
+              <span className="simple-fit-advice">
+                {t("simple.modelDoesNotFitAdvice")}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Step 2: Choose Profile */}
+      <section className="card" aria-labelledby="simple-step2-heading">
+        <div className="card-header-row">
+          <div>
+            <h2 id="simple-step2-heading" className="card-title">
+              {t("simple.step2Heading")}
+            </h2>
+            <p className="card-muted">{t("simple.step2Description")}</p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onSwitchToAdvanced}
+          >
+            {t("simple.customizeAdvanced")}
+          </button>
+        </div>
+
+        <div className="profile-card-grid" role="radiogroup" aria-label={t("simple.step2Heading")}>
+          {builtinProfiles.map((entry) => {
+            const selected = entry.profile.id === activeProfileId;
+            return (
+              <button
+                key={entry.profile.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className={
+                  selected ? "profile-card profile-card-active" : "profile-card"
+                }
+                onClick={() => void onSelectProfile(entry.profile.id)}
+              >
+                <div className="profile-card-top">
+                  <strong>{getProfileTitle(entry)}</strong>
+                  {entry.plan && (
+                    <span className={fitBadgeClass(entry.plan.status)}>
+                      {t(`planner.verdict.${entry.plan.status}`)}
+                    </span>
+                  )}
+                </div>
+                <p className="profile-card-desc">{getProfileDesc(entry)}</p>
+                <div className="profile-card-metrics mono-text">
+                  <span>
+                    -t {entry.profile.config.threads ?? t("engine.autoPlaceholder")}
+                  </span>
+                  <span>
+                    -c{" "}
+                    {entry.profile.config.ctx_size
+                      ? formatTokens(entry.profile.config.ctx_size)
+                      : t("engine.autoPlaceholder")}
+                  </span>
+                  <span>
+                    -ngl{" "}
+                    {entry.profile.config.gpu_layers ??
+                      t("engine.autoPlaceholder")}
+                  </span>
+                  <span>
+                    KV{" "}
+                    {entry.profile.config.cache_type_k ?? "f16"}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {customProfiles.length > 0 && (
+          <div className="subsection custom-profiles-row">
+            <h3 className="subsection-title">{t("profiles.customHeading")}</h3>
+            <div className="pill-row">
+              {customProfiles.map((entry) => {
+                const selected = entry.profile.id === activeProfileId;
+                return (
+                  <button
+                    key={entry.profile.id}
+                    type="button"
+                    className={
+                      selected ? "btn btn-primary" : "btn btn-secondary"
+                    }
+                    aria-pressed={selected}
+                    onClick={() => void onSelectProfile(entry.profile.id)}
+                  >
+                    {entry.profile.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {activeResolved && activeResolved.notes.length > 0 && (
+          <ul className="warning-list heuristic-notes-list">
+            {activeResolved.notes.map((note, idx) => (
+              <li key={`${note.code}-${idx}`}>
+                {t(`heuristics.noteCodes.${note.code}`, {
+                  defaultValue: note.message,
+                })}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {/* Step 3: Launch & Command Transparency */}
+      <section className="card" aria-labelledby="simple-step3-heading">
+        <div className="card-header-row">
+          <div>
+            <h2 id="simple-step3-heading" className="card-title">
+              {t("simple.step3Heading")}
+            </h2>
+            <p className="card-muted">{t("simple.step3Description")}</p>
+          </div>
+          <span className={statusBadgeClass(currentStatus)}>
+            {t(`engine.status.${currentStatus.state}`)}
+          </span>
+        </div>
+
+        {errorMsg && (
+          <p className="error-banner" role="alert">
+            {errorMsg}
+          </p>
+        )}
+
+        <div className="engine-actions-bar">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={
+              busyAction ||
+              isActive ||
+              !selectedEngine ||
+              !selectedEngine.accepted ||
+              modelPath.trim().length === 0
+            }
+            onClick={() => void onLaunch()}
+          >
+            {t("simple.launchButton")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busyAction || !isActive}
+            onClick={() => void onStop()}
+          >
+            {t("engine.stop")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busyAction || !snapshot?.binary_path}
+            onClick={() => void onRestart()}
+          >
+            {t("engine.restart")}
+          </button>
+
+          {currentStatus.state === "running" && (
+            <div className="endpoint-chip">
+              <span className="mono-text">
+                {currentStatus.endpoint} · PID {currentStatus.pid ?? "?"}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() =>
+                  void handleCopy(currentStatus.endpoint, "endpoint")
+                }
+              >
+                {copiedEndpoint ? t("engine.copied") : t("simple.copyEndpoint")}
+              </button>
+            </div>
+          )}
+
+          {(currentStatus.state === "failed" ||
+            currentStatus.state === "unhealthy") && (
+            <span className="muted-inline">{currentStatus.reason}</span>
+          )}
+        </div>
+
+        <div className="subsection">
+          <div className="card-header-row">
+            <div className="alt-main">
+              <h3 className="subsection-title">{t("engine.commandHeading")}</h3>
+              {commandMatchesExecuted && (
+                <span className="badge badge-ok">
+                  {t("simple.commandVerifiedMatch")}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={!displayedCommand}
+              onClick={() => void handleCopy(displayedCommand, "command")}
+            >
+              {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
+            </button>
+          </div>
+          <pre className="command-box">
+            {displayedCommand || t("engine.commandEmpty")}
+          </pre>
+
+          {preview && preview.omitted_flags.length > 0 && (
+            <ul className="warning-list">
+              {preview.omitted_flags.map((w, idx) => (
+                <li key={`${w.flag}-${idx}`}>
+                  {t("engine.omittedFlag", {
+                    flag: w.flag,
+                    param: w.param,
+                    reason: w.reason,
+                  })}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {snapshot?.safety_warnings && snapshot.safety_warnings.length > 0 && (
+            <ul className="warning-list">
+              {snapshot.safety_warnings.map((w, idx) => (
+                <li key={`${w.code}-${idx}`}>
+                  {t(`safety.warningCodes.${w.code}`, {
+                    defaultValue: w.message,
+                  })}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="subsection">
+          <div className="card-header-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              aria-expanded={showLogs}
+              onClick={() => setShowLogs((prev) => !prev)}
+            >
+              {showLogs ? t("simple.hideLogs") : t("simple.showLogs")} (
+              {logs.length})
+            </button>
+            {showLogs && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void onClearLogs()}
+              >
+                {t("engine.clearLogs")}
+              </button>
+            )}
+          </div>
+          {showLogs && (
+            <div className="log-viewer" role="log" aria-live="polite">
+              {logs.length === 0 ? (
+                <span className="card-muted">{t("engine.noLogs")}</span>
+              ) : (
+                logs.map((entry) => (
+                  <div key={entry.seq} className={`log-line log-${entry.stream}`}>
+                    <span className="log-stream-tag">[{entry.stream}]</span>{" "}
+                    <span>{entry.line}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

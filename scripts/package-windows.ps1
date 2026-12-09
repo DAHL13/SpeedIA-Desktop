@@ -1,0 +1,143 @@
+﻿[CmdletBinding()]
+param(
+    [string]$Version = "",
+    [string]$Bundles = "nsis,msi",
+    [switch]$SkipUiBuild
+)
+
+$ErrorActionPreference = "Stop"
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$Command,
+        [Parameter(Mandatory = $true)]
+        [string]$FailureMessage
+    )
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$FailureMessage (exit code $LASTEXITCODE)"
+    }
+}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$TauriConfPath = Join-Path $RepoRoot "src-tauri\tauri.conf.json"
+$TauriConf = Get-Content -Raw -Encoding UTF8 $TauriConfPath | ConvertFrom-Json
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = [string]$TauriConf.version
+}
+
+$UiDir = Join-Path $RepoRoot "ui"
+$TargetReleaseDir = Join-Path $RepoRoot "target\release"
+$DistRoot = Join-Path $RepoRoot "dist"
+$StagingDir = Join-Path $DistRoot ("staging\SpeedIA-$Version-windows-x64-portable")
+$ReleaseDir = Join-Path $DistRoot "release"
+
+Write-Host "Packaging SpeedIA v$Version for Windows x64 (bundles: $Bundles)..."
+
+if (-not $SkipUiBuild) {
+    Push-Location $UiDir
+    try {
+        Invoke-Checked { npm run build } "UI build failed"
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+$TauriCli = Join-Path $UiDir "node_modules\.bin\tauri.cmd"
+if (-not (Test-Path $TauriCli)) {
+    throw "Tauri CLI not found at $TauriCli. Run 'npm ci' inside ui/ first."
+}
+
+Push-Location $RepoRoot
+try {
+    Invoke-Checked { & $TauriCli build --bundles $Bundles } "Tauri bundle build failed"
+}
+finally {
+    Pop-Location
+}
+
+$ExePath = Join-Path $TargetReleaseDir "speedia.exe"
+if (-not (Test-Path $ExePath)) {
+    throw "Expected release binary not found at $ExePath"
+}
+
+if (Test-Path $StagingDir) {
+    Remove-Item -Recurse -Force $StagingDir
+}
+New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+
+# Assemble portable directory (Section 4.1: portable.flag enables ./data/ next to speedia.exe)
+Copy-Item -Path $ExePath -Destination (Join-Path $StagingDir "speedia.exe") -Force
+Set-Content -Path (Join-Path $StagingDir "portable.flag") -Value "" -NoNewline -Encoding ASCII
+Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StagingDir "LICENSE") -Force
+
+$PortableReadme = @"
+SpeedIA v$Version — Portable Windows x64 Edition
+================================================
+
+English:
+- Keep `portable.flag` in the same folder as `speedia.exe`.
+- All configuration, profiles, cache, logs, and downloaded llama.cpp engines are stored in `./data/`.
+- Notice: Initial releases are not code-signed. Windows Defender SmartScreen may show an "Unknown publisher" warning; verify the archive against `SHA256SUMS.txt` on GitHub Releases before running.
+
+Español:
+- Mantén `portable.flag` en la misma carpeta que `speedia.exe`.
+- Toda la configuración, perfiles, caché, logs y binarios de llama.cpp descargados se guardan en `./data/`.
+- Aviso: Las primeras versiones no cuentan con firma de código comercial. Windows Defender SmartScreen puede mostrar una advertencia de "Editor desconocido"; verifica el archivo contra `SHA256SUMS.txt` en GitHub Releases antes de ejecutarlo.
+"@
+[System.IO.File]::WriteAllText(
+    (Join-Path $StagingDir "README-PORTABLE.txt"),
+    ($PortableReadme -replace "`r`n", "`n" -replace "`n", "`r`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
+$PortableZipPath = Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64-portable.zip")
+if (Test-Path $PortableZipPath) {
+    Remove-Item -Force $PortableZipPath
+}
+Compress-Archive -Path (Join-Path $StagingDir "*") -DestinationPath $PortableZipPath -CompressionLevel Optimal
+
+$BundleRoot = Join-Path $TargetReleaseDir "bundle"
+$NsisDir = Join-Path $BundleRoot "nsis"
+if (Test-Path $NsisDir) {
+    $NsisExe = Get-ChildItem -Path $NsisDir -Filter "*.exe" | Select-Object -First 1
+    if ($null -ne $NsisExe) {
+        Copy-Item -Path $NsisExe.FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64-setup.exe")) -Force
+    }
+}
+
+$MsiDir = Join-Path $BundleRoot "msi"
+if (Test-Path $MsiDir) {
+    $MsiFile = Get-ChildItem -Path $MsiDir -Filter "*.msi" | Select-Object -First 1
+    if ($null -ne $MsiFile) {
+        Copy-Item -Path $MsiFile.FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64.msi")) -Force
+    }
+}
+
+# Generate SHA256SUMS.txt (lowercase hex + two spaces + filename, LF line endings, UTF-8 without BOM)
+$Artifacts = Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+if ($Artifacts.Count -eq 0) {
+    throw "No release artifacts were generated in $ReleaseDir"
+}
+
+$ChecksumLines = foreach ($Artifact in $Artifacts) {
+    $Hash = (Get-FileHash -Path $Artifact.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$Hash  $($Artifact.Name)"
+}
+$ChecksumPath = Join-Path $ReleaseDir "SHA256SUMS.txt"
+[System.IO.File]::WriteAllText(
+    $ChecksumPath,
+    (($ChecksumLines -join "`n") + "`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
+Write-Host "Release artifacts ready in ${ReleaseDir}:"
+Get-ChildItem -Path $ReleaseDir -File | Sort-Object Name | ForEach-Object {
+    Write-Host ("  - {0} ({1} bytes)" -f $_.Name, $_.Length)
+}
+Write-Host ""
+Get-Content $ChecksumPath

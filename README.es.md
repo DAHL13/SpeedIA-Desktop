@@ -4,7 +4,7 @@
 
 **SpeedIA** es una aplicación de escritorio ligera y de código abierto que detecta el hardware de tu equipo, mide el rendimiento real y configura motores de inferencia local (`llama.cpp` primero y `Ollama` más adelante) para sacar el máximo provecho a cualquier modelo GGUF.
 
-> **Estado:** Base inicial del repositorio (Etapa 0). La detección de hardware, el planificador de memoria GGUF, la gestión del motor y el autoajuste se implementan en las siguientes etapas descritas en [`docs/plan/`](docs/plan/00_CONTEXTO.md).
+> **Estado:** MVP `v0.1.0` (Etapas 0–4 completadas). Ya incluye detección de hardware, planificador GGUF, gestión de `llama.cpp`, integración segura con Windows y bandeja, catálogo de parámetros como datos, modo Simple y Avanzado y perfiles heurísticos/JSON. El benchmark automático (Etapa 5) y explorador/telemetría (Etapa 6) continúan según [`docs/plan/`](docs/plan/00_CONTEXTO.md).
 
 ## Principios
 
@@ -60,6 +60,15 @@ cargo run -p speedia-cli -- info
 cd ui
 npm run tauri dev
 ```
+
+## Funcionalidades en `v0.1.0`
+
+- **Modo Simple:** Elige un modelo `.gguf`, selecciona **Rápido**, **Contexto largo** o **Ligero** (o un perfil personalizado) y pulsa **Lanzar** viendo el comando exacto generado.
+- **Modo Avanzado:** Editor generado desde `param_catalog.json` con niveles de riesgo, tabla de diferencias frente al perfil elegido, gestión de perfiles y exportación/importación JSON (sin rutas locales).
+- **Cambio rápido desde la bandeja:** Consulta el estado, cambia el perfil activo o inicia/detiene `llama-server` desde el área de notificaciones de Windows.
+- **Instalador y versión portable:**
+  - Instala con `SpeedIA-0.1.0-windows-x64-setup.exe` (o `.msi`), o descomprime `SpeedIA-0.1.0-windows-x64-portable.zip` (conservando `portable.flag` junto a `speedia.exe` para guardar todo en `./data/`).
+  - Para empaquetar localmente en Windows: `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`.
 
 ## Aviso sobre Windows SmartScreen
 

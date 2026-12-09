@@ -6,15 +6,21 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use speedia_core::engine_config::{EngineConfig, FlashAttnMode, format_command_line};
+use speedia_core::engine_config::{
+    EngineConfig, FlashAttnMode, SupportedFlags, format_command_line,
+};
 use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::{Detected, GpuKind, HardwareFingerprint, PowerState};
+use speedia_core::heuristics::{HeuristicResult, suggest_config};
 use speedia_core::planner::{
     FitStatus, KvCacheType, KvValidationComparison, MemoryPlan, PlanRequest, compare_kv_estimate,
     parse_llama_kv_cache_log, plan_memory,
 };
+use speedia_core::profile::{
+    Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id, resolve_builtin_profiles,
+};
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
-use speedia_core::{APP_NAME, APP_VERSION};
+use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
     LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
@@ -109,6 +115,76 @@ impl From<CliPriority> for ProcessPriority {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliGoal {
+    Fast,
+    LongContext,
+    Lightweight,
+}
+
+impl From<CliGoal> for OptimizationGoal {
+    fn from(value: CliGoal) -> Self {
+        match value {
+            CliGoal::Fast => Self::Fast,
+            CliGoal::LongContext => Self::LongContext,
+            CliGoal::Lightweight => Self::Lightweight,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommand {
+    /// List built-in heuristic presets and saved custom profiles.
+    List {
+        /// Optional GGUF model to evaluate heuristic parameters against.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Optional path to llama-server binary or directory for flag adaptation.
+        #[arg(long)]
+        engine_bin: Option<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Suggest initial heuristic settings (Section 6.6) for a model and goal.
+    Suggest {
+        /// Path to the local GGUF model file.
+        model: PathBuf,
+        /// Optimization goal.
+        #[arg(long, value_enum, default_value = "fast")]
+        goal: CliGoal,
+        /// Optional path to llama-server binary or directory.
+        #[arg(long)]
+        engine_bin: Option<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the active profile ID in profiles.json (e.g., builtin:fast, fast, or custom:my-preset).
+    Use {
+        /// Profile ID or built-in shorthand (fast, long_context, lightweight).
+        id: String,
+    },
+    /// Export a profile to a shareable JSON file (stripping local model paths).
+    Export {
+        /// Profile ID or built-in shorthand.
+        id: String,
+        /// Destination JSON file path.
+        output: PathBuf,
+        /// Optional GGUF model when exporting a built-in heuristic profile.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Optional path to llama-server binary or directory.
+        #[arg(long)]
+        engine_bin: Option<PathBuf>,
+    },
+    /// Import and validate a profile JSON file into profiles.json.
+    Import {
+        /// Source profile JSON file path.
+        input: PathBuf,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum SystemCommand {
     /// Inspect active power plan, high-performance plan availability, and restore.json journal.
@@ -174,12 +250,15 @@ struct RunArgs {
     /// Path to llama-server binary or directory.
     #[arg(long)]
     engine_bin: Option<PathBuf>,
+    /// Optional profile ID or built-in shorthand (fast, long_context, lightweight).
+    #[arg(long)]
+    profile: Option<String>,
     /// Loopback host to bind (127.0.0.1, localhost, or ::1).
-    #[arg(long, default_value = DEFAULT_HOST)]
-    host: String,
+    #[arg(long)]
+    host: Option<String>,
     /// Loopback TCP port.
-    #[arg(long, default_value_t = DEFAULT_PORT)]
-    port: u16,
+    #[arg(long)]
+    port: Option<u16>,
     /// Context size in tokens (-c).
     #[arg(long)]
     ctx: Option<u32>,
@@ -285,6 +364,11 @@ enum Command {
     System {
         #[command(subcommand)]
         action: SystemCommand,
+    },
+    /// Manage heuristic presets and JSON profiles.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
     },
 }
 
@@ -443,6 +527,298 @@ fn run_command(cli: Cli) -> ExitCode {
         }
         Command::Run(args) => handle_run_command(args),
         Command::System { action } => handle_system_command(action),
+        Command::Profile { action } => handle_profile_command(action),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileListJsonOutput {
+    active_profile_id: String,
+    profiles: Vec<ResolvedProfile>,
+}
+
+fn resolve_supported_flags(
+    paths: &SpeediaPaths,
+    engine_bin: Option<&Path>,
+) -> Option<SupportedFlags> {
+    let bin = resolve_active_server_binary(paths, engine_bin).ok()?;
+    probe_llama_server(&bin).ok().map(|r| r.supported_flags)
+}
+
+fn resolve_profile_config_by_id(
+    store: &ProfileStore,
+    id_or_shorthand: &str,
+    hardware: &HardwareFingerprint,
+    model: Option<&ModelInfo>,
+    supported: Option<&SupportedFlags>,
+    host: &str,
+    port: u16,
+) -> Result<Profile, String> {
+    if let Some(goal) = builtin_goal_for_id(id_or_shorthand) {
+        let builtins = resolve_builtin_profiles(hardware, model, supported, host, port);
+        return builtins
+            .into_iter()
+            .find(|r| r.profile.goal == goal)
+            .map(|r| r.profile)
+            .ok_or_else(|| "built-in profile not found".to_owned());
+    }
+    store
+        .custom_profiles
+        .iter()
+        .find(|p| p.id == id_or_shorthand)
+        .cloned()
+        .ok_or_else(|| format!("profile '{id_or_shorthand}' not found"))
+}
+
+fn handle_profile_command(action: ProfileCommand) -> ExitCode {
+    let paths = SpeediaPaths::resolve();
+    match action {
+        ProfileCommand::List {
+            model,
+            engine_bin,
+            json,
+        } => {
+            let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to load profiles: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let settings = load_settings(&paths).unwrap_or_default();
+            let model_info = match model.as_deref() {
+                Some(path) => match read_model_info(path) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        eprintln!("Error reading model '{}': {err}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let hardware = gather_hardware(engine_bin.as_deref());
+            let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
+            let mut profiles = resolve_builtin_profiles(
+                &hardware,
+                model_info.as_ref(),
+                supported.as_ref(),
+                &settings.host,
+                settings.port,
+            );
+            for custom in &store.custom_profiles {
+                profiles.push(ResolvedProfile {
+                    profile: custom.clone(),
+                    plan: None,
+                    notes: Vec::new(),
+                });
+            }
+            let active_profile_id = store.resolve_active_profile_id();
+            if json {
+                let output = ProfileListJsonOutput {
+                    active_profile_id,
+                    profiles,
+                };
+                match serde_json::to_string_pretty(&output) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize profiles: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("Active profile: {active_profile_id}");
+                for entry in &profiles {
+                    let marker = if entry.profile.id == active_profile_id {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let kind = if entry.profile.builtin {
+                        "builtin"
+                    } else {
+                        "custom"
+                    };
+                    println!(
+                        "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}",
+                        entry.profile.id,
+                        entry.profile.name,
+                        entry
+                            .profile
+                            .config
+                            .ctx_size
+                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                        entry
+                            .profile
+                            .config
+                            .threads
+                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                        entry
+                            .profile
+                            .config
+                            .gpu_layers
+                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ProfileCommand::Suggest {
+            model,
+            goal,
+            engine_bin,
+            json,
+        } => {
+            let model_info = match read_model_info(&model) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("Error reading model '{}': {err}", model.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let settings = load_settings(&paths).unwrap_or_default();
+            let hardware = gather_hardware(engine_bin.as_deref());
+            let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
+            let result: HeuristicResult = suggest_config(
+                &hardware,
+                Some(&model_info),
+                goal.into(),
+                supported.as_ref(),
+                &settings.host,
+                settings.port,
+            );
+            if json {
+                match serde_json::to_string_pretty(&result) {
+                    Ok(out) => println!("{out}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize suggestion: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("Goal: {:?}", result.goal);
+                println!(
+                    "Threads: {:?} | Ctx: {:?} | NGL: {:?} | FA: {:?} | KV: {:?}/{:?} | no_mmap={} mlock={} cpu_moe={}",
+                    result.config.threads,
+                    result.config.ctx_size,
+                    result.config.gpu_layers,
+                    result.config.flash_attn,
+                    result.config.cache_type_k,
+                    result.config.cache_type_v,
+                    result.config.no_mmap,
+                    result.config.mlock,
+                    result.config.cpu_moe
+                );
+                for note in &result.notes {
+                    println!("  Note: {}", note.message);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        ProfileCommand::Use { id } => {
+            let mut store = match ProfileStore::load_from_path(&paths.profiles_path()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to load profiles: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let canonical = if let Some(goal) = builtin_goal_for_id(&id) {
+                speedia_core::profile::builtin_id_for_goal(goal).to_owned()
+            } else if store.custom_profiles.iter().any(|p| p.id == id) {
+                id
+            } else {
+                eprintln!("Profile '{id}' was not found.");
+                return ExitCode::FAILURE;
+            };
+            store.active_profile_id = canonical.clone();
+            if let Err(err) = store.save_to_path(&paths.profiles_path()) {
+                eprintln!("Failed to save active profile: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!("Active profile set to '{canonical}'.");
+            ExitCode::SUCCESS
+        }
+        ProfileCommand::Export {
+            id,
+            output,
+            model,
+            engine_bin,
+        } => {
+            let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to load profiles: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let settings = load_settings(&paths).unwrap_or_default();
+            let model_info = match model.as_deref() {
+                Some(path) => match read_model_info(path) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        eprintln!("Error reading model '{}': {err}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let hardware = gather_hardware(engine_bin.as_deref());
+            let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
+            let profile = match resolve_profile_config_by_id(
+                &store,
+                &id,
+                &hardware,
+                model_info.as_ref(),
+                supported.as_ref(),
+                &settings.host,
+                settings.port,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Export failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = profile.export_to_path(&output) {
+                eprintln!("Failed to write '{}': {err}", output.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Exported profile '{}' to '{}'.",
+                profile.id,
+                output.display()
+            );
+            ExitCode::SUCCESS
+        }
+        ProfileCommand::Import { input } => {
+            let profile = match Profile::import_from_path(&input) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Invalid profile file '{}': {err}", input.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut store = match ProfileStore::load_from_path(&paths.profiles_path()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to load profiles: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let assigned_id = match store.import_profile(profile) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("Import failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = store.save_to_path(&paths.profiles_path()) {
+                eprintln!("Failed to save profiles: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!("Imported profile as '{assigned_id}'.");
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -748,21 +1124,87 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     };
 
     let kv = args.kv_type.map(KvCacheType::from);
-    let mut config = EngineConfig::new(args.model.to_string_lossy().into_owned());
-    config.host = args.host;
-    config.port = args.port;
-    config.ctx_size = args.ctx;
-    config.threads = args.threads;
-    config.gpu_layers = args.ngl;
-    config.batch_size = args.batch;
-    config.ubatch_size = args.ubatch;
-    config.flash_attn = args.flash_attn.map(FlashAttnMode::from);
-    config.cache_type_k = kv;
-    config.cache_type_v = kv;
-    config.no_mmap = args.no_mmap;
-    config.mlock = args.mlock;
-    config.cpu_moe = args.cpu_moe;
-    config.n_cpu_moe = args.n_cpu_moe;
+    let mut config = if let Some(ref profile_id) = args.profile {
+        let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Failed to load profiles: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let model_info = match read_model_info(&args.model) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("Error reading model '{}': {err}", args.model.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        let settings = load_settings(&paths).unwrap_or_default();
+        let hardware = gather_hardware(args.engine_bin.as_deref());
+        let supported = probe_llama_server(&binary).ok().map(|r| r.supported_flags);
+        let profile = match resolve_profile_config_by_id(
+            &store,
+            profile_id,
+            &hardware,
+            Some(&model_info),
+            supported.as_ref(),
+            args.host.as_deref().unwrap_or(&settings.host),
+            args.port.unwrap_or(settings.port),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Cannot resolve profile '{profile_id}': {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        profile.config_for_model(&args.model.to_string_lossy())
+    } else {
+        let mut base = EngineConfig::new(args.model.to_string_lossy().into_owned());
+        base.host = DEFAULT_HOST.to_owned();
+        base.port = DEFAULT_PORT;
+        base
+    };
+
+    if let Some(host) = args.host {
+        config.host = host;
+    }
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+    if let Some(ctx) = args.ctx {
+        config.ctx_size = Some(ctx);
+    }
+    if let Some(threads) = args.threads {
+        config.threads = Some(threads);
+    }
+    if let Some(ngl) = args.ngl {
+        config.gpu_layers = Some(ngl);
+    }
+    if let Some(batch) = args.batch {
+        config.batch_size = Some(batch);
+    }
+    if let Some(ubatch) = args.ubatch {
+        config.ubatch_size = Some(ubatch);
+    }
+    if let Some(fa) = args.flash_attn {
+        config.flash_attn = Some(fa.into());
+    }
+    if let Some(kv_val) = kv {
+        config.cache_type_k = Some(kv_val);
+        config.cache_type_v = Some(kv_val);
+    }
+    if args.no_mmap {
+        config.no_mmap = true;
+    }
+    if args.mlock {
+        config.mlock = true;
+    }
+    if args.cpu_moe {
+        config.cpu_moe = true;
+    }
+    if let Some(n_cpu_moe) = args.n_cpu_moe {
+        config.n_cpu_moe = Some(n_cpu_moe);
+    }
 
     let tuning = SystemTuningOptions {
         switch_power_plan: !args.no_power_plan,
@@ -1279,5 +1721,86 @@ mod tests {
                 .is_err(),
             "realtime priority must never be accepted"
         );
+
+        let prof_list = Cli::try_parse_from(["speedia-cli", "profile", "list", "--json"])
+            .expect("profile list");
+        assert!(matches!(
+            prof_list.command,
+            Command::Profile {
+                action: ProfileCommand::List { json: true, .. }
+            }
+        ));
+
+        let prof_suggest = Cli::try_parse_from([
+            "speedia-cli",
+            "profile",
+            "suggest",
+            "model.gguf",
+            "--goal",
+            "long-context",
+            "--json",
+        ])
+        .expect("profile suggest");
+        assert!(matches!(
+            prof_suggest.command,
+            Command::Profile {
+                action: ProfileCommand::Suggest {
+                    goal: CliGoal::LongContext,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+
+        let prof_use = Cli::try_parse_from(["speedia-cli", "profile", "use", "builtin:fast"])
+            .expect("profile use");
+        assert!(matches!(
+            prof_use.command,
+            Command::Profile {
+                action: ProfileCommand::Use { .. }
+            }
+        ));
+
+        let prof_export = Cli::try_parse_from([
+            "speedia-cli",
+            "profile",
+            "export",
+            "builtin:fast",
+            "out.json",
+        ])
+        .expect("profile export");
+        assert!(matches!(
+            prof_export.command,
+            Command::Profile {
+                action: ProfileCommand::Export { .. }
+            }
+        ));
+
+        let prof_import = Cli::try_parse_from(["speedia-cli", "profile", "import", "in.json"])
+            .expect("profile import");
+        assert!(matches!(
+            prof_import.command,
+            Command::Profile {
+                action: ProfileCommand::Import { .. }
+            }
+        ));
+
+        let run_profile = Cli::try_parse_from([
+            "speedia-cli",
+            "run",
+            "model.gguf",
+            "--profile",
+            "builtin:lightweight",
+            "--dry-run",
+        ])
+        .expect("run --profile");
+        assert!(matches!(
+            run_profile.command,
+            Command::Run(RunArgs {
+                profile: Some(_),
+                dry_run: true,
+                ..
+            })
+        ));
     }
 }

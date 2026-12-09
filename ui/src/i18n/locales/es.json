@@ -238,5 +238,97 @@
       "recovery_skipped_active_engine": "Se omitió la recuperación al iniciar porque el proceso del motor registrado sigue activo.",
       "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar Windows ni escribir restore.json."
     }
+  },
+  "mode": {
+    "label": "Modo de uso",
+    "simple": "Simple",
+    "advanced": "Avanzado"
+  },
+  "simple": {
+    "engineReadyHeading": "Estado del motor de inferencia",
+    "engineMissingDescription": "Aún no se encontró llama-server. Descarga una compilación verificada de llama.cpp o selecciona una en tu equipo.",
+    "engineReadyBadge": "Motor listo",
+    "engineNeedsAcceptBadge": "Pendiente de aceptar",
+    "engineMissingBadge": "No instalado",
+    "downloadEngineAction": "Buscar releases de llama.cpp",
+    "browseEngineAction": "Seleccionar llama-server.exe",
+    "step1Heading": "1. Elegir modelo",
+    "step1Description": "Selecciona un archivo GGUF local para verificar cómo se adapta a tu equipo.",
+    "modelDoesNotFitAdvice": "Este modelo supera el presupuesto seguro de memoria. Prueba una cuantización menor (p. ej. Q4_K_M) o cambia al perfil Ligero.",
+    "step2Heading": "2. Elegir perfil",
+    "step2Description": "Elige un perfil inicial según tu meta, o ajusta cada parámetro manualmente en modo Avanzado.",
+    "customizeAdvanced": "Personalizar en Avanzado",
+    "step3Heading": "3. Lanzar servidor",
+    "step3Description": "Inicia llama-server en 127.0.0.1 y revisa el comando exacto generado.",
+    "launchButton": "Lanzar",
+    "copyEndpoint": "Copiar URL",
+    "commandVerifiedMatch": "Coincide con el comando activo",
+    "showLogs": "Ver logs del motor",
+    "hideLogs": "Ocultar logs del motor"
+  },
+  "profiles": {
+    "activeLabel": "Perfil activo",
+    "builtinTag": "Predefinido",
+    "customTag": "Personalizado",
+    "customHeading": "Perfiles personalizados guardados e importados",
+    "customDescription": "Perfil de configuración JSON guardado por el usuario.",
+    "builtinNames": {
+      "fast": "Rápido",
+      "long_context": "Contexto largo",
+      "lightweight": "Ligero"
+    },
+    "builtinDescriptions": {
+      "fast": "Máxima velocidad con contexto equilibrado de 8K y bloqueo en RAM si hay holgura.",
+      "long_context": "Maximiza la ventana de contexto hasta 32K usando caché KV q8_0 cuando se soporta.",
+      "lightweight": "Menor consumo de RAM, contexto de 2K y menos hilos de CPU para menor ruido y calor."
+    },
+    "resetToSuggested": "Restablecer perfil",
+    "saveAsCustom": "Guardar perfil",
+    "deleteCustom": "Eliminar perfil",
+    "exportJson": "Exportar JSON",
+    "importJson": "Importar JSON",
+    "nameLabel": "Nombre del perfil",
+    "namePlaceholder": "Laptop silenciosa 8B",
+    "goalLabel": "Meta",
+    "descriptionLabel": "Descripción (opcional)",
+    "overwriteCustom": "Actualizar perfil",
+    "saveNewCustom": "Guardar nuevo perfil",
+    "saveAsNewCopy": "Guardar como copia nueva",
+    "cancelSave": "Cancelar",
+    "comparisonHeading": "Cambios respecto al perfil elegido",
+    "diffParam": "Parámetro",
+    "diffSuggested": "Valor del perfil",
+    "diffCurrent": "Valor actual"
+  },
+  "catalog": {
+    "heading": "Parámetros avanzados (Catálogo)",
+    "description": "Cada parámetro, rango, nivel de riesgo y explicación se genera directamente desde el catálogo de datos de SpeedIA.",
+    "enabledLabel": "Activado",
+    "unsupportedFlagNote": "La compilación actual de llama.cpp no anuncia este flag (se omitirá {{flag}}).",
+    "risk": {
+      "safe": "Seguro",
+      "advanced": "Avanzado",
+      "may_reduce_quality": "Puede reducir calidad"
+    },
+    "categories": {
+      "compute": "Cómputo y reparto en GPU",
+      "memory": "Memoria y contexto",
+      "attention_kv": "Atención y caché KV",
+      "moe": "Mixture of Experts (MoE)",
+      "network": "Endpoint local"
+    }
+  },
+  "heuristics": {
+    "noteCodes": {
+      "battery_threads_reduced": "Se redujeron los hilos de CPU porque el equipo funciona con batería.",
+      "context_capped_by_planner": "El contexto se limitó para caber de forma segura en la memoria disponible.",
+      "context_capped_by_model": "El contexto se ajustó al máximo entrenado por el modelo.",
+      "flash_attn_unsupported": "El binario de llama.cpp instalado no anuncia Flash Attention (-fa).",
+      "memory_lock_enabled": "El modelo cabe con holgura en RAM; se activaron --no-mmap y --mlock.",
+      "memory_lock_skipped_tight": "Se omitieron --no-mmap y --mlock porque la holgura en RAM es menor al 70 %.",
+      "moe_cpu_offload_enabled": "Se activó --cpu-moe para mantener los expertos MoE en RAM.",
+      "model_does_not_fit": "El modelo supera el 90 % del presupuesto seguro; se usa un contexto mínimo de respaldo.",
+      "lightweight_reduced_threads": "Se redujeron los hilos de CPU para menor consumo y temperatura."
+    }
   }
 }

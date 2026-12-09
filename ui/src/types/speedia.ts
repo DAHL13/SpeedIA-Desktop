@@ -431,6 +431,121 @@ export interface CommandBuildResult {
   omitted_flags: OmittedFlagWarning[];
 }
 
+export interface CommandPreviewResponse {
+  args: string[];
+  command_line: string;
+  omitted_flags: OmittedFlagWarning[];
+}
+
+export type OptimizationGoal = "fast" | "long_context" | "lightweight";
+
+export type ParamType = "integer" | "boolean" | "enum" | "string" | "string_list";
+
+export type ParamRisk = "safe" | "advanced" | "may_reduce_quality";
+
+export type ParamCategory =
+  | "compute"
+  | "memory"
+  | "attention_kv"
+  | "moe"
+  | "network"
+  | "internal";
+
+export interface LocalizedText {
+  en: string;
+  es: string;
+}
+
+export interface ParamOption {
+  value: string;
+  label: LocalizedText;
+}
+
+export interface ParamRange {
+  min: number;
+  max: number;
+  step: number | null;
+}
+
+export interface ParamDefinition {
+  id: string;
+  flag: string;
+  aliases: string[];
+  param_type: ParamType;
+  nullable: boolean;
+  range: ParamRange | null;
+  options: ParamOption[];
+  default: unknown;
+  risk: ParamRisk;
+  category: ParamCategory;
+  benchmarked: boolean;
+  visible_in_advanced: boolean;
+  label: LocalizedText;
+  description: LocalizedText;
+}
+
+export interface ParamCatalog {
+  schema: string;
+  parameters: ParamDefinition[];
+}
+
+export type HeuristicNoteCode =
+  | "battery_threads_reduced"
+  | "context_capped_by_planner"
+  | "context_capped_by_model"
+  | "flash_attn_unsupported"
+  | "memory_lock_enabled"
+  | "memory_lock_skipped_tight"
+  | "moe_cpu_offload_enabled"
+  | "model_does_not_fit"
+  | "lightweight_reduced_threads";
+
+export interface HeuristicNote {
+  code: HeuristicNoteCode;
+  message: string;
+}
+
+export interface BenchResult {
+  schema: string;
+  config: EngineConfig;
+  pp_tokens_per_sec: number;
+  tg_tokens_per_sec: number;
+  repetitions: number;
+  power_state: PowerState | null;
+  engine_version: string | null;
+}
+
+export interface Profile {
+  schema: string;
+  id: string;
+  name: string;
+  goal: OptimizationGoal;
+  builtin: boolean;
+  description: string | null;
+  config: EngineConfig;
+  bench_result: BenchResult | null;
+  updated_at_unix_ms: number;
+}
+
+export interface ResolvedProfile {
+  profile: Profile;
+  plan: MemoryPlan | null;
+  notes: HeuristicNote[];
+}
+
+export interface ProfileCatalogResponse {
+  active_profile_id: string;
+  profiles: ResolvedProfile[];
+  hardware: HardwareFingerprint;
+  model: ModelInfo | null;
+  supported_flags: SupportedFlags | null;
+}
+
+export interface ProfileChangedEvent {
+  active_profile_id: string;
+  restarted: boolean;
+}
+
 export interface AutoRestartConfig {
   enabled: boolean;
   max_attempts: number;

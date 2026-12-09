@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-09
+
 ### Added
+- **Stage 4 — Parameter Catalog, Profiles, Simple/Advanced MVP & Packaging:**
+  - `speedia-core::catalog`: Added `crates/speedia-core/data/param_catalog.json` (`speedia.param_catalog.v1`, 17 parameters with aliases, numeric bounds, defaults, risk levels, Section 5.3 `benchmarked` flags, and `en`/`es` descriptions) as the single source of truth; refactored `speedia-core::engine_config::build_command` to resolve every flag from the catalog with zero hardcoded flags outside data.
+  - `speedia-core::heuristics`: Implemented Section 6.6 initial heuristics (`suggest_threads`, `suggest_config`) adapting threads on battery, capping context at `min(model_max, planner_max, 8192)` for `Fast`, enabling `-fa` when supported, and gating `--no-mmap`/`--mlock` on generous RAM headroom.
+  - `speedia-core::profile`: Added versioned `Profile` (`speedia.profile.v1`), `ProfileStore` (`speedia.profile_store.v1`, atomic `.tmp` + `sync_all` + `rename` persistence), three built-in profiles (`Fast`, `Long Context`, `Lightweight`), path-stripping JSON export, and loopback-enforced JSON import with ID deduplication.
+  - `speedia-engine`: Added `SpeediaPaths::profiles_path()` (`profiles.json`) and cross-platform `Drop` implementation on `ProcessJobGuard` to keep Linux/macOS Clippy clean.
+  - `speedia-cli`: Added `speedia-cli profile {list, suggest, use, export, import}` and `--profile <id>` on `speedia-cli run` with explicit CLI flag overrides.
+  - `src-tauri`: Added 8 IPC commands (`get_param_catalog`, `list_profiles`, `set_active_profile`, `save_custom_profile`, `delete_custom_profile`, `export_profile_json`, `import_profile_json`, `launch_with_profile`), canonical `CommandPreviewResponse`, and system tray quick profile switching (`Switch Profile` / `Cambiar perfil`) that restarts an active engine cleanly.
+  - `ui/`: Added Simple Mode (`SimpleModePanel`) as the default beginner experience (engine onboarding, model picker, Fast/Long Context/Lightweight cards, one-click Launch, verified command preview) alongside catalog-driven Advanced Mode (`AdvancedParamsPanel`) with diff comparison against profile defaults and JSON save/export/import.
+  - Packaging & Release: Updated `src-tauri/tauri.conf.json` Windows NSIS/MSI bundle metadata, added `scripts/package-windows.ps1` (NSIS/MSI installer + `portable.flag` ZIP + `SHA256SUMS.txt`), and added `.github/workflows/release.yml` for tagged GitHub releases.
 - **Stage 3 — Windows Integration & Safety:**
   - `speedia-core::restore`: Added pure versioned `RestoreJournal` (`speedia.restore_journal.v1`) persisted atomically via temp-file + `sync_all` + rename (and automatically deleted when empty), `ProcessPriority` (`normal`, `above_normal`, `high` — intentionally omitting `realtime`), `SystemTuningOptions`, `SafetyWarning` / `SafetyWarningCode`, and `DryRunRecord`.
   - `speedia-platform`: Extended `Platform` trait with `list_power_plans`, `process_priority`, and `is_process_running`; implemented `WindowsPlatform` power-plan management (`powercfg /getactivescheme`, `/list`, `/setactive` with strict GUID validation and locale-agnostic parsing, gracefully skipping missing High Performance schemes on Modern Standby systems) and Win32 `SetPriorityClass` / `GetPriorityClass` / `GetExitCodeProcess`; added `MockPlatform` simulator and thread-safe Section 6.4 `SystemGuard` (`apply_for_engine`, `update_engine_process`, `restore_all`, `recover_on_startup`, and global `dry-run` mode).

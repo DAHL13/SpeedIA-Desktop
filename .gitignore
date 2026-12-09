@@ -1,5 +1,6 @@
 # Rust
 /target/
+/dist/
 **/*.rs.bk
 src-tauri/gen/schemas/
 
@@ -16,7 +17,7 @@ Thumbs.db
 *.swp
 
 # Local runtime & models
-data/
+/data/
 portable.flag
 *.gguf
 !tests/fixtures/*.gguf

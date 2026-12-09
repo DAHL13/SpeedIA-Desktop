@@ -1,10 +1,13 @@
-//! System tray integration for SpeedIA (status, start/stop engine, open window, exit).
+//! System tray integration for SpeedIA (status, active profile switch, start/stop engine, open window, exit).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use speedia_core::profile::{
+    BUILTIN_PROFILE_FAST_ID, BUILTIN_PROFILE_LIGHTWEIGHT_ID, BUILTIN_PROFILE_LONG_CONTEXT_ID,
+};
 use speedia_engine::EngineStatus;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, Wry};
 
@@ -12,9 +15,20 @@ use crate::AppEngineState;
 
 pub const TRAY_ICON_ID: &str = "speedia-tray";
 pub const TRAY_ID_STATUS: &str = "tray_status";
+pub const TRAY_ID_ACTIVE_PROFILE: &str = "tray_active_profile";
+pub const TRAY_ID_PROFILES_SUBMENU: &str = "tray_profiles_submenu";
+pub const TRAY_PROFILE_PREFIX: &str = "tray_profile:";
 pub const TRAY_ID_TOGGLE_ENGINE: &str = "tray_toggle_engine";
 pub const TRAY_ID_OPEN: &str = "tray_open_window";
 pub const TRAY_ID_QUIT: &str = "tray_quit";
+
+/// Profile summary rendered in the system tray quick-switch submenu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayProfileEntry {
+    pub id: String,
+    pub name: String,
+    pub builtin: bool,
+}
 
 /// Supported UI languages for tray menu labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,18 +49,46 @@ impl TrayLanguage {
     }
 }
 
-/// Localized menu item labels and tooltip derived from [`TrayLanguage`] and [`EngineStatus`].
+/// Returns the localized display name for built-in profiles, or the custom profile name verbatim.
+pub fn localized_profile_name(lang: TrayLanguage, entry: &TrayProfileEntry) -> String {
+    if !entry.builtin {
+        return entry.name.clone();
+    }
+    match (lang, entry.id.as_str()) {
+        (TrayLanguage::Es, BUILTIN_PROFILE_FAST_ID) => "Rápido".to_owned(),
+        (TrayLanguage::Es, BUILTIN_PROFILE_LONG_CONTEXT_ID) => "Contexto largo".to_owned(),
+        (TrayLanguage::Es, BUILTIN_PROFILE_LIGHTWEIGHT_ID) => "Ligero".to_owned(),
+        (TrayLanguage::En, BUILTIN_PROFILE_FAST_ID) => "Fast".to_owned(),
+        (TrayLanguage::En, BUILTIN_PROFILE_LONG_CONTEXT_ID) => "Long Context".to_owned(),
+        (TrayLanguage::En, BUILTIN_PROFILE_LIGHTWEIGHT_ID) => "Lightweight".to_owned(),
+        _ => entry.name.clone(),
+    }
+}
+
+/// Extracts the profile ID from a tray submenu item ID (`tray_profile:<id>`).
+pub fn parse_tray_profile_id(menu_id: &str) -> Option<&str> {
+    menu_id.strip_prefix(TRAY_PROFILE_PREFIX)
+}
+
+/// Localized menu item labels and tooltip derived from [`TrayLanguage`], [`EngineStatus`],
+/// and the currently active profile name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayLabels {
     pub status_line: String,
+    pub active_profile_line: String,
+    pub profiles_submenu_label: String,
     pub toggle_label: String,
     pub open_label: String,
     pub quit_label: String,
     pub tooltip: String,
 }
 
-/// Computes localized tray menu labels for the current engine status.
-pub fn tray_labels(lang: TrayLanguage, status: &EngineStatus) -> TrayLabels {
+/// Computes localized tray menu labels for the current engine status and active profile.
+pub fn tray_labels(
+    lang: TrayLanguage,
+    status: &EngineStatus,
+    active_profile_label: &str,
+) -> TrayLabels {
     let is_active = matches!(
         status,
         EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
@@ -61,9 +103,12 @@ pub fn tray_labels(lang: TrayLanguage, status: &EngineStatus) -> TrayLabels {
                 EngineStatus::Unhealthy { .. } => "Motor: Con fallos".to_owned(),
                 EngineStatus::Failed { .. } => "Motor: Error".to_owned(),
             };
+            let active_profile_line = format!("Perfil: {active_profile_label}");
             TrayLabels {
-                tooltip: format!("SpeedIA — {status_text}"),
+                tooltip: format!("SpeedIA — {status_text} · {active_profile_line}"),
                 status_line: status_text,
+                active_profile_line,
+                profiles_submenu_label: "Cambiar perfil".to_owned(),
                 toggle_label: if is_active {
                     "Detener motor".to_owned()
                 } else {
@@ -81,9 +126,12 @@ pub fn tray_labels(lang: TrayLanguage, status: &EngineStatus) -> TrayLabels {
                 EngineStatus::Unhealthy { .. } => "Engine: Unhealthy".to_owned(),
                 EngineStatus::Failed { .. } => "Engine: Failed".to_owned(),
             };
+            let active_profile_line = format!("Profile: {active_profile_label}");
             TrayLabels {
-                tooltip: format!("SpeedIA — {status_text}"),
+                tooltip: format!("SpeedIA — {status_text} · {active_profile_line}"),
                 status_line: status_text,
+                active_profile_line,
+                profiles_submenu_label: "Switch Profile".to_owned(),
                 toggle_label: if is_active {
                     "Stop Engine".to_owned()
                 } else {
@@ -98,49 +146,157 @@ pub fn tray_labels(lang: TrayLanguage, status: &EngineStatus) -> TrayLabels {
 
 /// Thread-safe handle to the SpeedIA system tray icon and its dynamic menu items.
 ///
-/// Important: [`TrayController::sync`] calls Tauri menu/tray setters that internally dispatch
-/// to the main thread (`run_on_main_thread` + `rx.recv()`). Always invoke `sync` from a
+/// Important: [`TrayController::sync_state`] calls Tauri menu/tray setters that internally dispatch
+/// to the main thread (`run_on_main_thread` + `rx.recv()`). Always invoke `sync_state` from a
 /// background thread and never while holding locks on the main thread during shutdown.
 #[derive(Clone)]
 pub struct TrayController {
+    app_handle: AppHandle<Wry>,
     tray: TrayIcon<Wry>,
     status_item: MenuItem<Wry>,
+    active_profile_item: MenuItem<Wry>,
+    profiles_submenu: Submenu<Wry>,
     toggle_item: MenuItem<Wry>,
     open_item: MenuItem<Wry>,
     quit_item: MenuItem<Wry>,
     language: Arc<Mutex<TrayLanguage>>,
+    active_profile_id: Arc<Mutex<String>>,
+    profiles: Arc<Mutex<Vec<TrayProfileEntry>>>,
+    sync_lock: Arc<Mutex<()>>,
     exiting: Arc<AtomicBool>,
 }
 
 impl TrayController {
     /// Updates the tray language and synchronizes labels immediately on a background task.
-    pub fn set_language(&self, lang: TrayLanguage, current_status: EngineStatus) {
+    pub fn set_language(
+        &self,
+        lang: TrayLanguage,
+        current_status: EngineStatus,
+        active_profile_id: Option<String>,
+        profiles: Option<Vec<TrayProfileEntry>>,
+    ) {
         if let Ok(mut guard) = self.language.lock() {
             *guard = lang;
         }
         let controller = self.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            controller.sync(&current_status);
+            controller.sync_state(
+                &current_status,
+                active_profile_id.as_deref(),
+                profiles.as_deref(),
+            );
         });
     }
 
-    /// Synchronizes tray menu labels and tooltip to `status`. Must be called off the main thread.
+    /// Synchronizes tray menu labels and tooltip to `status` using cached profile metadata.
+    /// Must be called off the main thread.
     pub fn sync(&self, status: &EngineStatus) {
+        self.sync_state(status, None, None);
+    }
+
+    /// Synchronizes tray menu labels, active profile indicator, and profile submenu items.
+    /// Must be called off the main thread.
+    pub fn sync_state(
+        &self,
+        status: &EngineStatus,
+        active_profile_id: Option<&str>,
+        profiles: Option<&[TrayProfileEntry]>,
+    ) {
         if self.exiting.load(Ordering::SeqCst) {
             return;
         }
+        let Ok(_sync_guard) = self.sync_lock.lock() else {
+            return;
+        };
+        if self.exiting.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(new_active) = active_profile_id
+            && let Ok(mut guard) = self.active_profile_id.lock()
+        {
+            *guard = new_active.to_owned();
+        }
+        if let Some(new_profiles) = profiles
+            && let Ok(mut guard) = self.profiles.lock()
+        {
+            *guard = new_profiles.to_vec();
+        }
+
         let lang = self.language.lock().map(|g| *g).unwrap_or_default();
-        let labels = tray_labels(lang, status);
+        let active_id = self
+            .active_profile_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| BUILTIN_PROFILE_FAST_ID.to_owned());
+        let profile_entries = self
+            .profiles
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_tray_profiles());
+
+        let active_label = profile_entries
+            .iter()
+            .find(|p| p.id == active_id)
+            .map(|p| localized_profile_name(lang, p))
+            .unwrap_or_else(|| active_id.clone());
+
+        let labels = tray_labels(lang, status, &active_label);
 
         if self.exiting.load(Ordering::SeqCst) {
             return;
         }
         let _ = self.status_item.set_text(&labels.status_line);
+        let _ = self
+            .active_profile_item
+            .set_text(&labels.active_profile_line);
+        let _ = self
+            .profiles_submenu
+            .set_text(&labels.profiles_submenu_label);
         let _ = self.toggle_item.set_text(&labels.toggle_label);
         let _ = self.open_item.set_text(&labels.open_label);
         let _ = self.quit_item.set_text(&labels.quit_label);
         let _ = self.tray.set_tooltip(Some(&labels.tooltip));
+
+        while let Ok(Some(_)) = self.profiles_submenu.remove_at(0) {}
+        for entry in &profile_entries {
+            if self.exiting.load(Ordering::SeqCst) {
+                return;
+            }
+            let item_id = format!("{TRAY_PROFILE_PREFIX}{}", entry.id);
+            let item_text = localized_profile_name(lang, entry);
+            let checked = entry.id == active_id;
+            if let Ok(item) = CheckMenuItem::with_id(
+                &self.app_handle,
+                item_id,
+                item_text,
+                true,
+                checked,
+                None::<&str>,
+            ) {
+                let _ = self.profiles_submenu.append(&item);
+            }
+        }
     }
+}
+
+fn default_tray_profiles() -> Vec<TrayProfileEntry> {
+    vec![
+        TrayProfileEntry {
+            id: BUILTIN_PROFILE_FAST_ID.to_owned(),
+            name: "Fast".to_owned(),
+            builtin: true,
+        },
+        TrayProfileEntry {
+            id: BUILTIN_PROFILE_LONG_CONTEXT_ID.to_owned(),
+            name: "Long Context".to_owned(),
+            builtin: true,
+        },
+        TrayProfileEntry {
+            id: BUILTIN_PROFILE_LIGHTWEIGHT_ID.to_owned(),
+            name: "Lightweight".to_owned(),
+            builtin: true,
+        },
+    ]
 }
 
 /// Shows, unminimizes, and focuses the main SpeedIA window.
@@ -153,8 +309,24 @@ pub fn show_main_window(app: &AppHandle<Wry>) {
 }
 
 /// Initializes the desktop system tray icon and menu handlers.
-pub fn setup_tray(app: &App, exiting: Arc<AtomicBool>) -> tauri::Result<TrayController> {
-    let initial = tray_labels(TrayLanguage::En, &EngineStatus::Stopped);
+pub fn setup_tray(
+    app: &App,
+    exiting: Arc<AtomicBool>,
+    initial_active_profile_id: String,
+    initial_profiles: Vec<TrayProfileEntry>,
+) -> tauri::Result<TrayController> {
+    let profiles = if initial_profiles.is_empty() {
+        default_tray_profiles()
+    } else {
+        initial_profiles
+    };
+    let active_label = profiles
+        .iter()
+        .find(|p| p.id == initial_active_profile_id)
+        .map(|p| localized_profile_name(TrayLanguage::En, p))
+        .unwrap_or_else(|| initial_active_profile_id.clone());
+
+    let initial = tray_labels(TrayLanguage::En, &EngineStatus::Stopped, &active_label);
 
     let status_item = MenuItem::with_id(
         app,
@@ -163,7 +335,40 @@ pub fn setup_tray(app: &App, exiting: Arc<AtomicBool>) -> tauri::Result<TrayCont
         false,
         None::<&str>,
     )?;
+    let active_profile_item = MenuItem::with_id(
+        app,
+        TRAY_ID_ACTIVE_PROFILE,
+        &initial.active_profile_line,
+        false,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
+
+    let mut check_items = Vec::with_capacity(profiles.len());
+    for entry in &profiles {
+        let item = CheckMenuItem::with_id(
+            app,
+            format!("{TRAY_PROFILE_PREFIX}{}", entry.id),
+            localized_profile_name(TrayLanguage::En, entry),
+            true,
+            entry.id == initial_active_profile_id,
+            None::<&str>,
+        )?;
+        check_items.push(item);
+    }
+    let item_refs: Vec<&dyn tauri::menu::IsMenuItem<Wry>> = check_items
+        .iter()
+        .map(|item| item as &dyn tauri::menu::IsMenuItem<Wry>)
+        .collect();
+    let profiles_submenu = Submenu::with_id_and_items(
+        app,
+        TRAY_ID_PROFILES_SUBMENU,
+        &initial.profiles_submenu_label,
+        true,
+        &item_refs,
+    )?;
+
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let toggle_item = MenuItem::with_id(
         app,
         TRAY_ID_TOGGLE_ENGINE,
@@ -172,17 +377,20 @@ pub fn setup_tray(app: &App, exiting: Arc<AtomicBool>) -> tauri::Result<TrayCont
         None::<&str>,
     )?;
     let open_item = MenuItem::with_id(app, TRAY_ID_OPEN, &initial.open_label, true, None::<&str>)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, TRAY_ID_QUIT, &initial.quit_label, true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
         &[
             &status_item,
+            &active_profile_item,
             &sep1,
+            &profiles_submenu,
+            &sep2,
             &toggle_item,
             &open_item,
-            &sep2,
+            &sep3,
             &quit_item,
         ],
     )?;
@@ -205,42 +413,56 @@ pub fn setup_tray(app: &App, exiting: Arc<AtomicBool>) -> tauri::Result<TrayCont
             }
             _ => {}
         })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            TRAY_ID_OPEN => {
-                show_main_window(app);
-            }
-            TRAY_ID_TOGGLE_ENGINE => {
+        .on_menu_event(|app, event| {
+            let event_id = event.id().as_ref();
+            if let Some(profile_id) = parse_tray_profile_id(event_id).map(str::to_owned) {
                 let handle = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
+                    crate::switch_profile_from_tray(&handle, &profile_id);
+                });
+                return;
+            }
+
+            match event_id {
+                TRAY_ID_OPEN => {
+                    show_main_window(app);
+                }
+                TRAY_ID_TOGGLE_ENGINE => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let state = handle.state::<AppEngineState>();
+                        let status = state.manager.snapshot().status;
+                        let is_active = matches!(
+                            status,
+                            EngineStatus::Starting
+                                | EngineStatus::Running { .. }
+                                | EngineStatus::Unhealthy { .. }
+                        );
+                        if is_active {
+                            let _ = state.manager.stop();
+                        } else if state.manager.restart().is_err()
+                            && !crate::launch_active_profile_from_tray(&handle)
+                        {
+                            show_main_window(&handle);
+                            let _ = handle.emit("tray://start-requested", ());
+                        }
+                        let _ =
+                            handle.emit("system://safety-updated", state.system_guard.snapshot());
+                    });
+                }
+                TRAY_ID_QUIT => {
+                    let handle = app.clone();
                     let state = handle.state::<AppEngineState>();
-                    let status = state.manager.snapshot().status;
-                    let is_active = matches!(
-                        status,
-                        EngineStatus::Starting
-                            | EngineStatus::Running { .. }
-                            | EngineStatus::Unhealthy { .. }
-                    );
-                    if is_active {
+                    state.exiting.store(true, Ordering::SeqCst);
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let state = handle.state::<AppEngineState>();
                         let _ = state.manager.stop();
-                    } else if state.manager.restart().is_err() {
-                        show_main_window(&handle);
-                        let _ = handle.emit("tray://start-requested", ());
-                    }
-                    let _ = handle.emit("system://safety-updated", state.system_guard.snapshot());
-                });
+                        let _ = state.system_guard.restore_all();
+                        handle.exit(0);
+                    });
+                }
+                _ => {}
             }
-            TRAY_ID_QUIT => {
-                let handle = app.clone();
-                let state = handle.state::<AppEngineState>();
-                state.exiting.store(true, Ordering::SeqCst);
-                tauri::async_runtime::spawn_blocking(move || {
-                    let state = handle.state::<AppEngineState>();
-                    let _ = state.manager.stop();
-                    let _ = state.system_guard.restore_all();
-                    handle.exit(0);
-                });
-            }
-            _ => {}
         });
 
     if let Some(icon) = app.default_window_icon() {
@@ -250,12 +472,18 @@ pub fn setup_tray(app: &App, exiting: Arc<AtomicBool>) -> tauri::Result<TrayCont
     let tray = builder.build(app)?;
 
     Ok(TrayController {
+        app_handle: app.handle().clone(),
         tray,
         status_item,
+        active_profile_item,
+        profiles_submenu,
         toggle_item,
         open_item,
         quit_item,
         language: Arc::new(Mutex::new(TrayLanguage::En)),
+        active_profile_id: Arc::new(Mutex::new(initial_active_profile_id)),
+        profiles: Arc::new(Mutex::new(profiles)),
+        sync_lock: Arc::new(Mutex::new(())),
         exiting,
     })
 }
@@ -265,9 +493,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_labels_localize_english_and_spanish_states() {
-        let stopped_en = tray_labels(TrayLanguage::En, &EngineStatus::Stopped);
+    fn tray_labels_localize_english_and_spanish_states_and_profiles() {
+        let stopped_en = tray_labels(TrayLanguage::En, &EngineStatus::Stopped, "Fast");
         assert_eq!(stopped_en.status_line, "Engine: Stopped");
+        assert_eq!(stopped_en.active_profile_line, "Profile: Fast");
+        assert_eq!(stopped_en.profiles_submenu_label, "Switch Profile");
         assert_eq!(stopped_en.toggle_label, "Start Engine");
         assert_eq!(stopped_en.open_label, "Open Window");
         assert_eq!(stopped_en.quit_label, "Quit SpeedIA");
@@ -276,15 +506,45 @@ mod tests {
             pid: Some(1234),
             endpoint: "http://127.0.0.1:8080".to_owned(),
         };
-        let running_es = tray_labels(TrayLanguage::Es, &running);
+        let running_es = tray_labels(TrayLanguage::Es, &running, "Contexto largo");
         assert_eq!(
             running_es.status_line,
             "Motor: Activo (http://127.0.0.1:8080)"
         );
+        assert_eq!(running_es.active_profile_line, "Perfil: Contexto largo");
+        assert_eq!(running_es.profiles_submenu_label, "Cambiar perfil");
         assert_eq!(running_es.toggle_label, "Detener motor");
         assert_eq!(running_es.open_label, "Abrir ventana");
         assert_eq!(running_es.quit_label, "Salir de SpeedIA");
         assert!(running_es.tooltip.contains("SpeedIA"));
+        assert!(running_es.tooltip.contains("Contexto largo"));
+
+        let builtin = TrayProfileEntry {
+            id: BUILTIN_PROFILE_LIGHTWEIGHT_ID.to_owned(),
+            name: "Lightweight".to_owned(),
+            builtin: true,
+        };
+        assert_eq!(localized_profile_name(TrayLanguage::Es, &builtin), "Ligero");
+        assert_eq!(
+            localized_profile_name(TrayLanguage::En, &builtin),
+            "Lightweight"
+        );
+
+        let custom = TrayProfileEntry {
+            id: "custom:my-preset".to_owned(),
+            name: "My Preset".to_owned(),
+            builtin: false,
+        };
+        assert_eq!(
+            localized_profile_name(TrayLanguage::Es, &custom),
+            "My Preset"
+        );
+
+        assert_eq!(
+            parse_tray_profile_id("tray_profile:builtin:fast"),
+            Some("builtin:fast")
+        );
+        assert_eq!(parse_tray_profile_id("tray_quit"), None);
 
         assert_eq!(TrayLanguage::from_code("es-MX"), TrayLanguage::Es);
         assert_eq!(TrayLanguage::from_code("en-US"), TrayLanguage::En);

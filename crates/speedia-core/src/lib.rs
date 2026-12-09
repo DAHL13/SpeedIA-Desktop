@@ -1,10 +1,13 @@
 //! Pure, OS- and UI-agnostic core domain types and helpers for SpeedIA.
 
+pub mod catalog;
 pub mod engine_config;
 pub mod error;
 pub mod gguf;
 pub mod hardware;
+pub mod heuristics;
 pub mod planner;
+pub mod profile;
 pub mod restore;
 
 pub use error::CoreError;

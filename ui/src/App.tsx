@@ -1,20 +1,36 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
 
 import "./App.css";
+import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
 import { EnginePanel } from "./components/EnginePanel";
+import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
+  CommandPreviewResponse,
   Detected,
+  DiscoveredEngine,
+  EngineConfig,
+  EngineListResponse,
+  EngineProbeResult,
+  EngineRuntimeSnapshot,
   FitStatus,
   HardwareFingerprint,
+  InstalledEngineEntry,
   KvCacheType,
+  LogEntry,
+  LogSnapshot,
+  OptimizationGoal,
+  ParamCatalog,
   PlanModelResponse,
+  ProfileCatalogResponse,
+  ProfileChangedEvent,
+  ReleaseCatalog,
   SystemSafetySnapshot,
 } from "./types/speedia";
 import {
@@ -23,6 +39,8 @@ import {
   formatQuantization,
   formatTokens,
 } from "./utils/format";
+
+type AppMode = "simple" | "advanced";
 
 type BackendState =
   | { kind: "loading" }
@@ -39,6 +57,27 @@ type PlannerState =
   | { kind: "loading" }
   | { kind: "ready"; data: PlanModelResponse }
   | { kind: "error"; message: string };
+
+const EMPTY_CONFIG: EngineConfig = {
+  schema: "speedia.engine_config.v1",
+  model_path: "",
+  host: "127.0.0.1",
+  port: 8080,
+  threads: null,
+  gpu_layers: null,
+  ctx_size: 4096,
+  batch_size: null,
+  ubatch_size: null,
+  flash_attn: "on",
+  cache_type_k: null,
+  cache_type_v: null,
+  no_mmap: false,
+  mlock: false,
+  cpu_moe: false,
+  n_cpu_moe: null,
+  override_tensors: [],
+  extra_args: [],
+};
 
 function renderDetected<T>(
   val: Detected<T>,
@@ -72,6 +111,7 @@ const CONTEXT_OPTIONS = [
 
 function App() {
   const { t, i18n } = useTranslation();
+  const [mode, setMode] = useState<AppMode>("simple");
   const [backend, setBackend] = useState<BackendState>({ kind: "loading" });
   const [hardware, setHardware] = useState<HardwareState>({ kind: "loading" });
   const [modelPath, setModelPath] = useState("");
@@ -81,14 +121,49 @@ function App() {
   const [safety, setSafety] = useState<SystemSafetySnapshot | null>(null);
   const [trayStartNote, setTrayStartNote] = useState(false);
 
-  const currentLang: SupportedLanguage = i18n.resolvedLanguage === "es" ? "es" : "en";
+  const [engines, setEngines] = useState<DiscoveredEngine[]>([]);
+  const [selectedEngineId, setSelectedEngineId] = useState("");
+  const [customPathInput, setCustomPathInput] = useState("");
+  const [probe, setProbe] = useState<EngineProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [idleMinutes, setIdleMinutes] = useState("0");
+  const [autoRestart, setAutoRestart] = useState(false);
+  const [maxRestarts, setMaxRestarts] = useState("2");
+
+  const [paramCatalog, setParamCatalog] = useState<ParamCatalog | null>(null);
+  const [profilesResponse, setProfilesResponse] =
+    useState<ProfileCatalogResponse | null>(null);
+  const [activeProfileId, setActiveProfileId] = useState("builtin:fast");
+  const [draftConfig, setDraftConfig] = useState<EngineConfig>(EMPTY_CONFIG);
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [preview, setPreview] = useState<CommandPreviewResponse | null>(null);
+
+  const [snapshot, setSnapshot] = useState<EngineRuntimeSnapshot | null>(null);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logFilePath, setLogFilePath] = useState("");
+  const [busyAction, setBusyAction] = useState(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+
+  const initialModelAppliedRef = useRef(false);
+  const modelPathRef = useRef(modelPath);
+  modelPathRef.current = modelPath;
+
+  const currentLang: SupportedLanguage =
+    i18n.resolvedLanguage === "es" ? "es" : "en";
+
+  const selectedEngine = useMemo(
+    () => engines.find((e) => e.id === selectedEngineId) ?? engines[0] ?? null,
+    [engines, selectedEngineId],
+  );
 
   const loadSafety = useCallback(async () => {
     try {
-      const snap = await invoke<SystemSafetySnapshot>("get_system_safety_status");
+      const snap = await invoke<SystemSafetySnapshot>(
+        "get_system_safety_status",
+      );
       setSafety(snap);
     } catch {
-      // Ignore in browser preview mode.
+      // Ignore outside Tauri runtime.
     }
   }, []);
 
@@ -105,74 +180,94 @@ function App() {
     }
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    invoke<AppInfo>("get_app_info")
-      .then((info) => {
-        if (!cancelled) {
-          setBackend({ kind: "ready", info });
-          void loadHardware();
-          void loadSafety();
-          void invoke("set_ui_language", { lang: currentLang }).catch(() => {});
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setBackend({ kind: "preview" });
-          setHardware({ kind: "error", message: "" });
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [loadHardware, loadSafety, currentLang]);
-
-  useEffect(() => {
-    let unlistenSafety: (() => void) | undefined;
-    let unlistenTrayStart: (() => void) | undefined;
-
-    void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
-      setSafety(event.payload);
-    }).then((fn) => {
-      unlistenSafety = fn;
-    });
-
-    void listen("tray://start-requested", () => {
-      setTrayStartNote(true);
-    }).then((fn) => {
-      unlistenTrayStart = fn;
-    });
-
-    return () => {
-      if (unlistenSafety) unlistenSafety();
-      if (unlistenTrayStart) unlistenTrayStart();
-    };
+  const loadEnginesAndStatus = useCallback(async () => {
+    try {
+      const [listRes, statusRes, logRes] = await Promise.all([
+        invoke<EngineListResponse>("list_engines"),
+        invoke<EngineRuntimeSnapshot>("get_engine_status"),
+        invoke<LogSnapshot>("get_engine_logs", { sinceSeq: null, limit: 300 }),
+      ]);
+      setEngines(listRes.engines);
+      if (listRes.settings.custom_binary_path) {
+        setCustomPathInput(listRes.settings.custom_binary_path);
+      }
+      if (listRes.settings.selected_engine_id) {
+        setSelectedEngineId(listRes.settings.selected_engine_id);
+      } else if (listRes.engines.length > 0) {
+        setSelectedEngineId(listRes.engines[0].id);
+      }
+      setIdleMinutes(
+        listRes.settings.idle_timeout_secs
+          ? String(
+              Math.max(
+                1,
+                Math.round(listRes.settings.idle_timeout_secs / 60),
+              ),
+            )
+          : "0",
+      );
+      setAutoRestart(listRes.settings.auto_restart);
+      setMaxRestarts(String(listRes.settings.max_restart_attempts ?? 2));
+      if (
+        !initialModelAppliedRef.current &&
+        !modelPathRef.current &&
+        listRes.settings.last_model_path
+      ) {
+        initialModelAppliedRef.current = true;
+        setModelPath(listRes.settings.last_model_path);
+      }
+      setSnapshot(statusRes);
+      setLogs(logRes.lines);
+      setLogFilePath(logRes.log_file_path);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
-  const handleLanguageChange = (lang: SupportedLanguage) => {
-    void i18n.changeLanguage(lang);
-    void invoke("set_ui_language", { lang }).catch(() => {});
-  };
-
-  const handleDismissRecovery = async () => {
-    try {
-      const next = await invoke<SystemSafetySnapshot>("dismiss_recovery_notice");
-      setSafety(next);
-    } catch {
-      // Ignore outside Tauri runtime.
-    }
-  };
+  const loadProfiles = useCallback(
+    async (
+      targetModelPath: string,
+      targetBinaryPath: string | null,
+      forceSyncDraft = false,
+    ) => {
+      try {
+        const res = await invoke<ProfileCatalogResponse>("list_profiles", {
+          modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
+          binaryPath: targetBinaryPath,
+        });
+        setProfilesResponse(res);
+        setActiveProfileId(res.active_profile_id);
+        setHardware({ kind: "ready", data: res.hardware });
+        const matched =
+          res.profiles.find((p) => p.profile.id === res.active_profile_id) ??
+          res.profiles[0];
+        if (matched && (forceSyncDraft || !draftDirty)) {
+          setDraftConfig({
+            ...matched.profile.config,
+            model_path: targetModelPath.trim() || "model.gguf",
+          });
+          setDraftDirty(false);
+        }
+      } catch (err) {
+        setEngineError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [draftDirty],
+  );
 
   const runPlan = useCallback(
-    async (pathToPlan: string, selectedCtx: string, selectedKv: KvCacheType) => {
+    async (
+      pathToPlan: string,
+      selectedCtx: string,
+      selectedKv: KvCacheType,
+    ) => {
       const trimmed = pathToPlan.trim();
       if (!trimmed) {
         return;
       }
       const targetCtx =
-        CONTEXT_OPTIONS.find((opt) => opt.value === selectedCtx)?.tokens ?? null;
+        CONTEXT_OPTIONS.find((opt) => opt.value === selectedCtx)?.tokens ??
+        null;
       setPlanner({ kind: "loading" });
       try {
         const result = await invoke<PlanModelResponse>("plan_model", {
@@ -192,6 +287,141 @@ function App() {
     [],
   );
 
+  useEffect(() => {
+    let cancelled = false;
+
+    invoke<AppInfo>("get_app_info")
+      .then((info) => {
+        if (!cancelled) {
+          setBackend({ kind: "ready", info });
+          void loadHardware();
+          void loadSafety();
+          void loadEnginesAndStatus();
+          void invoke<ParamCatalog>("get_param_catalog")
+            .then((cat) => {
+              if (!cancelled) setParamCatalog(cat);
+            })
+            .catch(() => {});
+          void invoke("set_ui_language", { lang: currentLang }).catch(() => {});
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBackend({ kind: "preview" });
+          setHardware({ kind: "error", message: "" });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadHardware, loadSafety, loadEnginesAndStatus, currentLang]);
+
+  useEffect(() => {
+    if (backend.kind !== "ready") return;
+    void loadProfiles(modelPath, selectedEngine?.binary_path ?? null, false);
+  }, [backend.kind, modelPath, selectedEngine?.binary_path, loadProfiles]);
+
+  useEffect(() => {
+    if (backend.kind !== "ready" || !modelPath.trim()) return;
+    void runPlan(modelPath, ctxOption, kvType);
+  }, [backend.kind, modelPath, ctxOption, kvType, runPlan]);
+
+  useEffect(() => {
+    if (backend.kind !== "ready") return;
+    const effectiveConfig: EngineConfig = {
+      ...draftConfig,
+      model_path: modelPath.trim() || draftConfig.model_path || "model.gguf",
+    };
+    let cancelled = false;
+    invoke<CommandPreviewResponse>("preview_engine_command", {
+      binaryPath: selectedEngine?.binary_path ?? null,
+      config: effectiveConfig,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setPreview(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPreview(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backend.kind, selectedEngine?.binary_path, draftConfig, modelPath]);
+
+  useEffect(() => {
+    let unlistenSafety: (() => void) | undefined;
+    let unlistenTrayStart: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+    let unlistenLog: (() => void) | undefined;
+    let unlistenProfile: (() => void) | undefined;
+
+    void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
+      setSafety(event.payload);
+    }).then((fn) => {
+      unlistenSafety = fn;
+    });
+
+    void listen("tray://start-requested", () => {
+      setTrayStartNote(true);
+    }).then((fn) => {
+      unlistenTrayStart = fn;
+    });
+
+    void listen<EngineRuntimeSnapshot>("engine://status", (event) => {
+      setSnapshot(event.payload);
+    }).then((fn) => {
+      unlistenStatus = fn;
+    });
+
+    void listen<LogEntry>("engine://log", (event) => {
+      setLogs((prev) => {
+        const next = [...prev, event.payload];
+        return next.length > 1000 ? next.slice(next.length - 1000) : next;
+      });
+    }).then((fn) => {
+      unlistenLog = fn;
+    });
+
+    void listen<ProfileChangedEvent>("profiles://active-changed", (event) => {
+      setActiveProfileId(event.payload.active_profile_id);
+      setDraftDirty(false);
+      void loadProfiles(
+        modelPathRef.current,
+        selectedEngine?.binary_path ?? null,
+        true,
+      );
+    }).then((fn) => {
+      unlistenProfile = fn;
+    });
+
+    return () => {
+      if (unlistenSafety) unlistenSafety();
+      if (unlistenTrayStart) unlistenTrayStart();
+      if (unlistenStatus) unlistenStatus();
+      if (unlistenLog) unlistenLog();
+      if (unlistenProfile) unlistenProfile();
+    };
+  }, [loadProfiles, selectedEngine?.binary_path]);
+
+  const handleLanguageChange = (lang: SupportedLanguage) => {
+    void i18n.changeLanguage(lang);
+    void invoke("set_ui_language", { lang }).catch(() => {});
+  };
+
+  const handleDismissRecovery = async () => {
+    try {
+      const next = await invoke<SystemSafetySnapshot>("dismiss_recovery_notice");
+      setSafety(next);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  };
+
   const handleBrowseModel = async () => {
     try {
       const selected = await open({
@@ -201,13 +431,348 @@ function App() {
       });
       if (typeof selected === "string" && selected.length > 0) {
         setModelPath(selected);
-        void runPlan(selected, ctxOption, kvType);
+        setDraftDirty(false);
       }
     } catch (err) {
       setPlanner({
         kind: "error",
         message: err instanceof Error ? err.message : String(err),
       });
+    }
+  };
+
+  const handleSelectEngine = async (id: string) => {
+    setSelectedEngineId(id);
+    setProbe(null);
+    setEngineError(null);
+    try {
+      const res = await invoke<EngineListResponse>("set_custom_engine_path", {
+        path: null,
+        selectedId: id,
+      });
+      setEngines(res.engines);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSaveCustomPath = async (overridePath?: string) => {
+    const pathToSave = overridePath ?? customPathInput;
+    setEngineError(null);
+    try {
+      const res = await invoke<EngineListResponse>("set_custom_engine_path", {
+        path: pathToSave,
+        selectedId: pathToSave.trim() ? "custom:user" : null,
+      });
+      setEngines(res.engines);
+      if (res.settings.selected_engine_id) {
+        setSelectedEngineId(res.settings.selected_engine_id);
+      }
+      await loadHardware();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleBrowseBinary = async () => {
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: false,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        setCustomPathInput(selected);
+        await handleSaveCustomPath(selected);
+      }
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAcceptEngine = async (id: string) => {
+    setEngineError(null);
+    try {
+      await invoke<InstalledEngineEntry>("accept_managed_engine", { id });
+      await loadEnginesAndStatus();
+      await loadHardware();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleProbe = async () => {
+    setProbing(true);
+    setEngineError(null);
+    try {
+      const res = await invoke<EngineProbeResult>("probe_engine", {
+        binaryPath: selectedEngine?.binary_path ?? null,
+      });
+      setProbe(res);
+      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, false);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleCheckReleases = async (): Promise<ReleaseCatalog | null> => {
+    setEngineError(null);
+    try {
+      return await invoke<ReleaseCatalog>("fetch_llama_releases");
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handleDownloadRelease = async (
+    catalog: ReleaseCatalog,
+    assetName: string,
+    acceptedByUser: boolean,
+  ): Promise<InstalledEngineEntry | null> => {
+    const option = catalog.assets.find((a) => a.asset_name === assetName);
+    if (!option) return null;
+    setEngineError(null);
+    try {
+      const entry = await invoke<InstalledEngineEntry>(
+        "download_llama_release",
+        {
+          option,
+          acceptedByUser,
+        },
+      );
+      await loadEnginesAndStatus();
+      await loadHardware();
+      return entry;
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handleSelectProfile = async (profileId: string) => {
+    setEngineError(null);
+    setActiveProfileId(profileId);
+    const localMatch = profilesResponse?.profiles.find(
+      (p) => p.profile.id === profileId,
+    );
+    if (localMatch) {
+      setDraftConfig({
+        ...localMatch.profile.config,
+        model_path: modelPath.trim() || "model.gguf",
+      });
+      setDraftDirty(false);
+    }
+    try {
+      const res = await invoke<ProfileCatalogResponse>("set_active_profile", {
+        profileId,
+        applyToRunning: false,
+      });
+      setProfilesResponse(res);
+      setActiveProfileId(res.active_profile_id);
+      const synced = res.profiles.find(
+        (p) => p.profile.id === res.active_profile_id,
+      );
+      if (synced) {
+        setDraftConfig({
+          ...synced.profile.config,
+          model_path: modelPath.trim() || "model.gguf",
+        });
+        setDraftDirty(false);
+      }
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleResetToProfile = () => {
+    const matched = profilesResponse?.profiles.find(
+      (p) => p.profile.id === activeProfileId,
+    );
+    if (matched) {
+      setDraftConfig({
+        ...matched.profile.config,
+        model_path: modelPath.trim() || "model.gguf",
+      });
+      setDraftDirty(false);
+    }
+  };
+
+  const handleSaveCustomProfile = async (
+    id: string | null,
+    name: string,
+    goal: OptimizationGoal,
+    description: string | null,
+    config: EngineConfig,
+  ) => {
+    setEngineError(null);
+    try {
+      const res = await invoke<ProfileCatalogResponse>("save_custom_profile", {
+        id,
+        name,
+        goal,
+        description,
+        config,
+      });
+      setProfilesResponse(res);
+      setActiveProfileId(res.active_profile_id);
+      setDraftDirty(false);
+      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteCustomProfile = async (profileId: string) => {
+    setEngineError(null);
+    try {
+      const res = await invoke<ProfileCatalogResponse>(
+        "delete_custom_profile",
+        { profileId },
+      );
+      setProfilesResponse(res);
+      setActiveProfileId(res.active_profile_id);
+      setDraftDirty(false);
+      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportProfile = async (profileId: string) => {
+    setEngineError(null);
+    try {
+      const destinationPath = await save({
+        defaultPath: `${profileId.replace(/[:/\\]/g, "-")}.json`,
+        filters: [{ name: "SpeedIA Profile JSON", extensions: ["json"] }],
+      });
+      if (!destinationPath) return;
+      await invoke<string>("export_profile_json", {
+        profileId,
+        destinationPath,
+        modelPath: modelPath.trim() ? modelPath.trim() : null,
+        binaryPath: selectedEngine?.binary_path ?? null,
+      });
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportProfile = async () => {
+    setEngineError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "SpeedIA Profile JSON", extensions: ["json"] }],
+      });
+      if (typeof selected !== "string" || !selected) return;
+      await invoke<ProfileCatalogResponse>("import_profile_json", {
+        sourcePath: selected,
+      });
+      setDraftDirty(false);
+      await loadProfiles(modelPath, selectedEngine?.binary_path ?? null, true);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const buildLifecycleOptions = () => {
+    const idleMins = Number.parseInt(idleMinutes, 10) || 0;
+    return {
+      idle_timeout_secs: idleMins > 0 ? idleMins * 60 : null,
+      auto_restart: {
+        enabled: autoRestart,
+        max_attempts: Number.parseInt(maxRestarts, 10) || 2,
+        backoff_ms: 500,
+      },
+      startup_timeout_secs: 120,
+      ...(safety
+        ? {
+            system_tuning: {
+              switch_power_plan: safety.switch_power_plan,
+              process_priority: safety.process_priority,
+              dry_run: safety.dry_run,
+            },
+          }
+        : {}),
+    };
+  };
+
+  const handleLaunch = async (useDraftOverride: boolean) => {
+    if (!modelPath.trim()) {
+      setEngineError(t("engine.errors.modelRequired"));
+      return;
+    }
+    setBusyAction(true);
+    setEngineError(null);
+    try {
+      const snap = await invoke<EngineRuntimeSnapshot>("launch_with_profile", {
+        profileId: activeProfileId,
+        modelPath: modelPath.trim(),
+        binaryPath: selectedEngine?.binary_path ?? null,
+        configOverride: useDraftOverride
+          ? { ...draftConfig, model_path: modelPath.trim() }
+          : null,
+        options: buildLifecycleOptions(),
+      });
+      setSnapshot(snap);
+      await loadSafety();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusyAction(true);
+    setEngineError(null);
+    try {
+      const snap = await invoke<EngineRuntimeSnapshot>("stop_engine");
+      setSnapshot(snap);
+      await loadSafety();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRestart = async () => {
+    setBusyAction(true);
+    setEngineError(null);
+    try {
+      const snap = await invoke<EngineRuntimeSnapshot>("restart_engine");
+      setSnapshot(snap);
+      await loadSafety();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRefreshLogs = async () => {
+    try {
+      const res = await invoke<LogSnapshot>("get_engine_logs", {
+        sinceSeq: null,
+        limit: 300,
+      });
+      setLogs(res.lines);
+      setLogFilePath(res.log_file_path);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearLogs = async () => {
+    try {
+      await invoke("clear_engine_logs");
+      setLogs([]);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -226,60 +791,90 @@ function App() {
           <p className="app-subtitle">{t("app.subtitle")}</p>
         </div>
 
-        <div className="lang-switcher" role="group" aria-label={t("language.label")}>
-          {SUPPORTED_LANGUAGES.map((lang) => (
+        <div className="header-controls">
+          <div
+            className="lang-switcher"
+            role="group"
+            aria-label={t("mode.label")}
+          >
             <button
-              key={lang}
               type="button"
-              className={currentLang === lang ? "lang-btn active" : "lang-btn"}
-              aria-pressed={currentLang === lang}
-              onClick={() => handleLanguageChange(lang)}
+              className={mode === "simple" ? "lang-btn active" : "lang-btn"}
+              aria-pressed={mode === "simple"}
+              onClick={() => setMode("simple")}
             >
-              {t(`language.${lang}`)}
+              {t("mode.simple")}
             </button>
-          ))}
+            <button
+              type="button"
+              className={mode === "advanced" ? "lang-btn active" : "lang-btn"}
+              aria-pressed={mode === "advanced"}
+              onClick={() => setMode("advanced")}
+            >
+              {t("mode.advanced")}
+            </button>
+          </div>
+
+          <div
+            className="lang-switcher"
+            role="group"
+            aria-label={t("language.label")}
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                className={currentLang === lang ? "lang-btn active" : "lang-btn"}
+                aria-pressed={currentLang === lang}
+                onClick={() => handleLanguageChange(lang)}
+              >
+                {t(`language.${lang}`)}
+              </button>
+            ))}
+          </div>
         </div>
       </header>
 
-      {safety?.last_recovery?.found_pending_entries && !safety.recovery_dismissed && (
-        <section className="recovery-banner" role="alert">
-          <div className="recovery-banner-header">
-            <strong>{t("recovery.title")}</strong>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void handleDismissRecovery()}
-            >
-              {t("recovery.dismiss")}
-            </button>
-          </div>
-          <p className="recovery-banner-body">
-            {safety.last_recovery.dry_run
-              ? t("recovery.dryRunMessage")
-              : safety.last_recovery.recovered
-                ? t("recovery.recoveredMessage")
-                : t("recovery.pendingMessage")}
-          </p>
-          {safety.last_recovery.restored_actions.length > 0 && (
-            <ul className="warning-list">
-              {safety.last_recovery.restored_actions.map((act, idx) => (
-                <li key={`${act.kind}-${idx}`}>{act.summary}</li>
-              ))}
-            </ul>
-          )}
-          {safety.last_recovery.warnings.length > 0 && (
-            <ul className="warning-list">
-              {safety.last_recovery.warnings.map((w, idx) => (
-                <li key={`${w.code}-${idx}`}>
-                  {t(`safety.warningCodes.${w.code}`, {
-                    defaultValue: w.message,
-                  })}
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
+      {safety?.last_recovery?.found_pending_entries &&
+        !safety.recovery_dismissed && (
+          <section className="recovery-banner" role="alert">
+            <div className="recovery-banner-header">
+              <strong>{t("recovery.title")}</strong>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleDismissRecovery()}
+              >
+                {t("recovery.dismiss")}
+              </button>
+            </div>
+            <p className="recovery-banner-body">
+              {safety.last_recovery.dry_run
+                ? t("recovery.dryRunMessage")
+                : safety.last_recovery.recovered
+                  ? t("recovery.recoveredMessage")
+                  : t("recovery.pendingMessage")}
+            </p>
+            {safety.last_recovery.restored_actions.length > 0 && (
+              <ul className="warning-list">
+                {safety.last_recovery.restored_actions.map((act, idx) => (
+                  <li key={`${act.kind}-${idx}`}>{act.summary}</li>
+                ))}
+              </ul>
+            )}
+            {safety.last_recovery.warnings.length > 0 && (
+              <ul className="warning-list">
+                {safety.last_recovery.warnings.map((w, idx) => (
+                  <li key={`${w.code}-${idx}`}>
+                    {t(`safety.warningCodes.${w.code}`, {
+                      defaultValue: w.message,
+                    })}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
       {trayStartNote && (
         <section className="warning-banner" role="status">
@@ -296,46 +891,82 @@ function App() {
         </section>
       )}
 
-      <section className="card" aria-labelledby="status-heading">
-        <h2 id="status-heading" className="card-title">
-          {t("status.heading")}
-        </h2>
-
-        {backend.kind === "loading" && (
+      {backend.kind === "loading" && (
+        <section className="card">
           <p className="card-muted">{t("status.loading")}</p>
-        )}
+        </section>
+      )}
 
-        {backend.kind === "preview" && (
+      {backend.kind === "preview" && (
+        <section className="card">
           <p className="card-muted">{t("status.previewOnly")}</p>
-        )}
+        </section>
+      )}
 
-        {backend.kind === "ready" && (
-          <dl className="status-grid">
-            <div className="status-item">
-              <dt>{t("status.version")}</dt>
-              <dd>{backend.info.version}</dd>
-            </div>
-            <div className="status-item">
-              <dt>{t("status.platform")}</dt>
-              <dd className="status-platform">
-                <span>{backend.info.platform}</span>
-                <span
-                  className={
-                    backend.info.platform_supported ? "badge badge-ok" : "badge badge-warn"
-                  }
-                >
-                  {backend.info.platform_supported
-                    ? t("status.supported")
-                    : t("status.unsupported")}
-                </span>
-              </dd>
-            </div>
-          </dl>
-        )}
-      </section>
+      {backend.kind === "ready" && mode === "simple" && (
+        <SimpleModePanel
+          modelPath={modelPath}
+          onModelPathChange={(nextPath) => {
+            setModelPath(nextPath);
+            setDraftDirty(false);
+          }}
+          onBrowseModel={handleBrowseModel}
+          onAnalyzeModel={() => runPlan(modelPath, ctxOption, kvType)}
+          plannerLoading={planner.kind === "loading"}
+          plannerError={planner.kind === "error" ? planner.message : null}
+          plannerResult={planner.kind === "ready" ? planner.data : null}
+          selectedEngine={selectedEngine}
+          onAcceptEngine={handleAcceptEngine}
+          onBrowseEngineBinary={handleBrowseBinary}
+          onCheckReleases={handleCheckReleases}
+          onDownloadRelease={handleDownloadRelease}
+          profilesResponse={profilesResponse}
+          activeProfileId={activeProfileId}
+          onSelectProfile={handleSelectProfile}
+          preview={preview}
+          snapshot={snapshot}
+          logs={logs}
+          onClearLogs={handleClearLogs}
+          onLaunch={() => handleLaunch(false)}
+          onStop={handleStop}
+          onRestart={handleRestart}
+          busyAction={busyAction}
+          errorMsg={engineError}
+          onSwitchToAdvanced={() => setMode("advanced")}
+        />
+      )}
 
-      {backend.kind === "ready" && (
+      {backend.kind === "ready" && mode === "advanced" && (
         <>
+          <section className="card" aria-labelledby="status-heading">
+            <h2 id="status-heading" className="card-title">
+              {t("status.heading")}
+            </h2>
+            <dl className="status-grid">
+              <div className="status-item">
+                <dt>{t("status.version")}</dt>
+                <dd>{backend.info.version}</dd>
+              </div>
+              <div className="status-item">
+                <dt>{t("status.platform")}</dt>
+                <dd className="status-platform">
+                  <span>{backend.info.platform}</span>
+                  <span
+                    className={
+                      backend.info.platform_supported
+                        ? "badge badge-ok"
+                        : "badge badge-warn"
+                    }
+                  >
+                    {backend.info.platform_supported
+                      ? t("status.supported")
+                      : t("status.unsupported")}
+                  </span>
+                </dd>
+              </div>
+            </dl>
+          </section>
+
           <section className="card" aria-labelledby="hardware-heading">
             <div className="card-header-row">
               <h2 id="hardware-heading" className="card-title">
@@ -369,8 +1000,14 @@ function App() {
                   <div className="status-item">
                     <dt>{t("hardware.cpu")}</dt>
                     <dd>
-                      {renderDetected(hardware.data.cpu.model, (v) => v, unknownText)}{" "}
-                      <span className="muted-inline">({hardware.data.cpu.arch})</span>
+                      {renderDetected(
+                        hardware.data.cpu.model,
+                        (v) => v,
+                        unknownText,
+                      )}{" "}
+                      <span className="muted-inline">
+                        ({hardware.data.cpu.arch})
+                      </span>
                     </dd>
                   </div>
                   <div className="status-item">
@@ -453,13 +1090,19 @@ function App() {
                   <div className="status-item">
                     <dt>{t("hardware.os")}</dt>
                     <dd>
-                      {renderDetected(hardware.data.os.name, (v) => v, unknownText)}
+                      {renderDetected(
+                        hardware.data.os.name,
+                        (v) => v,
+                        unknownText,
+                      )}
                     </dd>
                   </div>
                 </dl>
 
                 <div className="subsection">
-                  <h3 className="subsection-title">{t("hardware.gpusHeading")}</h3>
+                  <h3 className="subsection-title">
+                    {t("hardware.gpusHeading")}
+                  </h3>
                   {hardware.data.gpus.length === 0 ? (
                     <p className="card-muted">{t("hardware.noGpus")}</p>
                   ) : (
@@ -480,11 +1123,19 @@ function App() {
                           <div className="gpu-meta">
                             <span>
                               {t("hardware.vramTotal")}:{" "}
-                              {renderDetected(gpu.vram_total_bytes, formatBytes, unknownText)}
+                              {renderDetected(
+                                gpu.vram_total_bytes,
+                                formatBytes,
+                                unknownText,
+                              )}
                             </span>
                             <span>
                               {t("hardware.vramFree")}:{" "}
-                              {renderDetected(gpu.vram_free_bytes, formatBytes, unknownText)}
+                              {renderDetected(
+                                gpu.vram_free_bytes,
+                                formatBytes,
+                                unknownText,
+                              )}
                             </span>
                             <span>
                               {t("hardware.sharedMem")}:{" "}
@@ -496,7 +1147,11 @@ function App() {
                             </span>
                             <span>
                               {t("hardware.backend")}:{" "}
-                              {renderDetected(gpu.backend, (v) => v, unknownText)}
+                              {renderDetected(
+                                gpu.backend,
+                                (v) => v,
+                                unknownText,
+                              )}
                             </span>
                           </div>
                         </li>
@@ -504,7 +1159,9 @@ function App() {
                     </ul>
                   )}
                   {hardware.data.gpu_detection_note && (
-                    <p className="note-muted">{hardware.data.gpu_detection_note}</p>
+                    <p className="note-muted">
+                      {hardware.data.gpu_detection_note}
+                    </p>
                   )}
                 </div>
               </div>
@@ -528,7 +1185,10 @@ function App() {
                     type="text"
                     className="text-input"
                     value={modelPath}
-                    onChange={(e) => setModelPath(e.target.value)}
+                    onChange={(e) => {
+                      setModelPath(e.target.value);
+                      setDraftDirty(false);
+                    }}
                     placeholder={t("planner.pathPlaceholder")}
                   />
                   <button
@@ -570,7 +1230,9 @@ function App() {
                     id="kv-select"
                     className="select-input"
                     value={kvType}
-                    onChange={(e) => setKvType(e.target.value as KvCacheType)}
+                    onChange={(e) =>
+                      setKvType(e.target.value as KvCacheType)
+                    }
                   >
                     <option value="f16">f16</option>
                     <option value="q8_0">q8_0</option>
@@ -582,7 +1244,10 @@ function App() {
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={planner.kind === "loading" || modelPath.trim().length === 0}
+                    disabled={
+                      planner.kind === "loading" ||
+                      modelPath.trim().length === 0
+                    }
                   >
                     {planner.kind === "loading"
                       ? t("planner.analyzing")
@@ -602,20 +1267,29 @@ function App() {
               <div className="stack-md plan-results">
                 <div className="verdict-banner">
                   <div>
-                    <span className={verdictBadgeClass(planner.data.plan.status)}>
+                    <span
+                      className={verdictBadgeClass(planner.data.plan.status)}
+                    >
                       {t(`planner.verdict.${planner.data.plan.status}`)}
                     </span>
                     <div className="verdict-model-name">
-                      {planner.data.model.metadata.name ?? planner.data.model.path}
+                      {planner.data.model.metadata.name ??
+                        planner.data.model.path}
                     </div>
                   </div>
                   <div className="verdict-metrics">
                     <div>
-                      <span className="metric-label">{t("planner.targetContext")}</span>
-                      <strong>{formatTokens(planner.data.plan.target_ctx)}</strong>
+                      <span className="metric-label">
+                        {t("planner.targetContext")}
+                      </span>
+                      <strong>
+                        {formatTokens(planner.data.plan.target_ctx)}
+                      </strong>
                     </div>
                     <div>
-                      <span className="metric-label">{t("planner.maxContext")}</span>
+                      <span className="metric-label">
+                        {t("planner.maxContext")}
+                      </span>
                       <strong>
                         {formatTokens(planner.data.plan.max_context_tokens)}
                       </strong>
@@ -626,7 +1300,9 @@ function App() {
                 <p className="note-muted">{t("planner.kvUpperBoundNote")}</p>
 
                 <div className="subsection">
-                  <h3 className="subsection-title">{t("planner.modelSummary")}</h3>
+                  <h3 className="subsection-title">
+                    {t("planner.modelSummary")}
+                  </h3>
                   <dl className="status-grid">
                     <div className="status-item">
                       <dt>{t("planner.modelArch")}</dt>
@@ -634,11 +1310,17 @@ function App() {
                     </div>
                     <div className="status-item">
                       <dt>{t("planner.modelQuant")}</dt>
-                      <dd>{formatQuantization(planner.data.model.metadata.quantization)}</dd>
+                      <dd>
+                        {formatQuantization(
+                          planner.data.model.metadata.quantization,
+                        )}
+                      </dd>
                     </div>
                     <div className="status-item">
                       <dt>{t("planner.modelSize")}</dt>
-                      <dd>{formatBytes(planner.data.model.file_size_bytes)}</dd>
+                      <dd>
+                        {formatBytes(planner.data.model.file_size_bytes)}
+                      </dd>
                     </div>
                     <div className="status-item">
                       <dt>{t("planner.modelLayers")}</dt>
@@ -653,7 +1335,11 @@ function App() {
                     </div>
                     <div className="status-item">
                       <dt>{t("planner.modelMaxCtx")}</dt>
-                      <dd>{formatTokens(planner.data.model.metadata.context_length)}</dd>
+                      <dd>
+                        {formatTokens(
+                          planner.data.model.metadata.context_length,
+                        )}
+                      </dd>
                     </div>
                     <div className="status-item">
                       <dt>{t("planner.modelMoe")}</dt>
@@ -661,8 +1347,11 @@ function App() {
                         {planner.data.model.metadata.expert_count &&
                         planner.data.model.metadata.expert_count > 1
                           ? t("planner.modelMoeValue", {
-                              experts: planner.data.model.metadata.expert_count,
-                              active: planner.data.model.metadata.expert_used_count ?? 0,
+                              experts:
+                                planner.data.model.metadata.expert_count,
+                              active:
+                                planner.data.model.metadata
+                                  .expert_used_count ?? 0,
                             })
                           : t("common.no")}
                       </dd>
@@ -673,7 +1362,9 @@ function App() {
                 <div className="breakdown-grid">
                   <div className="breakdown-card">
                     <div className="breakdown-header">
-                      <h3 className="subsection-title">{t("planner.ramBreakdown")}</h3>
+                      <h3 className="subsection-title">
+                        {t("planner.ramBreakdown")}
+                      </h3>
                       <span className="muted-inline">
                         {formatPercent(
                           planner.data.plan.ram.required_bytes,
@@ -683,26 +1374,40 @@ function App() {
                     </div>
                     <p className="note-muted">
                       {t("planner.requiredVsBudget", {
-                        required: formatBytes(planner.data.plan.ram.required_bytes),
+                        required: formatBytes(
+                          planner.data.plan.ram.required_bytes,
+                        ),
                         budget: formatBytes(planner.data.plan.ram.budget_bytes),
                       })}
                     </p>
                     <dl className="mini-kv-list">
                       <div>
                         <dt>{t("planner.weights")}</dt>
-                        <dd>{formatBytes(planner.data.plan.ram.model_weights_bytes)}</dd>
+                        <dd>
+                          {formatBytes(
+                            planner.data.plan.ram.model_weights_bytes,
+                          )}
+                        </dd>
                       </div>
                       <div>
                         <dt>{t("planner.kvCache")}</dt>
-                        <dd>{formatBytes(planner.data.plan.ram.kv_cache_bytes)}</dd>
+                        <dd>
+                          {formatBytes(planner.data.plan.ram.kv_cache_bytes)}
+                        </dd>
                       </div>
                       <div>
                         <dt>{t("planner.computeBuffers")}</dt>
-                        <dd>{formatBytes(planner.data.plan.ram.compute_buffers_bytes)}</dd>
+                        <dd>
+                          {formatBytes(
+                            planner.data.plan.ram.compute_buffers_bytes,
+                          )}
+                        </dd>
                       </div>
                       <div>
                         <dt>{t("planner.osReserve")}</dt>
-                        <dd>{formatBytes(planner.data.plan.ram.os_reserve_bytes)}</dd>
+                        <dd>
+                          {formatBytes(planner.data.plan.ram.os_reserve_bytes)}
+                        </dd>
                       </div>
                     </dl>
                   </div>
@@ -711,7 +1416,8 @@ function App() {
                     <div className="breakdown-card">
                       <div className="breakdown-header">
                         <h3 className="subsection-title">
-                          {t("planner.vramBreakdown")} ({planner.data.plan.vram.gpu_name})
+                          {t("planner.vramBreakdown")} (
+                          {planner.data.plan.vram.gpu_name})
                         </h3>
                         <span className="muted-inline">
                           {formatPercent(
@@ -722,8 +1428,12 @@ function App() {
                       </div>
                       <p className="note-muted">
                         {t("planner.requiredVsBudget", {
-                          required: formatBytes(planner.data.plan.vram.required_bytes),
-                          budget: formatBytes(planner.data.plan.vram.budget_bytes),
+                          required: formatBytes(
+                            planner.data.plan.vram.required_bytes,
+                          ),
+                          budget: formatBytes(
+                            planner.data.plan.vram.budget_bytes,
+                          ),
                         })}
                       </p>
                       <dl className="mini-kv-list">
@@ -736,16 +1446,24 @@ function App() {
                         </div>
                         <div>
                           <dt>{t("planner.weights")}</dt>
-                          <dd>{formatBytes(planner.data.plan.vram.model_weights_bytes)}</dd>
+                          <dd>
+                            {formatBytes(
+                              planner.data.plan.vram.model_weights_bytes,
+                            )}
+                          </dd>
                         </div>
                         <div>
                           <dt>{t("planner.kvCache")}</dt>
-                          <dd>{formatBytes(planner.data.plan.vram.kv_cache_bytes)}</dd>
+                          <dd>
+                            {formatBytes(planner.data.plan.vram.kv_cache_bytes)}
+                          </dd>
                         </div>
                         <div>
                           <dt>{t("planner.computeBuffers")}</dt>
                           <dd>
-                            {formatBytes(planner.data.plan.vram.compute_buffers_bytes)}
+                            {formatBytes(
+                              planner.data.plan.vram.compute_buffers_bytes,
+                            )}
                           </dd>
                         </div>
                       </dl>
@@ -753,38 +1471,11 @@ function App() {
                   )}
                 </div>
 
-                <div className="subsection">
-                  <h3 className="subsection-title">{t("planner.recommendations")}</h3>
-                  <div className="pill-row">
-                    <span className="pill">
-                      {t("planner.recMmap")}:{" "}
-                      {planner.data.plan.recommendations.suggested_mmap
-                        ? t("common.yes")
-                        : t("common.no")}
-                    </span>
-                    <span className="pill">
-                      {t("planner.recMlock")}:{" "}
-                      {planner.data.plan.recommendations.suggested_mlock
-                        ? t("common.yes")
-                        : t("common.no")}
-                    </span>
-                    <span className="pill">
-                      {t("planner.recGpuLayers")}:{" "}
-                      {planner.data.plan.recommendations.suggested_gpu_layers ??
-                        t("common.na")}
-                    </span>
-                    <span className="pill">
-                      {t("planner.recCpuMoe")}:{" "}
-                      {planner.data.plan.recommendations.suggested_cpu_moe
-                        ? t("common.yes")
-                        : t("common.no")}
-                    </span>
-                  </div>
-                </div>
-
                 {planner.data.plan.warnings.length > 0 && (
                   <div className="subsection">
-                    <h3 className="subsection-title">{t("planner.warningsHeading")}</h3>
+                    <h3 className="subsection-title">
+                      {t("planner.warningsHeading")}
+                    </h3>
                     <ul className="warning-list">
                       {planner.data.plan.warnings.map((w, idx) => (
                         <li key={`${w.code}-${idx}`}>
@@ -799,15 +1490,21 @@ function App() {
 
                 {planner.data.plan.alternatives.length > 0 && (
                   <div className="subsection">
-                    <h3 className="subsection-title">{t("planner.alternativesHeading")}</h3>
+                    <h3 className="subsection-title">
+                      {t("planner.alternativesHeading")}
+                    </h3>
                     <ul className="alt-list">
                       {planner.data.plan.alternatives.map((alt, idx) => (
                         <li key={`${alt.kind}-${idx}`} className="alt-item">
                           <div className="alt-main">
                             <span
-                              className={alt.fits ? "badge badge-ok" : "badge badge-err"}
+                              className={
+                                alt.fits ? "badge badge-ok" : "badge badge-err"
+                              }
                             >
-                              {alt.fits ? t("planner.altFits") : t("planner.altNoFit")}
+                              {alt.fits
+                                ? t("planner.altFits")
+                                : t("planner.altNoFit")}
                             </span>
                             <strong>{t(`planner.altKind.${alt.kind}`)}</strong>
                             <span className="muted-inline">{alt.label}</span>
@@ -815,12 +1512,15 @@ function App() {
                           <div className="alt-meta">
                             <span>
                               {t("planner.altRamVram", {
-                                ram: formatBytes(alt.estimated_ram_required_bytes),
+                                ram: formatBytes(
+                                  alt.estimated_ram_required_bytes,
+                                ),
                               })}
                             </span>
                             {alt.estimated_vram_required_bytes !== null && (
                               <span>
-                                · VRAM: {formatBytes(alt.estimated_vram_required_bytes)}
+                                · VRAM:{" "}
+                                {formatBytes(alt.estimated_vram_required_bytes)}
                               </span>
                             )}
                           </div>
@@ -833,23 +1533,63 @@ function App() {
             )}
           </section>
 
-          <EnginePanel
-            modelPath={modelPath}
-            onModelPathChange={setModelPath}
-            latestPlan={planner.kind === "ready" ? planner.data.plan : null}
-            systemTuning={
-              safety
-                ? {
-                    switch_power_plan: safety.switch_power_plan,
-                    process_priority: safety.process_priority,
-                    dry_run: safety.dry_run,
-                  }
-                : undefined
+          <AdvancedParamsPanel
+            lang={currentLang}
+            catalog={paramCatalog}
+            profilesResponse={profilesResponse}
+            activeProfileId={activeProfileId}
+            draftConfig={draftConfig}
+            supportedFlags={
+              probe?.supported_flags ??
+              profilesResponse?.supported_flags ??
+              null
             }
-            onEngineUpdated={() => {
-              void loadHardware();
-              void loadSafety();
+            preview={preview}
+            snapshot={snapshot}
+            busyAction={busyAction}
+            hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+            modelPath={modelPath}
+            onDraftChange={(next) => {
+              setDraftConfig(next);
+              setDraftDirty(true);
             }}
+            onSelectProfile={handleSelectProfile}
+            onResetToProfile={handleResetToProfile}
+            onSaveCustomProfile={handleSaveCustomProfile}
+            onDeleteCustomProfile={handleDeleteCustomProfile}
+            onExportProfile={handleExportProfile}
+            onImportProfile={handleImportProfile}
+            onLaunch={() => handleLaunch(true)}
+            onStop={handleStop}
+            onRestart={handleRestart}
+          />
+
+          <EnginePanel
+            engines={engines}
+            selectedEngine={selectedEngine}
+            customPathInput={customPathInput}
+            onCustomPathInputChange={setCustomPathInput}
+            onSelectEngine={handleSelectEngine}
+            onSaveCustomPath={handleSaveCustomPath}
+            onBrowseBinary={handleBrowseBinary}
+            onAcceptEngine={handleAcceptEngine}
+            probe={probe}
+            probing={probing}
+            onProbe={handleProbe}
+            onCheckReleases={handleCheckReleases}
+            onDownloadRelease={handleDownloadRelease}
+            idleMinutes={idleMinutes}
+            onIdleMinutesChange={setIdleMinutes}
+            autoRestart={autoRestart}
+            onAutoRestartChange={setAutoRestart}
+            maxRestarts={maxRestarts}
+            onMaxRestartsChange={setMaxRestarts}
+            snapshot={snapshot}
+            logs={logs}
+            logFilePath={logFilePath}
+            onRefreshLogs={handleRefreshLogs}
+            onClearLogs={handleClearLogs}
+            errorMsg={engineError}
           />
 
           <SystemSafetyPanel

@@ -10,7 +10,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 1 — Hardware, GGUF y planificador de memoria | Completada |
 | 2 — Gestión del motor | Completada |
 | 3 — Integración con Windows y seguridad | Completada |
-| 4 — Parámetros, perfiles y MVP (release v0.1.0) | Pendiente |
+| 4 — Parámetros, perfiles y MVP (release v0.1.0) | Completada |
 | 5 — Autoajuste | Pendiente |
 | 6 — Explorador de modelos y telemetría | Pendiente |
 | 7 — Experiencia, panel web y documentación (release v0.2.0) | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 3 — Integración con Windows y seguridad (2026-12-09).
+Etapa 4 — Parámetros, perfiles y MVP (release v0.1.0) (2026-12-09).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -49,9 +49,11 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- detect` (o `--json`, `--engine-bin <ruta>`)
      - `cargo run -p speedia-cli -- plan <modelo.gguf>` (acepta `--ctx`, `--kv-type f16|q8-0|q4-0`, `--json`, `--engine-bin`, `--compare-log`)
      - `cargo run -p speedia-cli -- engine {list|releases|download --backend vulkan --accept|accept <id>|probe}`
-     - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--priority normal|above-normal|high`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, etc.)
+     - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--profile <id>`, `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--priority normal|above-normal|high`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, etc.)
      - `cargo run -p speedia-cli -- system {status|recover}` (acepta `--dry-run`, `--json`)
+     - `cargo run -p speedia-cli -- profile {list|suggest|use|export|import}`
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
+   - Empaquetado Windows (instaladores NSIS/MSI, `.zip` portable y `SHA256SUMS.txt`): `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`
 
 ## Verificaciones reales
 
@@ -110,6 +112,18 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - `ui/`: `npm run typecheck` (0 errores), `npm run test` (5/5 incluyendo paridad `en`/`es`), `npm run build` limpio.
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (76/76: `speedia-core` 32 unit + 2 fixtures, `speedia-platform` 14, `speedia-engine` 12 unit + 9 ciclo de vida, `speedia-cli` 1, `speedia-app` 6) y `cargo build --workspace` en verde.
 
+### Etapa 4
+- **Catálogo de parámetros y heurísticas (5.4 y 6.6):**
+  - `crates/speedia-core/data/param_catalog.json` (`speedia.param_catalog.v1`, 17 entradas: 15 visibles en modo Avanzado + `model_path` y `load_mode`) verificado contra `llama-server.exe b13091 --help`.
+  - `speedia-cli profile list --model tests/fixtures/small_3b_q4_k_m.gguf`, `profile suggest --goal fast|long-context|lightweight`, `run --profile builtin:fast --dry-run` (generó `-fa on -lm mlock` adaptado a `b13091-vulkan`) y `profile export` (confirmado `"model_path": ""` sanitizado) verificados en vivo.
+- **Empaquetado Windows (`scripts/package-windows.ps1`) y verificación portable:**
+  - `npx tauri build` requiere ejecutarse desde la raíz del repositorio (`$RepoRoot`, donde `src-tauri/tauri.conf.json` está en un subdirectorio) y no desde `ui/`.
+  - Generados en `dist/release/`: `SpeedIA-0.1.0-windows-x64-setup.exe` (NSIS, 4,402,653 B, SHA-256 `28c2e158103ee8a2c8b0b66baf723418ed5c5b3d01c88a8def6ee59f249f7d2b`), `SpeedIA-0.1.0-windows-x64.msi` (WiX, 6,389,760 B, SHA-256 `fdaed155a9e2589a852f453909d727f35c5c228bf0b94e72f9cd098eff26b2c0`), `SpeedIA-0.1.0-windows-x64-portable.zip` (6,079,811 B, SHA-256 `e06887f27cc1faee255d9c823403c6401529142f164e820e91006dd124f32ed5`) y `SHA256SUMS.txt`.
+  - Prueba en vivo del `.zip` portable en carpeta temporal: ventana visible `SpeedIA — Local AI Tuner & Launcher` (`Responding=True`) y cierre limpio vía `WM_CLOSE` (`ExitedCleanly=True`).
+- **Resultados locales verificados (Etapa 4):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (7/7: `format.test.ts` 3, `profiles.test.ts` 2, `i18n/index.test.ts` 2), `npm run build` limpio.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (85/85: `speedia-core` 40 unit + 2 fixtures, `speedia-platform` 14, `speedia-engine` 12 unit + 9 ciclo de vida, `speedia-cli` 1, `speedia-app` 7) y `cargo build --workspace` en verde.
+
 ## Decisiones tomadas durante la implementación
 
 - **Rust edition 2024 y resolver 3** · aprovechar la versión estable vigente (`1.100.1`) desde el inicio · Etapa 0.
@@ -128,6 +142,9 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **No crear ni duplicar planes de energía en equipos Modern Standby sin `Alto rendimiento`** · `high_performance_plan_id()` devuelve `Ok(None)` y `SystemGuard` avisa con `PowerPlanMissing` conservando el plan original · Etapa 3.
 - **Sincronización de bandeja Tauri 2 (`tray-icon`) siempre en hilo secundario con guardia `exiting: AtomicBool`** · `MenuItem::set_text` y `TrayIcon::set_tooltip` usan `run_on_main_thread` + `rx.recv()` y bloquearían si se llaman síncronamente desde el hilo principal o en `RunEvent::Exit` · Etapa 3.
 - **Compatibilidad hacia atrás en `EngineSettings` mediante `#[serde(default)]`** · los `engine.json` existentes de Etapa 2 cargan sin error usando valores seguros por defecto (`switch_power_plan = true`, `process_priority = AboveNormal`, `system_dry_run = false`) · Etapa 3.
+- **Catálogo único en `crates/speedia-core/data/param_catalog.json` embebido con `include_str!`** · elimina cualquier definición duplicada de flags entre `build_command`, modo Avanzado y futuro autoajuste (Etapa 5) · Etapa 4.
+- **Serialización explícita en `TrayController::sync_state` (`sync_lock`) y sanitización de `model_path` en exportación JSON** · evita carreras al reconstruir el submenú de perfiles de la bandeja y evita filtrar rutas locales al compartir perfiles · Etapa 4.
+- **Empaquetado Windows con NSIS (`currentUser`, selector EN/ES), MSI (WiX) y ZIP portable con `portable.flag`** · cubre tanto instalación guiada sin privilegios de administrador como ejecución portable sin instalador · Etapa 4.
 
 ## Pendientes y problemas abiertos
 
@@ -140,3 +157,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-08 — Etapa 1:** Detección de hardware (`HardwareFingerprint` + `sysinfo` + WMI RAM + DXGI GPUs + estado de energía), lector GGUF mínimo v2/v3 con fixtures, planificador de memoria RAM/VRAM con alternativas ordenadas, subcomandos `detect` y `plan` en `speedia-cli`, comandos IPC y pantalla mínima localizada en Tauri + React.
 - **2026-12-08 — Etapa 2:** Descubrimiento y descarga verificada (HTTPS/tamaño/SHA-256) de `llama.cpp` con aceptación explícita, detección de versión/flags y adaptación dinámica en `build_command`, ciclo de vida completo con `/health`, Job Object en Windows, rotación de logs, descarga por inactividad, subcomandos `engine`/`run` en CLI e interfaz completa en React/Tauri; validado en vivo con `b13091-vulkan` y `stories15M-q4_0.gguf`.
 - **2026-12-09 — Etapa 3:** Journal atómico `restore.json` (`speedia.restore_journal.v1`) y orquestador `SystemGuard` (sección 6.4) con modo `dry-run`, gestión de planes de energía (`powercfg`) con manejo de planes ausentes en Modern Standby, prioridad de proceso Win32 (`ABOVE_NORMAL`/`HIGH`, nunca `REALTIME`), fallback automático ante fallo de `mlock`, recuperación al iniciar tras cierre inesperado, subcomandos `system {status, recover}`, bandeja del sistema en Tauri 2 (`tray-icon`), panel y alerta de recuperación localizados (`en`/`es`), y suite de tests con `MockPlatform` y pruebas en vivo en Windows 11.
+- **2026-12-09 — Etapa 4:** Catálogo de parámetros como datos (`param_catalog.json`) gobernando `build_command` y la UI avanzada, heurísticas iniciales (sección 6.6) con perfiles `Rápido`/`Contexto largo`/`Ligero`, guardado/exportación/importación JSON (`profiles.json`), cambio de perfil desde la bandeja del sistema, modo Simple y modo Avanzado en UI, subcomandos `profile` y `--profile` en CLI, empaquetado Windows (NSIS, MSI, ZIP portable con `portable.flag` y `SHA256SUMS.txt`), workflow de release y publicación `v0.1.0`.

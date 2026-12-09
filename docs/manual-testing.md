@@ -101,3 +101,43 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
 1. Open the desktop app (`cd ui; npm run tauri dev`) and verify the **SpeedIA** icon appears in the Windows notification area.
 2. Start `llama-server` from the UI, then close the main window (`X`) — confirm the window hides while the server keeps running and the tray menu shows **Stop Engine** / **Detener motor**.
 3. Use **Open Window** / **Abrir ventana** from the tray menu to restore the window, and **Quit SpeedIA** / **Salir de SpeedIA** to stop the server and restore Windows settings cleanly.
+
+---
+
+## Stage 4 — Parameters, Profiles, MVP & Packaging (`v0.1.0`)
+
+### 1. Heuristic Profiles & CLI Execution
+1. List built-in and saved profiles against a model:
+   ```powershell
+   .\target\debug\speedia-cli.exe profile list --model tests\fixtures\small_3b_q4_k_m.gguf
+   ```
+2. Inspect heuristic suggestions (Section 6.6) for all three goals:
+   ```powershell
+   .\target\debug\speedia-cli.exe profile suggest tests\fixtures\small_3b_q4_k_m.gguf --goal fast
+   .\target\debug\speedia-cli.exe profile suggest tests\fixtures\small_3b_q4_k_m.gguf --goal long-context
+   .\target\debug\speedia-cli.exe profile suggest tests\fixtures\small_3b_q4_k_m.gguf --goal lightweight
+   ```
+3. Preview a profile-based launch without executing:
+   ```powershell
+   .\target\debug\speedia-cli.exe run tests\fixtures\small_3b_q4_k_m.gguf --profile builtin:fast --dry-run
+   ```
+4. Export and re-import a profile JSON (verify local `model_path` is stripped on export):
+   ```powershell
+   .\target\debug\speedia-cli.exe profile export builtin:fast "$env:TEMP\speedia_fast.json" --model tests\fixtures\small_3b_q4_k_m.gguf
+   .\target\debug\speedia-cli.exe profile import "$env:TEMP\speedia_fast.json"
+   ```
+
+### 2. Desktop UI (Simple Mode, Advanced Catalog, Tray Profile Switch)
+1. Open the desktop app (`cd ui; npm run tauri dev`) — verify **Simple** mode opens by default.
+2. Confirm engine readiness (or click **Check llama.cpp Releases** / **Accept Binary** if unaccepted).
+3. Choose a `.gguf` model, select **Fast** / **Long Context** / **Lightweight**, and click **Launch** — confirm the **Generated Command** preview matches the running command (`Matches running command` / `Coincide con el comando activo`).
+4. Switch to **Advanced** mode, modify a parameter from the catalog form, verify the **Changes vs Selected Profile** diff table updates, save a custom profile, and test **Export JSON** / **Import JSON**.
+5. Right-click the Windows tray icon, open **Switch Profile** / **Cambiar perfil**, pick another profile, and verify the active profile updates in both the tray and UI (restarting the server if active).
+
+### 3. Windows Packaging & Portable Mode
+1. Build release installer(s), portable archive, and checksums:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+   ```
+2. Verify `dist\release\SHA256SUMS.txt` matches every generated artifact using `Get-FileHash`.
+3. Extract `dist\release\SpeedIA-0.1.0-windows-x64-portable.zip` to a temporary folder, run `speedia.exe`, and confirm `./data/` is created beside the executable.

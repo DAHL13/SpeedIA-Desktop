@@ -1,0 +1,452 @@
+{
+  "schema": "speedia.param_catalog.v1",
+  "parameters": [
+    {
+      "id": "threads",
+      "flag": "-t",
+      "aliases": ["-t", "--threads"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 1, "max": 256, "step": 1 },
+      "options": [],
+      "default": null,
+      "risk": "safe",
+      "category": "compute",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "CPU Threads",
+        "es": "Hilos de CPU"
+      },
+      "description": {
+        "en": "Number of CPU threads used during token generation. Leave empty for llama.cpp automatic selection.",
+        "es": "Número de hilos de CPU usados durante la generación de tokens. Déjalo vacío para selección automática de llama.cpp."
+      }
+    },
+    {
+      "id": "gpu_layers",
+      "flag": "-ngl",
+      "aliases": ["-ngl", "--gpu-layers", "--n-gpu-layers"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 0, "max": 999, "step": 1 },
+      "options": [],
+      "default": null,
+      "risk": "safe",
+      "category": "compute",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "GPU Layers",
+        "es": "Capas en GPU"
+      },
+      "description": {
+        "en": "Maximum number of model layers offloaded to GPU VRAM. Leave empty for automatic GPU offloading.",
+        "es": "Número máximo de capas del modelo cargadas en la VRAM de la GPU. Déjalo vacío para reparto automático."
+      }
+    },
+    {
+      "id": "batch_size",
+      "flag": "-b",
+      "aliases": ["-b", "--batch-size"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 1, "max": 16384, "step": 128 },
+      "options": [],
+      "default": null,
+      "risk": "safe",
+      "category": "compute",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Logical Batch Size",
+        "es": "Tamaño de lote lógico (batch)"
+      },
+      "description": {
+        "en": "Logical maximum batch size for prompt processing. Higher values speed up prompt ingestion at modest memory cost.",
+        "es": "Tamaño máximo de lote lógico para procesar el prompt. Valores mayores aceleran la lectura del prompt usando algo más de memoria."
+      }
+    },
+    {
+      "id": "ubatch_size",
+      "flag": "-ub",
+      "aliases": ["-ub", "--ubatch-size"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 1, "max": 8192, "step": 64 },
+      "options": [],
+      "default": null,
+      "risk": "safe",
+      "category": "compute",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Physical Micro-Batch Size",
+        "es": "Tamaño de microlote físico (ubatch)"
+      },
+      "description": {
+        "en": "Physical maximum micro-batch size evaluated at once by the compute backend.",
+        "es": "Tamaño máximo del microlote físico evaluado a la vez por el backend de cómputo."
+      }
+    },
+    {
+      "id": "ctx_size",
+      "flag": "-c",
+      "aliases": ["-c", "--ctx-size"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 128, "max": 1048576, "step": 128 },
+      "options": [],
+      "default": null,
+      "risk": "safe",
+      "category": "memory",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Context Window",
+        "es": "Ventana de contexto"
+      },
+      "description": {
+        "en": "Maximum prompt and conversation context length in tokens. Larger contexts require significantly more RAM/VRAM.",
+        "es": "Longitud máxima del contexto en tokens. Contextos más grandes requieren bastante más RAM o VRAM."
+      }
+    },
+    {
+      "id": "no_mmap",
+      "flag": "--no-mmap",
+      "aliases": ["--no-mmap"],
+      "param_type": "boolean",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": false,
+      "risk": "advanced",
+      "category": "memory",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Disable Memory Mapping (no-mmap)",
+        "es": "Desactivar mmap (--no-mmap)"
+      },
+      "description": {
+        "en": "Reads weights directly into RAM instead of memory-mapping the file. Adapts to -lm when required by newer llama.cpp builds.",
+        "es": "Carga los pesos directamente en RAM en lugar de mapear el archivo. Se adapta a -lm en versiones recientes de llama.cpp."
+      }
+    },
+    {
+      "id": "mlock",
+      "flag": "--mlock",
+      "aliases": ["--mlock"],
+      "param_type": "boolean",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": false,
+      "risk": "advanced",
+      "category": "memory",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Lock Model in RAM (mlock)",
+        "es": "Fijar modelo en RAM (mlock)"
+      },
+      "description": {
+        "en": "Prevents the OS from paging model weights to disk. Use only when the model fits with generous RAM headroom.",
+        "es": "Evita que el sistema pagine los pesos del modelo al disco. Úsalo solo si el modelo cabe con holgura en RAM."
+      }
+    },
+    {
+      "id": "flash_attn",
+      "flag": "-fa",
+      "aliases": ["-fa", "--flash-attn"],
+      "param_type": "enum",
+      "nullable": true,
+      "range": null,
+      "options": [
+        {
+          "value": "auto",
+          "label": { "en": "Auto", "es": "Automático" }
+        },
+        {
+          "value": "on",
+          "label": { "en": "On", "es": "Activado" }
+        },
+        {
+          "value": "off",
+          "label": { "en": "Off", "es": "Desactivado" }
+        }
+      ],
+      "default": null,
+      "risk": "safe",
+      "category": "attention_kv",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Flash Attention",
+        "es": "Flash Attention"
+      },
+      "description": {
+        "en": "Enables fused Flash Attention kernels to speed up inference and reduce KV memory pressure when supported by the build.",
+        "es": "Activa núcleos optimizados de Flash Attention para acelerar la inferencia y ahorrar memoria cuando la compilación lo soporta."
+      }
+    },
+    {
+      "id": "cache_type_k",
+      "flag": "--cache-type-k",
+      "aliases": ["--cache-type-k", "-ctk"],
+      "param_type": "enum",
+      "nullable": true,
+      "range": null,
+      "options": [
+        {
+          "value": "f16",
+          "label": { "en": "F16 (Full precision)", "es": "F16 (Precisión completa)" }
+        },
+        {
+          "value": "q8_0",
+          "label": { "en": "Q8_0 (8-bit quantized)", "es": "Q8_0 (Cuantizado 8 bits)" }
+        },
+        {
+          "value": "q4_0",
+          "label": { "en": "Q4_0 (4-bit quantized)", "es": "Q4_0 (Cuantizado 4 bits)" }
+        }
+      ],
+      "default": null,
+      "risk": "may_reduce_quality",
+      "category": "attention_kv",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "KV Cache Type (K)",
+        "es": "Tipo de caché KV (K)"
+      },
+      "description": {
+        "en": "Data type for Key cache entries. Quantizing to q8_0 or q4_0 saves RAM/VRAM on long contexts but may slightly affect output quality.",
+        "es": "Tipo de datos de la caché Key. Cuantizar a q8_0 o q4_0 ahorra memoria en contextos largos pero puede reducir ligeramente la calidad."
+      }
+    },
+    {
+      "id": "cache_type_v",
+      "flag": "--cache-type-v",
+      "aliases": ["--cache-type-v", "-ctv"],
+      "param_type": "enum",
+      "nullable": true,
+      "range": null,
+      "options": [
+        {
+          "value": "f16",
+          "label": { "en": "F16 (Full precision)", "es": "F16 (Precisión completa)" }
+        },
+        {
+          "value": "q8_0",
+          "label": { "en": "Q8_0 (8-bit quantized)", "es": "Q8_0 (Cuantizado 8 bits)" }
+        },
+        {
+          "value": "q4_0",
+          "label": { "en": "Q4_0 (4-bit quantized)", "es": "Q4_0 (Cuantizado 4 bits)" }
+        }
+      ],
+      "default": null,
+      "risk": "may_reduce_quality",
+      "category": "attention_kv",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "KV Cache Type (V)",
+        "es": "Tipo de caché KV (V)"
+      },
+      "description": {
+        "en": "Data type for Value cache entries. Quantizing to q8_0 or q4_0 saves RAM/VRAM on long contexts but may affect accuracy.",
+        "es": "Tipo de datos de la caché Value. Cuantizar a q8_0 o q4_0 ahorra memoria en contextos largos pero puede afectar la precisión."
+      }
+    },
+    {
+      "id": "cpu_moe",
+      "flag": "--cpu-moe",
+      "aliases": ["--cpu-moe", "-cmoe"],
+      "param_type": "boolean",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": false,
+      "risk": "advanced",
+      "category": "moe",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Offload All MoE Experts to CPU",
+        "es": "Mover todos los expertos MoE a CPU"
+      },
+      "description": {
+        "en": "Keeps Mixture-of-Experts routed weights in system RAM while leaving shared attention layers on GPU.",
+        "es": "Mantiene los pesos de expertos MoE en RAM del sistema mientras deja las capas de atención compartidas en la GPU."
+      }
+    },
+    {
+      "id": "n_cpu_moe",
+      "flag": "--n-cpu-moe",
+      "aliases": ["--n-cpu-moe", "-ncmoe"],
+      "param_type": "integer",
+      "nullable": true,
+      "range": { "min": 0, "max": 256, "step": 1 },
+      "options": [],
+      "default": null,
+      "risk": "advanced",
+      "category": "moe",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "MoE Layers on CPU",
+        "es": "Capas MoE en CPU"
+      },
+      "description": {
+        "en": "Keeps Mixture-of-Experts weights for the first N layers on CPU for fine-grained RAM/VRAM balancing.",
+        "es": "Mantiene los pesos MoE de las primeras N capas en CPU para ajustar con precisión el reparto entre RAM y VRAM."
+      }
+    },
+    {
+      "id": "override_tensors",
+      "flag": "-ot",
+      "aliases": ["-ot", "--override-tensor"],
+      "param_type": "string_list",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": [],
+      "risk": "advanced",
+      "category": "moe",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Override Tensor Buffers",
+        "es": "Reglas de tensores (-ot)"
+      },
+      "description": {
+        "en": "Comma-separated or line-separated tensor override expressions (for example: .ffn_.*_exps.=CPU).",
+        "es": "Expresiones de asignación de tensores separadas por línea o coma (por ejemplo: .ffn_.*_exps.=CPU)."
+      }
+    },
+    {
+      "id": "host",
+      "flag": "--host",
+      "aliases": ["--host"],
+      "param_type": "enum",
+      "nullable": false,
+      "range": null,
+      "options": [
+        {
+          "value": "127.0.0.1",
+          "label": { "en": "127.0.0.1 (IPv4 loopback)", "es": "127.0.0.1 (loopback IPv4)" }
+        },
+        {
+          "value": "localhost",
+          "label": { "en": "localhost", "es": "localhost" }
+        },
+        {
+          "value": "::1",
+          "label": { "en": "::1 (IPv6 loopback)", "es": "::1 (loopback IPv6)" }
+        }
+      ],
+      "default": "127.0.0.1",
+      "risk": "safe",
+      "category": "network",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Loopback Host",
+        "es": "Host local (loopback)"
+      },
+      "description": {
+        "en": "Local loopback interface where llama-server listens. SpeedIA enforces loopback-only binding for privacy.",
+        "es": "Interfaz local en la que escucha llama-server. SpeedIA restringe la escucha solo a loopback por seguridad."
+      }
+    },
+    {
+      "id": "port",
+      "flag": "--port",
+      "aliases": ["--port"],
+      "param_type": "integer",
+      "nullable": false,
+      "range": { "min": 1, "max": 65535, "step": 1 },
+      "options": [],
+      "default": 8080,
+      "risk": "safe",
+      "category": "network",
+      "benchmarked": false,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "TCP Port",
+        "es": "Puerto TCP"
+      },
+      "description": {
+        "en": "Local TCP port exposed by llama-server on the loopback interface.",
+        "es": "Puerto TCP local expuesto por llama-server en la interfaz loopback."
+      }
+    },
+    {
+      "id": "model_path",
+      "flag": "-m",
+      "aliases": ["-m", "--model"],
+      "param_type": "string",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": "",
+      "risk": "safe",
+      "category": "internal",
+      "benchmarked": false,
+      "visible_in_advanced": false,
+      "label": {
+        "en": "Model File",
+        "es": "Archivo del modelo"
+      },
+      "description": {
+        "en": "Path to the local GGUF model file passed to llama-server.",
+        "es": "Ruta al archivo GGUF local pasado a llama-server."
+      }
+    },
+    {
+      "id": "load_mode",
+      "flag": "-lm",
+      "aliases": ["-lm", "--load-mode"],
+      "param_type": "enum",
+      "nullable": true,
+      "range": null,
+      "options": [
+        {
+          "value": "auto",
+          "label": { "en": "Auto", "es": "Automático" }
+        },
+        {
+          "value": "none",
+          "label": { "en": "None (no mmap)", "es": "Ninguno (sin mmap)" }
+        },
+        {
+          "value": "mmap",
+          "label": { "en": "mmap", "es": "mmap" }
+        },
+        {
+          "value": "mlock",
+          "label": { "en": "mlock (no mmap)", "es": "mlock (sin mmap)" }
+        },
+        {
+          "value": "mmap+mlock",
+          "label": { "en": "mmap + mlock", "es": "mmap + mlock" }
+        }
+      ],
+      "default": "auto",
+      "risk": "advanced",
+      "category": "internal",
+      "benchmarked": false,
+      "visible_in_advanced": false,
+      "label": {
+        "en": "Model Load Mode",
+        "es": "Modo de carga del modelo"
+      },
+      "description": {
+        "en": "Unified loading mode flag used by modern llama.cpp builds when --no-mmap and --mlock are replaced by -lm.",
+        "es": "Flag unificado de modo de carga usado por compilaciones recientes de llama.cpp cuando -lm reemplaza a --no-mmap y --mlock."
+      }
+    }
+  ]
+}

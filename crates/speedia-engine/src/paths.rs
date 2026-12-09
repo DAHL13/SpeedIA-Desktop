@@ -106,6 +106,11 @@ impl SpeediaPaths {
         self.config_dir.join("restore.json")
     }
 
+    /// Path to persisted tuning profiles JSON (`profiles.json`).
+    pub fn profiles_path(&self) -> PathBuf {
+        self.config_dir.join("profiles.json")
+    }
+
     /// Default active log file path for `llama-server`.
     pub fn default_log_path(&self) -> PathBuf {
         self.logs_dir.join("llama-server.log")
@@ -137,6 +142,10 @@ mod tests {
         assert_eq!(
             resolved.restore_journal_path(),
             root.join("data").join("config").join("restore.json")
+        );
+        assert_eq!(
+            resolved.profiles_path(),
+            root.join("data").join("config").join("profiles.json")
         );
 
         resolved.ensure_dirs().expect("ensure dirs");

@@ -238,5 +238,97 @@
       "recovery_skipped_active_engine": "Skipped startup recovery because the recorded engine process is still running.",
       "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing Windows or writing restore.json."
     }
+  },
+  "mode": {
+    "label": "Experience mode",
+    "simple": "Simple",
+    "advanced": "Advanced"
+  },
+  "simple": {
+    "engineReadyHeading": "Inference Engine Status",
+    "engineMissingDescription": "No llama-server binary was found yet. Download a verified llama.cpp build or select one on your PC.",
+    "engineReadyBadge": "Engine ready",
+    "engineNeedsAcceptBadge": "Needs acceptance",
+    "engineMissingBadge": "Not installed",
+    "downloadEngineAction": "Check llama.cpp Releases",
+    "browseEngineAction": "Browse llama-server.exe",
+    "step1Heading": "1. Choose Model",
+    "step1Description": "Select a local GGUF model file to inspect compatibility on your machine.",
+    "modelDoesNotFitAdvice": "This model exceeds your safe memory budget. Try a smaller quantization (e.g. Q4_K_M) or switch to Lightweight.",
+    "step2Heading": "2. Choose Profile",
+    "step2Description": "Pick a starting profile tailored to your goal, or customize every parameter in Advanced mode.",
+    "customizeAdvanced": "Customize in Advanced",
+    "step3Heading": "3. Launch Server",
+    "step3Description": "Launch llama-server on 127.0.0.1 and inspect the exact generated command.",
+    "launchButton": "Launch",
+    "copyEndpoint": "Copy URL",
+    "commandVerifiedMatch": "Matches running command",
+    "showLogs": "Show Engine Logs",
+    "hideLogs": "Hide Engine Logs"
+  },
+  "profiles": {
+    "activeLabel": "Active profile",
+    "builtinTag": "Built-in",
+    "customTag": "Custom",
+    "customHeading": "Saved & Imported Custom Profiles",
+    "customDescription": "User-saved JSON configuration profile.",
+    "builtinNames": {
+      "fast": "Fast",
+      "long_context": "Long Context",
+      "lightweight": "Lightweight"
+    },
+    "builtinDescriptions": {
+      "fast": "Maximum speed with balanced 8K context and memory lock when RAM headroom allows.",
+      "long_context": "Maximizes context window up to 32K using q8_0 KV cache when supported.",
+      "lightweight": "Lower RAM footprint, 2K context, and reduced CPU threads for cooler operation."
+    },
+    "resetToSuggested": "Reset to Profile",
+    "saveAsCustom": "Save Profile",
+    "deleteCustom": "Delete Profile",
+    "exportJson": "Export JSON",
+    "importJson": "Import JSON",
+    "nameLabel": "Profile name",
+    "namePlaceholder": "Quiet Laptop 8B",
+    "goalLabel": "Goal",
+    "descriptionLabel": "Description (optional)",
+    "overwriteCustom": "Update Profile",
+    "saveNewCustom": "Save New Profile",
+    "saveAsNewCopy": "Save as New Copy",
+    "cancelSave": "Cancel",
+    "comparisonHeading": "Changes vs Selected Profile",
+    "diffParam": "Parameter",
+    "diffSuggested": "Profile value",
+    "diffCurrent": "Current value"
+  },
+  "catalog": {
+    "heading": "Advanced Parameters (Catalog)",
+    "description": "Every parameter, range, risk level, and explanation is generated directly from SpeedIA's data catalog.",
+    "enabledLabel": "Enabled",
+    "unsupportedFlagNote": "Not advertised by the currently probed llama.cpp build ({{flag}} will be omitted).",
+    "risk": {
+      "safe": "Safe",
+      "advanced": "Advanced",
+      "may_reduce_quality": "May reduce quality"
+    },
+    "categories": {
+      "compute": "Compute & Offload",
+      "memory": "Memory & Context",
+      "attention_kv": "Attention & KV Cache",
+      "moe": "Mixture of Experts (MoE)",
+      "network": "Local Endpoint"
+    }
+  },
+  "heuristics": {
+    "noteCodes": {
+      "battery_threads_reduced": "Reduced CPU threads because the device is running on battery.",
+      "context_capped_by_planner": "Context size capped to fit safely within available memory.",
+      "context_capped_by_model": "Context size capped at the model's maximum trained context.",
+      "flash_attn_unsupported": "Installed llama.cpp binary does not advertise Flash Attention (-fa).",
+      "memory_lock_enabled": "Model fits with generous RAM headroom; enabled --no-mmap and --mlock.",
+      "memory_lock_skipped_tight": "Skipped --no-mmap and --mlock because RAM headroom is below 70%.",
+      "moe_cpu_offload_enabled": "Enabled --cpu-moe to keep routed MoE experts in system RAM.",
+      "model_does_not_fit": "Model exceeds the 90% safe memory budget; using a minimal fallback context.",
+      "lightweight_reduced_threads": "Reduced CPU threads for lower power draw and quieter thermals."
+    }
   }
 }

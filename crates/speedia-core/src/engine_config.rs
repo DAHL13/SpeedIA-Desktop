@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{ParamCatalog, ParamDefinition};
 use crate::planner::KvCacheType;
 use crate::{CoreError, validate_schema};
 
@@ -113,15 +114,10 @@ impl EngineConfig {
         }
     }
 
-    /// Validates schema version, loopback host restriction, port, and numeric bounds.
-    pub fn validate(&self) -> Result<(), CoreError> {
+    /// Validates schema version, loopback host restriction, port, and numeric bounds
+    /// without requiring `model_path` (used when validating reusable profile templates).
+    pub fn validate_parameters(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, ENGINE_CONFIG_SCHEMA_V1)?;
-
-        if self.model_path.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "model_path must not be empty".to_owned(),
-            ));
-        }
 
         let host = self.host.trim();
         let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
@@ -160,6 +156,17 @@ impl EngineConfig {
 
         Ok(())
     }
+
+    /// Validates schema version, loopback host restriction, port, numeric bounds, and `model_path`.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_parameters()?;
+        if self.model_path.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "model_path must not be empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Warning emitted when a configured parameter has no matching flag in the target binary.
@@ -177,79 +184,12 @@ pub struct CommandBuildResult {
     pub omitted_flags: Vec<OmittedFlagWarning>,
 }
 
-struct ParamFlagSpec {
-    param: &'static str,
-    aliases: &'static [&'static str],
+impl CommandBuildResult {
+    /// Formats the built argument vector as a readable, copyable command line.
+    pub fn command_line(&self) -> String {
+        format_command_line(&self.args)
+    }
 }
-
-const PARAM_MODEL: ParamFlagSpec = ParamFlagSpec {
-    param: "model_path",
-    aliases: &["-m", "--model"],
-};
-const PARAM_HOST: ParamFlagSpec = ParamFlagSpec {
-    param: "host",
-    aliases: &["--host"],
-};
-const PARAM_PORT: ParamFlagSpec = ParamFlagSpec {
-    param: "port",
-    aliases: &["--port"],
-};
-const PARAM_THREADS: ParamFlagSpec = ParamFlagSpec {
-    param: "threads",
-    aliases: &["-t", "--threads"],
-};
-const PARAM_GPU_LAYERS: ParamFlagSpec = ParamFlagSpec {
-    param: "gpu_layers",
-    aliases: &["-ngl", "--gpu-layers", "--n-gpu-layers"],
-};
-const PARAM_CTX_SIZE: ParamFlagSpec = ParamFlagSpec {
-    param: "ctx_size",
-    aliases: &["-c", "--ctx-size"],
-};
-const PARAM_BATCH_SIZE: ParamFlagSpec = ParamFlagSpec {
-    param: "batch_size",
-    aliases: &["-b", "--batch-size"],
-};
-const PARAM_UBATCH_SIZE: ParamFlagSpec = ParamFlagSpec {
-    param: "ubatch_size",
-    aliases: &["-ub", "--ubatch-size"],
-};
-const PARAM_FLASH_ATTN: ParamFlagSpec = ParamFlagSpec {
-    param: "flash_attn",
-    aliases: &["-fa", "--flash-attn"],
-};
-const PARAM_CACHE_TYPE_K: ParamFlagSpec = ParamFlagSpec {
-    param: "cache_type_k",
-    aliases: &["--cache-type-k", "-ctk"],
-};
-const PARAM_CACHE_TYPE_V: ParamFlagSpec = ParamFlagSpec {
-    param: "cache_type_v",
-    aliases: &["--cache-type-v", "-ctv"],
-};
-const PARAM_LOAD_MODE: ParamFlagSpec = ParamFlagSpec {
-    param: "load_mode",
-    aliases: &["-lm", "--load-mode"],
-};
-const PARAM_NO_MMAP: ParamFlagSpec = ParamFlagSpec {
-    param: "no_mmap",
-    aliases: &["--no-mmap"],
-};
-const PARAM_MLOCK: ParamFlagSpec = ParamFlagSpec {
-    param: "mlock",
-    aliases: &["--mlock"],
-};
-const PARAM_CPU_MOE: ParamFlagSpec = ParamFlagSpec {
-    param: "cpu_moe",
-    aliases: &["--cpu-moe", "-cmoe"],
-};
-const PARAM_N_CPU_MOE: ParamFlagSpec = ParamFlagSpec {
-    param: "n_cpu_moe",
-    aliases: &["--n-cpu-moe", "-ncmoe"],
-};
-const PARAM_OVERRIDE_TENSOR: ParamFlagSpec = ParamFlagSpec {
-    param: "override_tensors",
-    aliases: &["-ot", "--override-tensor"],
-};
 
 /// Extracts supported CLI flags and `-fa` syntax style from `llama-server --help` output.
 pub fn parse_llama_help(help_text: &str) -> SupportedFlags {
@@ -342,27 +282,31 @@ pub fn build_command(
     }
     config.validate()?;
 
+    let catalog = ParamCatalog::default_catalog();
     let mut args = vec![binary.to_owned()];
     let mut omitted_flags = Vec::new();
 
     push_value_opt(
         &mut args,
         &mut omitted_flags,
-        &PARAM_MODEL,
+        catalog,
+        "model_path",
         config.model_path.trim(),
         supported,
     );
     push_value_opt(
         &mut args,
         &mut omitted_flags,
-        &PARAM_HOST,
+        catalog,
+        "host",
         config.host.trim(),
         supported,
     );
     push_value_opt(
         &mut args,
         &mut omitted_flags,
-        &PARAM_PORT,
+        catalog,
+        "port",
         &config.port.to_string(),
         supported,
     );
@@ -371,7 +315,8 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_THREADS,
+            catalog,
+            "threads",
             &threads.to_string(),
             supported,
         );
@@ -380,7 +325,8 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_GPU_LAYERS,
+            catalog,
+            "gpu_layers",
             &ngl.to_string(),
             supported,
         );
@@ -389,7 +335,8 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_CTX_SIZE,
+            catalog,
+            "ctx_size",
             &ctx.to_string(),
             supported,
         );
@@ -398,7 +345,8 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_BATCH_SIZE,
+            catalog,
+            "batch_size",
             &batch.to_string(),
             supported,
         );
@@ -407,14 +355,16 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_UBATCH_SIZE,
+            catalog,
+            "ubatch_size",
             &ubatch.to_string(),
             supported,
         );
     }
 
     if let Some(flash_attn) = config.flash_attn {
-        match resolve_flag(&PARAM_FLASH_ATTN, supported) {
+        let spec = catalog_spec(catalog, "flash_attn");
+        match resolve_flag(spec, supported) {
             Some(flag) => {
                 let style = supported
                     .map(|s| s.flash_attn_style)
@@ -424,7 +374,7 @@ pub fn build_command(
                         FlashAttnMode::On => args.push(flag.to_owned()),
                         FlashAttnMode::Off => {}
                         FlashAttnMode::Auto => omitted_flags.push(OmittedFlagWarning {
-                            param: PARAM_FLASH_ATTN.param.to_owned(),
+                            param: spec.id.clone(),
                             flag: flag.to_owned(),
                             reason: "this build only supports boolean -fa without 'auto'"
                                 .to_owned(),
@@ -437,8 +387,8 @@ pub fn build_command(
                 }
             }
             None => omitted_flags.push(OmittedFlagWarning {
-                param: PARAM_FLASH_ATTN.param.to_owned(),
-                flag: PARAM_FLASH_ATTN.aliases[0].to_owned(),
+                param: spec.id.clone(),
+                flag: spec.flag.clone(),
                 reason: "flag is not supported by the installed llama.cpp build".to_owned(),
             }),
         }
@@ -448,7 +398,8 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_CACHE_TYPE_K,
+            catalog,
+            "cache_type_k",
             ctk.llama_flag_value(),
             supported,
         );
@@ -457,25 +408,29 @@ pub fn build_command(
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_CACHE_TYPE_V,
+            catalog,
+            "cache_type_v",
             ctv.llama_flag_value(),
             supported,
         );
     }
 
     if config.no_mmap || config.mlock {
+        let no_mmap_spec = catalog_spec(catalog, "no_mmap");
+        let mlock_spec = catalog_spec(catalog, "mlock");
+        let load_mode_spec = catalog_spec(catalog, "load_mode");
         let supports_legacy = supported.is_none_or(|sf| {
-            (!config.no_mmap || sf.supports("--no-mmap"))
-                && (!config.mlock || sf.supports("--mlock"))
+            (!config.no_mmap || resolve_flag(no_mmap_spec, Some(sf)).is_some())
+                && (!config.mlock || resolve_flag(mlock_spec, Some(sf)).is_some())
         });
         if supports_legacy {
             if config.no_mmap {
-                push_bool_opt(&mut args, &mut omitted_flags, &PARAM_NO_MMAP, supported);
+                push_bool_opt(&mut args, &mut omitted_flags, catalog, "no_mmap", supported);
             }
             if config.mlock {
-                push_bool_opt(&mut args, &mut omitted_flags, &PARAM_MLOCK, supported);
+                push_bool_opt(&mut args, &mut omitted_flags, catalog, "mlock", supported);
             }
-        } else if let Some(load_flag) = resolve_flag(&PARAM_LOAD_MODE, supported) {
+        } else if let Some(load_flag) = resolve_flag(load_mode_spec, supported) {
             let mode = match (config.no_mmap, config.mlock) {
                 (true, true) => "mlock",
                 (true, false) => "none",
@@ -486,21 +441,22 @@ pub fn build_command(
             args.push(mode.to_owned());
         } else {
             if config.no_mmap {
-                push_bool_opt(&mut args, &mut omitted_flags, &PARAM_NO_MMAP, supported);
+                push_bool_opt(&mut args, &mut omitted_flags, catalog, "no_mmap", supported);
             }
             if config.mlock {
-                push_bool_opt(&mut args, &mut omitted_flags, &PARAM_MLOCK, supported);
+                push_bool_opt(&mut args, &mut omitted_flags, catalog, "mlock", supported);
             }
         }
     }
     if config.cpu_moe {
-        push_bool_opt(&mut args, &mut omitted_flags, &PARAM_CPU_MOE, supported);
+        push_bool_opt(&mut args, &mut omitted_flags, catalog, "cpu_moe", supported);
     }
     if let Some(n_cpu_moe) = config.n_cpu_moe {
         push_value_opt(
             &mut args,
             &mut omitted_flags,
-            &PARAM_N_CPU_MOE,
+            catalog,
+            "n_cpu_moe",
             &n_cpu_moe.to_string(),
             supported,
         );
@@ -512,7 +468,8 @@ pub fn build_command(
             push_value_opt(
                 &mut args,
                 &mut omitted_flags,
-                &PARAM_OVERRIDE_TENSOR,
+                catalog,
+                "override_tensors",
                 trimmed,
                 supported,
             );
@@ -553,16 +510,22 @@ pub fn format_command_line(args: &[String]) -> String {
         .join(" ")
 }
 
+fn catalog_spec<'a>(catalog: &'a ParamCatalog, param_id: &str) -> &'a ParamDefinition {
+    catalog
+        .get(param_id)
+        .expect("parameter id must exist in embedded param_catalog.json")
+}
+
 fn resolve_flag<'a>(
-    spec: &'a ParamFlagSpec,
+    spec: &'a ParamDefinition,
     supported: Option<&SupportedFlags>,
 ) -> Option<&'a str> {
     match supported {
-        None => Some(spec.aliases[0]),
+        None => Some(spec.flag.as_str()),
         Some(sf) => spec
             .aliases
             .iter()
-            .copied()
+            .map(String::as_str)
             .find(|alias| sf.supports(alias)),
     }
 }
@@ -570,18 +533,20 @@ fn resolve_flag<'a>(
 fn push_value_opt(
     args: &mut Vec<String>,
     omitted: &mut Vec<OmittedFlagWarning>,
-    spec: &ParamFlagSpec,
+    catalog: &ParamCatalog,
+    param_id: &str,
     value: &str,
     supported: Option<&SupportedFlags>,
 ) {
+    let spec = catalog_spec(catalog, param_id);
     match resolve_flag(spec, supported) {
         Some(flag) => {
             args.push(flag.to_owned());
             args.push(value.to_owned());
         }
         None => omitted.push(OmittedFlagWarning {
-            param: spec.param.to_owned(),
-            flag: spec.aliases[0].to_owned(),
+            param: spec.id.clone(),
+            flag: spec.flag.clone(),
             reason: "flag is not supported by the installed llama.cpp build".to_owned(),
         }),
     }
@@ -590,14 +555,16 @@ fn push_value_opt(
 fn push_bool_opt(
     args: &mut Vec<String>,
     omitted: &mut Vec<OmittedFlagWarning>,
-    spec: &ParamFlagSpec,
+    catalog: &ParamCatalog,
+    param_id: &str,
     supported: Option<&SupportedFlags>,
 ) {
+    let spec = catalog_spec(catalog, param_id);
     match resolve_flag(spec, supported) {
         Some(flag) => args.push(flag.to_owned()),
         None => omitted.push(OmittedFlagWarning {
-            param: spec.param.to_owned(),
-            flag: spec.aliases[0].to_owned(),
+            param: spec.id.clone(),
+            flag: spec.flag.clone(),
             reason: "flag is not supported by the installed llama.cpp build".to_owned(),
         }),
     }

@@ -4,7 +4,7 @@
 
 **SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance, and configures local AI engines (`llama.cpp` first, `Ollama` later) so any GGUF model runs at its best on your machine.
 
-> **Status:** Early foundation (Stage 0). Hardware inspection, GGUF memory planning, engine management, and auto-tuning are scheduled across upcoming stages in [`docs/plan/`](docs/plan/00_CONTEXTO.md).
+> **Status:** MVP `v0.1.0` (Stages 0–4 complete). Hardware detection, GGUF memory planning, `llama.cpp` management, Windows safety/tray integration, data-driven parameter catalog, Simple & Advanced modes, and heuristic/JSON profiles are live. Automated benchmarking (Stage 5) and model explorer/telemetry (Stage 6) follow in [`docs/plan/`](docs/plan/00_CONTEXTO.md).
 
 ## Core Principles
 
@@ -60,6 +60,15 @@ cargo run -p speedia-cli -- info
 cd ui
 npm run tauri dev
 ```
+
+## Features in `v0.1.0`
+
+- **Simple Mode:** Choose a `.gguf` model, pick **Fast**, **Long Context**, or **Lightweight** (or a custom JSON profile), and click **Launch** with full command transparency.
+- **Advanced Mode:** Data-driven parameter editor generated from `param_catalog.json` with risk badges, diff table against profile defaults, custom profile CRUD, and shareable JSON export/import (local model paths stripped automatically).
+- **System Tray Quick Switch:** Inspect status, switch active profiles, or start/stop `llama-server` directly from the Windows notification area.
+- **Packaging (Installer & Portable):**
+  - Run the Windows installer (`SpeedIA-0.1.0-windows-x64-setup.exe` or `.msi`), or extract `SpeedIA-0.1.0-windows-x64-portable.zip` (keep `portable.flag` next to `speedia.exe` so all data lives in `./data/`).
+  - Build release packages locally with `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`.
 
 ## Windows SmartScreen Notice
 

@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    name: Package Windows Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies, typecheck, test, and build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build Windows installer, portable archive, and SHA256SUMS
+        shell: pwsh
+        run: |
+          $tagName = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tagName.TrimStart("v")
+          & .\scripts\package-windows.ps1 -Version $ver -SkipUiBuild
+
+      - name: Extract release notes and publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tagName = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tagName.TrimStart("v")
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+
+          $changelog = Get-Content -Raw -Encoding UTF8 "CHANGELOG.md"
+          $escapedVer = [regex]::Escape($ver)
+          $pattern = "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $match = [regex]::Match($changelog, $pattern)
+          $body = if ($match.Success) {
+            $match.Groups[1].Value.Trim()
+          } else {
+            "SpeedIA $tagName release."
+          }
+
+          $smartScreenNote = @"
+
+## Windows SmartScreen Notice
+Initial releases are not code-signed with a commercial certificate. Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run. Verify downloaded files against \`SHA256SUMS.txt\` before executing.
+"@
+          [System.IO.File]::WriteAllText($notesFile, ($body + "`n" + $smartScreenNote), (New-Object System.Text.UTF8Encoding($false)))
+
+          $files = Get-ChildItem "dist\release" -File | Select-Object -ExpandProperty FullName
+          $exists = $false
+          try {
+            gh release view $tagName *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release edit $tagName --notes-file $notesFile
+            gh release upload $tagName @files --clobber
+          } else {
+            gh release create $tagName @files --title "SpeedIA $tagName" --notes-file $notesFile
+          }
