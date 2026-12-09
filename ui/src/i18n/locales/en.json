@@ -1,0 +1,24 @@
+{
+  "app": {
+    "title": "SpeedIA",
+    "subtitle": "Local AI Tuner & Launcher"
+  },
+  "stage0": {
+    "heading": "Stage 0 Foundation Ready",
+    "description": "Hardware detection, GGUF memory planning, and llama.cpp auto-tuning will appear here in upcoming stages."
+  },
+  "status": {
+    "heading": "Runtime Status",
+    "version": "Version",
+    "platform": "Platform",
+    "supported": "Supported",
+    "unsupported": "Unsupported",
+    "loading": "Loading backend status...",
+    "previewOnly": "Running in browser preview mode without Tauri backend."
+  },
+  "language": {
+    "label": "Language",
+    "en": "English",
+    "es": "Español"
+  }
+}

@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/speedia-core",
+  "crates/speedia-platform",
+  "crates/speedia-engine",
+  "crates/speedia-cli",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["DAHL13"]
+repository = "https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+clap = { version = "4.6.10", features = ["derive"] }
+tauri = { version = "2.13.0", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
+speedia-core = { path = "crates/speedia-core" }
+speedia-platform = { path = "crates/speedia-platform" }

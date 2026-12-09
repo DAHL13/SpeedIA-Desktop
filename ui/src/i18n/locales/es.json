@@ -1,0 +1,24 @@
+{
+  "app": {
+    "title": "SpeedIA",
+    "subtitle": "Optimizador y lanzador de IA local"
+  },
+  "stage0": {
+    "heading": "Base de la Etapa 0 lista",
+    "description": "La detección de hardware, el planificador de memoria GGUF y el autoajuste de llama.cpp aparecerán aquí en las próximas etapas."
+  },
+  "status": {
+    "heading": "Estado del entorno",
+    "version": "Versión",
+    "platform": "Plataforma",
+    "supported": "Soportada",
+    "unsupported": "No soportada",
+    "loading": "Cargando estado del núcleo...",
+    "previewOnly": "Ejecutando en vista previa del navegador sin el backend de Tauri."
+  },
+  "language": {
+    "label": "Idioma",
+    "en": "English",
+    "es": "Español"
+  }
+}
