@@ -6,7 +6,7 @@ src-tauri/gen/schemas/
 # Node / Vite
 ui/node_modules/
 ui/dist/
-ui/.vite/
+.vite/
 *.local
 
 # OS / Editor
