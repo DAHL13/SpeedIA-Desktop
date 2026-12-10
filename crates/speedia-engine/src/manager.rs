@@ -164,6 +164,7 @@ struct ManagerState {
     omitted_flags: Vec<OmittedFlagWarning>,
     restart_attempts: u32,
     mlock_fallback_used: bool,
+    idle_unload_suspended: bool,
     last_activity: Instant,
     last_note: Option<String>,
     safety_warnings: Vec<SafetyWarning>,
@@ -225,6 +226,7 @@ impl EngineManager {
                 omitted_flags: Vec::new(),
                 restart_attempts: 0,
                 mlock_fallback_used: false,
+                idle_unload_suspended: false,
                 last_activity: Instant::now(),
                 last_note: None,
                 safety_warnings: Vec::new(),
@@ -365,8 +367,17 @@ impl EngineManager {
 
         let probe = self.probe_cached(approved.as_path())?;
         let bin_str = approved.as_path().to_string_lossy().into_owned();
-        let built = build_command(&bin_str, &config, Some(&probe.supported_flags))
+        let mut built = build_command(&bin_str, &config, Some(&probe.supported_flags))
             .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+        if options.idle_timeout_secs.is_some()
+            && probe.supported_flags.supports("--slots")
+            && !built.args.iter().any(|a| a == "--slots")
+        {
+            built.args.push("--slots".to_owned());
+        }
+
+        ensure_loopback_port_available(&config.host, config.port)?;
 
         for omitted in &built.omitted_flags {
             self.logs.append(
@@ -408,6 +419,7 @@ impl EngineManager {
             guard.omitted_flags = built.omitted_flags;
             guard.restart_attempts = 0;
             guard.mlock_fallback_used = false;
+            guard.idle_unload_suspended = false;
             guard.last_activity = Instant::now();
             guard.last_note = None;
             guard.safety_warnings.clear();
@@ -465,6 +477,7 @@ impl EngineManager {
             };
             guard.status = EngineStatus::Stopped;
             guard.instance_lock = None;
+            guard.idle_unload_suspended = false;
             guard.last_note = None;
             guard.safety_warnings = restore_warnings;
         }
@@ -613,6 +626,8 @@ fn supervisor_loop(
     let mut last_health_check = Instant::now() - Duration::from_secs(10);
     let mut last_slots_check = Instant::now() - Duration::from_secs(10);
     let mut phase_started = Instant::now();
+    let mut consecutive_slots_unavailable: u32 = 0;
+    let mut idle_unload_suspended = false;
 
     loop {
         let (
@@ -695,66 +710,79 @@ fn supervisor_loop(
                     fallback_cfg.mlock = false;
                     let bin_str = bin.to_string_lossy().into_owned();
                     if let Ok(approved_bin) = ApprovedEngineBinary::verify(&paths, &bin)
-                        && let Ok(built) =
+                        && let Ok(mut built) =
                             build_command(&bin_str, &fallback_cfg, supported_flags.as_ref())
-                        && let Some((_, args)) = built.args.split_first()
-                        && let Ok((mut new_child, new_job)) =
-                            spawn_server_process(&approved_bin, args, &logs)
                     {
-                        let new_pid = new_child.id();
-                        let Ok(guard) = state.lock() else {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
-                            return;
-                        };
-                        if guard.stop_requested {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
-                            return;
+                        if idle_timeout_secs.is_some()
+                            && supported_flags
+                                .as_ref()
+                                .is_some_and(|f| f.supports("--slots"))
+                            && !built.args.iter().any(|a| a == "--slots")
+                        {
+                            built.args.push("--slots".to_owned());
                         }
-                        drop(guard);
+                        if let Some((_, args)) = built.args.split_first()
+                            && let Ok((mut new_child, new_job)) =
+                                spawn_server_process(&approved_bin, args, &logs)
+                        {
+                            let new_pid = new_child.id();
+                            let Ok(guard) = state.lock() else {
+                                let _ = new_child.kill();
+                                let _ = new_child.wait();
+                                drop(new_job);
+                                return;
+                            };
+                            if guard.stop_requested {
+                                let _ = new_child.kill();
+                                let _ = new_child.wait();
+                                drop(new_job);
+                                return;
+                            }
+                            drop(guard);
 
-                        let mut prio_warnings =
-                            system_guard.update_engine_process(pid, new_pid, &system_tuning);
-                        let mlock_warning = SafetyWarning {
-                            code: SafetyWarningCode::MlockFallback,
-                            message: "mlock failed (insufficient permissions or working set limit); continuing without mlock.".to_owned(),
-                        };
-                        system_guard.record_runtime_warning(mlock_warning.clone());
-                        logs.append(
-                            LogStream::System,
-                            format!("{} (respawned PID {new_pid})", mlock_warning.message),
-                        );
+                            let mut prio_warnings =
+                                system_guard.update_engine_process(pid, new_pid, &system_tuning);
+                            let mlock_warning = SafetyWarning {
+                                code: SafetyWarningCode::MlockFallback,
+                                message: "mlock failed (insufficient permissions or working set limit); continuing without mlock.".to_owned(),
+                            };
+                            system_guard.record_runtime_warning(mlock_warning.clone());
+                            logs.append(
+                                LogStream::System,
+                                format!("{} (respawned PID {new_pid})", mlock_warning.message),
+                            );
 
-                        let Ok(mut guard) = state.lock() else {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
-                            return;
-                        };
-                        if guard.stop_requested {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
-                            return;
+                            let Ok(mut guard) = state.lock() else {
+                                let _ = new_child.kill();
+                                let _ = new_child.wait();
+                                drop(new_job);
+                                return;
+                            };
+                            if guard.stop_requested {
+                                let _ = new_child.kill();
+                                let _ = new_child.wait();
+                                drop(new_job);
+                                return;
+                            }
+                            guard.child = Some(new_child);
+                            guard.job_guard = Some(new_job);
+                            guard.active_config = Some(fallback_cfg);
+                            guard.command_args = built.args;
+                            guard.omitted_flags = built.omitted_flags;
+                            guard.mlock_fallback_used = true;
+                            guard.idle_unload_suspended = false;
+                            guard.status = EngineStatus::Starting;
+                            guard.last_activity = Instant::now();
+                            guard.last_note = Some("Retrying without --mlock".to_owned());
+                            guard.safety_warnings.push(mlock_warning);
+                            guard.safety_warnings.append(&mut prio_warnings);
+                            phase_started = Instant::now();
+                            last_health_check = Instant::now() - Duration::from_secs(10);
+                            consecutive_slots_unavailable = 0;
+                            idle_unload_suspended = false;
+                            emit(&guard);
+                            continue;
                         }
-                        guard.child = Some(new_child);
-                        guard.job_guard = Some(new_job);
-                        guard.active_config = Some(fallback_cfg);
-                        guard.command_args = built.args;
-                        guard.omitted_flags = built.omitted_flags;
-                        guard.mlock_fallback_used = true;
-                        guard.status = EngineStatus::Starting;
-                        guard.last_activity = Instant::now();
-                        guard.last_note = Some("Retrying without --mlock".to_owned());
-                        guard.safety_warnings.push(mlock_warning);
-                        guard.safety_warnings.append(&mut prio_warnings);
-                        phase_started = Instant::now();
-                        last_health_check = Instant::now() - Duration::from_secs(10);
-                        emit(&guard);
-                        continue;
                     }
                 }
             }
@@ -922,43 +950,72 @@ fn supervisor_loop(
                 }
             }
             EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. } => {
-                if let Some(idle_secs) = idle_timeout_secs {
+                if let Some(idle_secs) = idle_timeout_secs
+                    && !idle_unload_suspended
+                {
                     if last_slots_check.elapsed() >= Duration::from_millis(500) {
                         last_slots_check = Instant::now();
-                        if check_llama_slots_busy(&host, port) == Some(true)
-                            && let Ok(mut guard) = state.lock()
-                        {
-                            guard.last_activity = Instant::now();
+                        match poll_llama_slots(&host, port) {
+                            SlotsPollResult::Busy => {
+                                consecutive_slots_unavailable = 0;
+                                if let Ok(mut guard) = state.lock() {
+                                    guard.last_activity = Instant::now();
+                                }
+                            }
+                            SlotsPollResult::Idle => {
+                                consecutive_slots_unavailable = 0;
+                            }
+                            SlotsPollResult::Unavailable(code) => {
+                                consecutive_slots_unavailable =
+                                    consecutive_slots_unavailable.saturating_add(1);
+                                if consecutive_slots_unavailable >= 2 {
+                                    idle_unload_suspended = true;
+                                    let note = format!(
+                                        "Automatic idle unload suspended: /slots endpoint returned HTTP {code} (cannot verify active inference)."
+                                    );
+                                    logs.append(LogStream::System, &note);
+                                    if let Ok(mut guard) = state.lock()
+                                        && !guard.stop_requested
+                                    {
+                                        guard.idle_unload_suspended = true;
+                                        guard.last_note = Some(note);
+                                        emit(&guard);
+                                    }
+                                }
+                            }
+                            SlotsPollResult::TransientError => {}
                         }
                     }
 
-                    let idle_expired = {
-                        let Ok(guard) = state.lock() else {
-                            return;
+                    if !idle_unload_suspended {
+                        let idle_expired = {
+                            let Ok(guard) = state.lock() else {
+                                return;
+                            };
+                            guard.last_activity.elapsed() >= Duration::from_secs(idle_secs)
                         };
-                        guard.last_activity.elapsed() >= Duration::from_secs(idle_secs)
-                    };
 
-                    if idle_expired {
-                        logs.append(
-                            LogStream::System,
-                            format!(
-                                "Inactivity timeout ({idle_secs}s) reached; unloading active model."
-                            ),
-                        );
-                        if let Ok(mut guard) = state.lock() {
-                            terminate_process_locked(&mut guard);
+                        if idle_expired {
+                            logs.append(
+                                LogStream::System,
+                                format!(
+                                    "Inactivity timeout ({idle_secs}s) reached; unloading active model."
+                                ),
+                            );
+                            if let Ok(mut guard) = state.lock() {
+                                terminate_process_locked(&mut guard);
+                            }
+                            let restore_warnings = restore_and_log(&system_guard, &logs);
+                            if let Ok(mut guard) = state.lock()
+                                && !guard.stop_requested
+                            {
+                                guard.status = EngineStatus::Stopped;
+                                guard.last_note = Some("Unloaded due to inactivity".to_owned());
+                                guard.safety_warnings.extend(restore_warnings);
+                                emit(&guard);
+                            }
+                            return;
                         }
-                        let restore_warnings = restore_and_log(&system_guard, &logs);
-                        if let Ok(mut guard) = state.lock()
-                            && !guard.stop_requested
-                        {
-                            guard.status = EngineStatus::Stopped;
-                            guard.last_note = Some("Unloaded due to inactivity".to_owned());
-                            guard.safety_warnings.extend(restore_warnings);
-                            emit(&guard);
-                        }
-                        return;
                     }
                 }
 
@@ -1000,6 +1057,18 @@ fn supervisor_loop(
         if let Ok(guard) = state.lock() {
             let _ = wake.wait_timeout(guard, Duration::from_millis(200));
         }
+    }
+}
+
+fn ensure_loopback_port_available(host: &str, port: u16) -> Result<(), EngineError> {
+    match std::net::TcpListener::bind((host, port)) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(err) => Err(EngineError::Runtime(format!(
+            "TCP port {host}:{port} is already in use or cannot be bound ({err}); choose another port or stop the conflicting process."
+        ))),
     }
 }
 
@@ -1049,12 +1118,16 @@ fn build_snapshot_from_state(
 ) -> EngineRuntimeSnapshot {
     let opts = guard.active_options.as_ref();
     let idle_timeout_secs = opts.and_then(|o| o.idle_timeout_secs);
-    let idle_remaining_secs = match (&guard.status, idle_timeout_secs) {
-        (EngineStatus::Running { .. }, Some(timeout)) => {
-            let elapsed = guard.last_activity.elapsed().as_secs();
-            Some(timeout.saturating_sub(elapsed))
+    let idle_remaining_secs = if guard.idle_unload_suspended {
+        None
+    } else {
+        match (&guard.status, idle_timeout_secs) {
+            (EngineStatus::Running { .. }, Some(timeout)) => {
+                let elapsed = guard.last_activity.elapsed().as_secs();
+                Some(timeout.saturating_sub(elapsed))
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     let endpoint = guard
@@ -1182,27 +1255,59 @@ pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthChe
     }
 }
 
-/// Best-effort query to `llama-server`'s `/slots` endpoint to detect active generation.
-pub fn check_llama_slots_busy(host: &str, port: u16) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotsPollResult {
+    Busy,
+    Idle,
+    Unavailable(u16),
+    TransientError,
+}
+
+fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
     crate::download::ensure_rustls_provider();
     let url = format!("{}/slots", format_endpoint(host, port));
-    let client = Client::builder()
+    let Ok(client) = Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(300))
         .build()
-        .ok()?;
-    let resp = client.get(&url).send().ok()?;
-    if !resp.status().is_success() {
-        return None;
+    else {
+        return SlotsPollResult::TransientError;
+    };
+    let Ok(resp) = client.get(&url).send() else {
+        return SlotsPollResult::TransientError;
+    };
+    let status = resp.status();
+    if matches!(status.as_u16(), 401 | 404 | 501) {
+        return SlotsPollResult::Unavailable(status.as_u16());
     }
-    let json: serde_json::Value = resp.json().ok()?;
-    let slots = json.as_array()?;
+    if !status.is_success() {
+        return SlotsPollResult::TransientError;
+    }
+    let Ok(json) = resp.json::<serde_json::Value>() else {
+        return SlotsPollResult::TransientError;
+    };
+    let Some(slots) = json.as_array() else {
+        return SlotsPollResult::TransientError;
+    };
     let busy = slots.iter().any(|slot| {
         slot.get("is_processing")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     });
-    Some(busy)
+    if busy {
+        SlotsPollResult::Busy
+    } else {
+        SlotsPollResult::Idle
+    }
+}
+
+/// Best-effort query to `llama-server`'s `/slots` endpoint to detect active generation.
+pub fn check_llama_slots_busy(host: &str, port: u16) -> Option<bool> {
+    match poll_llama_slots(host, port) {
+        SlotsPollResult::Busy => Some(true),
+        SlotsPollResult::Idle => Some(false),
+        SlotsPollResult::Unavailable(_) | SlotsPollResult::TransientError => None,
+    }
 }
 
 fn parse_health_message(body: &str) -> Option<String> {

@@ -33,6 +33,7 @@ fn main() {
         println!("         --no-mmap                      disable mmap");
         println!("         --mlock                        enable mlock");
         println!("         --list-devices                 list devices");
+        println!("         --slots                        expose slots monitoring endpoint");
         println!("         --fit [on|off]                 fit parameters");
         return;
     }
@@ -50,6 +51,8 @@ fn main() {
         std::env::var("SPEEDIA_FAKE_SRV_SIMULATE_LOADING").ok().as_deref() == Some("1");
     let simulate_mlock_fail =
         std::env::var("SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL").ok().as_deref() == Some("1");
+    let disable_slots =
+        std::env::var("SPEEDIA_FAKE_SRV_DISABLE_SLOTS").ok().as_deref() == Some("1");
     let crash_after_ms: Option<u64> = std::env::var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -92,11 +95,11 @@ fn main() {
     println!("main: HTTP server is listening, hostname = {host}, port = {port}");
 
     for stream in listener.incoming().flatten() {
-        handle_connection(stream, simulate_loading);
+        handle_connection(stream, simulate_loading, disable_slots);
     }
 }
 
-fn handle_connection(mut stream: TcpStream, simulate_loading: bool) {
+fn handle_connection(mut stream: TcpStream, simulate_loading: bool, disable_slots: bool) {
     let mut buf = [0_u8; 4096];
     let n = stream.read(&mut buf).unwrap_or(0);
     if n == 0 {
@@ -116,7 +119,11 @@ fn handle_connection(mut stream: TcpStream, simulate_loading: bool) {
             ("200 OK", r#"{"status":"ok"}"#)
         }
     } else if first_line.starts_with("GET /slots") {
-        ("200 OK", r#"[{"id":0,"is_processing":false}]"#)
+        if disable_slots {
+            ("501 Not Implemented", r#"{"error":{"message":"slots endpoint disabled"}}"#)
+        } else {
+            ("200 OK", r#"[{"id":0,"is_processing":false}]"#)
+        }
     } else if first_line.starts_with("POST /completion") {
         ("200 OK", r#"{"content":"hello from fake llama-server"}"#)
     } else {

@@ -700,3 +700,71 @@ fn concurrent_stop_during_slow_start_does_not_leave_power_plan_unrestored() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn start_fails_fast_when_port_is_occupied_and_idle_timeout_suspends_when_slots_501() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_DISABLE_SLOTS"]);
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("h11_port_and_slots");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard);
+
+    // 1. Occupied port must fail fast before spawning llama-server.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+    let occupied_port = occupied.local_addr().expect("addr").port();
+    let mut occupied_cfg = EngineConfig::new("occupied.gguf");
+    occupied_cfg.port = occupied_port;
+    let err = manager
+        .start(bin, occupied_cfg, LifecycleOptions::default())
+        .expect_err("occupied port must fail fast before spawn");
+    assert!(
+        err.to_string().contains("in use") || err.to_string().contains("occupied"),
+        "expected port-in-use error, got: {err}"
+    );
+    drop(occupied);
+
+    // 2. When /slots returns 501 Not Implemented, idle_timeout must suspend instead of killing the server.
+    // SAFETY: Protected by ENV_LOCK.write().
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_DISABLE_SLOTS", "1") };
+    let mut cfg = EngineConfig::new("no_slots.gguf");
+    cfg.port = free_loopback_port();
+    let options = LifecycleOptions {
+        idle_timeout_secs: Some(1),
+        ..LifecycleOptions::default()
+    };
+    let started = manager.start(bin, cfg, options).expect("start server");
+    assert!(
+        started.command_args.iter().any(|a| a == "--slots"),
+        "expected --slots to be added when idle_timeout_secs is set and --slots is supported: {:?}",
+        started.command_args
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+
+    // Wait well past the 1-second idle_timeout: server must remain Running and warn about /slots.
+    std::thread::sleep(Duration::from_millis(1800));
+    let snap = manager.snapshot();
+    assert!(
+        matches!(snap.status, EngineStatus::Running { .. }),
+        "server must NOT be killed by idle_timeout when /slots returns 501: {snap:?}"
+    );
+    assert!(
+        snap.last_note
+            .as_deref()
+            .is_some_and(|n| n.contains("/slots") || n.contains("501")),
+        "expected visible warning note when /slots is unavailable, got: {:?}",
+        snap.last_note
+    );
+    assert_eq!(snap.idle_remaining_secs, None);
+
+    manager.stop().expect("stop");
+    let _ = std::fs::remove_dir_all(&root);
+}
