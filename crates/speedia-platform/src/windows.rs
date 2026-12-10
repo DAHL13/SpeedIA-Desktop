@@ -762,39 +762,76 @@ mod win32_impl {
         })
     }
 
+    const WMI_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+    static RAM_DETAILS_CACHE: std::sync::OnceLock<Result<RamHardwareDetails, String>> =
+        std::sync::OnceLock::new();
+
+    pub(super) fn run_with_timeout<T, F>(timeout: Duration, task: F) -> Result<T, PlatformError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, PlatformError> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(task());
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(PlatformError::CommandFailed(format!(
+                    "WMI hardware query timed out after {} ms",
+                    timeout.as_millis()
+                )))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(PlatformError::CommandFailed(
+                    "WMI worker thread terminated unexpectedly".to_owned(),
+                ))
+            }
+        }
+    }
+
+    pub(super) fn dxgi_adapter_dedup_key(luid_high: i32, luid_low: u32) -> (i32, u32) {
+        (luid_high, luid_low)
+    }
+
     pub fn query_ram_hardware_details() -> Result<RamHardwareDetails, PlatformError> {
-        // Run COM/WMI on a fresh thread so apartment threading matches regardless of caller thread.
-        let handle = std::thread::spawn(|| -> Result<RamHardwareDetails, PlatformError> {
-            let wmi_con = WMIConnection::new().map_err(|err| {
-                PlatformError::CommandFailed(format!("WMI connection failed: {err}"))
-            })?;
-            let rows: Vec<Win32PhysicalMemoryRow> = wmi_con
-                .raw_query(
-                    "SELECT Capacity, ConfiguredClockSpeed, Speed, SMBIOSMemoryType, MemoryType, DeviceLocator, BankLabel FROM Win32_PhysicalMemory",
-                )
-                .map_err(|err| {
-                    PlatformError::CommandFailed(format!("Win32_PhysicalMemory query failed: {err}"))
+        let cached = RAM_DETAILS_CACHE.get_or_init(|| {
+            // Run COM/WMI on a fresh thread with a bounded timeout so apartment threading matches
+            // regardless of caller thread and a stalled Winmgmt service cannot freeze the UI.
+            run_with_timeout(WMI_QUERY_TIMEOUT, || {
+                let wmi_con = WMIConnection::new().map_err(|err| {
+                    PlatformError::CommandFailed(format!("WMI connection failed: {err}"))
                 })?;
+                let rows: Vec<Win32PhysicalMemoryRow> = wmi_con
+                    .raw_query(
+                        "SELECT Capacity, ConfiguredClockSpeed, Speed, SMBIOSMemoryType, MemoryType, DeviceLocator, BankLabel FROM Win32_PhysicalMemory",
+                    )
+                    .map_err(|err| {
+                        PlatformError::CommandFailed(format!(
+                            "Win32_PhysicalMemory query failed: {err}"
+                        ))
+                    })?;
 
-            let modules: Vec<WmiMemoryModule> = rows
-                .into_iter()
-                .map(|row| WmiMemoryModule {
-                    capacity_bytes: row.capacity,
-                    configured_clock_speed: row.configured_clock_speed,
-                    speed: row.speed,
-                    smbios_memory_type: row.smbios_memory_type,
-                    memory_type: row.memory_type,
-                    device_locator: row.device_locator,
-                    bank_label: row.bank_label,
-                })
-                .collect();
+                let modules: Vec<WmiMemoryModule> = rows
+                    .into_iter()
+                    .map(|row| WmiMemoryModule {
+                        capacity_bytes: row.capacity,
+                        configured_clock_speed: row.configured_clock_speed,
+                        speed: row.speed,
+                        smbios_memory_type: row.smbios_memory_type,
+                        memory_type: row.memory_type,
+                        device_locator: row.device_locator,
+                        bank_label: row.bank_label,
+                    })
+                    .collect();
 
-            Ok(interpret_wmi_physical_memory(&modules))
+                Ok(interpret_wmi_physical_memory(&modules))
+            })
+            .map_err(|err| err.to_string())
         });
 
-        handle
-            .join()
-            .map_err(|_| PlatformError::CommandFailed("WMI worker thread panicked".to_owned()))?
+        cached.clone().map_err(PlatformError::CommandFailed)
     }
 
     pub fn query_system_gpus() -> Result<Vec<SystemGpuInfo>, PlatformError> {
@@ -838,7 +875,8 @@ mod win32_impl {
                 continue;
             }
 
-            let dedup_key = (desc.VendorId, desc.DeviceId, name.clone());
+            let dedup_key =
+                dxgi_adapter_dedup_key(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
             if !seen.insert(dedup_key) {
                 continue;
             }
@@ -1096,5 +1134,24 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
             win32_impl::map_win32_priority_class(0x0000_0100),
             Err(PlatformError::InvalidState(_))
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dxgi_dedup_preserves_identical_gpus_by_luid_and_wmi_timeout_bounds_hang() {
+        let mut seen = std::collections::HashSet::new();
+        // Two identical GPUs share VendorId/DeviceId/Description but have distinct AdapterLuids.
+        assert!(seen.insert(win32_impl::dxgi_adapter_dedup_key(0, 1001)));
+        assert!(seen.insert(win32_impl::dxgi_adapter_dedup_key(0, 1002)));
+        assert!(!seen.insert(win32_impl::dxgi_adapter_dedup_key(0, 1001)));
+
+        let start = std::time::Instant::now();
+        let err = win32_impl::run_with_timeout(std::time::Duration::from_millis(80), || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Ok(())
+        })
+        .expect_err("stalled WMI worker must time out");
+        assert!(err.to_string().contains("timed out"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

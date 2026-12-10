@@ -238,8 +238,12 @@ pub fn interpret_wmi_physical_memory(modules: &[WmiMemoryModule]) -> RamHardware
         }
     }
 
+    let is_lpddr = memory_type
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_uppercase().starts_with("LPDDR"));
+
     let channels = if populated.len() == 1 {
-        Some(1)
+        if is_lpddr { None } else { Some(1) }
     } else if !distinct_channels.is_empty() && (parsed_all || distinct_channels.len() > 1) {
         u8::try_from(distinct_channels.len()).ok()
     } else {
@@ -394,6 +398,30 @@ pub fn classify_gpu_kind(
 
     // AMD (vendor 0x1002)
     if vendor_id == Some(0x1002) || lower.contains("amd") || lower.contains("radeon") {
+        // Check integrated APU naming BEFORE `rx ` so "AMD Radeon RX Vega 8/10/11" APUs
+        // are not misclassified as discrete RX cards (while RX Vega 56/64 stay Dedicated).
+        let is_discrete_vega = lower.contains("vega 56")
+            || lower.contains("vega 64")
+            || lower.contains("vega frontier");
+        let is_apu_name = (!is_discrete_vega && lower.contains("vega"))
+            || lower.contains("660m")
+            || lower.contains("680m")
+            || lower.contains("740m")
+            || lower.contains("760m")
+            || lower.contains("780m")
+            || lower.contains("880m")
+            || lower.contains("890m")
+            || lower == "amd radeon(tm) graphics"
+            || lower == "amd radeon (tm) graphics"
+            || lower == "amd radeon graphics"
+            || lower.contains("radeon(tm) graphics")
+            || lower.contains("radeon (tm) graphics")
+            || (lower.ends_with("radeon graphics")
+                && !lower.contains("rx ")
+                && !lower.contains("pro "));
+        if is_apu_name {
+            return GpuKind::Integrated;
+        }
         let is_discrete_amd = lower.contains("rx ")
             || lower.contains("radeon rx")
             || lower.contains("pro w")
@@ -402,16 +430,7 @@ pub fn classify_gpu_kind(
         if is_discrete_amd {
             return GpuKind::Dedicated;
         }
-        let is_apu_name = lower.contains("vega")
-            || lower.contains("680m")
-            || lower.contains("780m")
-            || lower.contains("880m")
-            || lower.contains("890m")
-            || lower == "amd radeon(tm) graphics"
-            || lower == "amd radeon (tm) graphics"
-            || lower.contains("radeon(tm) graphics")
-            || lower.contains("radeon (tm) graphics");
-        if is_apu_name || dedicated_vram_bytes.is_some_and(|v| v <= TWO_GIB) {
+        if dedicated_vram_bytes.is_some_and(|v| v <= TWO_GIB) {
             return GpuKind::Integrated;
         }
         if dedicated_vram_bytes.is_some_and(|v| v >= FOUR_GIB) {
@@ -443,11 +462,9 @@ pub fn parse_llama_list_devices(output: &str) -> Vec<EngineDeviceInfo> {
             continue;
         };
         let id = id_part.trim();
-        if id.is_empty() || id.eq_ignore_ascii_case("cpu") {
+        let Some(backend) = parse_known_backend_id(id) else {
             continue;
-        }
-
-        let backend = infer_backend_from_device_id(id);
+        };
         let rest = rest.trim();
         let (name, vram_total_bytes, vram_free_bytes) = parse_device_name_and_vram(rest);
         if name.is_empty() {
@@ -456,7 +473,7 @@ pub fn parse_llama_list_devices(output: &str) -> Vec<EngineDeviceInfo> {
 
         devices.push(EngineDeviceInfo {
             id: id.to_owned(),
-            backend,
+            backend: backend.to_owned(),
             name,
             vram_total_bytes,
             vram_free_bytes,
@@ -465,26 +482,34 @@ pub fn parse_llama_list_devices(output: &str) -> Vec<EngineDeviceInfo> {
     devices
 }
 
-fn infer_backend_from_device_id(id: &str) -> String {
-    let lower = id.to_ascii_lowercase();
-    if lower.starts_with("cuda") {
-        "cuda".to_owned()
-    } else if lower.starts_with("vulkan") {
-        "vulkan".to_owned()
-    } else if lower.starts_with("metal") {
-        "metal".to_owned()
-    } else if lower.starts_with("rocm") || lower.starts_with("hip") {
-        "rocm".to_owned()
-    } else if lower.starts_with("sycl") {
-        "sycl".to_owned()
-    } else if lower.starts_with("opencl") {
-        "opencl".to_owned()
-    } else if lower.starts_with("rpc") {
-        "rpc".to_owned()
-    } else {
-        id.trim_end_matches(|c: char| c.is_ascii_digit())
-            .to_ascii_lowercase()
+fn parse_known_backend_id(id: &str) -> Option<&'static str> {
+    if id.is_empty() || id.eq_ignore_ascii_case("cpu") {
+        return None;
     }
+    let lower = id.to_ascii_lowercase();
+    const BACKENDS: &[(&str, &str, bool /* allow_no_index */)] = &[
+        ("cuda", "cuda", false),
+        ("vulkan", "vulkan", false),
+        ("metal", "metal", true),
+        ("rocm", "rocm", false),
+        ("hip", "rocm", false),
+        ("sycl", "sycl", false),
+        ("opencl", "opencl", false),
+        ("rpc", "rpc", false),
+        ("blas", "blas", true),
+        ("musa", "musa", false),
+        ("cann", "cann", false),
+        ("kompute", "kompute", false),
+    ];
+    for &(prefix, canonical, allow_no_index) in BACKENDS {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && ((rest.is_empty() && allow_no_index)
+                || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Some(canonical);
+        }
+    }
+    None
 }
 
 fn parse_device_name_and_vram(text: &str) -> (String, Option<u64>, Option<u64>) {
@@ -527,7 +552,11 @@ fn parse_memory_size_mib_or_gib(text: &str) -> Option<u64> {
         .find(|tok| tok.chars().all(|c| c.is_ascii_digit() || c == '.'))?
         .to_owned();
     let value: f64 = num_str.parse().ok()?;
-    Some((value * multiplier as f64).round() as u64)
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let scaled = value * multiplier as f64;
+    (scaled.is_finite() && scaled <= u64::MAX as f64).then_some(scaled.round() as u64)
 }
 
 /// Combines engine-reported devices (source of truth) with OS GPU descriptors.
@@ -566,7 +595,14 @@ pub fn merge_gpu_info(
                         source: GpuSource::Merged,
                     },
                     None => {
-                        let kind = classify_gpu_kind(&dev.name, None, dev.vram_total_bytes, None);
+                        // Classify by name first without passing engine-reported unified memory as
+                        // dedicated VRAM so iGPUs reporting 16 GiB shared RAM are not misclassified.
+                        let kind = match classify_gpu_kind(&dev.name, None, None, None) {
+                            GpuKind::Unknown => {
+                                classify_gpu_kind(&dev.name, None, dev.vram_total_bytes, None)
+                            }
+                            known => known,
+                        };
                         GpuInfo {
                             name: dev.name.clone(),
                             vendor: infer_vendor_from_name(&dev.name),
@@ -890,5 +926,72 @@ Available devices:
         assert_eq!(system_only.len(), 1);
         assert_eq!(system_only[0].source, GpuSource::System);
         assert!(!system_only[0].backend.is_known());
+    }
+
+    #[test]
+    fn parse_list_devices_filters_noise_and_classifies_rx_vega_apu_and_lpddr() {
+        let noisy = "\
+warning: something deprecated
+info: backend ready
+error: skipping broken device
+C:\\models\\demo.gguf: not a device
+Available devices:
+  Vulkan0: AMD Radeon Graphics (16384 MiB, 14000 MiB free)
+  Metal0: Apple M2 Pro (16384 MiB)
+";
+        let devices = parse_llama_list_devices(noisy);
+        assert_eq!(
+            devices.len(),
+            2,
+            "warning/info/error/path lines must not be parsed as GPUs: {devices:?}"
+        );
+        assert_eq!(devices[0].id, "Vulkan0");
+        assert_eq!(devices[1].id, "Metal0");
+
+        // AMD Radeon RX Vega 8 APU must be Integrated, while RX Vega 64 discrete must be Dedicated.
+        assert_eq!(
+            classify_gpu_kind(
+                "AMD Radeon RX Vega 8",
+                Some(0x1002),
+                Some(512 * 1024 * 1024),
+                None
+            ),
+            GpuKind::Integrated
+        );
+        assert_eq!(
+            classify_gpu_kind(
+                "AMD Radeon RX Vega 64",
+                Some(0x1002),
+                Some(8 * 1024 * 1024 * 1024),
+                None
+            ),
+            GpuKind::Dedicated
+        );
+
+        // Unmatched Vulkan iGPU reporting 16 GiB shared memory must remain Integrated.
+        let unmatched = merge_gpu_info(&devices[..1], &[]);
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(
+            unmatched[0].kind,
+            GpuKind::Integrated,
+            "unmatched AMD Radeon Graphics iGPU reporting 16 GiB shared RAM must not become Dedicated"
+        );
+
+        // Single SMBIOS row of soldered LPDDR5 must NOT assume 1 channel.
+        let lpddr = vec![WmiMemoryModule {
+            capacity_bytes: Some(16 * 1024 * 1024 * 1024),
+            configured_clock_speed: Some(6400),
+            speed: Some(6400),
+            smbios_memory_type: Some(35), // LPDDR5
+            memory_type: None,
+            device_locator: Some("OnBoard".to_owned()),
+            bank_label: None,
+        }];
+        let details = interpret_wmi_physical_memory(&lpddr);
+        assert_eq!(details.memory_type.as_deref(), Some("LPDDR5"));
+        assert_eq!(
+            details.channels, None,
+            "single soldered LPDDR5 SMBIOS row must not assume 1 channel"
+        );
     }
 }
