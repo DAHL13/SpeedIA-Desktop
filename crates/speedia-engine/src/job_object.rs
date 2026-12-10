@@ -1,6 +1,6 @@
 //! Windows Job Object guard ensuring child engine processes die if SpeedIA exits or crashes.
 
-use std::process::Child;
+use std::process::{Child, Command};
 
 use crate::EngineError;
 
@@ -16,6 +16,23 @@ pub struct ProcessJobGuard {
 }
 
 impl ProcessJobGuard {
+    /// Spawns `cmd` and atomically assigns it to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    /// Job Object before the child executes its first instruction (`CREATE_SUSPENDED` ->
+    /// `AssignProcessToJobObject` -> `ResumeThread` on Windows).
+    pub fn spawn_attached(cmd: &mut Command) -> Result<(Child, Self), EngineError> {
+        #[cfg(target_os = "windows")]
+        {
+            win32::spawn_suspended_and_attach(cmd)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let child = cmd
+                .spawn()
+                .map_err(|err| EngineError::Runtime(format!("failed to spawn child: {err}")))?;
+            Ok((child, Self {}))
+        }
+    }
+
     /// Creates a Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
     /// assigns `child` to it.
     pub fn attach(child: &Child) -> Result<Self, EngineError> {
@@ -40,12 +57,19 @@ impl Drop for ProcessJobGuard {
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
 
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
     use super::*;
@@ -61,12 +85,93 @@ mod win32 {
     impl Drop for SendHandle {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
-                // SAFETY: `self.0` was returned by `CreateJobObjectW` and has not been closed yet.
+                // SAFETY: `self.0` was returned by a Win32 API and has not been closed yet.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
             }
         }
+    }
+
+    pub(super) fn spawn_suspended_and_attach(
+        cmd: &mut Command,
+    ) -> Result<(Child, ProcessJobGuard), EngineError> {
+        cmd.creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| EngineError::Runtime(format!("failed to spawn child process: {err}")))?;
+
+        let handle = match attach_kill_on_close_job(&child) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = resume_process_threads(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(handle);
+            return Err(err);
+        }
+
+        Ok((child, ProcessJobGuard { handle }))
+    }
+
+    fn resume_process_threads(pid: u32) -> Result<(), EngineError> {
+        // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` enumerates system threads cleanly.
+        let snapshot =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(|err| {
+                EngineError::Runtime(format!("CreateToolhelp32Snapshot failed: {err}"))
+            })?;
+        let snapshot = SendHandle(snapshot);
+
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+
+        let mut resumed = 0_usize;
+        // SAFETY: `entry.dwSize` is initialized to `size_of::<THREADENTRY32>()`.
+        if unsafe { Thread32First(snapshot.0, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    // SAFETY: Opening the suspended child's thread with `THREAD_SUSPEND_RESUME`.
+                    let thread_handle =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                            .map_err(|err| {
+                                EngineError::Runtime(format!(
+                                    "OpenThread(TID {}) failed: {err}",
+                                    entry.th32ThreadID
+                                ))
+                            })?;
+                    let thread_handle = SendHandle(thread_handle);
+                    // SAFETY: `thread_handle.0` has `THREAD_SUSPEND_RESUME`.
+                    let prev_count = unsafe { ResumeThread(thread_handle.0) };
+                    if prev_count == u32::MAX {
+                        return Err(EngineError::Runtime(format!(
+                            "ResumeThread(TID {}) failed",
+                            entry.th32ThreadID
+                        )));
+                    }
+                    resumed += 1;
+                }
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                // SAFETY: Continuing thread snapshot enumeration.
+                if unsafe { Thread32Next(snapshot.0, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+
+        if resumed == 0 {
+            return Err(EngineError::Runtime(format!(
+                "no suspended primary thread found to resume for PID {pid}"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn attach_kill_on_close_job(child: &Child) -> Result<SendHandle, EngineError> {
@@ -117,12 +222,12 @@ mod tests {
             .stderr(Stdio::null());
         configure_background_command(&mut cmd);
 
-        let mut child = cmd.spawn().expect("spawn test child");
-        let guard = ProcessJobGuard::attach(&child).expect("attach job object");
+        let (mut child, guard) =
+            ProcessJobGuard::spawn_attached(&mut cmd).expect("spawn suspended and attach job");
 
         assert!(
             child.try_wait().expect("try_wait").is_none(),
-            "child should still be running while job guard is alive"
+            "child should be resumed and running while job guard is alive"
         );
 
         // Dropping the Job Object handle must immediately terminate the child without calling child.kill().
@@ -139,5 +244,21 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+
+        // Also verify a short-lived process spawned via CREATE_SUSPENDED + ResumeThread completes normally.
+        let mut echo_cmd = Command::new("cmd");
+        echo_cmd
+            .args(["/C", "echo speedia-resumed"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (echo_child, _echo_guard) =
+            ProcessJobGuard::spawn_attached(&mut echo_cmd).expect("spawn echo in job");
+        let output = echo_child.wait_with_output().expect("wait echo output");
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("speedia-resumed"),
+            "suspended child did not execute after resume"
+        );
     }
 }

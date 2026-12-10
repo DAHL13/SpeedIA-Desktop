@@ -1,8 +1,11 @@
 //! Discovery and runtime device/flag probing for `llama.cpp` binaries.
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use speedia_core::engine_config::{SupportedFlags, parse_llama_help, parse_llama_version};
@@ -10,7 +13,14 @@ use speedia_core::hardware::{EngineDeviceInfo, parse_llama_list_devices};
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, discover_engines, load_settings_or_quarantine};
+use crate::job_object::ProcessJobGuard;
 use crate::paths::SpeediaPaths;
+
+/// Maximum time allowed for short engine probe commands (`--version`, `--help`, `--list-devices`).
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum bytes retained from each stdout/stderr pipe during a probe command (4 MiB).
+const MAX_PROBE_PIPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Windows creation flag to prevent console window flashes in GUI apps.
 #[cfg(target_os = "windows")]
@@ -240,12 +250,54 @@ pub fn help_supports_flag(help_output: &str, flag: &str) -> bool {
     })
 }
 
-fn run_capture(binary_path: &Path, args: &[&str]) -> Result<String, EngineError> {
+fn read_bounded_bytes<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let remaining = max_bytes - out.len();
+                    out.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Runs a short probe command (`--version`, `--help`, `--list-devices`) inside a Windows Job Object
+/// with a strict timeout, bounded pipe capture, and optional cooperative cancellation.
+pub(crate) fn run_probe_command(
+    binary_path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(ExitStatus, String, String), EngineError> {
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(EngineError::Runtime(format!(
+            "probe '{}' {:?} cancelled before start",
+            binary_path.display(),
+            args
+        )));
+    }
+
     let mut cmd = Command::new(binary_path);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(parent) = binary_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        cmd.current_dir(parent);
+    }
     configure_background_command(&mut cmd);
 
-    let output = cmd.output().map_err(|err| {
+    let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to execute '{}' with {:?}: {err}",
             binary_path.display(),
@@ -253,13 +305,84 @@ fn run_capture(binary_path: &Path, args: &[&str]) -> Result<String, EngineError>
         ))
     })?;
 
-    let combined = combine_stdout_stderr(&output.stdout, &output.stderr);
-    if !output.status.success() {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_bounded_bytes(r, MAX_PROBE_PIPE_BYTES))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_bounded_bytes(r, MAX_PROBE_PIPE_BYTES))
+            .unwrap_or_default()
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job_guard);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(EngineError::Runtime(format!(
+                "probe '{}' {:?} cancelled",
+                binary_path.display(),
+                args
+            )));
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job_guard);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(EngineError::Runtime(format!(
+                "probe '{}' {:?} timed out after {} ms",
+                binary_path.display(),
+                args,
+                timeout.as_millis()
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job_guard);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(EngineError::Runtime(format!(
+                    "failed waiting for '{}' {:?}: {err}",
+                    binary_path.display(),
+                    args
+                )));
+            }
+        }
+    };
+
+    drop(job_guard);
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    Ok((
+        status,
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+fn run_capture(binary_path: &Path, args: &[&str]) -> Result<String, EngineError> {
+    let (status, stdout, stderr) =
+        run_probe_command(binary_path, args, DEFAULT_PROBE_TIMEOUT, None)?;
+    let combined = combine_stdout_stderr_str(&stdout, &stderr);
+    if !status.success() {
         return Err(EngineError::Runtime(format!(
             "'{}' {:?} exited with {}: {}",
             binary_path.display(),
             args,
-            output.status,
+            status,
             combined.trim()
         )));
     }
@@ -267,57 +390,37 @@ fn run_capture(binary_path: &Path, args: &[&str]) -> Result<String, EngineError>
 }
 
 fn run_capture_allow_help(binary_path: &Path, args: &[&str]) -> Result<String, EngineError> {
-    let mut cmd = Command::new(binary_path);
-    cmd.args(args);
-    configure_background_command(&mut cmd);
-
-    let output = cmd.output().map_err(|err| {
-        EngineError::Runtime(format!(
-            "failed to execute '{}' with {:?}: {err}",
-            binary_path.display(),
-            args
-        ))
-    })?;
-
-    let combined = combine_stdout_stderr(&output.stdout, &output.stderr);
+    let (status, stdout, stderr) =
+        run_probe_command(binary_path, args, DEFAULT_PROBE_TIMEOUT, None)?;
+    let combined = combine_stdout_stderr_str(&stdout, &stderr);
     // Some llama.cpp builds exit with code 0 or 1 on `--help`; accept if output clearly contains options.
-    if output.status.success() || combined.contains("--host") || combined.contains("--help") {
+    if status.success() || combined.contains("--host") || combined.contains("--help") {
         Ok(combined)
     } else {
         Err(EngineError::Runtime(format!(
             "'{}' {:?} exited with {}: {}",
             binary_path.display(),
             args,
-            output.status,
+            status,
             combined.trim()
         )))
     }
 }
 
 fn run_capture_lossy(binary_path: &Path, args: &[&str]) -> Result<String, EngineError> {
-    let mut cmd = Command::new(binary_path);
-    cmd.args(args);
-    configure_background_command(&mut cmd);
-
-    let output = cmd.output().map_err(|err| {
-        EngineError::Runtime(format!(
-            "failed to execute '{}' with {:?}: {err}",
-            binary_path.display(),
-            args
-        ))
-    })?;
-    Ok(combine_stdout_stderr(&output.stdout, &output.stderr))
+    let (_status, stdout, stderr) =
+        run_probe_command(binary_path, args, DEFAULT_PROBE_TIMEOUT, None)?;
+    Ok(combine_stdout_stderr_str(&stdout, &stderr))
 }
 
-fn combine_stdout_stderr(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut combined = String::from_utf8_lossy(stdout).into_owned();
-    if !stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(stderr));
+fn combine_stdout_stderr_str(stdout: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        stdout.to_owned()
+    } else if stdout.is_empty() {
+        stderr.to_owned()
+    } else {
+        format!("{stdout}\n{stderr}")
     }
-    combined
 }
 
 fn find_first_in_path(names: &[&str]) -> Option<PathBuf> {
@@ -359,5 +462,46 @@ options:
             probe_engine_devices(&missing),
             Err(EngineError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn run_probe_command_enforces_timeout_and_cancellation() {
+        #[cfg(target_os = "windows")]
+        let (program, args): (PathBuf, &[&str]) = (
+            PathBuf::from("C:\\Windows\\System32\\ping.exe"),
+            &["-n", "10", "127.0.0.1"],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (program, args): (PathBuf, &[&str]) = (PathBuf::from("sleep"), &["10"]);
+
+        let started = Instant::now();
+        let timeout_err = run_probe_command(&program, args, Duration::from_millis(250), None)
+            .expect_err("slow probe must time out");
+        assert!(
+            timeout_err.to_string().contains("timed out"),
+            "unexpected timeout error: {timeout_err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&cancel_flag);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started_cancel = Instant::now();
+        let cancel_err = run_probe_command(
+            &program,
+            args,
+            Duration::from_secs(10),
+            Some(cancel_flag.as_ref()),
+        )
+        .expect_err("probe must abort when cancel_flag is set");
+        let _ = killer.join();
+        assert!(
+            cancel_err.to_string().contains("cancelled"),
+            "unexpected cancel error: {cancel_err}"
+        );
+        assert!(started_cancel.elapsed() < Duration::from_secs(3));
     }
 }

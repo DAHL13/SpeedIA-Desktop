@@ -1020,21 +1020,12 @@ fn spawn_server_process(
     }
     configure_background_command(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
         EngineError::Runtime(format!(
-            "failed to spawn '{}': {err}",
+            "failed to spawn '{}' inside Job Object: {err}",
             binary_path.display()
         ))
     })?;
-
-    let job_guard = match ProcessJobGuard::attach(&child) {
-        Ok(guard) => guard,
-        Err(err) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-    };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

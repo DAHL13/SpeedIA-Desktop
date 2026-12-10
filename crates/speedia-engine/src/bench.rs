@@ -29,7 +29,7 @@ use crate::discovery::{
 };
 use crate::job_object::ProcessJobGuard;
 use crate::paths::SpeediaPaths;
-use crate::probe::configure_background_command;
+use crate::probe::{DEFAULT_PROBE_TIMEOUT, configure_background_command, run_probe_command};
 
 /// Probe summary for a discovered `llama-bench` executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,18 +138,27 @@ fn find_bench_in_path(bench_name: &str) -> Option<PathBuf> {
 pub fn probe_llama_bench_approved(
     binary: &ApprovedEngineBinary,
 ) -> Result<BenchBinaryProbe, EngineError> {
+    probe_llama_bench_approved_with_cancel(binary, None)
+}
+
+/// Probes an approved `llama-bench` binary while honoring an optional cooperative `cancel_flag`.
+pub fn probe_llama_bench_approved_with_cancel(
+    binary: &ApprovedEngineBinary,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<BenchBinaryProbe, EngineError> {
     let binary_path = binary.as_path();
 
-    let version = run_simple_capture(binary_path, &["--version"], true)
+    let version = run_simple_capture(binary_path, &["--version"], true, cancel_flag)
         .ok()
         .and_then(|out| parse_llama_version(&out));
 
-    let help_text = run_simple_capture(binary_path, &["--help"], true)?;
+    let help_text = run_simple_capture(binary_path, &["--help"], true, cancel_flag)?;
     let preliminary = BenchCapabilities::from_help(&help_text, version.clone(), Vec::new());
 
     let mut backend_set = BTreeSet::new();
     if preliminary.supported_flags.supports("--list-devices")
-        && let Ok(devs_out) = run_simple_capture(binary_path, &["--list-devices"], false)
+        && let Ok(devs_out) =
+            run_simple_capture(binary_path, &["--list-devices"], false, cancel_flag)
     {
         for dev in parse_llama_list_devices(&devs_out) {
             if !dev.backend.is_empty() {
@@ -181,29 +190,19 @@ fn run_simple_capture(
     binary_path: &Path,
     args: &[&str],
     allow_help_exit: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<String, EngineError> {
-    let mut cmd = Command::new(binary_path);
-    cmd.args(args);
-    configure_background_command(&mut cmd);
-
-    let output = cmd.output().map_err(|err| {
-        EngineError::Runtime(format!(
-            "failed to execute '{}' {:?}: {err}",
-            binary_path.display(),
-            args
-        ))
-    })?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stdout, stderr) =
+        run_probe_command(binary_path, args, DEFAULT_PROBE_TIMEOUT, cancel_flag)?;
     let combined = if stderr.is_empty() {
-        stdout.into_owned()
+        stdout
     } else if stdout.is_empty() {
-        stderr.into_owned()
+        stderr
     } else {
         format!("{stdout}\n{stderr}")
     };
 
-    if output.status.success()
+    if status.success()
         || (allow_help_exit
             && (combined.contains("--help")
                 || combined.contains("--model")
@@ -215,7 +214,7 @@ fn run_simple_capture(
             "'{}' {:?} exited with {}: {}",
             binary_path.display(),
             args,
-            output.status,
+            status,
             combined.trim()
         )))
     }
@@ -262,15 +261,21 @@ impl LlamaBenchDriver {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(parent) = self.binary.as_path().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            cmd.current_dir(parent);
+        }
         configure_background_command(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|err| BenchFailureKind::ProcessError {
-            detail: format!(
-                "failed to spawn '{}': {err}",
-                self.binary.as_path().display()
-            ),
+        let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
+            BenchFailureKind::ProcessError {
+                detail: format!(
+                    "failed to spawn '{}' inside Job Object: {err}",
+                    self.binary.as_path().display()
+                ),
+            }
         })?;
-        let job_guard = ProcessJobGuard::attach(&child).ok();
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -300,7 +305,10 @@ impl LlamaBenchDriver {
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 Err(err) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     drop(job_guard);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(BenchFailureKind::ProcessError {
                         detail: format!("failed polling llama-bench: {err}"),
                     });
@@ -489,7 +497,7 @@ where
     let _instance_lock = InstanceLock::try_acquire(&paths.config_dir)
         .map_err(|err| EngineError::Runtime(err.to_string()))?;
     let bench_bin = resolve_approved_bench_binary(paths, explicit_bench_or_server_bin)?;
-    let probe = probe_llama_bench_approved(&bench_bin)?;
+    let probe = probe_llama_bench_approved_with_cancel(&bench_bin, Some(cancel_flag.as_ref()))?;
     let driver = LlamaBenchDriver::new(bench_bin, probe.capabilities.clone(), cancel_flag);
     let input = TunerInput {
         hardware,
