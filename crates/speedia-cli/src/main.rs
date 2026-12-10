@@ -417,10 +417,18 @@ struct PlanJsonOutput {
     kv_validation: Option<KvValidationComparison>,
 }
 
+fn resolve_cli_paths() -> Result<SpeediaPaths, ExitCode> {
+    SpeediaPaths::resolve().map_err(|err| {
+        eprintln!("Error resolving SpeedIA data directory: {err}");
+        ExitCode::FAILURE
+    })
+}
+
 fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {
     let platform = current_platform();
-    let paths = SpeediaPaths::resolve();
-    let discovered = discover_llama_binary_for_paths(&paths, engine_bin);
+    let discovered = SpeediaPaths::resolve()
+        .ok()
+        .and_then(|paths| discover_llama_binary_for_paths(&paths, engine_bin));
     let engine_devices =
         discovered
             .as_ref()
@@ -472,8 +480,10 @@ fn run_command(cli: Cli) -> ExitCode {
                 }
             } else {
                 print_hardware(&hardware);
-                let paths = SpeediaPaths::resolve();
-                if let Some(bin) = discover_llama_binary_for_paths(&paths, engine_bin.as_deref()) {
+                if let Ok(paths) = SpeediaPaths::resolve()
+                    && let Some(bin) =
+                        discover_llama_binary_for_paths(&paths, engine_bin.as_deref())
+                {
                     let fit = probe_fit_capability_approved(&bin);
                     println!(
                         "Engine fit support: --fit={} | llama-fit-params={}",
@@ -607,7 +617,9 @@ fn resolve_profile_config_by_id(
 }
 
 fn handle_profile_command(action: ProfileCommand) -> ExitCode {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
     match action {
         ProfileCommand::List {
             model,
@@ -859,7 +871,9 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
 }
 
 fn handle_system_command(action: SystemCommand) -> ExitCode {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
     let platform: Arc<dyn speedia_platform::Platform> = Arc::from(current_platform());
 
     match action {
@@ -954,7 +968,9 @@ fn print_recovery_report(report: &RecoveryReport) {
 }
 
 fn handle_engine_command(action: EngineCommand) -> ExitCode {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
     match action {
         EngineCommand::List { json } => {
             let settings = load_settings(&paths).unwrap_or_default();
@@ -1173,7 +1189,9 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
 }
 
 fn handle_run_command(args: RunArgs) -> ExitCode {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
     let binary = match resolve_active_server_binary(&paths, args.engine_bin.as_deref()) {
         Ok(bin) => bin,
         Err(err) => {
@@ -1646,7 +1664,9 @@ fn main() -> ExitCode {
 }
 
 fn handle_bench_command(args: BenchArgs) -> ExitCode {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
     let model = match read_model_info(&args.model) {
         Ok(m) => m,
         Err(err) => {

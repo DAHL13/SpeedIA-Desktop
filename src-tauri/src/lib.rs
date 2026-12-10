@@ -1859,7 +1859,14 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let paths = SpeediaPaths::resolve();
+    let paths = match SpeediaPaths::resolve() {
+        Ok(paths) => paths,
+        Err(err) => {
+            tracing::error!("SpeedIA startup failed: {err}");
+            eprintln!("SpeedIA startup error: {err}");
+            std::process::exit(1);
+        }
+    };
     let platform: Arc<dyn Platform> = Arc::from(current_platform());
     let state = AppEngineState::with_platform(paths, platform);
 

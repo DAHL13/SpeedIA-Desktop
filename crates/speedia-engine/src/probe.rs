@@ -86,7 +86,7 @@ pub fn discover_llama_binary_for_paths(
 
 /// Locates an approved `llama.cpp` executable using default [`SpeediaPaths`].
 pub fn discover_llama_binary(explicit_path: Option<&Path>) -> Option<PathBuf> {
-    let paths = SpeediaPaths::resolve();
+    let paths = SpeediaPaths::resolve().ok()?;
     discover_llama_binary_for_paths(&paths, explicit_path).map(ApprovedEngineBinary::into_path_buf)
 }
 
@@ -118,7 +118,7 @@ pub fn probe_engine_devices_for_paths(
 
 /// Queries `--help` and runs `--list-devices` when supported by `binary_path` (verifying approval).
 pub fn probe_engine_devices(binary_path: &Path) -> Result<Vec<EngineDeviceInfo>, EngineError> {
-    let paths = SpeediaPaths::resolve();
+    let paths = SpeediaPaths::resolve()?;
     probe_engine_devices_for_paths(&paths, binary_path)
 }
 
@@ -149,7 +149,9 @@ pub fn probe_fit_capability_approved(binary: &ApprovedEngineBinary) -> EngineFit
 
 /// Checks whether the installed `llama.cpp` build exposes `--fit` or `llama-fit-params` (verifying approval).
 pub fn probe_fit_capability(binary_path: &Path) -> EngineFitCapability {
-    let paths = SpeediaPaths::resolve();
+    let Ok(paths) = SpeediaPaths::resolve() else {
+        return EngineFitCapability::default();
+    };
     let Ok(approved) = ApprovedEngineBinary::verify(&paths, binary_path) else {
         return EngineFitCapability::default();
     };
@@ -226,7 +228,7 @@ pub fn probe_llama_server_for_paths(
 /// Probes version, supported CLI flags (`--help`), compute devices, and `--fit` support
 /// after verifying approval against default [`SpeediaPaths`].
 pub fn probe_llama_server(binary_path: &Path) -> Result<EngineProbeResult, EngineError> {
-    let paths = SpeediaPaths::resolve();
+    let paths = SpeediaPaths::resolve()?;
     probe_llama_server_for_paths(&paths, binary_path)
 }
 

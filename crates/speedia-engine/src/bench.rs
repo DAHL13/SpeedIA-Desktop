@@ -169,7 +169,7 @@ pub fn probe_llama_bench_approved(
 
 /// Probes `llama-bench` for `--version`, `--help`, and `--list-devices` after verifying approval.
 pub fn probe_llama_bench(binary_path: &Path) -> Result<BenchBinaryProbe, EngineError> {
-    let paths = SpeediaPaths::resolve();
+    let paths = SpeediaPaths::resolve()?;
     let approved = ApprovedEngineBinary::verify(&paths, binary_path)?;
     probe_llama_bench_approved(&approved)
 }
