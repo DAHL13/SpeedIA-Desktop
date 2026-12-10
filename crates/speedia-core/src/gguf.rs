@@ -3,6 +3,7 @@
 //! Reads only the GGUF header (`GGUF` magic, version, tensor/KV counts) and
 //! metadata key-value pairs—never tensor descriptors or tensor weights.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
@@ -18,8 +19,15 @@ pub const MODEL_SCHEMA_V1: &str = "speedia.model.v1";
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_KV_COUNT: u64 = 100_000;
+const MAX_KEY_LEN: u64 = 4096;
+const MAX_ARCH_LEN: u64 = 256;
+const MAX_NAME_LEN: u64 = 4096;
 const MAX_STRING_LEN: u64 = 16 * 1024 * 1024;
 const MAX_ARRAY_LEN: u64 = 2_000_000;
+const MAX_ARRAY_DEPTH: usize = 8;
+const MAX_METADATA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_ARRAY_ELEMENTS: u64 = 8_000_000;
+const MAX_RETAINED_ENTRIES: usize = 64;
 const FAST_HASH_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Standard `llama.cpp` GGUF `general.file_type` quantization categories.
@@ -343,12 +351,80 @@ enum ExtractedValue {
     Ignored,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetainKind {
+    Ignore,
+    String { max_len: u64, label: &'static str },
+    Numeric,
+}
+
+struct MetadataReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    array_elements_visited: u64,
+    max_array_elements: u64,
+}
+
+impl<R: Read> MetadataReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            max_bytes: MAX_METADATA_BYTES,
+            array_elements_visited: 0,
+            max_array_elements: MAX_TOTAL_ARRAY_ELEMENTS,
+        }
+    }
+
+    fn ensure_byte_budget(&self, additional: u64) -> Result<(), CoreError> {
+        let next = self.bytes_read.saturating_add(additional);
+        if next > self.max_bytes {
+            return Err(CoreError::Gguf(format!(
+                "GGUF metadata exceeds safety budget of {} bytes",
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, count: u64) -> Result<(), CoreError> {
+        self.ensure_byte_budget(count)?;
+        self.bytes_read = self.bytes_read.saturating_add(count);
+        Ok(())
+    }
+
+    fn charge_array_elements(&mut self, count: u64) -> Result<(), CoreError> {
+        let next = self.array_elements_visited.saturating_add(count);
+        if next > self.max_array_elements {
+            return Err(CoreError::Gguf(format!(
+                "GGUF total array elements exceed safety budget of {}",
+                self.max_array_elements
+            )));
+        }
+        self.array_elements_visited = next;
+        Ok(())
+    }
+
+    fn read_exact_checked(&mut self, buf: &mut [u8], context: &str) -> Result<(), CoreError> {
+        self.charge_bytes(buf.len() as u64)?;
+        self.inner
+            .read_exact(buf)
+            .map_err(|err| CoreError::Gguf(format!("unexpected EOF {context}: {err}")))
+    }
+}
+
 /// Parses a GGUF header and metadata KV block from any readable byte stream.
-pub fn parse_gguf_metadata<R: Read>(mut reader: R) -> Result<GgufMetadata, CoreError> {
+pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError> {
+    let mut reader = MetadataReader::new(reader);
+
     let mut magic = [0u8; 4];
     reader
-        .read_exact(&mut magic)
-        .map_err(|err| CoreError::Gguf(format!("failed to read GGUF magic header: {err}")))?;
+        .read_exact_checked(&mut magic, "reading GGUF magic header")
+        .map_err(|err| {
+            // Preserve clear magic-header message on short streams.
+            CoreError::Gguf(format!("failed to read GGUF magic header: {err}"))
+        })?;
     if &magic != GGUF_MAGIC {
         return Err(CoreError::Gguf(format!(
             "invalid GGUF magic bytes: expected 'GGUF', found {:02x?}",
@@ -375,18 +451,22 @@ pub fn parse_gguf_metadata<R: Read>(mut reader: R) -> Result<GgufMetadata, CoreE
     let mut name: Option<String> = None;
     let mut file_type: Option<u32> = None;
     let mut quantization_version: Option<u32> = None;
-    let mut raw_entries: Vec<(String, ExtractedValue)> = Vec::new();
+    let mut raw_entries: HashMap<String, ExtractedValue> = HashMap::new();
 
     for _ in 0..metadata_kv_count {
-        let key = read_gguf_string(&mut reader)?;
+        let key = read_gguf_string_bounded(&mut reader, MAX_KEY_LEN, "key")?;
         let value_type = read_u32(&mut reader)?;
-        let keep_value = should_retain_key(&key);
-        let value = read_or_skip_value(&mut reader, value_type, keep_value)?;
+        let retain = retain_kind_for_key(&key, architecture.as_deref());
+        let value = read_or_skip_value(&mut reader, value_type, retain)?;
 
-        if keep_value {
+        if retain != RetainKind::Ignore {
             match key.as_str() {
                 "general.architecture" => {
                     if let ExtractedValue::String(ref s) = value {
+                        raw_entries.retain(|k, _| {
+                            k.strip_prefix(s.as_str())
+                                .is_some_and(|rest| rest.starts_with('.'))
+                        });
                         architecture = Some(s.clone());
                     }
                 }
@@ -405,7 +485,18 @@ pub fn parse_gguf_metadata<R: Read>(mut reader: R) -> Result<GgufMetadata, CoreE
                         quantization_version = u32::try_from(v).ok();
                     }
                 }
-                _ => raw_entries.push((key, value)),
+                _ => {
+                    if !matches!(value, ExtractedValue::Ignored) {
+                        if !raw_entries.contains_key(&key)
+                            && raw_entries.len() >= MAX_RETAINED_ENTRIES
+                        {
+                            return Err(CoreError::Gguf(format!(
+                                "retained GGUF metadata entries exceed safety limit {MAX_RETAINED_ENTRIES}"
+                            )));
+                        }
+                        raw_entries.insert(key, value);
+                    }
+                }
             }
         }
     }
@@ -580,26 +671,48 @@ fn compute_fast_hash(
     Ok(hex)
 }
 
-fn should_retain_key(key: &str) -> bool {
+fn retain_kind_for_key(key: &str, architecture: Option<&str>) -> RetainKind {
     if key.starts_with("tokenizer.") {
-        return false;
+        return RetainKind::Ignore;
     }
-    matches!(
-        key,
-        "general.architecture"
-            | "general.name"
-            | "general.file_type"
-            | "general.quantization_version"
-    ) || key.ends_with(".block_count")
-        || key.ends_with(".embedding_length")
-        || key.ends_with(".context_length")
-        || key.ends_with(".attention.head_count")
-        || key.ends_with(".attention.head_count_kv")
-        || key.ends_with(".attention.key_length")
-        || key.ends_with(".attention.value_length")
-        || key.ends_with(".attention.sliding_window")
-        || key.ends_with(".expert_count")
-        || key.ends_with(".expert_used_count")
+    match key {
+        "general.architecture" => RetainKind::String {
+            max_len: MAX_ARCH_LEN,
+            label: "architecture string",
+        },
+        "general.name" => RetainKind::String {
+            max_len: MAX_NAME_LEN,
+            label: "name string",
+        },
+        "general.file_type" | "general.quantization_version" => RetainKind::Numeric,
+        _ => {
+            let is_arch_numeric = key.ends_with(".block_count")
+                || key.ends_with(".embedding_length")
+                || key.ends_with(".context_length")
+                || key.ends_with(".attention.head_count")
+                || key.ends_with(".attention.head_count_kv")
+                || key.ends_with(".attention.key_length")
+                || key.ends_with(".attention.value_length")
+                || key.ends_with(".attention.sliding_window")
+                || key.ends_with(".expert_count")
+                || key.ends_with(".expert_used_count");
+            if !is_arch_numeric {
+                return RetainKind::Ignore;
+            }
+            if let Some(arch) = architecture {
+                if key
+                    .strip_prefix(arch)
+                    .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    RetainKind::Numeric
+                } else {
+                    RetainKind::Ignore
+                }
+            } else {
+                RetainKind::Numeric
+            }
+        }
+    }
 }
 
 fn value_as_u32(val: &ExtractedValue) -> Option<u32> {
@@ -610,15 +723,16 @@ fn value_as_u32(val: &ExtractedValue) -> Option<u32> {
 }
 
 fn read_or_skip_value<R: Read>(
-    reader: &mut R,
+    reader: &mut MetadataReader<R>,
     value_type: u32,
-    keep_value: bool,
+    retain: RetainKind,
 ) -> Result<ExtractedValue, CoreError> {
+    let keep_numeric = retain == RetainKind::Numeric;
     match value_type {
         // UINT8
         0 => {
             let v = read_u8(reader)?;
-            Ok(if keep_value {
+            Ok(if keep_numeric {
                 ExtractedValue::UInt(u64::from(v))
             } else {
                 ExtractedValue::Ignored
@@ -627,7 +741,7 @@ fn read_or_skip_value<R: Read>(
         // INT8
         1 => {
             let v = read_i8(reader)?;
-            Ok(if keep_value && v >= 0 {
+            Ok(if keep_numeric && v >= 0 {
                 ExtractedValue::UInt(v as u64)
             } else {
                 ExtractedValue::Ignored
@@ -636,7 +750,7 @@ fn read_or_skip_value<R: Read>(
         // UINT16
         2 => {
             let v = read_u16(reader)?;
-            Ok(if keep_value {
+            Ok(if keep_numeric {
                 ExtractedValue::UInt(u64::from(v))
             } else {
                 ExtractedValue::Ignored
@@ -645,7 +759,7 @@ fn read_or_skip_value<R: Read>(
         // INT16
         3 => {
             let v = read_i16(reader)?;
-            Ok(if keep_value && v >= 0 {
+            Ok(if keep_numeric && v >= 0 {
                 ExtractedValue::UInt(v as u64)
             } else {
                 ExtractedValue::Ignored
@@ -654,7 +768,7 @@ fn read_or_skip_value<R: Read>(
         // UINT32
         4 => {
             let v = read_u32(reader)?;
-            Ok(if keep_value {
+            Ok(if keep_numeric {
                 ExtractedValue::UInt(u64::from(v))
             } else {
                 ExtractedValue::Ignored
@@ -663,7 +777,7 @@ fn read_or_skip_value<R: Read>(
         // INT32
         5 => {
             let v = read_i32(reader)?;
-            Ok(if keep_value && v >= 0 {
+            Ok(if keep_numeric && v >= 0 {
                 ExtractedValue::UInt(v as u64)
             } else {
                 ExtractedValue::Ignored
@@ -680,14 +794,15 @@ fn read_or_skip_value<R: Read>(
             Ok(ExtractedValue::Ignored)
         }
         // STRING
-        8 => {
-            if keep_value {
-                Ok(ExtractedValue::String(read_gguf_string(reader)?))
-            } else {
+        8 => match retain {
+            RetainKind::String { max_len, label } => Ok(ExtractedValue::String(
+                read_gguf_string_bounded(reader, max_len, label)?,
+            )),
+            RetainKind::Numeric | RetainKind::Ignore => {
                 skip_gguf_string(reader)?;
                 Ok(ExtractedValue::Ignored)
             }
-        }
+        },
         // ARRAY
         9 => {
             let elem_type = read_u32(reader)?;
@@ -697,23 +812,26 @@ fn read_or_skip_value<R: Read>(
                     "GGUF array length {count} exceeds safety limit {MAX_ARRAY_LEN}"
                 )));
             }
-            if keep_value && is_integer_value_type(elem_type) {
+            if keep_numeric && is_integer_value_type(elem_type) {
+                reader.charge_array_elements(count.max(1))?;
                 let mut max_val = 0_u64;
                 for _ in 0..count {
-                    if let ExtractedValue::UInt(v) = read_or_skip_value(reader, elem_type, true)? {
+                    if let ExtractedValue::UInt(v) =
+                        read_or_skip_value(reader, elem_type, RetainKind::Numeric)?
+                    {
                         max_val = max_val.max(v);
                     }
                 }
                 Ok(ExtractedValue::UIntArrayMax(max_val))
             } else {
-                skip_gguf_array_elements(reader, elem_type, count)?;
+                skip_gguf_array_elements(reader, elem_type, count, 1)?;
                 Ok(ExtractedValue::Ignored)
             }
         }
         // UINT64
         10 => {
             let v = read_u64(reader)?;
-            Ok(if keep_value {
+            Ok(if keep_numeric {
                 ExtractedValue::UInt(v)
             } else {
                 ExtractedValue::Ignored
@@ -722,7 +840,7 @@ fn read_or_skip_value<R: Read>(
         // INT64
         11 => {
             let v = read_i64(reader)?;
-            Ok(if keep_value && v >= 0 {
+            Ok(if keep_numeric && v >= 0 {
                 ExtractedValue::UInt(v as u64)
             } else {
                 ExtractedValue::Ignored
@@ -754,10 +872,18 @@ fn scalar_byte_width(value_type: u32) -> Option<u64> {
 }
 
 fn skip_gguf_array_elements<R: Read>(
-    reader: &mut R,
+    reader: &mut MetadataReader<R>,
     elem_type: u32,
     count: u64,
+    depth: usize,
 ) -> Result<(), CoreError> {
+    if depth > MAX_ARRAY_DEPTH {
+        return Err(CoreError::Gguf(format!(
+            "GGUF nested array depth {depth} exceeds safety limit {MAX_ARRAY_DEPTH}"
+        )));
+    }
+    reader.charge_array_elements(count.max(1))?;
+
     if let Some(width) = scalar_byte_width(elem_type) {
         let total_bytes = count
             .checked_mul(width)
@@ -769,6 +895,12 @@ fn skip_gguf_array_elements<R: Read>(
         match elem_type {
             8 => skip_gguf_string(reader)?,
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(CoreError::Gguf(format!(
+                        "GGUF nested array depth {} exceeds safety limit {MAX_ARRAY_DEPTH}",
+                        depth + 1
+                    )));
+                }
                 let nested_type = read_u32(reader)?;
                 let nested_count = read_u64(reader)?;
                 if nested_count > MAX_ARRAY_LEN {
@@ -776,7 +908,7 @@ fn skip_gguf_array_elements<R: Read>(
                         "nested GGUF array length {nested_count} exceeds safety limit {MAX_ARRAY_LEN}"
                     )));
                 }
-                skip_gguf_array_elements(reader, nested_type, nested_count)?;
+                skip_gguf_array_elements(reader, nested_type, nested_count, depth + 1)?;
             }
             other => {
                 return Err(CoreError::Gguf(format!(
@@ -788,24 +920,34 @@ fn skip_gguf_array_elements<R: Read>(
     Ok(())
 }
 
-fn read_gguf_string<R: Read>(reader: &mut R) -> Result<String, CoreError> {
+fn read_gguf_string_bounded<R: Read>(
+    reader: &mut MetadataReader<R>,
+    max_len: u64,
+    label: &str,
+) -> Result<String, CoreError> {
     let len = read_u64(reader)?;
-    if len > MAX_STRING_LEN {
+    if len > max_len {
         return Err(CoreError::Gguf(format!(
-            "GGUF string length {len} exceeds safety limit {MAX_STRING_LEN}"
+            "GGUF {label} length {len} exceeds safety limit {max_len}"
         )));
     }
+    reader.ensure_byte_budget(len)?;
     let len_usize = usize::try_from(len)
-        .map_err(|_| CoreError::Gguf(format!("GGUF string length {len} does not fit usize")))?;
-    let mut bytes = vec![0u8; len_usize];
-    reader
-        .read_exact(&mut bytes)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading GGUF string: {err}")))?;
+        .map_err(|_| CoreError::Gguf(format!("GGUF {label} length {len} does not fit usize")))?;
+    let mut bytes = Vec::with_capacity(len_usize.min(4096));
+    let mut remaining = len_usize;
+    let mut chunk = [0u8; 4096];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        reader.read_exact_checked(&mut chunk[..to_read], &format!("reading GGUF {label}"))?;
+        bytes.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
     String::from_utf8(bytes)
-        .map_err(|err| CoreError::Gguf(format!("invalid UTF-8 in GGUF string: {err}")))
+        .map_err(|err| CoreError::Gguf(format!("invalid UTF-8 in GGUF {label}: {err}")))
 }
 
-fn skip_gguf_string<R: Read>(reader: &mut R) -> Result<(), CoreError> {
+fn skip_gguf_string<R: Read>(reader: &mut MetadataReader<R>) -> Result<(), CoreError> {
     let len = read_u64(reader)?;
     if len > MAX_STRING_LEN {
         return Err(CoreError::Gguf(format!(
@@ -815,77 +957,60 @@ fn skip_gguf_string<R: Read>(reader: &mut R) -> Result<(), CoreError> {
     skip_exact(reader, len)
 }
 
-fn skip_exact<R: Read>(reader: &mut R, mut bytes: u64) -> Result<(), CoreError> {
+fn skip_exact<R: Read>(reader: &mut MetadataReader<R>, mut bytes: u64) -> Result<(), CoreError> {
+    reader.ensure_byte_budget(bytes)?;
     let mut discard = [0u8; 4096];
     while bytes > 0 {
         let chunk = usize::try_from(bytes.min(discard.len() as u64)).unwrap_or(discard.len());
-        reader.read_exact(&mut discard[..chunk]).map_err(|err| {
-            CoreError::Gguf(format!(
-                "unexpected EOF skipping GGUF metadata bytes: {err}"
-            ))
-        })?;
+        reader.read_exact_checked(&mut discard[..chunk], "skipping GGUF metadata bytes")?;
         bytes -= chunk as u64;
     }
     Ok(())
 }
 
-fn read_u8<R: Read>(reader: &mut R) -> Result<u8, CoreError> {
+fn read_u8<R: Read>(reader: &mut MetadataReader<R>) -> Result<u8, CoreError> {
     let mut buf = [0u8; 1];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading u8: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading u8")?;
     Ok(buf[0])
 }
 
-fn read_i8<R: Read>(reader: &mut R) -> Result<i8, CoreError> {
+fn read_i8<R: Read>(reader: &mut MetadataReader<R>) -> Result<i8, CoreError> {
     Ok(read_u8(reader)? as i8)
 }
 
-fn read_u16<R: Read>(reader: &mut R) -> Result<u16, CoreError> {
+fn read_u16<R: Read>(reader: &mut MetadataReader<R>) -> Result<u16, CoreError> {
     let mut buf = [0u8; 2];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading u16: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading u16")?;
     Ok(u16::from_le_bytes(buf))
 }
 
-fn read_i16<R: Read>(reader: &mut R) -> Result<i16, CoreError> {
+fn read_i16<R: Read>(reader: &mut MetadataReader<R>) -> Result<i16, CoreError> {
     let mut buf = [0u8; 2];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading i16: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading i16")?;
     Ok(i16::from_le_bytes(buf))
 }
 
-fn read_u32<R: Read>(reader: &mut R) -> Result<u32, CoreError> {
+fn read_u32<R: Read>(reader: &mut MetadataReader<R>) -> Result<u32, CoreError> {
     let mut buf = [0u8; 4];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading u32: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading u32")?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn read_i32<R: Read>(reader: &mut R) -> Result<i32, CoreError> {
+fn read_i32<R: Read>(reader: &mut MetadataReader<R>) -> Result<i32, CoreError> {
     let mut buf = [0u8; 4];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading i32: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading i32")?;
     Ok(i32::from_le_bytes(buf))
 }
 
-fn read_u64<R: Read>(reader: &mut R) -> Result<u64, CoreError> {
+fn read_u64<R: Read>(reader: &mut MetadataReader<R>) -> Result<u64, CoreError> {
     let mut buf = [0u8; 8];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading u64: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading u64")?;
     Ok(u64::from_le_bytes(buf))
 }
 
-fn read_i64<R: Read>(reader: &mut R) -> Result<i64, CoreError> {
+fn read_i64<R: Read>(reader: &mut MetadataReader<R>) -> Result<i64, CoreError> {
     let mut buf = [0u8; 8];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|err| CoreError::Gguf(format!("unexpected EOF reading i64: {err}")))?;
+    reader.read_exact_checked(&mut buf, "reading i64")?;
     Ok(i64::from_le_bytes(buf))
 }
 
@@ -1093,6 +1218,147 @@ mod tests {
 
         assert!(matches!(
             parse_gguf_metadata(Cursor::new(b"GG")),
+            Err(CoreError::Gguf(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_gguf_arrays_without_stack_overflow() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"GGUF");
+        blob.extend_from_slice(&3_u32.to_le_bytes());
+        blob.extend_from_slice(&0_u64.to_le_bytes());
+        blob.extend_from_slice(&1_u64.to_le_bytes()); // 1 KV entry
+
+        write_gguf_str(&mut blob, "nested.payload").expect("write key");
+        let depth = 32_usize;
+        blob.extend_from_slice(&9_u32.to_le_bytes()); // outer ARRAY
+        for _ in 0..depth {
+            blob.extend_from_slice(&9_u32.to_le_bytes()); // elem_type = ARRAY
+            blob.extend_from_slice(&1_u64.to_le_bytes()); // count = 1
+        }
+        blob.extend_from_slice(&4_u32.to_le_bytes()); // innermost elem_type = U32
+        blob.extend_from_slice(&1_u64.to_le_bytes()); // count = 1
+        blob.extend_from_slice(&42_u32.to_le_bytes());
+
+        let err = parse_gguf_metadata(Cursor::new(blob))
+            .expect_err("deeply nested arrays must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("depth"),
+            "expected depth error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_key_and_architecture_strings() {
+        let mut oversized_key_blob = Vec::new();
+        oversized_key_blob.extend_from_slice(b"GGUF");
+        oversized_key_blob.extend_from_slice(&3_u32.to_le_bytes());
+        oversized_key_blob.extend_from_slice(&0_u64.to_le_bytes());
+        oversized_key_blob.extend_from_slice(&1_u64.to_le_bytes());
+        let long_key = "k".repeat(8192);
+        write_gguf_str(&mut oversized_key_blob, &long_key).expect("write long key");
+        oversized_key_blob.extend_from_slice(&4_u32.to_le_bytes());
+        oversized_key_blob.extend_from_slice(&1_u32.to_le_bytes());
+
+        let err = parse_gguf_metadata(Cursor::new(oversized_key_blob))
+            .expect_err("oversized metadata key must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("key"),
+            "expected key length error, got: {err}"
+        );
+
+        let huge_arch = "a".repeat(1024);
+        let blob = GgufFixtureBuilder::new()
+            .string("general.architecture", &huge_arch)
+            .u32(format!("{huge_arch}.block_count"), 16)
+            .u32(format!("{huge_arch}.embedding_length"), 1024)
+            .u32(format!("{huge_arch}.attention.head_count"), 8)
+            .build();
+        let err = parse_gguf_metadata(Cursor::new(blob))
+            .expect_err("oversized general.architecture must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("string")
+                || err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("architecture"),
+            "expected architecture length error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn ignores_string_payloads_on_numeric_keys_and_bounds_raw_entries() {
+        // A numeric key with a string value should be skipped without retaining the string,
+        // and excessive distinct junk architectural keys before general.architecture must fail.
+        let mut builder = GgufFixtureBuilder::new();
+        for i in 0..200 {
+            builder = builder.u32(format!("junk{i}.block_count"), 32);
+        }
+        let blob = builder
+            .string("general.architecture", "llama")
+            .u32("llama.block_count", 28)
+            .u32("llama.embedding_length", 3072)
+            .u32("llama.attention.head_count", 24)
+            .build();
+        let err = parse_gguf_metadata(Cursor::new(blob))
+            .expect_err("unbounded architectural raw_entries must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("limit"),
+            "expected retained entries limit error, got: {err}"
+        );
+
+        // When general.architecture appears first, unrelated *.block_count keys and
+        // string values on numeric keys are ignored without accumulating memory.
+        let mut after_arch = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama")
+            .string("x.block_count", "not-a-number-payload");
+        for i in 0..200 {
+            after_arch = after_arch.u32(format!("other{i}.block_count"), 99);
+        }
+        let valid_blob = after_arch
+            .u32("llama.block_count", 28)
+            .u32("llama.embedding_length", 3072)
+            .u32("llama.attention.head_count", 24)
+            .build();
+        let meta = parse_gguf_metadata(Cursor::new(valid_blob)).expect("parse after arch");
+        assert_eq!(meta.n_layer, 28);
+    }
+
+    #[test]
+    fn rejects_extreme_nesting_and_metadata_byte_budget() {
+        // 10_000-level nested array would stack overflow without depth limiting.
+        let mut deep_blob = Vec::new();
+        deep_blob.extend_from_slice(b"GGUF");
+        deep_blob.extend_from_slice(&3_u32.to_le_bytes());
+        deep_blob.extend_from_slice(&0_u64.to_le_bytes());
+        deep_blob.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut deep_blob, "nested.bomb").expect("write key");
+        deep_blob.extend_from_slice(&9_u32.to_le_bytes());
+        for _ in 0..10_000 {
+            deep_blob.extend_from_slice(&9_u32.to_le_bytes());
+            deep_blob.extend_from_slice(&1_u64.to_le_bytes());
+        }
+        deep_blob.extend_from_slice(&4_u32.to_le_bytes());
+        deep_blob.extend_from_slice(&1_u64.to_le_bytes());
+        deep_blob.extend_from_slice(&1_u32.to_le_bytes());
+
+        let err = parse_gguf_metadata(Cursor::new(deep_blob))
+            .expect_err("10_000-deep nested array must fail cleanly without stack overflow");
+        assert!(err.to_string().to_ascii_lowercase().contains("depth"));
+
+        // Truncated header claiming a 16 MiB string fails cleanly with EOF without OOM.
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(b"GGUF");
+        trunc.extend_from_slice(&3_u32.to_le_bytes());
+        trunc.extend_from_slice(&0_u64.to_le_bytes());
+        trunc.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut trunc, "general.name").expect("write key");
+        trunc.extend_from_slice(&8_u32.to_le_bytes());
+        trunc.extend_from_slice(&(4096_u64).to_le_bytes()); // claims 4096 bytes, provides 2
+        trunc.extend_from_slice(b"hi");
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(trunc)),
             Err(CoreError::Gguf(_))
         ));
     }
