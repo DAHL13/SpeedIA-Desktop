@@ -1,0 +1,567 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { I18nextProvider } from "react-i18next";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import i18n from "../i18n";
+import type {
+  EngineConfig,
+  HardwareFingerprint,
+  ParamCatalog,
+  ProfileCatalogResponse,
+  SystemSafetySnapshot,
+  TunerRuntimeSnapshot,
+} from "../types/speedia";
+import { AdvancedParamsPanel } from "./AdvancedParamsPanel";
+import { SimpleModePanel } from "./SimpleModePanel";
+import { SystemSafetyPanel } from "./SystemSafetyPanel";
+import { TunerPanel } from "./TunerPanel";
+
+afterEach(() => {
+  cleanup();
+});
+
+const SAMPLE_HW: HardwareFingerprint = {
+  schema: "speedia.hardware.v1",
+  cpu: {
+    model: { status: "known", value: "Test CPU" },
+    arch: "x86_64",
+    physical_cores: { status: "known", value: 8 },
+    logical_cores: { status: "known", value: 16 },
+    instruction_sets: ["avx2"],
+  },
+  ram: {
+    total_bytes: { status: "known", value: 32 * 1024 ** 3 },
+    available_bytes: { status: "known", value: 20 * 1024 ** 3 },
+    speed_mts: { status: "known", value: 3200 },
+    channels: { status: "known", value: 2 },
+    memory_type: { status: "known", value: "DDR4" },
+    module_count: { status: "known", value: 2 },
+  },
+  gpus: [],
+  gpu_detection_note: null,
+  os: {
+    family: "windows",
+    name: { status: "known", value: "Windows 11" },
+    version: { status: "known", value: "26300" },
+  },
+  power: { status: "known", value: "ac" },
+};
+
+const SAMPLE_CONFIG: EngineConfig = {
+  schema: "speedia.engine_config.v1",
+  model_path: "C:\\models\\demo.gguf",
+  host: "127.0.0.1",
+  port: 8080,
+  threads: 8,
+  gpu_layers: 32,
+  ctx_size: 4096,
+  batch_size: 2048,
+  ubatch_size: 512,
+  flash_attn: "on",
+  cache_type_k: null,
+  cache_type_v: null,
+  no_mmap: false,
+  mlock: false,
+  cpu_moe: false,
+  n_cpu_moe: null,
+  override_tensors: [],
+};
+
+const SAMPLE_PROFILES: ProfileCatalogResponse = {
+  active_profile_id: "builtin:fast",
+  supported_flags: null,
+  hardware: SAMPLE_HW,
+  model: null,
+  profiles: [
+    {
+      profile: {
+        schema: "speedia.profile.v1",
+        id: "builtin:fast",
+        name: "Fast",
+        goal: "fast",
+        description: null,
+        builtin: true,
+        config: SAMPLE_CONFIG,
+        bench_result: null,
+        updated_at_unix_ms: 1,
+      },
+      plan: null,
+      notes: [],
+    },
+    {
+      profile: {
+        schema: "speedia.profile.v1",
+        id: "builtin:long_context",
+        name: "Long Context",
+        goal: "long_context",
+        description: null,
+        builtin: true,
+        config: { ...SAMPLE_CONFIG, ctx_size: 16384 },
+        bench_result: null,
+        updated_at_unix_ms: 1,
+      },
+      plan: null,
+      notes: [],
+    },
+    {
+      profile: {
+        schema: "speedia.profile.v1",
+        id: "builtin:lightweight",
+        name: "Lightweight",
+        goal: "lightweight",
+        description: null,
+        builtin: true,
+        config: { ...SAMPLE_CONFIG, ctx_size: 2048, threads: 4 },
+        bench_result: null,
+        updated_at_unix_ms: 1,
+      },
+      plan: null,
+      notes: [],
+    },
+  ],
+};
+
+const SAMPLE_CATALOG: ParamCatalog = {
+  schema: "speedia.param_catalog.v1",
+  parameters: [
+    {
+      id: "mlock",
+      flag: "--mlock",
+      aliases: [],
+      param_type: "boolean",
+      category: "memory",
+      risk: "advanced",
+      nullable: false,
+      default: false,
+      benchmarked: false,
+      visible_in_advanced: true,
+      label: { en: "Memory Lock", es: "Bloquear en RAM" },
+      description: {
+        en: "Keep model pinned in RAM.",
+        es: "Mantiene el modelo fijado en RAM.",
+      },
+      range: null,
+      options: [],
+    },
+    {
+      id: "threads",
+      flag: "-t",
+      aliases: ["--threads"],
+      param_type: "integer",
+      category: "compute",
+      risk: "safe",
+      nullable: true,
+      default: null,
+      benchmarked: true,
+      visible_in_advanced: true,
+      label: { en: "CPU Threads", es: "Hilos de CPU" },
+      description: {
+        en: "Number of CPU threads.",
+        es: "Número de hilos de CPU.",
+      },
+      range: { min: 1, max: 128, step: 1 },
+      options: [],
+    },
+  ],
+};
+
+describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
+  it("SimpleModePanel supports WAI-ARIA radio keyboard navigation, roving tabIndex, and localized omitted flags", async () => {
+    await i18n.changeLanguage("es");
+    const onSelectProfile = vi.fn().mockResolvedValue(undefined);
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          modelPath="C:\\models\\demo.gguf"
+          onModelPathChange={vi.fn()}
+          onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+          onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+          plannerLoading={false}
+          plannerError={null}
+          plannerResult={null}
+          selectedEngine={{
+            id: "managed:1",
+            label: "llama.cpp b13091",
+            source: "managed_download",
+            binary_path: "C:\\engines\\llama-server.exe",
+            tag: "b13091",
+            backend: "vulkan",
+            asset_name: "llama-b13091-bin-win-vulkan-x64.zip",
+            sha256: "a".repeat(64),
+            companion_asset_name: null,
+            companion_sha256: null,
+            accepted: true,
+          }}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          onSelectProfile={onSelectProfile}
+          preview={{
+            args: ["llama-server.exe", "-m", "demo.gguf"],
+            command_line: "llama-server.exe -m demo.gguf",
+            omitted_flags: [
+              {
+                param: "flash_attn",
+                flag: "-fa",
+                reason: "this build only supports boolean -fa without 'auto'",
+                reason_code: "boolean_flash_attn_only",
+              },
+            ],
+          }}
+          snapshot={null}
+          logs={[]}
+          busyAction={false}
+          errorMsg={null}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          onSwitchToAdvanced={vi.fn()}
+          tunerSnapshot={null}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    const radios = screen.getAllByRole("radio");
+    expect(radios).toHaveLength(3);
+    expect(radios[0]).toHaveAttribute("aria-checked", "true");
+    expect(radios[0]).toHaveAttribute("tabIndex", "0");
+    expect(radios[1]).toHaveAttribute("tabIndex", "-1");
+    expect(radios[2]).toHaveAttribute("tabIndex", "-1");
+
+    fireEvent.keyDown(radios[0], { key: "ArrowRight" });
+    expect(onSelectProfile).toHaveBeenCalledWith("builtin:long_context");
+
+    fireEvent.keyDown(radios[0], { key: "ArrowLeft" });
+    expect(onSelectProfile).toHaveBeenCalledWith("builtin:lightweight");
+
+    fireEvent.keyDown(radios[0], { key: "End" });
+    expect(onSelectProfile).toHaveBeenCalledWith("builtin:lightweight");
+
+    // Command box is keyboard-focusable for scrolling
+    const cmdBox = container.querySelector(".command-box");
+    expect(cmdBox).toHaveAttribute("tabIndex", "0");
+
+    // Omitted flag reason is localized in Spanish
+    expect(
+      screen.getByText(/esta compilación solo admite -fa booleano/i),
+    ).toBeInTheDocument();
+  });
+
+  it("AdvancedParamsPanel renders a single label per boolean checkbox and wires aria-describedby", async () => {
+    await i18n.changeLanguage("es");
+    const onDraftChange = vi.fn();
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <AdvancedParamsPanel
+          lang="es"
+          catalog={SAMPLE_CATALOG}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          draftConfig={SAMPLE_CONFIG}
+          supportedFlags={null}
+          preview={null}
+          snapshot={null}
+          busyAction={false}
+          hasAcceptedEngine={true}
+          modelPath="C:\\models\\demo.gguf"
+          onDraftChange={onDraftChange}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          onResetToProfile={vi.fn()}
+          onSaveCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onDeleteCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onExportProfile={vi.fn().mockResolvedValue(undefined)}
+          onImportProfile={vi.fn().mockResolvedValue(undefined)}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    const mlockLabels = container.querySelectorAll(
+      'label[for="catalog-param-mlock"]',
+    );
+    expect(mlockLabels).toHaveLength(1);
+
+    const mlockInput = container.querySelector("#catalog-param-mlock");
+    expect(mlockInput).not.toBeNull();
+    expect(mlockInput).toHaveAttribute(
+      "aria-describedby",
+      "catalog-param-mlock-desc",
+    );
+    expect(
+      container.querySelector("#catalog-param-mlock-desc"),
+    ).toHaveTextContent("Mantiene el modelo fijado en RAM.");
+
+    fireEvent.click(mlockInput!);
+    expect(onDraftChange).toHaveBeenCalledWith(
+      expect.objectContaining({ mlock: true }),
+    );
+  });
+
+  it("TunerPanel uses h2 when non-compact, h3 when compact, and renders Spanish report & .diff-table-wrap", async () => {
+    await i18n.changeLanguage("es");
+
+    const completedSnapshot: TunerRuntimeSnapshot = {
+      state: "completed",
+      model_path: "C:\\models\\demo.gguf",
+      goal: "fast",
+      progress: null,
+      cached_report_available: true,
+      checkpoint: null,
+      error: null,
+      report: {
+        schema: "speedia.tuner_report.v1",
+        cache_key: {
+          model_fast_hash: "fast",
+          quantization: "Q4_K_M",
+          engine_version: "b13091",
+          hardware_hash: "hw",
+          power_state: "ac",
+          allow_kv_quality_loss: false,
+        },
+        cache_key_digest: "abc",
+        from_cache: false,
+        completed: true,
+        budget_exhausted: true,
+        selected_goal: "fast",
+        model_name: "Demo",
+        quantization: "Q4_K_M",
+        engine_version: "b13091",
+        power_state: "ac",
+        extended_thermal_test: false,
+        throttling_detected: true,
+        elapsed_ms: 4000,
+        baseline_config: SAMPLE_CONFIG,
+        baseline_pp_tps: 200,
+        baseline_tg_tps: 30,
+        chosen_config: SAMPLE_CONFIG,
+        chosen_pp_tps: 250,
+        chosen_tg_tps: 40,
+        tg_improvement_percent: 33.3,
+        pp_improvement_percent: 25,
+        heuristic_was_already_best: false,
+        profiles: [
+          {
+            profile: {
+              ...SAMPLE_PROFILES.profiles[0].profile,
+              bench_result: {
+                schema: "speedia.bench_result.v1",
+                config: SAMPLE_CONFIG,
+                pp_tokens_per_sec: 250,
+                tg_tokens_per_sec: 40,
+                repetitions: 3,
+                power_state: "ac",
+                engine_version: "b13091",
+              },
+            },
+            recommended_priority: "above_normal",
+            estimated_only: false,
+            plan: {
+              schema: "speedia.memory_plan.v1",
+              fits: true,
+              status: "fits",
+              target_ctx: 4096,
+              max_context_tokens: 8192,
+              kv_cache_type: "f16",
+              kv_is_upper_bound: true,
+              ram: {
+                total_bytes: 32e9,
+                available_bytes: 20e9,
+                budget_bytes: 18e9,
+                model_weights_bytes: 4e9,
+                kv_cache_bytes: 5e8,
+                compute_buffers_bytes: 5e8,
+                os_reserve_bytes: 2e9,
+                required_bytes: 5e9,
+                fits: true,
+              },
+              vram: null,
+              recommendations: {
+                suggested_mmap: true,
+                suggested_mlock: false,
+                suggested_gpu_layers: null,
+                suggested_cpu_moe: false,
+              },
+              alternatives: [],
+              warnings: [],
+            },
+          },
+        ],
+        trials: [
+          {
+            step: "threads",
+            candidate_label: "Threads: -t 8",
+            config: SAMPLE_CONFIG,
+            measurement: {
+              pp_tokens_per_sec: 250,
+              tg_tokens_per_sec: 40,
+              pp_samples: [250],
+              tg_samples: [40],
+              repetitions: 1,
+              n_prompt: 128,
+              n_gen: 64,
+              warmup_discarded: false,
+              elapsed_ms: 100,
+              throttling_detected: false,
+              build_number: 13091,
+              build_commit: null,
+              backends: "Vulkan",
+            },
+            outcome: "accepted",
+            tg_delta_percent: 33.3,
+            pp_delta_percent: 25,
+            note: null,
+          },
+        ],
+        alternatives: [
+          {
+            kind: "cpu_only_fallback",
+            label: "CPU-only (-ngl 0): 12.0 tok/s gen (80 tok/s prompt)",
+            quantization: null,
+            estimated_tg_tps: 12,
+            estimated_pp_tps: 80,
+            estimated_size_bytes: null,
+            max_context_tokens: 4096,
+            is_measured: true,
+            fits: true,
+          },
+        ],
+        warnings: [
+          "Time budget (120s) reached; finalized using best measured configuration so far.",
+        ],
+      },
+    };
+
+    const { container, rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          compact={false}
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={completedSnapshot}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(
+      screen.getByRole("heading", { level: 2, name: /Optimización automática/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/presupuesto de tiempo \(120 s\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Solo CPU \(-ngl 0\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/40\.0 tok\/s · lectura 250/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Ver detalle de pruebas/i }));
+    const wrap = container.querySelector(".diff-table-wrap");
+    expect(wrap).toHaveAttribute("tabIndex", "0");
+    expect(screen.getByText("Hilos: -t 8")).toBeInTheDocument();
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          compact={true}
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={completedSnapshot}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByRole("heading", { level: 3, name: /Optimización automática/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("SystemSafetyPanel localizes priorities and dry-run log in Spanish and locks dry-run while active", async () => {
+    await i18n.changeLanguage("es");
+
+    const safety: SystemSafetySnapshot = {
+      platform_name: "windows",
+      platform_supported: true,
+      supports_tray: true,
+      active_power_plan: { id: "381b", name: "Balanced" },
+      available_power_plans: [{ id: "381b", name: "Balanced" }],
+      high_performance_plan_id: "8c5e",
+      switch_power_plan: true,
+      switch_power_plan_on_battery: false,
+      process_priority: "above_normal",
+      dry_run: true,
+      journal_path: "C:\\Users\\test\\restore.json",
+      pending_journal_entries: [
+        {
+          id: "e1",
+          created_at_unix_ms: 1,
+          owner_pid: 1000,
+          engine_pid: 4321,
+          action: {
+            kind: "process_priority",
+            pid: 4321,
+            original_priority: "normal",
+            target_priority: "high",
+          },
+        },
+      ],
+      journal_error: null,
+      last_applied: null,
+      last_recovery: null,
+      recovery_dismissed: true,
+      runtime_warnings: [],
+      dry_run_log: [
+        {
+          timestamp_unix_ms: 100,
+          phase: "apply",
+          description:
+            "[dry-run] Would journal and set process priority of PID 4321 to 'above_normal'.",
+        },
+      ],
+    };
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <SystemSafetyPanel
+          safety={safety}
+          engineActive={true}
+          onSafetyChange={vi.fn()}
+          onRefresh={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(
+      screen.getByText(/PID 4321 \(Normal -> Alta\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/\[dry-run\].*Por encima de lo normal \(Recomendada\)/i),
+    ).toBeInTheDocument();
+
+    const dryRunBox = container.querySelector(".dry-run-log");
+    expect(dryRunBox).toHaveAttribute("tabIndex", "0");
+
+    const checkboxes = screen.getAllByRole("checkbox");
+    const dryRunCheckbox = checkboxes[checkboxes.length - 1];
+    expect(dryRunCheckbox).toBeDisabled();
+  });
+});

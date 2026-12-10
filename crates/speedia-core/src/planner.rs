@@ -997,14 +997,17 @@ fn extract_mib_or_gib_after_equals(line: &str) -> Option<u64> {
 pub fn compare_kv_estimate(estimated_bytes: u64, reported_bytes: u64) -> KvValidationComparison {
     let delta_bytes = (estimated_bytes as i128 - reported_bytes as i128)
         .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    let delta_percent = if reported_bytes == 0 {
-        0.0
+    let (delta_percent, within_tolerance) = if reported_bytes == 0 {
+        if estimated_bytes == 0 {
+            (0.0, true)
+        } else {
+            (100.0, false)
+        }
     } else {
-        ((delta_bytes as f64) / (reported_bytes as f64)) * 100.0
+        let pct = ((delta_bytes as f64) / (reported_bytes as f64)) * 100.0;
+        let ok = pct.abs() <= 20.0 || (estimated_bytes >= reported_bytes && pct <= 25.0);
+        (pct, ok)
     };
-    // Within 20% or estimated >= reported (upper bound) with <=25% overhead.
-    let within_tolerance =
-        delta_percent.abs() <= 20.0 || (estimated_bytes >= reported_bytes && delta_percent <= 25.0);
     KvValidationComparison {
         estimated_bytes,
         reported_bytes,
@@ -1527,5 +1530,91 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
         assert_eq!(parse_llama_kv_cache_log("KV self size = inf MiB"), None);
         assert_eq!(parse_llama_kv_cache_log("KV self size = NaN GiB"), None);
         assert_eq!(parse_llama_kv_cache_log("KV self size = -10.0 MiB"), None);
+    }
+
+    #[test]
+    fn planner_handles_unknown_zero_ram_sliding_window_fits_tight_and_compare_kv_extremes() {
+        let model = make_model(
+            "Mistral-7B-Q4_K_M",
+            4 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            None,
+        );
+
+        // 1. Unknown available RAM falls back conservatively to 50% of total RAM with warning.
+        let mut unknown_ram_hw = laptop_32gb_igpu(16);
+        unknown_ram_hw.ram.available_bytes = Detected::unknown("probe failed");
+        let unknown_plan = plan_memory(&unknown_ram_hw, &model, &PlanRequest::default());
+        assert!(
+            unknown_plan
+                .warnings
+                .iter()
+                .any(|w| w.code == PlanWarningCode::AvailableRamUnknownFallback)
+        );
+
+        // 2. Zero available RAM produces DoesNotFit safely without panicking.
+        let zero_ram_hw = laptop_32gb_igpu(0);
+        let zero_plan = plan_memory(&zero_ram_hw, &model, &PlanRequest::default());
+        assert_eq!(zero_plan.status, FitStatus::DoesNotFit);
+        assert!(!zero_plan.fits);
+
+        // 3. Sliding window emits SlidingWindowReducesActualKv warning.
+        let mut sw_model = model.clone();
+        sw_model.metadata.sliding_window = Some(4096);
+        let sw_plan = plan_memory(
+            &laptop_32gb_igpu(16),
+            &sw_model,
+            &PlanRequest {
+                target_ctx: Some(8192),
+                kv_cache_type: KvCacheType::F16,
+                goal: None,
+            },
+        );
+        assert!(
+            sw_plan
+                .warnings
+                .iter()
+                .any(|w| w.code == PlanWarningCode::SlidingWindowReducesActualKv)
+        );
+
+        // 4. FitsTight triggers TightMemoryHeadroom warning (usage > 80% and <= 100% of safe budget).
+        // 4 GiB model + 512 MiB KV (4K ctx) + ~512 MiB compute ≈ 5.0 GiB.
+        // Available 7 GiB -> budget ≈ 6.3 GiB -> 5.0 / 6.3 ≈ 79%; at 6.2 GiB available -> budget ≈ 5.58 GiB -> ~90%.
+        let mut tight_hw = laptop_32gb_igpu(6);
+        tight_hw.ram.available_bytes = Detected::known((6 * GIB) + (200 * MIB));
+        let tight_plan = plan_memory(
+            &tight_hw,
+            &model,
+            &PlanRequest {
+                target_ctx: Some(4096),
+                kv_cache_type: KvCacheType::F16,
+                goal: None,
+            },
+        );
+        assert_eq!(tight_plan.status, FitStatus::FitsTight);
+        assert!(
+            tight_plan
+                .warnings
+                .iter()
+                .any(|w| w.code == PlanWarningCode::TightMemoryHeadroom)
+        );
+
+        // 5. compare_kv_estimate handles 0 and extreme values cleanly without NaN/Inf/panic.
+        let zero_zero = compare_kv_estimate(0, 0);
+        assert_eq!(zero_zero.delta_bytes, 0);
+        assert!(zero_zero.delta_percent.is_finite());
+        assert!(zero_zero.within_tolerance);
+
+        let zero_rep = compare_kv_estimate(1024, 0);
+        assert!(zero_rep.delta_percent.is_finite());
+        assert!(!zero_rep.within_tolerance);
+
+        let extreme = compare_kv_estimate(u64::MAX / 4, 1);
+        assert!(extreme.delta_percent.is_finite());
     }
 }

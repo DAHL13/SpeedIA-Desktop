@@ -4475,4 +4475,192 @@ usage: llama-bench.exe [options]
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn enforces_exact_three_percent_threshold_budget_exhaustion_and_step2_oom_bisection() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FnBenchRunner<F> {
+            caps: BenchCapabilities,
+            calls: AtomicUsize,
+            handler: F,
+        }
+        impl<F> FnBenchRunner<F>
+        where
+            F: Fn(&BenchRunParams, usize) -> Result<BenchMeasurement, BenchFailureKind>,
+        {
+            fn new(caps: BenchCapabilities, handler: F) -> Self {
+                Self {
+                    caps,
+                    calls: AtomicUsize::new(0),
+                    handler,
+                }
+            }
+        }
+        impl<F> BenchRunner for FnBenchRunner<F>
+        where
+            F: Fn(&BenchRunParams, usize) -> Result<BenchMeasurement, BenchFailureKind>,
+        {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                (self.handler)(params, call)
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            "  -t, --threads N\n  -ngl, --n-gpu-layers N\n  -b, --batch-size N\n  -ub, --ubatch-size N\n  -fa, --flash-attn 0|1\n  -ctk, --cache-type-k TYPE\n  -ctv, --cache-type-v TYPE\n",
+            Some("b13091".to_owned()),
+            vec!["Vulkan".to_owned()],
+        );
+
+        let make_meas = |tg: f64, pp: f64, backends: &str| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp],
+            tg_samples: vec![tg],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: false,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some(backends.to_owned()),
+        };
+
+        // 1. Exact 3% threshold: +2.9% -> RejectedNoise, +3.0% -> Accepted.
+        let baseline_t = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        )
+        .config
+        .threads
+        .unwrap_or(8);
+        let non_base_threads: Vec<u32> = thread_candidates(&hw)
+            .into_iter()
+            .filter(|&t| t != baseline_t)
+            .collect();
+        let noise_t = non_base_threads[0];
+        let accept_t = non_base_threads[1];
+        let runner_thresh = FnBenchRunner::new(caps.clone(), move |p, _| {
+            let tg = if p.threads == Some(noise_t) {
+                10.29 // +2.9% -> noise
+            } else if p.threads == Some(accept_t) {
+                10.30 // +3.0% -> accepted
+            } else {
+                10.0
+            };
+            Ok(make_meas(tg, 100.0, "Vulkan"))
+        });
+        let input_thresh = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(rep) =
+            run_autotune(&input_thresh, &runner_thresh, |_| {}).expect("threshold run")
+        else {
+            panic!("expected completion");
+        };
+        let t_noise = rep
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::Threads && t.config.threads == Some(noise_t))
+            .expect("noise thread trial");
+        assert_eq!(t_noise.outcome, TrialOutcome::RejectedNoise);
+        let t_accept = rep
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::Threads && t.config.threads == Some(accept_t))
+            .expect("accept thread trial");
+        assert_eq!(t_accept.outcome, TrialOutcome::Accepted);
+        assert_eq!(rep.chosen_config.threads, Some(accept_t));
+
+        // 2. Step 2 multi-step OOM bisection backoff:
+        //    Baseline (-ngl 29) OOMs -> baseline backoff (-ngl 14) succeeds with ceiling=29;
+        //    Step 2 tries midpoint 21 -> OOMs inside Step 2 -> bisects 14..21 -> lands on 17!
+        let runner_oom = FnBenchRunner::new(caps.clone(), |p, _| {
+            let ngl = p.gpu_layers.unwrap_or(0);
+            if ngl >= 18 {
+                return Err(BenchFailureKind::OutOfMemory {
+                    detail: "CUDA out of memory".to_owned(),
+                });
+            }
+            let tg = if ngl == 0 { 10.0 } else { 15.0 + ngl as f64 };
+            Ok(make_meas(tg, 100.0, "CUDA"))
+        });
+        let TunerOutcome::Completed(rep_oom) =
+            run_autotune(&input_thresh, &runner_oom, |_| {}).expect("oom bisection run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(
+            rep_oom
+                .trials
+                .iter()
+                .any(|t| t.step == TunerStep::GpuLayers && t.outcome == TrialOutcome::OutOfMemory),
+            "expected Step 2 OOM trial"
+        );
+        let chosen_ngl = rep_oom.chosen_config.gpu_layers.unwrap_or(0);
+        assert!(
+            (15..18).contains(&chosen_ngl),
+            "expected Step 2 bisection to find valid ngl in 15..18 (above baseline backoff 14), got {chosen_ngl}"
+        );
+
+        // 3. Budget exhaustion finalizes cleanly with best measured config and warning.
+        let input_budget = TunerInput {
+            options: TunerOptions {
+                time_budget_secs: 5,
+                ..TunerOptions::default()
+            },
+            ..input_thresh
+        };
+        let runner_budget = FnBenchRunner::new(caps, |_, call| {
+            if call == 1 {
+                Ok(make_meas(18.0, 120.0, "CPU"))
+            } else {
+                std::thread::sleep(Duration::from_millis(5_050));
+                Err(BenchFailureKind::Timeout)
+            }
+        });
+        let TunerOutcome::Completed(rep_budget) =
+            run_autotune(&input_budget, &runner_budget, |_| {}).expect("budget run")
+        else {
+            panic!("expected completion on budget exhaustion");
+        };
+        assert!(rep_budget.budget_exhausted);
+        assert!(
+            rep_budget
+                .warnings
+                .iter()
+                .any(|w| w.contains("Time budget")),
+            "expected time budget warning, got: {:?}",
+            rep_budget.warnings
+        );
+    }
 }

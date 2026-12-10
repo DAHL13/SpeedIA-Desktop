@@ -1697,4 +1697,212 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(meta.quantization, QuantizationType::Q4KM);
     }
+
+    #[test]
+    fn parses_gguf_v2_and_all_scalar_and_array_value_types() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&2_u32.to_le_bytes()); // GGUF v2
+        buf.extend_from_slice(&42_u64.to_le_bytes()); // tensor count
+        buf.extend_from_slice(&14_u64.to_le_bytes()); // kv count
+
+        // 1. STRING (type 8)
+        write_gguf_str(&mut buf, "general.architecture").unwrap();
+        buf.extend_from_slice(&8_u32.to_le_bytes());
+        write_gguf_str(&mut buf, "llama").unwrap();
+
+        // 2. UINT8 (type 0) -> attention.head_count_kv
+        write_gguf_str(&mut buf, "llama.attention.head_count_kv").unwrap();
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.push(8_u8);
+
+        // 3. INT8 (type 1) -> expert_used_count (positive)
+        write_gguf_str(&mut buf, "llama.expert_used_count").unwrap();
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.push(2_i8 as u8);
+
+        // 4. UINT16 (type 2) -> block_count
+        write_gguf_str(&mut buf, "llama.block_count").unwrap();
+        buf.extend_from_slice(&2_u32.to_le_bytes());
+        buf.extend_from_slice(&32_u16.to_le_bytes());
+
+        // 5. INT16 (type 3) -> expert_count
+        write_gguf_str(&mut buf, "llama.expert_count").unwrap();
+        buf.extend_from_slice(&3_u32.to_le_bytes());
+        buf.extend_from_slice(&8_i16.to_le_bytes());
+
+        // 6. UINT32 (type 4) -> embedding_length
+        write_gguf_str(&mut buf, "llama.embedding_length").unwrap();
+        buf.extend_from_slice(&4_u32.to_le_bytes());
+        buf.extend_from_slice(&4096_u32.to_le_bytes());
+
+        // 7. INT32 (type 5) -> attention.head_count
+        write_gguf_str(&mut buf, "llama.attention.head_count").unwrap();
+        buf.extend_from_slice(&5_u32.to_le_bytes());
+        buf.extend_from_slice(&32_i32.to_le_bytes());
+
+        // 8. FLOAT32 (type 6) -> ignored metadata scalar
+        write_gguf_str(&mut buf, "llama.rope.freq_base").unwrap();
+        buf.extend_from_slice(&6_u32.to_le_bytes());
+        buf.extend_from_slice(&500_000.0_f32.to_le_bytes());
+
+        // 9. BOOL (type 7) -> ignored metadata scalar
+        write_gguf_str(&mut buf, "tokenizer.ggml.add_bos_token").unwrap();
+        buf.extend_from_slice(&7_u32.to_le_bytes());
+        buf.push(1_u8);
+
+        // 10. UINT64 (type 10) -> context_length
+        write_gguf_str(&mut buf, "llama.context_length").unwrap();
+        buf.extend_from_slice(&10_u32.to_le_bytes());
+        buf.extend_from_slice(&8192_u64.to_le_bytes());
+
+        // 11. INT64 (type 11) -> sliding_window
+        write_gguf_str(&mut buf, "llama.attention.sliding_window").unwrap();
+        buf.extend_from_slice(&11_u32.to_le_bytes());
+        buf.extend_from_slice(&4096_i64.to_le_bytes());
+
+        // 12. FLOAT64 (type 12) -> ignored metadata scalar
+        write_gguf_str(&mut buf, "llama.custom.f64").unwrap();
+        buf.extend_from_slice(&12_u32.to_le_bytes());
+        buf.extend_from_slice(&3.14159_f64.to_le_bytes());
+
+        // 13. ARRAY of FLOAT32 (type 9, elem 6)
+        write_gguf_str(&mut buf, "tokenizer.ggml.scores").unwrap();
+        buf.extend_from_slice(&9_u32.to_le_bytes());
+        buf.extend_from_slice(&6_u32.to_le_bytes());
+        buf.extend_from_slice(&2_u64.to_le_bytes());
+        buf.extend_from_slice(&1.0_f32.to_le_bytes());
+        buf.extend_from_slice(&2.0_f32.to_le_bytes());
+
+        // 14. ARRAY of BOOL (type 9, elem 7)
+        write_gguf_str(&mut buf, "custom.flags").unwrap();
+        buf.extend_from_slice(&9_u32.to_le_bytes());
+        buf.extend_from_slice(&7_u32.to_le_bytes());
+        buf.extend_from_slice(&3_u64.to_le_bytes());
+        buf.extend_from_slice(&[0_u8, 1_u8, 1_u8]);
+
+        let meta = parse_gguf_metadata(Cursor::new(buf)).expect("parse GGUF v2 with all types");
+        assert_eq!(meta.version, 2);
+        assert_eq!(meta.tensor_count, 42);
+        assert_eq!(meta.architecture, "llama");
+        assert_eq!(meta.n_layer, 32);
+        assert_eq!(meta.n_embd, 4096);
+        assert_eq!(meta.n_head, 32);
+        assert_eq!(meta.n_head_kv, 8);
+        assert_eq!(meta.context_length, 8192);
+        assert_eq!(meta.sliding_window, Some(4096));
+        assert_eq!(meta.expert_count, Some(8));
+        assert_eq!(meta.expert_used_count, Some(2));
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_limits_and_unknown_value_types() {
+        // Invalid UTF-8 in key
+        let mut bad_utf8_key = Vec::new();
+        bad_utf8_key.extend_from_slice(b"GGUF");
+        bad_utf8_key.extend_from_slice(&3_u32.to_le_bytes());
+        bad_utf8_key.extend_from_slice(&0_u64.to_le_bytes());
+        bad_utf8_key.extend_from_slice(&1_u64.to_le_bytes());
+        bad_utf8_key.extend_from_slice(&3_u64.to_le_bytes());
+        bad_utf8_key.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(bad_utf8_key)),
+            Err(CoreError::Gguf(_))
+        ));
+
+        // Invalid UTF-8 in general.name string value
+        let mut bad_utf8_val = Vec::new();
+        bad_utf8_val.extend_from_slice(b"GGUF");
+        bad_utf8_val.extend_from_slice(&3_u32.to_le_bytes());
+        bad_utf8_val.extend_from_slice(&0_u64.to_le_bytes());
+        bad_utf8_val.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut bad_utf8_val, "general.name").unwrap();
+        bad_utf8_val.extend_from_slice(&8_u32.to_le_bytes());
+        bad_utf8_val.extend_from_slice(&2_u64.to_le_bytes());
+        bad_utf8_val.extend_from_slice(&[0xFF, 0x80]);
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(bad_utf8_val)),
+            Err(CoreError::Gguf(_))
+        ));
+
+        // MAX_KV_COUNT exceeded
+        let mut too_many_kv = Vec::new();
+        too_many_kv.extend_from_slice(b"GGUF");
+        too_many_kv.extend_from_slice(&3_u32.to_le_bytes());
+        too_many_kv.extend_from_slice(&0_u64.to_le_bytes());
+        too_many_kv.extend_from_slice(&(MAX_KV_COUNT + 1).to_le_bytes());
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(too_many_kv)),
+            Err(CoreError::Gguf(_))
+        ));
+
+        // MAX_STRING_LEN exceeded
+        let mut huge_str = Vec::new();
+        huge_str.extend_from_slice(b"GGUF");
+        huge_str.extend_from_slice(&3_u32.to_le_bytes());
+        huge_str.extend_from_slice(&0_u64.to_le_bytes());
+        huge_str.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut huge_str, "general.description").unwrap();
+        huge_str.extend_from_slice(&8_u32.to_le_bytes());
+        huge_str.extend_from_slice(&(MAX_STRING_LEN + 1).to_le_bytes());
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(huge_str)),
+            Err(CoreError::Gguf(_))
+        ));
+
+        // MAX_ARRAY_LEN exceeded
+        let mut huge_arr = Vec::new();
+        huge_arr.extend_from_slice(b"GGUF");
+        huge_arr.extend_from_slice(&3_u32.to_le_bytes());
+        huge_arr.extend_from_slice(&0_u64.to_le_bytes());
+        huge_arr.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut huge_arr, "tokenizer.ggml.tokens").unwrap();
+        huge_arr.extend_from_slice(&9_u32.to_le_bytes());
+        huge_arr.extend_from_slice(&4_u32.to_le_bytes());
+        huge_arr.extend_from_slice(&(MAX_ARRAY_LEN + 1).to_le_bytes());
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(huge_arr)),
+            Err(CoreError::Gguf(_))
+        ));
+
+        // Unknown value type 99
+        let mut unknown_ty = Vec::new();
+        unknown_ty.extend_from_slice(b"GGUF");
+        unknown_ty.extend_from_slice(&3_u32.to_le_bytes());
+        unknown_ty.extend_from_slice(&0_u64.to_le_bytes());
+        unknown_ty.extend_from_slice(&1_u64.to_le_bytes());
+        write_gguf_str(&mut unknown_ty, "custom.bad").unwrap();
+        unknown_ty.extend_from_slice(&99_u32.to_le_bytes());
+        assert!(matches!(
+            parse_gguf_metadata(Cursor::new(unknown_ty)),
+            Err(CoreError::Gguf(_))
+        ));
+    }
+
+    #[test]
+    fn from_filename_hint_covers_common_quantizations_and_unknown() {
+        let cases = [
+            ("model-Q2_K.gguf", Some(QuantizationType::Q2K)),
+            ("model-Q3_K_M.gguf", Some(QuantizationType::Q3KM)),
+            ("model-Q4_0.gguf", Some(QuantizationType::Q4_0)),
+            ("model-Q4_K_S.gguf", Some(QuantizationType::Q4KS)),
+            ("model-Q4_K_M.gguf", Some(QuantizationType::Q4KM)),
+            ("model-Q5_K_M.gguf", Some(QuantizationType::Q5KM)),
+            ("model-Q6_K.gguf", Some(QuantizationType::Q6K)),
+            ("model-Q8_0.gguf", Some(QuantizationType::Q8_0)),
+            ("model-IQ4_XS.gguf", Some(QuantizationType::IQ4Xs)),
+            ("model-IQ3_M.gguf", Some(QuantizationType::IQ3M)),
+            ("model-F16.gguf", Some(QuantizationType::F16)),
+            ("model-BF16.gguf", Some(QuantizationType::BF16)),
+            ("model-F32.gguf", Some(QuantizationType::F32)),
+            ("plain-model.gguf", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                QuantizationType::from_filename_hint(name),
+                expected,
+                "filename hint mismatch for {name}"
+            );
+        }
+    }
 }
