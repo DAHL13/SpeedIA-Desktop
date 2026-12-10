@@ -18,7 +18,7 @@ pub use safety::{
     RecoveryReport, RestoreReport, RestoredActionSummary, SystemGuard, SystemSafetySnapshot,
     SystemTuningOutcome,
 };
-pub use traits::{Platform, PowerPlan, PowerSource, ProcessPriority};
+pub use traits::{Platform, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 pub use windows::WindowsPlatform;
 
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};

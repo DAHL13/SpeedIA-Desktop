@@ -15,6 +15,31 @@ use crate::{CoreError, validate_schema};
 /// Versioned schema identifier for persisted `restore.json` journals.
 pub const RESTORE_JOURNAL_SCHEMA_V1: &str = "speedia.restore_journal.v1";
 
+/// Maximum file size accepted when reading `restore.json` from disk (64 KiB).
+pub const MAX_RESTORE_JOURNAL_BYTES: u64 = 64 * 1024;
+
+/// Maximum number of entries accepted inside a single `restore.json` journal.
+pub const MAX_RESTORE_JOURNAL_ENTRIES: usize = 64;
+
+/// Validates a canonical `8-4-4-4-12` hexadecimal Windows power scheme GUID.
+pub fn is_valid_power_guid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_hyphen = matches!(idx, 8 | 13 | 18 | 23);
+        if is_hyphen {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns the current wall-clock timestamp in Unix milliseconds.
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -26,7 +51,7 @@ pub fn now_unix_ms() -> u64 {
 /// Process scheduling priority levels supported by SpeedIA.
 ///
 /// `REALTIME` is omitted by design to avoid starving critical OS threads (safety rule 6.4).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessPriority {
     #[default]
@@ -71,6 +96,10 @@ pub struct RestoreEntry {
     pub created_at_unix_ms: u64,
     pub owner_pid: u32,
     pub engine_pid: Option<u32>,
+    #[serde(default)]
+    pub engine_process_created_at_100ns: Option<u64>,
+    #[serde(default)]
+    pub engine_image_name: Option<String>,
     pub action: RestoreAction,
 }
 
@@ -99,22 +128,49 @@ impl RestoreJournal {
     /// Validates the journal schema and invariants on all entries.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, RESTORE_JOURNAL_SCHEMA_V1)?;
+        if self.entries.len() > MAX_RESTORE_JOURNAL_ENTRIES {
+            return Err(CoreError::Validation(format!(
+                "restore journal exceeds maximum of {MAX_RESTORE_JOURNAL_ENTRIES} entries"
+            )));
+        }
         for entry in &self.entries {
-            if entry.id.trim().is_empty() {
+            if entry.id.trim().is_empty() || entry.id.len() > 128 {
                 return Err(CoreError::Validation(
-                    "restore journal entry id must not be empty".to_owned(),
+                    "restore journal entry id must be non-empty and <= 128 chars".to_owned(),
                 ));
             }
-            if let RestoreAction::PowerPlan {
-                original_plan_id,
-                target_plan_id,
-                ..
-            } = &entry.action
-                && (original_plan_id.trim().is_empty() || target_plan_id.trim().is_empty())
-            {
+            if entry.owner_pid == 0 {
                 return Err(CoreError::Validation(
-                    "power plan restore entry GUIDs must not be empty".to_owned(),
+                    "restore journal entry owner_pid must be greater than 0".to_owned(),
                 ));
+            }
+            if entry.engine_pid == Some(0) {
+                return Err(CoreError::Validation(
+                    "restore journal entry engine_pid must be greater than 0".to_owned(),
+                ));
+            }
+            match &entry.action {
+                RestoreAction::PowerPlan {
+                    original_plan_id,
+                    target_plan_id,
+                    ..
+                } => {
+                    if !is_valid_power_guid(original_plan_id)
+                        || !is_valid_power_guid(target_plan_id)
+                    {
+                        return Err(CoreError::Validation(
+                            "power plan restore entry GUIDs must be valid 8-4-4-4-12 hex GUIDs"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                RestoreAction::ProcessPriority { pid, .. } => {
+                    if *pid == 0 {
+                        return Err(CoreError::Validation(
+                            "process priority restore entry pid must be greater than 0".to_owned(),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -148,19 +204,33 @@ impl RestoreJournal {
         before.saturating_sub(self.entries.len())
     }
 
-    /// Updates `engine_pid` across all existing journal entries (e.g., after auto-restart).
+    /// Updates `engine_pid` and optional OS identity metadata across existing journal entries.
     pub fn update_engine_pid(&mut self, engine_pid: Option<u32>) {
+        self.update_engine_process_identity(engine_pid, None, None);
+    }
+
+    /// Updates `engine_pid`, creation timestamp, and image name across existing journal entries.
+    pub fn update_engine_process_identity(
+        &mut self,
+        engine_pid: Option<u32>,
+        created_at_100ns: Option<u64>,
+        image_name: Option<String>,
+    ) {
         for entry in &mut self.entries {
             entry.engine_pid = engine_pid;
+            entry.engine_process_created_at_100ns = created_at_100ns;
+            entry.engine_image_name = image_name.clone();
         }
     }
 
     /// Loads and validates `restore.json` from `path`, returning an empty journal if absent.
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
-        if !path.exists() {
-            return Ok(Self::new());
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(err) => return Err(err.into()),
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = crate::read_bounded_utf8_file(path, MAX_RESTORE_JOURNAL_BYTES)?;
         let journal: Self = serde_json::from_str(&raw)?;
         journal.validate()?;
         Ok(journal)
@@ -315,6 +385,8 @@ mod tests {
                 created_at_unix_ms: 1,
                 owner_pid: 100,
                 engine_pid: Some(200),
+                engine_process_created_at_100ns: None,
+                engine_image_name: None,
                 action: RestoreAction::PowerPlan {
                     original_plan_id: String::new(),
                     original_plan_name: "Balanced".to_owned(),
@@ -359,6 +431,8 @@ mod tests {
             created_at_unix_ms: 12345,
             owner_pid: 1000,
             engine_pid: Some(2000),
+            engine_process_created_at_100ns: Some(133_500_000_000_000_000),
+            engine_image_name: Some("C:\\SpeedIA\\llama-server.exe".to_owned()),
             action: RestoreAction::PowerPlan {
                 original_plan_id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
                 original_plan_name: "Balanced".to_owned(),
@@ -402,6 +476,8 @@ mod tests {
             created_at_unix_ms: 1,
             owner_pid: 10,
             engine_pid: Some(200),
+            engine_process_created_at_100ns: None,
+            engine_image_name: None,
             action: RestoreAction::PowerPlan {
                 original_plan_id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
                 original_plan_name: "Balanced".to_owned(),
@@ -414,6 +490,8 @@ mod tests {
             created_at_unix_ms: 2,
             owner_pid: 10,
             engine_pid: Some(200),
+            engine_process_created_at_100ns: None,
+            engine_image_name: None,
             action: RestoreAction::ProcessPriority {
                 pid: 200,
                 original_priority: ProcessPriority::Normal,
@@ -425,5 +503,63 @@ mod tests {
         assert_eq!(journal.entries.len(), 1);
         journal.update_engine_pid(Some(300));
         assert_eq!(journal.entries[0].engine_pid, Some(300));
+    }
+
+    #[test]
+    fn validate_rejects_invalid_guids_zero_pids_and_oversized_journal() {
+        let bad_guid = RestoreJournal {
+            schema: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+            entries: vec![RestoreEntry {
+                id: "entry-1".to_owned(),
+                created_at_unix_ms: 1,
+                owner_pid: 100,
+                engine_pid: Some(200),
+                engine_process_created_at_100ns: None,
+                engine_image_name: None,
+                action: RestoreAction::PowerPlan {
+                    original_plan_id: "not-a-valid-guid".to_owned(),
+                    original_plan_name: "Balanced".to_owned(),
+                    target_plan_id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
+                    target_plan_name: None,
+                },
+            }],
+        };
+        assert!(
+            bad_guid.validate().is_err(),
+            "invalid GUID must fail validation"
+        );
+
+        let zero_pid = RestoreJournal {
+            schema: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+            entries: vec![RestoreEntry {
+                id: "entry-2".to_owned(),
+                created_at_unix_ms: 1,
+                owner_pid: 100,
+                engine_pid: Some(200),
+                engine_process_created_at_100ns: None,
+                engine_image_name: None,
+                action: RestoreAction::ProcessPriority {
+                    pid: 0,
+                    original_priority: ProcessPriority::Normal,
+                    target_priority: ProcessPriority::AboveNormal,
+                },
+            }],
+        };
+        assert!(
+            zero_pid.validate().is_err(),
+            "pid == 0 must fail validation"
+        );
+
+        let (dir, path) = temp_journal_path("oversized");
+        let huge = " ".repeat(70 * 1024);
+        fs::write(&path, huge).expect("write oversized journal");
+        assert!(
+            matches!(
+                RestoreJournal::load_from_path(&path),
+                Err(CoreError::Validation(_))
+            ),
+            "oversized journal must fail with CoreError::Validation"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

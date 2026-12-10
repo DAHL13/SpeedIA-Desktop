@@ -239,6 +239,10 @@ impl SystemGuard {
             }
         };
 
+        let engine_identity = self.platform.process_identity(engine_pid);
+        let engine_created_at_100ns = engine_identity.as_ref().map(|i| i.created_at_100ns);
+        let engine_image_name = engine_identity.and_then(|i| i.image_name);
+
         // 1. Power plan switching (reversible; disabled on battery by default per D2).
         if options.switch_power_plan {
             let on_battery = matches!(self.platform.power_source(), Ok(PowerSource::Battery));
@@ -276,6 +280,8 @@ impl SystemGuard {
                                         created_at_unix_ms: now_unix_ms(),
                                         owner_pid: std::process::id(),
                                         engine_pid: Some(engine_pid),
+                                        engine_process_created_at_100ns: engine_created_at_100ns,
+                                        engine_image_name: engine_image_name.clone(),
                                         action: RestoreAction::PowerPlan {
                                             original_plan_id: original_plan.id.clone(),
                                             original_plan_name: original_plan.name.clone(),
@@ -368,9 +374,13 @@ impl SystemGuard {
 
         // 2. Engine process priority adjustment (reversible, never REALTIME).
         if options.process_priority != ProcessPriority::Normal {
-            if let Some(warning) =
-                self.journal_and_apply_priority(&mut journal, engine_pid, options.process_priority)
-            {
+            if let Some(warning) = self.journal_and_apply_priority(
+                &mut journal,
+                engine_pid,
+                engine_created_at_100ns,
+                engine_image_name.clone(),
+                options.process_priority,
+            ) {
                 outcome.warnings.push(warning);
             } else {
                 outcome.applied_priority = Some(options.process_priority);
@@ -534,6 +544,8 @@ impl SystemGuard {
         &self,
         journal: &mut RestoreJournal,
         engine_pid: u32,
+        engine_process_created_at_100ns: Option<u64>,
+        engine_image_name: Option<String>,
         target_priority: ProcessPriority,
     ) -> Option<SafetyWarning> {
         let original_priority = match self.platform.process_priority(engine_pid) {
@@ -554,6 +566,8 @@ impl SystemGuard {
             created_at_unix_ms: now_unix_ms(),
             owner_pid: std::process::id(),
             engine_pid: Some(engine_pid),
+            engine_process_created_at_100ns,
+            engine_image_name,
             action: RestoreAction::ProcessPriority {
                 pid: engine_pid,
                 original_priority,
@@ -638,10 +652,18 @@ impl SystemGuard {
             }
         };
 
+        let new_identity = self.platform.process_identity(new_pid);
+        let new_created_at_100ns = new_identity.as_ref().map(|i| i.created_at_100ns);
+        let new_image_name = new_identity.and_then(|i| i.image_name);
+
         if let Some(old) = old_pid {
             journal.remove_process_priority_for_pid(old);
         }
-        journal.update_engine_pid(Some(new_pid));
+        journal.update_engine_process_identity(
+            Some(new_pid),
+            new_created_at_100ns,
+            new_image_name.clone(),
+        );
         if let Err(err) = journal.save_to_path(&self.journal_path) {
             warnings.push(SafetyWarning {
                 code: SafetyWarningCode::ProcessPriorityFailed,
@@ -651,8 +673,13 @@ impl SystemGuard {
         }
 
         if options.process_priority != ProcessPriority::Normal
-            && let Some(warning) =
-                self.journal_and_apply_priority(&mut journal, new_pid, options.process_priority)
+            && let Some(warning) = self.journal_and_apply_priority(
+                &mut journal,
+                new_pid,
+                new_created_at_100ns,
+                new_image_name,
+                options.process_priority,
+            )
         {
             warnings.push(warning);
         }
@@ -733,7 +760,15 @@ impl SystemGuard {
                     original_priority,
                     ..
                 } => {
-                    if self.platform.is_process_running(*pid) {
+                    // Verify action.pid matches the recorded process identity (when available)
+                    // and NEVER elevate priority above the process's current priority.
+                    if self.platform.is_matching_process_running(
+                        *pid,
+                        entry.engine_process_created_at_100ns,
+                        entry.engine_image_name.as_deref(),
+                    ) && let Ok(current_priority) = self.platform.process_priority(*pid)
+                        && current_priority > *original_priority
+                    {
                         let _ = self.platform.set_process_priority(*pid, *original_priority);
                     }
                     report.restored_actions.push(RestoredActionSummary {
@@ -845,8 +880,12 @@ impl SystemGuard {
             }];
 
             for entry in journal.entries.iter().rev() {
-                if let Some(pid) = entry.engine_pid
-                    && self.platform.is_process_running(pid)
+                if let Some(pid) = Self::entry_liveness_pid(entry)
+                    && self.platform.is_matching_process_running(
+                        pid,
+                        entry.engine_process_created_at_100ns,
+                        entry.engine_image_name.as_deref(),
+                    )
                 {
                     if !skipped.contains(&pid) {
                         skipped.push(pid);
@@ -914,8 +953,12 @@ impl SystemGuard {
         let mut remaining = Vec::new();
 
         for entry in journal.entries.drain(..).rev() {
-            if let Some(pid) = entry.engine_pid
-                && self.platform.is_process_running(pid)
+            if let Some(pid) = Self::entry_liveness_pid(&entry)
+                && self.platform.is_matching_process_running(
+                    pid,
+                    entry.engine_process_created_at_100ns,
+                    entry.engine_image_name.as_deref(),
+                )
             {
                 if !report.skipped_active_pids.contains(&pid) {
                     report.skipped_active_pids.push(pid);
@@ -1061,6 +1104,13 @@ impl SystemGuard {
             recovery_dismissed,
             dry_run_log,
             runtime_warnings,
+        }
+    }
+
+    fn entry_liveness_pid(entry: &RestoreEntry) -> Option<u32> {
+        match &entry.action {
+            RestoreAction::ProcessPriority { pid, .. } => Some(*pid),
+            RestoreAction::PowerPlan { .. } => entry.engine_pid,
         }
     }
 
@@ -1438,6 +1488,112 @@ mod tests {
             platform.active_plan().map(|p| p.id).as_deref(),
             Some("381b4222-f694-41f0-9685-ff5bb260df2e")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycled_pid_with_different_identity_still_recovers_power_plan() {
+        let (dir, journal_path) = temp_journal("recycled_pid");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid_with_identity(
+            9001,
+            ProcessPriority::Normal,
+            10_000,
+            Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+        );
+
+        let first = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        first.apply_for_engine(9001, &SystemTuningOptions::default());
+        drop(first);
+
+        // Simulate crash + OS recycling PID 9001 to a completely different process.
+        platform.add_running_pid_with_identity(
+            9001,
+            ProcessPriority::Normal,
+            99_999,
+            Some("C:\\Windows\\System32\\svchost.exe".to_owned()),
+        );
+
+        let reopened = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        let recovery = reopened.recover_on_startup();
+        assert!(recovery.recovered);
+        assert!(recovery.skipped_active_pids.is_empty());
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
+        assert!(!journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_all_never_elevates_priority_and_respects_action_pid_identity() {
+        let (dir, journal_path) = temp_journal("no_elevate");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid_with_identity(
+            5050,
+            ProcessPriority::Normal,
+            42_000,
+            Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+        );
+
+        // Tampered journal claiming original_priority was High while current priority is Normal.
+        let mut tampered = RestoreJournal::new();
+        tampered.push(RestoreEntry {
+            id: "prio-tampered".to_owned(),
+            created_at_unix_ms: 1,
+            owner_pid: std::process::id(),
+            engine_pid: Some(5050),
+            engine_process_created_at_100ns: Some(42_000),
+            engine_image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+            action: RestoreAction::ProcessPriority {
+                pid: 5050,
+                original_priority: ProcessPriority::High,
+                target_priority: ProcessPriority::AboveNormal,
+            },
+        });
+        tampered.save_to_path(&journal_path).expect("save tampered");
+
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        let report = guard.restore_all();
+        assert_eq!(report.remaining_entries, 0);
+        assert_eq!(
+            platform.recorded_priority(5050),
+            Some(ProcessPriority::Normal),
+            "restore_all must never elevate a process priority above its current level"
+        );
+        assert!(platform.calls().is_empty());
+
+        // Also test recover_on_startup checking action.pid (6060) even when entry.engine_pid differs.
+        platform.add_running_pid_with_identity(
+            6060,
+            ProcessPriority::High,
+            77_000,
+            Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+        );
+        let mut action_pid_journal = RestoreJournal::new();
+        action_pid_journal.push(RestoreEntry {
+            id: "prio-mismatch-pid".to_owned(),
+            created_at_unix_ms: 2,
+            owner_pid: 999_999,
+            engine_pid: Some(888_888),
+            engine_process_created_at_100ns: Some(77_000),
+            engine_image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+            action: RestoreAction::ProcessPriority {
+                pid: 6060,
+                original_priority: ProcessPriority::Normal,
+                target_priority: ProcessPriority::High,
+            },
+        });
+        action_pid_journal
+            .save_to_path(&journal_path)
+            .expect("save action_pid journal");
+
+        let rec = guard.recover_on_startup();
+        assert_eq!(rec.skipped_active_pids, vec![6060]);
+        assert!(!rec.recovered);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

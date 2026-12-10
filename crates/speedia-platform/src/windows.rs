@@ -1,6 +1,6 @@
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 
-use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessPriority};
+use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 
 /// Standard Windows "High performance" power scheme GUID.
 pub const WINDOWS_HIGH_PERFORMANCE_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
@@ -21,21 +21,7 @@ impl WindowsPlatform {
 
 /// Validates a canonical `8-4-4-4-12` hexadecimal Windows power scheme GUID.
 pub fn is_valid_power_guid(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (idx, &b) in bytes.iter().enumerate() {
-        let is_hyphen = matches!(idx, 8 | 13 | 18 | 23);
-        if is_hyphen {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
+    speedia_core::restore::is_valid_power_guid(id)
 }
 
 /// Parses a single `powercfg /getactivescheme` or `powercfg /list` line in any OS locale.
@@ -251,6 +237,18 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        #[cfg(target_os = "windows")]
+        {
+            win32_impl::query_process_identity(pid)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
         #[cfg(target_os = "windows")]
         {
@@ -295,7 +293,9 @@ mod win32_impl {
     use speedia_core::hardware::{
         WmiMemoryModule, classify_gpu_kind, interpret_wmi_physical_memory,
     };
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_TIMEOUT,
+    };
     use windows::Win32::Globalization::{
         GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
     };
@@ -306,10 +306,12 @@ mod win32_impl {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass, HIGH_PRIORITY_CLASS,
-        NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
+        ABOVE_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessTimes, HIGH_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, SetPriorityClass, WaitForSingleObject,
     };
+    use windows::core::PWSTR;
     use wmi::WMIConnection;
 
     use super::*;
@@ -618,17 +620,89 @@ mod win32_impl {
             return false;
         }
 
-        // SAFETY: `OpenProcess` queries process existence and exit status safely.
-        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` allows `WaitForSingleObject(handle, 0)`
+        // to check liveness accurately without the `STILL_ACTIVE == 259` exit-code collision.
+        // `ERROR_ACCESS_DENIED` (e.g. SYSTEM/PPL PIDs) is treated as `false` ("not our process").
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
             Ok(handle) => {
                 let handle = OwnedHandle(handle);
-                let mut exit_code = 0_u32;
-                // SAFETY: `handle.0` is valid and `exit_code` is stack-allocated.
-                unsafe { GetExitCodeProcess(handle.0, &mut exit_code) }.is_ok()
-                    && exit_code == STILL_ACTIVE.0 as u32
+                // SAFETY: `handle.0` is a valid process handle opened with `PROCESS_SYNCHRONIZE`.
+                unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
             }
-            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+            Err(_) => false,
         }
+    }
+
+    pub fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
+        if pid == 0 {
+            return None;
+        }
+
+        // SAFETY: Opening with `PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` lets us
+        // verify the process is still running, read its creation `FILETIME`, and query its image path.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .ok()?;
+        let handle = OwnedHandle(handle);
+
+        // SAFETY: `handle.0` has `PROCESS_SYNCHRONIZE`.
+        if unsafe { WaitForSingleObject(handle.0, 0) != WAIT_TIMEOUT } {
+            return None;
+        }
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `handle.0` has `PROCESS_QUERY_LIMITED_INFORMATION` and all `FILETIME` pointers are valid.
+        unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) }
+            .ok()?;
+        let created_at_100ns =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+
+        let image_name = query_process_image_name(handle.0);
+
+        Some(ProcessIdentity {
+            pid,
+            created_at_100ns,
+            image_name,
+        })
+    }
+
+    fn query_process_image_name(handle: HANDLE) -> Option<String> {
+        let mut capacity: usize = 512;
+        while capacity <= 32_768 {
+            let mut buf = vec![0_u16; capacity];
+            let mut size = u32::try_from(buf.len()).ok()?;
+            // SAFETY: `buf` is valid for `size` UTF-16 code units and `handle` has limited query rights.
+            match unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            } {
+                Ok(()) => {
+                    let len = (size as usize).min(buf.len());
+                    let path = String::from_utf16_lossy(&buf[..len]);
+                    if !path.trim().is_empty() {
+                        return Some(path);
+                    }
+                    return None;
+                }
+                Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                    capacity *= 2;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     #[derive(Debug, Deserialize)]
@@ -921,6 +995,47 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
         assert!(
             elapsed < Duration::from_secs(3),
             "timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn check_process_running_rejects_exit_code_259_and_inaccessible_system_pid() {
+        let cmd = win32_impl::resolve_system32_dir()
+            .expect("resolve System32")
+            .join("cmd.exe");
+        let mut child = std::process::Command::new(&cmd)
+            .args(["/C", "exit 259"])
+            .spawn()
+            .expect("spawn cmd exiting with 259");
+        let pid = child.id();
+
+        // Wait until process has actually exited while keeping Child handle un-reaped
+        // so OpenProcess still sees the exited process object.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !win32_impl::check_process_running(pid),
+            "exited process with exit code 259 (STILL_ACTIVE) must not be reported as running"
+        );
+        let _ = child.wait();
+
+        // PID 4 (Windows System) returns ERROR_ACCESS_DENIED for standard users and is never our engine.
+        assert!(
+            !win32_impl::check_process_running(4),
+            "inaccessible system PID 4 must not be treated as our running engine"
+        );
+
+        let identity = win32_impl::query_process_identity(std::process::id())
+            .expect("current process identity");
+        assert_eq!(identity.pid, std::process::id());
+        assert!(identity.created_at_100ns > 0);
+        assert!(
+            identity
+                .image_name
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe")),
+            "expected .exe image name, got {:?}",
+            identity.image_name
         );
     }
 }

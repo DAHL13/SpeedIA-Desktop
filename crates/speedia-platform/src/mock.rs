@@ -5,13 +5,20 @@ use std::sync::{Arc, Mutex};
 
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 
-use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessPriority};
+use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 
 /// Recorded mutating call executed against [`MockPlatform`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockPlatformCall {
     SetPowerPlan(String),
     SetProcessPriority(u32, ProcessPriority),
+}
+
+#[derive(Debug, Clone)]
+struct MockProcessInfo {
+    priority: ProcessPriority,
+    created_at_100ns: u64,
+    image_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -23,7 +30,8 @@ struct MockPlatformState {
     active_plan_id: String,
     plans: Vec<PowerPlan>,
     high_performance_plan_id: Option<String>,
-    running_processes: HashMap<u32, ProcessPriority>,
+    running_processes: HashMap<u32, MockProcessInfo>,
+    next_creation_tick: u64,
     fail_active_plan: bool,
     fail_set_power_plan: bool,
     fail_set_priority: bool,
@@ -58,6 +66,7 @@ impl MockPlatform {
                 plans: vec![balanced, high_perf.clone()],
                 high_performance_plan_id: Some(high_perf.id),
                 running_processes: HashMap::new(),
+                next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
                 fail_set_priority: false,
@@ -83,6 +92,7 @@ impl MockPlatform {
                 plans: vec![balanced],
                 high_performance_plan_id: None,
                 running_processes: HashMap::new(),
+                next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
                 fail_set_priority: false,
@@ -104,6 +114,7 @@ impl MockPlatform {
                 plans: Vec::new(),
                 high_performance_plan_id: None,
                 running_processes: HashMap::new(),
+                next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
                 fail_set_priority: false,
@@ -142,7 +153,35 @@ impl MockPlatform {
 
     pub fn add_running_pid(&self, pid: u32, priority: ProcessPriority) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.running_processes.insert(pid, priority);
+            let ts = guard.next_creation_tick;
+            guard.next_creation_tick += 100;
+            guard.running_processes.insert(
+                pid,
+                MockProcessInfo {
+                    priority,
+                    created_at_100ns: ts,
+                    image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+                },
+            );
+        }
+    }
+
+    pub fn add_running_pid_with_identity(
+        &self,
+        pid: u32,
+        priority: ProcessPriority,
+        created_at_100ns: u64,
+        image_name: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.running_processes.insert(
+                pid,
+                MockProcessInfo {
+                    priority,
+                    created_at_100ns,
+                    image_name,
+                },
+            );
         }
     }
 
@@ -156,7 +195,7 @@ impl MockPlatform {
         self.state
             .lock()
             .ok()
-            .and_then(|g| g.running_processes.get(&pid).copied())
+            .and_then(|g| g.running_processes.get(&pid).map(|info| info.priority))
     }
 
     pub fn set_fail_power_plan(&self, fail: bool) {
@@ -320,7 +359,20 @@ impl Platform for MockPlatform {
                 "process {pid} is not running"
             )));
         }
-        guard.running_processes.insert(pid, priority);
+        if let Some(info) = guard.running_processes.get_mut(&pid) {
+            info.priority = priority;
+        } else {
+            let ts = guard.next_creation_tick;
+            guard.next_creation_tick += 100;
+            guard.running_processes.insert(
+                pid,
+                MockProcessInfo {
+                    priority,
+                    created_at_100ns: ts,
+                    image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -335,8 +387,8 @@ impl Platform for MockPlatform {
                 operation: "process_priority",
             });
         }
-        if let Some(p) = guard.running_processes.get(&pid).copied() {
-            Ok(p)
+        if let Some(info) = guard.running_processes.get(&pid) {
+            Ok(info.priority)
         } else if guard.auto_register_pids && pid > 0 {
             Ok(ProcessPriority::Normal)
         } else {
@@ -351,6 +403,39 @@ impl Platform for MockPlatform {
             .lock()
             .map(|g| g.running_processes.contains_key(&pid))
             .unwrap_or(false)
+    }
+
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        let mut guard = self.state.lock().ok()?;
+        if !guard.supported || pid == 0 {
+            return None;
+        }
+        if let Some(info) = guard.running_processes.get(&pid) {
+            return Some(ProcessIdentity {
+                pid,
+                created_at_100ns: info.created_at_100ns,
+                image_name: info.image_name.clone(),
+            });
+        }
+        if guard.auto_register_pids {
+            let ts = guard.next_creation_tick;
+            guard.next_creation_tick += 100;
+            let image_name = Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned());
+            guard.running_processes.insert(
+                pid,
+                MockProcessInfo {
+                    priority: ProcessPriority::Normal,
+                    created_at_100ns: ts,
+                    image_name: image_name.clone(),
+                },
+            );
+            return Some(ProcessIdentity {
+                pid,
+                created_at_100ns: ts,
+                image_name,
+            });
+        }
+        None
     }
 
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {

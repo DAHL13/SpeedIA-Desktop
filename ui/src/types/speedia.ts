@@ -258,6 +258,8 @@ export interface RestoreEntry {
   created_at_unix_ms: number;
   owner_pid: number;
   engine_pid: number | null;
+  engine_process_created_at_100ns?: number | null;
+  engine_image_name?: string | null;
   action: RestoreAction;
 }
 

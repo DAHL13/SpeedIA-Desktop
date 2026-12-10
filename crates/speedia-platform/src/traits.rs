@@ -23,6 +23,30 @@ pub struct PowerPlan {
     pub name: String,
 }
 
+/// Immutable OS-level identity of a running process used to guard against PID recycling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// Process creation timestamp in 100-nanosecond ticks (Win32 `FILETIME` / platform epoch).
+    pub created_at_100ns: u64,
+    /// Full executable image path (or normalized name) reported by the OS.
+    pub image_name: Option<String>,
+}
+
+/// Compares two OS executable image paths/names for identity verification.
+pub fn process_image_matches(actual: &str, expected: &str) -> bool {
+    let a = actual.trim();
+    let e = expected.trim();
+    if a.is_empty() || e.is_empty() {
+        return false;
+    }
+    if cfg!(target_os = "windows") {
+        a.eq_ignore_ascii_case(e)
+    } else {
+        a == e
+    }
+}
+
 /// Abstraction over all OS-specific capabilities (power, process priority, system tray).
 pub trait Platform: Send + Sync {
     /// Short lowercase identifier for this platform adapter (e.g., `"windows"`, `"linux"`, `"macos"`).
@@ -61,6 +85,47 @@ pub trait Platform: Send + Sync {
 
     /// Returns whether an OS process with `pid` is currently alive.
     fn is_process_running(&self, pid: u32) -> bool;
+
+    /// Queries the immutable creation timestamp and executable image of a live process.
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        let _ = pid;
+        None
+    }
+
+    /// Returns `true` only if `pid` is currently alive AND matches any recorded process identity
+    /// (`created_at_100ns` and/or `image_name`), defeating OS PID reuse false positives.
+    fn is_matching_process_running(
+        &self,
+        pid: u32,
+        expected_created_at_100ns: Option<u64>,
+        expected_image_name: Option<&str>,
+    ) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        match (expected_created_at_100ns, expected_image_name) {
+            (None, None) => self.is_process_running(pid),
+            (exp_ts, exp_img) => {
+                let Some(actual) = self.process_identity(pid) else {
+                    return false;
+                };
+                if let Some(ts) = exp_ts
+                    && actual.created_at_100ns != ts
+                {
+                    return false;
+                }
+                if let Some(expected_img) = exp_img {
+                    let Some(actual_img) = actual.image_name.as_deref() else {
+                        return false;
+                    };
+                    if !process_image_matches(actual_img, expected_img) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
 
     /// Reads physical RAM hardware metadata (speed, channels, memory type) from the OS.
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError>;
