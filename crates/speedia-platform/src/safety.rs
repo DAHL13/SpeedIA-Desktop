@@ -157,6 +157,9 @@ impl SystemGuard {
     /// Enables or disables global `dry-run` mode.
     pub fn set_dry_run(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
+            if guard.dry_run != enabled {
+                guard.simulated_pending.clear();
+            }
             guard.dry_run = enabled;
         }
     }
@@ -164,6 +167,19 @@ impl SystemGuard {
     /// Returns whether global `dry-run` mode is enabled.
     pub fn is_dry_run(&self) -> bool {
         self.state.lock().map(|g| g.dry_run).unwrap_or(false)
+    }
+
+    /// Returns the currently configured [`SystemTuningOptions`] preferences.
+    pub fn current_tuning_options(&self) -> SystemTuningOptions {
+        self.state
+            .lock()
+            .map(|g| SystemTuningOptions {
+                switch_power_plan: g.switch_power_plan,
+                switch_power_plan_on_battery: g.switch_power_plan_on_battery,
+                process_priority: g.process_priority,
+                dry_run: g.dry_run,
+            })
+            .unwrap_or_default()
     }
 
     /// Updates persisted user preferences for system tuning and global `dry-run`.
@@ -175,6 +191,9 @@ impl SystemGuard {
         dry_run: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
+            if guard.dry_run != dry_run {
+                guard.simulated_pending.clear();
+            }
             guard.switch_power_plan = switch_power_plan;
             guard.switch_power_plan_on_battery = switch_power_plan_on_battery;
             guard.process_priority = process_priority;
@@ -225,6 +244,9 @@ impl SystemGuard {
 
         if let Ok(mut guard) = self.state.lock() {
             guard.runtime_warnings.clear();
+            if !effective_dry_run {
+                guard.simulated_pending.clear();
+            }
         }
 
         if effective_dry_run {
@@ -753,45 +775,16 @@ impl SystemGuard {
     }
 
     /// Restores all pending changes from `restore.json` in reverse order on normal stop/exit.
+    ///
+    /// Always restores any real journal entries owned by this session even if `dry_run` was
+    /// toggled on after applying changes, preventing Windows from being left altered.
     pub fn restore_all(&self) -> RestoreReport {
         let _io = self.io_lock.lock();
-        if self.is_dry_run() {
-            let simulated = if let Ok(mut guard) = self.state.lock() {
-                std::mem::take(&mut guard.simulated_pending)
-            } else {
-                Vec::new()
-            };
-
-            if !simulated.is_empty() {
-                let records: Vec<DryRunRecord> = simulated
-                    .into_iter()
-                    .rev()
-                    .map(|desc| DryRunRecord {
-                        timestamp_unix_ms: now_unix_ms(),
-                        phase: DryRunPhase::Restore,
-                        description: format!("[dry-run] {desc}"),
-                    })
-                    .collect();
-
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.dry_run_log.extend(records.clone());
-                    guard.last_applied = None;
-                }
-
-                return RestoreReport {
-                    restored_actions: Vec::new(),
-                    warnings: vec![SafetyWarning {
-                        code: SafetyWarningCode::DryRunSimulated,
-                        message:
-                            "Dry-run mode active: simulated restoration without modifying Windows."
-                                .to_owned(),
-                    }],
-                    dry_run: true,
-                    dry_run_records: records,
-                    remaining_entries: 0,
-                };
-            }
-        }
+        let simulated = if let Ok(mut guard) = self.state.lock() {
+            std::mem::take(&mut guard.simulated_pending)
+        } else {
+            Vec::new()
+        };
 
         let _file_lock = match JournalFileLock::acquire(&self.journal_path) {
             Ok(lock) => lock,
@@ -821,13 +814,6 @@ impl SystemGuard {
             }
         };
 
-        if journal.is_empty() {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.last_applied = None;
-            }
-            return RestoreReport::default();
-        }
-
         let owner_pid = std::process::id();
         let (owned, foreign): (Vec<RestoreEntry>, Vec<RestoreEntry>) = journal
             .entries
@@ -835,6 +821,36 @@ impl SystemGuard {
             .partition(|entry| entry.owned_by(owner_pid, &self.session_id));
 
         if owned.is_empty() {
+            if self.is_dry_run() && !simulated.is_empty() {
+                let records: Vec<DryRunRecord> = simulated
+                    .into_iter()
+                    .rev()
+                    .map(|desc| DryRunRecord {
+                        timestamp_unix_ms: now_unix_ms(),
+                        phase: DryRunPhase::Restore,
+                        description: format!("[dry-run] {desc}"),
+                    })
+                    .collect();
+
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.dry_run_log.extend(records.clone());
+                    guard.last_applied = None;
+                }
+
+                return RestoreReport {
+                    restored_actions: Vec::new(),
+                    warnings: vec![SafetyWarning {
+                        code: SafetyWarningCode::DryRunSimulated,
+                        message:
+                            "Dry-run mode active: simulated restoration without modifying Windows."
+                                .to_owned(),
+                    }],
+                    dry_run: true,
+                    dry_run_records: records,
+                    remaining_entries: foreign.len(),
+                };
+            }
+
             if let Ok(mut guard) = self.state.lock() {
                 guard.last_applied = None;
             }
@@ -1855,6 +1871,51 @@ mod tests {
 
         let _ = guard_b.restore_all();
         let _ = guard_a.restore_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggling_dry_run_mid_session_never_skips_real_windows_restoration() {
+        let (dir, journal_path) = temp_journal("dry_run_desync");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(7171, ProcessPriority::Normal);
+
+        // 1. Start in dry-run mode (populates simulated_pending).
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), true);
+        guard.apply_for_engine(7171, &SystemTuningOptions::default());
+
+        // 2. Disable dry-run and stop.
+        guard.set_dry_run(false);
+        let _ = guard.restore_all();
+
+        // 3. Start in real mode: Windows switches to High Performance and writes restore.json.
+        guard.apply_for_engine(7171, &SystemTuningOptions::default());
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+        );
+        assert!(journal_path.is_file());
+
+        // 4. Enable dry-run before stopping.
+        guard.set_dry_run(true);
+
+        // 5. Stop: real changes in restore.json MUST still be reverted in Windows!
+        let report = guard.restore_all();
+        assert_eq!(
+            report.remaining_entries, 0,
+            "real journal entries must be restored even if dry_run was enabled afterwards"
+        );
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+            "Windows must be restored to Balanced even if dry_run was toggled on"
+        );
+        assert_eq!(
+            platform.recorded_priority(7171),
+            Some(ProcessPriority::Normal)
+        );
+        assert!(!journal_path.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

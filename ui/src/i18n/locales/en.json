@@ -226,6 +226,7 @@
     "switchPlanLabel": "Switch to High Performance power plan while running",
     "switchPlanOnBatteryLabel": "Also allow switching power plan while on battery",
     "dryRunLabel": "Dry-run mode (log changes without modifying Windows)",
+    "dryRunLockedWhileRunning": "stop engine first to change",
     "pendingEntriesHeading": "Pending Restore Entries",
     "journalEntryPower": "Power plan: restore '{{originalName}}' ({{originalId}}) from {{targetId}}",
     "journalEntryPriority": "Process priority: PID {{pid}} ({{original}} -> {{target}})",

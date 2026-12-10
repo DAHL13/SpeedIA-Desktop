@@ -1675,6 +1675,12 @@ function App() {
 
           <SystemSafetyPanel
             safety={safety}
+            engineActive={
+              snapshot !== null &&
+              (snapshot.status.state === "starting" ||
+                snapshot.status.state === "running" ||
+                snapshot.status.state === "unhealthy")
+            }
             onSafetyChange={setSafety}
             onRefresh={loadSafety}
           />

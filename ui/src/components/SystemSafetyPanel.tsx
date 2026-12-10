@@ -12,6 +12,7 @@ import type {
 
 interface SystemSafetyPanelProps {
   safety: SystemSafetySnapshot | null;
+  engineActive: boolean;
   onSafetyChange: (next: SystemSafetySnapshot) => void;
   onRefresh: () => Promise<void>;
 }
@@ -33,6 +34,7 @@ function formatJournalEntry(entry: RestoreEntry, t: TFunction): string {
 
 export function SystemSafetyPanel({
   safety,
+  engineActive,
   onSafetyChange,
   onRefresh,
 }: SystemSafetyPanelProps) {
@@ -227,7 +229,8 @@ export function SystemSafetyPanel({
               <label className="checkbox-row">
                 <input
                   type="checkbox"
-                  disabled={saving}
+                  disabled={saving || engineActive}
+                  title={engineActive ? t("safety.dryRunLockedWhileRunning") : undefined}
                   checked={safety.dry_run}
                   onChange={(e) =>
                     void updateSettings(
@@ -238,7 +241,10 @@ export function SystemSafetyPanel({
                     )
                   }
                 />
-                <span>{t("safety.dryRunLabel")}</span>
+                <span>
+                  {t("safety.dryRunLabel")}
+                  {engineActive ? ` (${t("safety.dryRunLockedWhileRunning")})` : ""}
+                </span>
               </label>
             </div>
           </div>

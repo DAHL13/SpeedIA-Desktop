@@ -1200,6 +1200,7 @@ fn start_engine_blocking(
     settings_lock: &Mutex<()>,
     config: EngineConfig,
     mut options: LifecycleOptions,
+    priority_override: Option<ProcessPriority>,
 ) -> Result<EngineRuntimeSnapshot, String> {
     ensure_tuner_not_running(tuner)?;
     config.validate().map_err(|err| err.to_string())?;
@@ -1217,7 +1218,10 @@ fn start_engine_blocking(
         settings.max_restart_attempts = options.auto_restart.max_attempts;
         settings.switch_power_plan = options.system_tuning.switch_power_plan;
         settings.switch_power_plan_on_battery = options.system_tuning.switch_power_plan_on_battery;
-        settings.process_priority = options.system_tuning.process_priority;
+        // Preserve the user's global priority preference when a profile supplies a per-launch override.
+        if priority_override.is_none() {
+            settings.process_priority = options.system_tuning.process_priority;
+        }
         settings.system_dry_run = options.system_tuning.dry_run || guard.is_dry_run();
         if !config.model_path.trim().is_empty() {
             settings.last_model_path = Some(PathBuf::from(&config.model_path));
@@ -1237,7 +1241,7 @@ fn start_engine_blocking(
     options.system_tuning = SystemTuningOptions {
         switch_power_plan: settings.switch_power_plan,
         switch_power_plan_on_battery: settings.switch_power_plan_on_battery,
-        process_priority: settings.process_priority,
+        process_priority: priority_override.unwrap_or(settings.process_priority),
         dry_run: options.system_tuning.dry_run || settings.system_dry_run,
     };
 
@@ -1267,6 +1271,7 @@ async fn start_engine(
             &settings_lock,
             config,
             options,
+            None,
         )?;
         let _ = app_handle.emit("system://safety-updated", guard.snapshot());
         Ok(snap)
@@ -1287,13 +1292,22 @@ async fn stop_engine(
 
 #[tauri::command]
 async fn restart_engine(
+    app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineRuntimeSnapshot, String> {
+    let paths = state.paths.clone();
     let manager = Arc::clone(&state.manager);
+    let guard = Arc::clone(&state.system_guard);
     let tuner = Arc::clone(&state.tuner);
     tauri::async_runtime::spawn_blocking(move || {
         ensure_tuner_not_running(&tuner)?;
-        manager.restart().map_err(|err| err.to_string())
+        let settings = load_settings_checked(&paths);
+        let options = lifecycle_options_from_settings(&settings, &guard);
+        let snap = manager
+            .restart_with_options(options)
+            .map_err(|err| err.to_string())?;
+        let _ = app_handle.emit("system://safety-updated", guard.snapshot());
+        Ok(snap)
     })
     .await
     .map_err(|err| format!("Engine restart task failed: {err}"))?
@@ -1339,9 +1353,19 @@ async fn update_system_safety_settings(
     dry_run: bool,
 ) -> Result<SystemSafetySnapshot, String> {
     let paths = state.paths.clone();
+    let manager = Arc::clone(&state.manager);
     let guard = Arc::clone(&state.system_guard);
     let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
+        let engine_active = matches!(
+            manager.snapshot().status,
+            EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
+        );
+        if engine_active && dry_run != guard.is_dry_run() {
+            return Err(
+                "Stop the running inference server before changing dry-run mode.".to_owned(),
+            );
+        }
         let allow_on_battery = {
             let _guard = lock_unpoisoned(&settings_lock);
             let mut settings = load_settings_checked(&paths);
@@ -1690,7 +1714,7 @@ async fn launch_with_profile(
     profile_id: String,
     model_path: String,
     config_override: Option<EngineConfig>,
-    mut options: LifecycleOptions,
+    options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
 
@@ -1728,6 +1752,7 @@ async fn launch_with_profile(
             None => resolve_profile_launch_config(&temp_state, &canonical, &model, &bin)?,
         };
 
+        let mut priority_override = None;
         if !has_override
             && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
             && let Ok(model_info) = read_model_info(&model)
@@ -1750,7 +1775,7 @@ async fn launch_with_profile(
                     .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
                 && light.recommended_priority == ProcessPriority::Normal
             {
-                options.system_tuning.process_priority = ProcessPriority::Normal;
+                priority_override = Some(ProcessPriority::Normal);
             }
         }
 
@@ -1762,6 +1787,7 @@ async fn launch_with_profile(
             &temp_state.settings_io_lock,
             config,
             options,
+            priority_override,
         )?;
 
         sync_tray_from_state(&temp_state, &store);
@@ -2698,6 +2724,7 @@ mod tests {
             &state.settings_io_lock,
             bad_cfg,
             LifecycleOptions::default(),
+            None,
         );
         assert!(res.is_err());
 
@@ -2911,7 +2938,8 @@ mod tests {
                     &state.tuner,
                     &state.settings_io_lock,
                     valid_cfg.clone(),
-                    bad_opts
+                    bad_opts,
+                    None,
                 )
                 .is_err(),
                 "unbounded LifecycleOptions must be rejected"
@@ -3010,6 +3038,7 @@ mod tests {
             &state.settings_io_lock,
             EngineConfig::new("model.gguf"),
             LifecycleOptions::default(),
+            None,
         )
         .expect_err("server launch must be blocked while tuner is running");
         assert!(
@@ -3051,5 +3080,55 @@ mod tests {
         assert_eq!(snap.state, TunerStateKind::Failed);
         assert!(snap.error.is_some());
         assert!(tuner.cancel_flag.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn lightweight_priority_override_does_not_overwrite_global_engine_settings() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_h09_prio_override_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let dummy_bin = root.join(server_exe_name());
+        std::fs::write(&dummy_bin, b"not-a-real-exe").expect("write dummy bin");
+        let mut initial = EngineSettings {
+            custom_binary_path: Some(dummy_bin),
+            process_priority: ProcessPriority::High,
+            ..EngineSettings::default()
+        };
+        initial.port = 18099;
+        save_settings(&paths, &initial).expect("save initial settings");
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+        let mut opts = LifecycleOptions::default();
+        opts.system_tuning.process_priority = ProcessPriority::High;
+
+        let _ = start_engine_blocking(
+            &state.paths,
+            &state.manager,
+            &state.system_guard,
+            &state.tuner,
+            &state.settings_io_lock,
+            EngineConfig::new("light.gguf"),
+            opts,
+            Some(ProcessPriority::Normal),
+        );
+
+        let persisted = speedia_engine::load_settings(&paths).expect("reload settings");
+        assert_eq!(
+            persisted.process_priority,
+            ProcessPriority::High,
+            "profile priority override must NOT overwrite global process_priority in engine.json"
+        );
+        assert_eq!(
+            state.system_guard.current_tuning_options().process_priority,
+            ProcessPriority::High
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

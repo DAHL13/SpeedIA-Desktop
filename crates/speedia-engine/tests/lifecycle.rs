@@ -768,3 +768,49 @@ fn start_fails_fast_when_port_is_occupied_and_idle_timeout_suspends_when_slots_5
     manager.stop().expect("stop");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn restart_refreshes_updated_system_guard_preferences() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("h09_restart_refresh");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = EngineManager::with_system_guard(paths.clone(), guard.clone());
+
+    let mut cfg = EngineConfig::new("restart_prefs.gguf");
+    cfg.port = free_loopback_port();
+    let first = manager
+        .start(bin, cfg, LifecycleOptions::default())
+        .expect("start");
+    let first_pid = first.pid.expect("first pid");
+    assert_eq!(
+        platform.recorded_priority(first_pid),
+        Some(ProcessPriority::AboveNormal)
+    );
+
+    // Update user preferences to High priority and switch_power_plan = false, then call restart().
+    guard.set_preferences(false, false, ProcessPriority::High, false);
+    let restarted = manager
+        .restart()
+        .expect("restart with refreshed preferences");
+    let second_pid = restarted.pid.expect("second pid");
+    assert_eq!(
+        platform.recorded_priority(second_pid),
+        Some(ProcessPriority::High),
+        "restart() must apply updated process_priority from SystemGuard"
+    );
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+        "restart() must respect updated switch_power_plan = false"
+    );
+
+    manager.stop().expect("stop");
+    let _ = std::fs::remove_dir_all(&root);
+}

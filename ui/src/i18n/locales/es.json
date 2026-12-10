@@ -226,6 +226,7 @@
     "switchPlanLabel": "Cambiar al plan de Alto rendimiento mientras el motor está activo",
     "switchPlanOnBatteryLabel": "Permitir también el cambio de plan de energía con batería",
     "dryRunLabel": "Modo dry-run (registrar cambios sin modificar Windows)",
+    "dryRunLockedWhileRunning": "detén el motor primero para cambiar",
     "pendingEntriesHeading": "Entradas pendientes de restauración",
     "journalEntryPower": "Plan de energía: restaurar '{{originalName}}' ({{originalId}}) desde {{targetId}}",
     "journalEntryPriority": "Prioridad de proceso: PID {{pid}} ({{original}} -> {{target}})",

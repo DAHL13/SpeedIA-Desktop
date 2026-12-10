@@ -487,13 +487,14 @@ impl EngineManager {
         Ok(snap)
     }
 
-    /// Restarts the engine using the last active binary, configuration, and lifecycle options.
+    /// Restarts the engine using the last active binary and configuration while refreshing
+    /// current system-tuning preferences from [`SystemGuard`].
     pub fn restart(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
         let _lifecycle = self
             .lifecycle_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (binary, config, options) = {
+        let (binary, config, mut options) = {
             let guard = self
                 .state
                 .lock()
@@ -512,6 +513,41 @@ impl EngineManager {
                 })?;
             let options = guard.active_options.clone().unwrap_or_default();
             (binary, config, options)
+        };
+
+        options.system_tuning = self.system_guard.current_tuning_options();
+        self.logs
+            .append(LogStream::System, "Restarting llama-server...");
+        self.start_locked(&binary, config, options)
+    }
+
+    /// Restarts the engine using the last active binary and configuration with fresh `options`.
+    pub fn restart_with_options(
+        &self,
+        options: LifecycleOptions,
+    ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (binary, config) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            let binary = guard
+                .active_binary
+                .clone()
+                .ok_or_else(|| EngineError::NotRunning {
+                    engine: "llama_cpp".to_owned(),
+                })?;
+            let config = guard
+                .active_config
+                .clone()
+                .ok_or_else(|| EngineError::NotRunning {
+                    engine: "llama_cpp".to_owned(),
+                })?;
+            (binary, config)
         };
 
         self.logs
