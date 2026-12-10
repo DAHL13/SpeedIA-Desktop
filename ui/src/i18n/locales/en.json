@@ -382,6 +382,7 @@
     "estimatedTag": "Estimated",
     "showTrials": "Show Trial Log ({{count}})",
     "hideTrials": "Hide Trial Log",
+    "trialsTableLabel": "Benchmark trial log",
     "trialCandidate": "Candidate",
     "trialTg": "Generation",
     "trialPp": "Prompt",

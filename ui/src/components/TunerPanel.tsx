@@ -77,12 +77,13 @@ export function TunerPanel({
     >
       <div className="card-header-row">
         <div>
-          <h3
-            id={compact ? undefined : "tuner-heading"}
-            className={compact ? "subsection-title" : "card-title"}
-          >
-            {t("tuner.heading")}
-          </h3>
+          {compact ? (
+            <h3 className="subsection-title">{t("tuner.heading")}</h3>
+          ) : (
+            <h2 id="tuner-heading" className="card-title">
+              {t("tuner.heading")}
+            </h2>
+          )}
           <p className={compact ? "note-muted" : "card-muted"}>
             {t("tuner.description")}
           </p>
@@ -395,7 +396,12 @@ export function TunerPanel({
               </button>
 
               {showTrials && (
-                <div className="table-scroll">
+                <div
+                  className="diff-table-wrap"
+                  tabIndex={0}
+                  role="region"
+                  aria-label={t("tuner.trialsTableLabel")}
+                >
                   <table className="diff-table">
                     <thead>
                       <tr>

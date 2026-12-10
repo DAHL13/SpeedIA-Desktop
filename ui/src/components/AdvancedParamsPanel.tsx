@@ -414,6 +414,13 @@ export function AdvancedParamsPanel({
               const value = getConfigParamValue(draftConfig, param.id);
               const supported = isParamSupported(param, supportedFlags);
               const inputId = `catalog-param-${param.id}`;
+              const nameId = `${inputId}-name`;
+              const enabledId = `${inputId}-enabled`;
+              const descId = `${inputId}-desc`;
+              const unsupportedId = `${inputId}-unsupported`;
+              const describedBy = supported
+                ? descId
+                : `${descId} ${unsupportedId}`;
 
               return (
                 <div
@@ -425,20 +432,29 @@ export function AdvancedParamsPanel({
                   }
                 >
                   <div className="catalog-param-header">
-                    <label className="catalog-param-label" htmlFor={inputId}>
-                      <span>{param.label[lang]}</span>
-                      <code className="flag-pill">{param.flag}</code>
-                    </label>
+                    {param.param_type === "boolean" ? (
+                      <span id={nameId} className="catalog-param-label">
+                        <span>{param.label[lang]}</span>
+                        <code className="flag-pill">{param.flag}</code>
+                      </span>
+                    ) : (
+                      <label className="catalog-param-label" htmlFor={inputId}>
+                        <span>{param.label[lang]}</span>
+                        <code className="flag-pill">{param.flag}</code>
+                      </label>
+                    )}
                     <span className={riskBadgeClass(param.risk)}>
                       {t(`catalog.risk.${param.risk}`)}
                     </span>
                   </div>
 
                   {param.param_type === "boolean" && (
-                    <label className="checkbox-row">
+                    <label className="checkbox-row" htmlFor={inputId}>
                       <input
                         id={inputId}
                         type="checkbox"
+                        aria-labelledby={`${nameId} ${enabledId}`}
+                        aria-describedby={describedBy}
                         checked={Boolean(value)}
                         onChange={(e) =>
                           onDraftChange(
@@ -450,7 +466,7 @@ export function AdvancedParamsPanel({
                           )
                         }
                       />
-                      <span>{t("catalog.enabledLabel")}</span>
+                      <span id={enabledId}>{t("catalog.enabledLabel")}</span>
                     </label>
                   )}
 
@@ -459,6 +475,7 @@ export function AdvancedParamsPanel({
                       id={inputId}
                       type="number"
                       className="text-input"
+                      aria-describedby={describedBy}
                       min={param.range?.min}
                       max={param.range?.max}
                       step={param.range?.step ?? 1}
@@ -490,6 +507,7 @@ export function AdvancedParamsPanel({
                     <select
                       id={inputId}
                       className="select-input"
+                      aria-describedby={describedBy}
                       value={typeof value === "string" ? value : ""}
                       onChange={(e) =>
                         onDraftChange(
@@ -517,6 +535,7 @@ export function AdvancedParamsPanel({
                       id={inputId}
                       type="text"
                       className="text-input mono-text"
+                      aria-describedby={describedBy}
                       placeholder=".ffn_.*_exps.=CPU"
                       value={
                         Array.isArray(value) ? value.join(", ") : ""
@@ -533,10 +552,12 @@ export function AdvancedParamsPanel({
                     />
                   )}
 
-                  <p className="note-muted">{param.description[lang]}</p>
+                  <p id={descId} className="note-muted">
+                    {param.description[lang]}
+                  </p>
 
                   {!supported && (
-                    <p className="param-unsupported-note">
+                    <p id={unsupportedId} className="param-unsupported-note">
                       {t("catalog.unsupportedFlagNote", { flag: param.flag })}
                     </p>
                   )}
@@ -560,7 +581,11 @@ export function AdvancedParamsPanel({
             {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
           </button>
         </div>
-        <pre className="command-box">
+        <pre
+          className="command-box"
+          tabIndex={0}
+          aria-label={t("engine.commandHeading")}
+        >
           {commandLine || t("engine.commandEmpty")}
         </pre>
 

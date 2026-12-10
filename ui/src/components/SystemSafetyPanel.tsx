@@ -303,7 +303,12 @@ export function SystemSafetyPanel({
                 {t("safety.clearDryRunLog")}
               </button>
             </div>
-            <div className="dry-run-log">
+            <div
+              className="dry-run-log"
+              tabIndex={0}
+              role="region"
+              aria-label={t("safety.dryRunLogHeading")}
+            >
               {safety.dry_run_log.map((rec, idx) => (
                 <div key={`${rec.timestamp_unix_ms}-${idx}`} className="log-line">
                   {rec.description}

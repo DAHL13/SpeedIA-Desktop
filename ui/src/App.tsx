@@ -156,6 +156,11 @@ function App() {
   const currentLang: SupportedLanguage =
     i18n.resolvedLanguage === "es" ? "es" : "en";
 
+  useEffect(() => {
+    document.documentElement.lang = currentLang;
+    document.title = `${t("app.title")} — ${t("app.subtitle")}`;
+  }, [currentLang, t]);
+
   const selectedEngine = useMemo(
     () => engines.find((e) => e.id === selectedEngineId) ?? engines[0] ?? null,
     [engines, selectedEngineId],

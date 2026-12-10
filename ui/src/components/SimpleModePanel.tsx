@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
@@ -17,6 +17,7 @@ import type {
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
+import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
 import { formatTokensPerSec } from "../utils/tuner";
 import { TunerPanel } from "./TunerPanel";
@@ -130,6 +131,7 @@ export function SimpleModePanel({
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
+  const profileRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
   const isActive =
@@ -140,6 +142,10 @@ export function SimpleModePanel({
   const builtinProfiles = useMemo(
     () => (profilesResponse?.profiles ?? []).filter((r) => r.profile.builtin),
     [profilesResponse],
+  );
+  const selectedBuiltinIndex = useMemo(
+    () => builtinProfiles.findIndex((item) => item.profile.id === activeProfileId),
+    [builtinProfiles, activeProfileId],
   );
   const customProfiles = useMemo(
     () => (profilesResponse?.profiles ?? []).filter((r) => !r.profile.builtin),
@@ -494,18 +500,36 @@ export function SimpleModePanel({
         </div>
 
         <div className="profile-card-grid" role="radiogroup" aria-label={t("simple.step2Heading")}>
-          {builtinProfiles.map((entry) => {
+          {builtinProfiles.map((entry, idx) => {
             const selected = entry.profile.id === activeProfileId;
             return (
               <button
                 key={entry.profile.id}
+                ref={(el) => {
+                  profileRadioRefs.current[idx] = el;
+                }}
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={getRadioTabIndex(idx, selectedBuiltinIndex)}
                 className={
                   selected ? "profile-card profile-card-active" : "profile-card"
                 }
                 onClick={() => void onSelectProfile(entry.profile.id)}
+                onKeyDown={(e) => {
+                  const nextIdx = getNextRadioIndex(
+                    idx,
+                    builtinProfiles.length,
+                    e.key,
+                  );
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  const nextEntry = builtinProfiles[nextIdx];
+                  if (nextEntry) {
+                    profileRadioRefs.current[nextIdx]?.focus();
+                    void onSelectProfile(nextEntry.profile.id);
+                  }
+                }}
               >
                 <div className="profile-card-top">
                   <strong>{getProfileTitle(entry)}</strong>
@@ -698,7 +722,11 @@ export function SimpleModePanel({
               {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
             </button>
           </div>
-          <pre className="command-box">
+          <pre
+            className="command-box"
+            tabIndex={0}
+            aria-label={t("engine.commandHeading")}
+          >
             {displayedCommand || t("engine.commandEmpty")}
           </pre>
 
@@ -751,7 +779,13 @@ export function SimpleModePanel({
             )}
           </div>
           {showLogs && (
-            <div className="log-viewer" role="log" aria-live="polite">
+            <div
+              className="log-viewer"
+              role="log"
+              aria-live="polite"
+              tabIndex={0}
+              aria-label={t("engine.logsHeading")}
+            >
               {logs.length === 0 ? (
                 <span className="card-muted">{t("engine.noLogs")}</span>
               ) : (

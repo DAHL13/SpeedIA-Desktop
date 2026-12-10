@@ -382,6 +382,7 @@
     "estimatedTag": "Estimado",
     "showTrials": "Ver detalle de pruebas ({{count}})",
     "hideTrials": "Ocultar detalle de pruebas",
+    "trialsTableLabel": "Registro de pruebas de rendimiento",
     "trialCandidate": "Candidato",
     "trialTg": "Generación",
     "trialPp": "Lectura",

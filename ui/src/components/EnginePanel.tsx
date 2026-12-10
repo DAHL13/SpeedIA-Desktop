@@ -489,7 +489,14 @@ export function EnginePanel({
             </p>
           )}
 
-          <div ref={logBoxRef} className="log-viewer" role="log" aria-live="polite">
+          <div
+            ref={logBoxRef}
+            className="log-viewer"
+            role="log"
+            aria-live="polite"
+            tabIndex={0}
+            aria-label={t("engine.logsHeading")}
+          >
             {logs.length === 0 ? (
               <span className="card-muted">{t("engine.noLogs")}</span>
             ) : (
