@@ -40,6 +40,7 @@ import {
   formatPercent,
   formatQuantization,
   formatTokens,
+  sanitizeDisplayText,
 } from "./utils/format";
 
 type AppMode = "simple" | "advanced";
@@ -904,7 +905,11 @@ function App() {
         !safety.recovery_dismissed && (
           <section className="recovery-banner" role="alert">
             <div className="recovery-banner-header">
-              <strong>{t("recovery.title")}</strong>
+              <strong>
+                {safety.last_recovery.journal_error
+                  ? t("recovery.corruptTitle")
+                  : t("recovery.title")}
+              </strong>
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -914,11 +919,15 @@ function App() {
               </button>
             </div>
             <p className="recovery-banner-body">
-              {safety.last_recovery.dry_run
-                ? t("recovery.dryRunMessage")
-                : safety.last_recovery.recovered
-                  ? t("recovery.recoveredMessage")
-                  : t("recovery.pendingMessage")}
+              {safety.last_recovery.journal_error
+                ? t("recovery.corruptMessage", {
+                    error: sanitizeDisplayText(safety.last_recovery.journal_error),
+                  })
+                : safety.last_recovery.dry_run
+                  ? t("recovery.dryRunMessage")
+                  : safety.last_recovery.recovered
+                    ? t("recovery.recoveredMessage")
+                    : t("recovery.pendingMessage")}
             </p>
             {safety.last_recovery.restored_actions.length > 0 && (
               <ul className="warning-list">

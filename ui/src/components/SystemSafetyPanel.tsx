@@ -9,6 +9,7 @@ import type {
   SafetyWarning,
   SystemSafetySnapshot,
 } from "../types/speedia";
+import { sanitizeDisplayText } from "../utils/format";
 
 interface SystemSafetyPanelProps {
   safety: SystemSafetySnapshot | null;
@@ -145,7 +146,9 @@ export function SystemSafetyPanel({
           <div className="status-item">
             <dt>{t("safety.journalStatus")}</dt>
             <dd>
-              {safety.pending_journal_entries.length === 0 ? (
+              {safety.journal_error ? (
+                <span className="badge badge-err">{t("safety.journalCorrupt")}</span>
+              ) : safety.pending_journal_entries.length === 0 ? (
                 <span className="badge badge-ok">{t("safety.journalClean")}</span>
               ) : (
                 <span className="badge badge-warn">
@@ -157,6 +160,14 @@ export function SystemSafetyPanel({
             </dd>
           </div>
         </dl>
+
+        {safety.journal_error && (
+          <p className="error-banner" role="alert">
+            {t("safety.journalCorruptDetail", {
+              error: sanitizeDisplayText(safety.journal_error),
+            })}
+          </p>
+        )}
 
         <p className="note-muted mono-text">
           {t("safety.journalPathLabel")}: {safety.journal_path}

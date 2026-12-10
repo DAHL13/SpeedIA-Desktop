@@ -297,6 +297,7 @@ export interface RecoveryReport {
   warnings: SafetyWarning[];
   dry_run_records: DryRunRecord[];
   remaining_entries: number;
+  journal_error?: string | null;
 }
 
 export interface SystemSafetySnapshot {
@@ -312,6 +313,7 @@ export interface SystemSafetySnapshot {
   dry_run: boolean;
   journal_path: string;
   pending_journal_entries: RestoreEntry[];
+  journal_error?: string | null;
   last_applied: SystemTuningOutcome | null;
   last_recovery: RecoveryReport | null;
   recovery_dismissed: boolean;

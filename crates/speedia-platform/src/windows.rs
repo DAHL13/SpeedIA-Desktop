@@ -310,10 +310,11 @@ mod win32_impl {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
-        ABOVE_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessTimes, HIGH_PRIORITY_CLASS,
-        NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE,
-        QueryFullProcessImageNameW, SetPriorityClass, WaitForSingleObject,
+        ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+        GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetPriorityClass,
+        WaitForSingleObject,
     };
     use windows::core::PWSTR;
     use wmi::WMIConnection;
@@ -588,6 +589,32 @@ mod win32_impl {
         Ok(())
     }
 
+    pub(super) fn map_win32_priority_class(
+        raw_class: u32,
+    ) -> Result<ProcessPriority, PlatformError> {
+        if raw_class == HIGH_PRIORITY_CLASS.0 {
+            Ok(ProcessPriority::High)
+        } else if raw_class == ABOVE_NORMAL_PRIORITY_CLASS.0 {
+            Ok(ProcessPriority::AboveNormal)
+        } else if raw_class == NORMAL_PRIORITY_CLASS.0 {
+            Ok(ProcessPriority::Normal)
+        } else if raw_class == BELOW_NORMAL_PRIORITY_CLASS.0 {
+            Err(PlatformError::InvalidState(
+                "process has BELOW_NORMAL_PRIORITY_CLASS (below SpeedIA's managed priority levels)"
+                    .to_owned(),
+            ))
+        } else if raw_class == IDLE_PRIORITY_CLASS.0 {
+            Err(PlatformError::InvalidState(
+                "process has IDLE_PRIORITY_CLASS (below SpeedIA's managed priority levels)"
+                    .to_owned(),
+            ))
+        } else {
+            Err(PlatformError::InvalidState(format!(
+                "process has unsupported Win32 priority class 0x{raw_class:08x}"
+            )))
+        }
+    }
+
     pub fn query_process_priority(pid: u32) -> Result<ProcessPriority, PlatformError> {
         if pid == 0 {
             return Err(PlatformError::InvalidState(
@@ -610,13 +637,7 @@ mod win32_impl {
             )));
         }
 
-        if raw_class == HIGH_PRIORITY_CLASS.0 {
-            Ok(ProcessPriority::High)
-        } else if raw_class == ABOVE_NORMAL_PRIORITY_CLASS.0 {
-            Ok(ProcessPriority::AboveNormal)
-        } else {
-            Ok(ProcessPriority::Normal)
-        }
+        map_win32_priority_class(raw_class)
     }
 
     pub fn check_process_running(pid: u32) -> bool {
@@ -1041,5 +1062,39 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
             "expected .exe image name, got {:?}",
             identity.image_name
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn map_win32_priority_class_distinguishes_below_normal_and_idle() {
+        use windows::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+            IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        };
+
+        assert_eq!(
+            win32_impl::map_win32_priority_class(NORMAL_PRIORITY_CLASS.0).unwrap(),
+            ProcessPriority::Normal
+        );
+        assert_eq!(
+            win32_impl::map_win32_priority_class(ABOVE_NORMAL_PRIORITY_CLASS.0).unwrap(),
+            ProcessPriority::AboveNormal
+        );
+        assert_eq!(
+            win32_impl::map_win32_priority_class(HIGH_PRIORITY_CLASS.0).unwrap(),
+            ProcessPriority::High
+        );
+        assert!(matches!(
+            win32_impl::map_win32_priority_class(BELOW_NORMAL_PRIORITY_CLASS.0),
+            Err(PlatformError::InvalidState(_))
+        ));
+        assert!(matches!(
+            win32_impl::map_win32_priority_class(IDLE_PRIORITY_CLASS.0),
+            Err(PlatformError::InvalidState(_))
+        ));
+        assert!(matches!(
+            win32_impl::map_win32_priority_class(0x0000_0100),
+            Err(PlatformError::InvalidState(_))
+        ));
     }
 }

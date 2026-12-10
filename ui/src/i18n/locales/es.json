@@ -197,6 +197,8 @@
   },
   "recovery": {
     "title": "Ajustes del sistema restaurados tras un cierre inesperado",
+    "corruptTitle": "No se pudo leer el journal de restauración",
+    "corruptMessage": "SpeedIA no pudo leer restore.json ({{error}}). Revisa tu plan de energía de Windows y el estado de seguridad abajo.",
     "recoveredMessage": "SpeedIA detectó cambios pendientes de una sesión anterior que no se cerró correctamente y restauró los ajustes originales del sistema.",
     "pendingMessage": "SpeedIA detectó entradas pendientes en el journal de restauración de una sesión anterior. Revisa el estado de seguridad abajo.",
     "dryRunMessage": "Modo dry-run activo: se simuló la recuperación de entradas pendientes sin modificar Windows.",
@@ -213,6 +215,8 @@
     "highPerfMissing": "No disponible (Modern Standby)",
     "journalStatus": "Journal de restauración",
     "journalClean": "Limpio (sin cambios pendientes)",
+    "journalCorrupt": "Dañado / ilegible",
+    "journalCorruptDetail": "No se pudo leer restore.json: {{error}}",
     "journalPendingCount": "{{count}} restauración(es) pendiente(s)",
     "journalPathLabel": "Archivo de journal",
     "controlsHeading": "Controles de ajuste y dry-run",

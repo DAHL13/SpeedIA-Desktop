@@ -59,6 +59,8 @@ pub struct RecoveryReport {
     pub warnings: Vec<SafetyWarning>,
     pub dry_run_records: Vec<DryRunRecord>,
     pub remaining_entries: usize,
+    #[serde(default)]
+    pub journal_error: Option<String>,
 }
 
 /// Complete serializable snapshot of system integration & safety state for the UI and CLI.
@@ -76,6 +78,8 @@ pub struct SystemSafetySnapshot {
     pub dry_run: bool,
     pub journal_path: PathBuf,
     pub pending_journal_entries: Vec<RestoreEntry>,
+    #[serde(default)]
+    pub journal_error: Option<String>,
     pub last_applied: Option<SystemTuningOutcome>,
     pub last_recovery: Option<RecoveryReport>,
     pub recovery_dismissed: bool,
@@ -392,7 +396,19 @@ impl SystemGuard {
                                             }
                                             Err(err) => {
                                                 journal.remove_by_id(&entry_id);
-                                                let _ = journal.save_to_path(&self.journal_path);
+                                                if let Err(rollback_err) =
+                                                    journal.save_to_path(&self.journal_path)
+                                                {
+                                                    warn!(
+                                                        "Failed to roll back restore journal entry '{entry_id}' after power plan switch error: {rollback_err}"
+                                                    );
+                                                    outcome.warnings.push(SafetyWarning {
+                                                        code: SafetyWarningCode::PowerPlanSwitchFailed,
+                                                        message: format!(
+                                                            "Failed to roll back restore journal after power plan switch error: {rollback_err}"
+                                                        ),
+                                                    });
+                                                }
                                                 outcome.warnings.push(SafetyWarning {
                                                     code: SafetyWarningCode::PowerPlanSwitchFailed,
                                                     message: format!(
@@ -447,15 +463,14 @@ impl SystemGuard {
 
         // 2. Engine process priority adjustment (reversible, never REALTIME).
         if options.process_priority != ProcessPriority::Normal {
-            if let Some(warning) = self.journal_and_apply_priority(
+            if self.journal_and_apply_priority(
                 &mut journal,
                 engine_pid,
                 engine_created_at_100ns,
                 engine_image_name.clone(),
                 options.process_priority,
+                &mut outcome.warnings,
             ) {
-                outcome.warnings.push(warning);
-            } else {
                 outcome.applied_priority = Some(options.process_priority);
             }
         } else {
@@ -620,15 +635,29 @@ impl SystemGuard {
         engine_process_created_at_100ns: Option<u64>,
         engine_image_name: Option<String>,
         target_priority: ProcessPriority,
-    ) -> Option<SafetyWarning> {
+        warnings: &mut Vec<SafetyWarning>,
+    ) -> bool {
         let original_priority = match self.platform.process_priority(engine_pid) {
             Ok(p) => p,
             Err(PlatformError::Unsupported { .. }) => {
-                return Some(SafetyWarning {
+                warnings.push(SafetyWarning {
                     code: SafetyWarningCode::ProcessPriorityUnsupported,
                     message: "Process priority adjustment is not supported on this platform."
                         .to_owned(),
                 });
+                return false;
+            }
+            Err(PlatformError::InvalidState(msg)) => {
+                warn!(
+                    "Skipping priority change for PID {engine_pid} because current priority class is unmanaged: {msg}"
+                );
+                warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::ProcessPriorityFailed,
+                    message: format!(
+                        "Skipped priority change because current process priority cannot be faithfully restored: {msg}"
+                    ),
+                });
+                return false;
             }
             Err(_) => ProcessPriority::Normal,
         };
@@ -651,12 +680,13 @@ impl SystemGuard {
 
         if let Err(err) = journal.save_to_path(&self.journal_path) {
             journal.remove_by_id(&entry_id);
-            return Some(SafetyWarning {
+            warnings.push(SafetyWarning {
                 code: SafetyWarningCode::ProcessPriorityFailed,
                 message: format!(
                     "Skipped priority change because restore journal could not be written: {err}"
                 ),
             });
+            return false;
         }
 
         match self
@@ -668,24 +698,46 @@ impl SystemGuard {
                     "Adjusted engine PID {} priority from '{}' to '{}'",
                     engine_pid, original_priority, target_priority
                 );
-                None
+                true
             }
             Err(PlatformError::Unsupported { .. }) => {
                 journal.remove_by_id(&entry_id);
-                let _ = journal.save_to_path(&self.journal_path);
-                Some(SafetyWarning {
+                if let Err(rollback_err) = journal.save_to_path(&self.journal_path) {
+                    warn!(
+                        "Failed to roll back restore journal entry '{entry_id}' after unsupported priority error: {rollback_err}"
+                    );
+                    warnings.push(SafetyWarning {
+                        code: SafetyWarningCode::ProcessPriorityFailed,
+                        message: format!(
+                            "Failed to roll back restore journal after priority adjustment was unsupported: {rollback_err}"
+                        ),
+                    });
+                }
+                warnings.push(SafetyWarning {
                     code: SafetyWarningCode::ProcessPriorityUnsupported,
                     message: "Process priority adjustment is not supported on this platform."
                         .to_owned(),
-                })
+                });
+                false
             }
             Err(err) => {
                 journal.remove_by_id(&entry_id);
-                let _ = journal.save_to_path(&self.journal_path);
-                Some(SafetyWarning {
+                if let Err(rollback_err) = journal.save_to_path(&self.journal_path) {
+                    warn!(
+                        "Failed to roll back restore journal entry '{entry_id}' after priority error: {rollback_err}"
+                    );
+                    warnings.push(SafetyWarning {
+                        code: SafetyWarningCode::ProcessPriorityFailed,
+                        message: format!(
+                            "Failed to roll back restore journal after priority adjustment failure: {rollback_err}"
+                        ),
+                    });
+                }
+                warnings.push(SafetyWarning {
                     code: SafetyWarningCode::ProcessPriorityFailed,
                     message: format!("Could not set process priority: {err}"),
-                })
+                });
+                false
             }
         }
     }
@@ -759,16 +811,15 @@ impl SystemGuard {
             return warnings;
         }
 
-        if options.process_priority != ProcessPriority::Normal
-            && let Some(warning) = self.journal_and_apply_priority(
+        if options.process_priority != ProcessPriority::Normal {
+            let _ = self.journal_and_apply_priority(
                 &mut journal,
                 new_pid,
                 new_created_at_100ns,
                 new_image_name,
                 options.process_priority,
-            )
-        {
-            warnings.push(warning);
+                &mut warnings,
+            );
         }
 
         warnings
@@ -893,24 +944,40 @@ impl SystemGuard {
                 } => {
                     // Verify action.pid matches the recorded process identity (when available)
                     // and NEVER elevate priority above the process's current priority.
+                    let mut priority_restore_failed = false;
                     if self.platform.is_matching_process_running(
                         *pid,
                         entry.engine_process_created_at_100ns,
                         entry.engine_image_name.as_deref(),
                     ) && let Ok(current_priority) = self.platform.process_priority(*pid)
                         && current_priority > *original_priority
+                        && let Err(err) =
+                            self.platform.set_process_priority(*pid, *original_priority)
                     {
-                        let _ = self.platform.set_process_priority(*pid, *original_priority);
+                        warn!(
+                            "Failed to restore process priority for PID {pid} to '{original_priority}': {err}"
+                        );
+                        report.warnings.push(SafetyWarning {
+                            code: SafetyWarningCode::ProcessPriorityFailed,
+                            message: format!(
+                                "Failed to restore process priority for PID {pid} to '{original_priority}': {err}"
+                            ),
+                        });
+                        priority_restore_failed = true;
                     }
-                    report.restored_actions.push(RestoredActionSummary {
-                        kind: "process_priority".to_owned(),
-                        summary: format!(
-                            "Cleared priority change for PID {pid} (original: {original_priority})"
-                        ),
-                        original_plan_id: None,
-                        original_plan_name: None,
-                        pid: Some(*pid),
-                    });
+                    if priority_restore_failed {
+                        remaining_owned.push(entry);
+                    } else {
+                        report.restored_actions.push(RestoredActionSummary {
+                            kind: "process_priority".to_owned(),
+                            summary: format!(
+                                "Cleared priority change for PID {pid} (original: {original_priority})"
+                            ),
+                            original_plan_id: None,
+                            original_plan_name: None,
+                            pid: Some(*pid),
+                        });
+                    }
                 }
                 RestoreAction::PowerPlan {
                     original_plan_id,
@@ -988,13 +1055,15 @@ impl SystemGuard {
             Ok(lock) => lock,
             Err(err) => {
                 warn!("Could not lock restore journal on startup: {err}");
+                let message = format!("Could not lock restore journal: {err}");
                 let report = RecoveryReport {
                     found_pending_entries: true,
                     recovered: false,
                     warnings: vec![SafetyWarning {
                         code: SafetyWarningCode::PowerPlanRestoreFailed,
-                        message: format!("Could not lock restore journal: {err}"),
+                        message: message.clone(),
                     }],
+                    journal_error: Some(message),
                     ..Default::default()
                 };
                 if let Ok(mut guard) = self.state.lock() {
@@ -1008,13 +1077,15 @@ impl SystemGuard {
             Ok(j) => j,
             Err(err) => {
                 warn!("Could not parse restore journal on startup: {err}");
+                let message = format!("Restore journal is corrupted or unreadable: {err}");
                 let report = RecoveryReport {
                     found_pending_entries: true,
                     recovered: false,
                     warnings: vec![SafetyWarning {
                         code: SafetyWarningCode::PowerPlanRestoreFailed,
-                        message: format!("Restore journal is corrupted or unreadable: {err}"),
+                        message: message.clone(),
                     }],
+                    journal_error: Some(message),
                     ..Default::default()
                 };
                 if let Ok(mut guard) = self.state.lock() {
@@ -1099,6 +1170,7 @@ impl SystemGuard {
                 warnings,
                 dry_run_records: records.clone(),
                 remaining_entries: journal.entries.len(),
+                journal_error: None,
             };
 
             if let Ok(mut guard) = self.state.lock() {
@@ -1191,9 +1263,12 @@ impl SystemGuard {
         report.recovered = !report.restored_actions.is_empty() && report.remaining_entries == 0;
 
         if let Err(err) = journal.save_to_path(&self.journal_path) {
+            let message = format!("Failed to persist updated restore journal: {err}");
+            report.recovered = false;
+            report.journal_error = Some(message.clone());
             report.warnings.push(SafetyWarning {
                 code: SafetyWarningCode::PowerPlanRestoreFailed,
-                message: format!("Failed to persist updated restore journal: {err}"),
+                message,
             });
         }
 
@@ -1211,9 +1286,11 @@ impl SystemGuard {
         let high_performance_plan_id = self
             .platform
             .select_high_performance_from_plans(&available_power_plans);
-        let pending_journal_entries = RestoreJournal::load_from_path(&self.journal_path)
-            .map(|j| j.entries)
-            .unwrap_or_default();
+        let (pending_journal_entries, journal_error) =
+            match RestoreJournal::load_from_path(&self.journal_path) {
+                Ok(j) => (j.entries, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
 
         let guard = self.state.lock().ok();
         let (
@@ -1264,6 +1341,7 @@ impl SystemGuard {
             dry_run,
             journal_path: self.journal_path.clone(),
             pending_journal_entries,
+            journal_error,
             last_applied,
             last_recovery,
             recovery_dismissed,
@@ -1938,6 +2016,70 @@ mod tests {
         assert_eq!(
             hp_calls, 0,
             "snapshot must derive high_performance_plan_id from already-listed plans"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_all_reports_warning_when_set_process_priority_fails() {
+        let (dir, journal_path) = temp_journal("h15_prio_restore_fail");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(9191, ProcessPriority::Normal);
+        let guard = SystemGuard::new(journal_path, platform.clone(), false);
+
+        let opts = SystemTuningOptions {
+            switch_power_plan: false,
+            process_priority: ProcessPriority::High,
+            ..SystemTuningOptions::default()
+        };
+        guard.apply_for_engine(9191, &opts);
+        assert_eq!(
+            platform.recorded_priority(9191),
+            Some(ProcessPriority::High)
+        );
+
+        // Simulate SetPriorityClass failing during restore_all().
+        platform.set_fail_priority(true);
+        let report = guard.restore_all();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == SafetyWarningCode::ProcessPriorityFailed),
+            "restore_all() must emit ProcessPriorityFailed warning instead of discarding error: {report:?}"
+        );
+        assert!(
+            !report
+                .restored_actions
+                .iter()
+                .any(|a| a.kind == "process_priority"),
+            "failed priority restoration must not be reported as restored: {report:?}"
+        );
+        assert_eq!(report.remaining_entries, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_journal_is_reported_in_recovery_and_snapshot() {
+        let (dir, journal_path) = temp_journal("h15_corrupt_report");
+        std::fs::write(&journal_path, "{broken json").expect("write corrupt journal");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        let guard = SystemGuard::new(journal_path, platform, false);
+
+        let recovery = guard.recover_on_startup();
+        assert!(recovery.found_pending_entries);
+        assert!(!recovery.recovered);
+        assert!(
+            recovery.journal_error.is_some(),
+            "recover_on_startup must report journal_error for corrupt restore.json: {recovery:?}"
+        );
+
+        let snap = guard.snapshot();
+        assert!(
+            snap.journal_error.is_some(),
+            "snapshot() must expose journal_error instead of hiding corruption as clean: {snap:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

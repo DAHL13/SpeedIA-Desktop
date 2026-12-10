@@ -393,8 +393,16 @@ fn rotate_files(inner: &mut Inner) {
     }
 
     if inner.max_rotated_files == 0 {
-        let _ = std::fs::remove_file(&inner.log_path);
-        inner.current_size = 0;
+        if std::fs::remove_file(&inner.log_path).is_ok()
+            || !inner.log_path.exists()
+            || truncate_log_file(&inner.log_path)
+        {
+            inner.current_size = 0;
+        } else {
+            inner.current_size = std::fs::metadata(&inner.log_path)
+                .map(|m| m.len())
+                .unwrap_or(inner.current_size);
+        }
         return;
     }
 
@@ -409,12 +417,27 @@ fn rotate_files(inner: &mut Inner) {
         }
     }
 
-    if inner.log_path.exists() {
-        let first = rotated_path(&inner.log_path, 1);
-        let _ = std::fs::rename(&inner.log_path, &first);
+    if !inner.log_path.exists() {
+        inner.current_size = 0;
+        return;
     }
 
-    inner.current_size = 0;
+    let first = rotated_path(&inner.log_path, 1);
+    if std::fs::rename(&inner.log_path, &first).is_ok() || truncate_log_file(&inner.log_path) {
+        inner.current_size = 0;
+    } else {
+        inner.current_size = std::fs::metadata(&inner.log_path)
+            .map(|m| m.len())
+            .unwrap_or(inner.current_size);
+    }
+}
+
+fn truncate_log_file(path: &Path) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .is_ok()
 }
 
 fn rotated_path(base: &Path, index: usize) -> PathBuf {
@@ -519,6 +542,37 @@ mod tests {
         let snap = store.read_since(Some(start_seq), 10);
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].line, "error: failed to mlock model");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotate_files_keeps_log_bounded_when_rename_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "speedia_logs_rotate_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let log_path = root.join("llama-server.log");
+        // Block rename to `llama-server.log.1` with a non-empty directory.
+        let blocking_dir = rotated_path(&log_path, 1);
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        std::fs::write(blocking_dir.join("keep"), b"x").expect("populate blocking dir");
+
+        let store = EngineLogStore::with_limits(log_path.clone(), 128, 1, 16);
+        for i in 0..8 {
+            store.append(
+                LogStream::Stdout,
+                format!("line {i} padding to exceed 128 bytes limit easily"),
+            );
+        }
+
+        let final_len = std::fs::metadata(&log_path).expect("log metadata").len();
+        assert!(
+            final_len <= 128,
+            "when rename fails, log file must truncate instead of growing unboundedly (len={final_len})"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

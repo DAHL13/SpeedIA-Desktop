@@ -197,6 +197,8 @@
   },
   "recovery": {
     "title": "Recovered system settings after unexpected shutdown",
+    "corruptTitle": "Restore journal could not be read",
+    "corruptMessage": "SpeedIA could not read restore.json ({{error}}). Review your Windows power plan and safety status below.",
     "recoveredMessage": "SpeedIA detected pending changes from a previous session that did not close cleanly and restored your original system settings.",
     "pendingMessage": "SpeedIA detected pending restore journal entries from a previous session. Check the safety status below.",
     "dryRunMessage": "Dry-run mode is active: simulated startup recovery for pending entries from a previous session without modifying Windows.",
@@ -213,6 +215,8 @@
     "highPerfMissing": "Not present (Modern Standby)",
     "journalStatus": "Restore journal",
     "journalClean": "Clean (no pending changes)",
+    "journalCorrupt": "Corrupted / unreadable",
+    "journalCorruptDetail": "Could not read restore.json: {{error}}",
     "journalPendingCount": "{{count}} pending restoration(s)",
     "journalPathLabel": "Journal file",
     "controlsHeading": "Tuning & Dry-Run Controls",

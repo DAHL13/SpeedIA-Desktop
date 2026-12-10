@@ -911,6 +911,9 @@ fn handle_system_command(action: SystemCommand) -> ExitCode {
                     }
                 }
                 println!("Restore journal: {}", snap.journal_path.display());
+                if let Some(err) = &snap.journal_error {
+                    eprintln!("Restore journal error: {err}");
+                }
                 println!(
                     "Pending journal entries: {}",
                     snap.pending_journal_entries.len()
@@ -919,7 +922,11 @@ fn handle_system_command(action: SystemCommand) -> ExitCode {
                     println!("  - [{}] {:?}", entry.id, entry.action);
                 }
             }
-            ExitCode::SUCCESS
+            if snap.journal_error.is_some() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         SystemCommand::Recover { dry_run, json } => {
             let guard = SystemGuard::new(paths.restore_journal_path(), platform, dry_run);
@@ -935,16 +942,28 @@ fn handle_system_command(action: SystemCommand) -> ExitCode {
             } else {
                 print_recovery_report(&report);
             }
-            if report.remaining_entries > 0 && !dry_run && report.skipped_active_pids.is_empty() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            recovery_exit_code(&report, dry_run)
         }
     }
 }
 
+fn recovery_exit_code(report: &RecoveryReport, dry_run: bool) -> ExitCode {
+    if report.journal_error.is_some()
+        || (!dry_run
+            && report.found_pending_entries
+            && !report.recovered
+            && report.skipped_active_pids.is_empty())
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn print_recovery_report(report: &RecoveryReport) {
+    if let Some(err) = &report.journal_error {
+        eprintln!("Restore journal error: {err}");
+    }
     if !report.found_pending_entries {
         println!("Restore journal is clean; no pending entries to recover.");
         return;
@@ -2103,5 +2122,44 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn recovery_exit_code_fails_on_corrupt_or_unrecovered_journal() {
+        let corrupt = RecoveryReport {
+            found_pending_entries: true,
+            recovered: false,
+            remaining_entries: 0,
+            journal_error: Some("invalid JSON".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(recovery_exit_code(&corrupt, false), ExitCode::FAILURE);
+        assert_eq!(recovery_exit_code(&corrupt, true), ExitCode::FAILURE);
+
+        let clean = RecoveryReport::default();
+        assert_eq!(recovery_exit_code(&clean, false), ExitCode::SUCCESS);
+
+        let skipped_active = RecoveryReport {
+            found_pending_entries: true,
+            recovered: false,
+            skipped_active_pids: vec![4242],
+            remaining_entries: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            recovery_exit_code(&skipped_active, false),
+            ExitCode::SUCCESS
+        );
+
+        let failed_restore = RecoveryReport {
+            found_pending_entries: true,
+            recovered: false,
+            remaining_entries: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            recovery_exit_code(&failed_restore, false),
+            ExitCode::FAILURE
+        );
     }
 }
