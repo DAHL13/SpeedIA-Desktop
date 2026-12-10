@@ -1013,8 +1013,16 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                                 opt.backend_detail,
                                 opt.asset_name,
                                 fmt_bytes(opt.size_bytes),
-                                opt.sha256.as_deref().unwrap_or("none")
+                                opt.sha256.as_deref().unwrap_or("missing (unverifiable)")
                             );
+                            if let Some(comp) = &opt.companion_asset {
+                                println!(
+                                    "      + companion: {} | {} | sha256={}",
+                                    comp.asset_name,
+                                    fmt_bytes(comp.size_bytes),
+                                    comp.sha256.as_deref().unwrap_or("missing (unverifiable)")
+                                );
+                            }
                         }
                     }
                     ExitCode::SUCCESS
@@ -1051,6 +1059,13 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                 fmt_bytes(option.size_bytes),
                 option.backend_detail
             );
+            if let Some(comp) = &option.companion_asset {
+                println!(
+                    "Also downloading CUDA companion {} ({})...",
+                    comp.asset_name,
+                    fmt_bytes(comp.size_bytes)
+                );
+            }
             match download_and_install_asset(&paths, option) {
                 Ok(entry) => {
                     println!(
@@ -1060,7 +1075,16 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                     );
                     println!("Tag: {}", entry.tag);
                     println!("Asset: {}", entry.asset_name);
-                    println!("SHA-256 verified: {}", entry.sha256);
+                    if entry.sha256_verified {
+                        println!("SHA-256 verified against release: {}", entry.sha256);
+                    } else {
+                        println!("SHA-256 (unverified): {}", entry.sha256);
+                    }
+                    if let (Some(c_name), Some(c_sha)) =
+                        (&entry.companion_asset_name, &entry.companion_sha256)
+                    {
+                        println!("Companion asset: {c_name} | SHA-256 verified: {c_sha}");
+                    }
                     println!(
                         "Note: binary is NOT accepted for execution yet. Review tag, asset, and SHA-256 above, then run `speedia-cli engine accept {}` to allow running it.",
                         entry.id

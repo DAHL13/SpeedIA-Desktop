@@ -306,6 +306,12 @@ pub struct InstalledEngineEntry {
     pub install_dir: PathBuf,
     pub binary_path: PathBuf,
     pub sha256: String,
+    #[serde(default)]
+    pub sha256_verified: bool,
+    #[serde(default)]
+    pub companion_asset_name: Option<String>,
+    #[serde(default)]
+    pub companion_sha256: Option<String>,
     pub size_bytes: u64,
     pub accepted_by_user: bool,
     pub installed_at_unix: u64,
@@ -441,14 +447,34 @@ fn classify_asset(name: &str) -> Option<ClassifiedAsset> {
     let lower = stem.to_ascii_lowercase();
     let tokens: Vec<&str> = lower.split(['-', '_']).collect();
 
-    if tokens
-        .iter()
-        .any(|t| matches!(*t, "android" | "ios" | "xcframework" | "ui"))
-    {
+    let first = tokens.first().copied()?;
+    if first != "llama" && first != "cudart" {
+        return None;
+    }
+    if !tokens.contains(&"bin") {
         return None;
     }
 
-    let is_cudart_companion = tokens.first() == Some(&"cudart");
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "android"
+                | "ios"
+                | "xcframework"
+                | "ui"
+                | "kompute"
+                | "cann"
+                | "musa"
+                | "rpc"
+                | "symbols"
+                | "debug"
+                | "src"
+        )
+    }) {
+        return None;
+    }
+
+    let is_cudart_companion = first == "cudart";
 
     let os = if tokens.iter().any(|t| matches!(*t, "win" | "windows")) {
         TargetOs::Windows
@@ -495,14 +521,14 @@ fn classify_asset(name: &str) -> Option<ClassifiedAsset> {
                 }
                 break;
             }
-            "rocm" => {
+            "rocm" | "hip" => {
                 backend = Some(EngineBackend::Rocm);
                 if let Some(ver) = tokens.get(idx + 1)
-                    && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && (ver.chars().next().is_some_and(|c| c.is_ascii_digit()) || *ver == "radeon")
                 {
-                    backend_detail = format!("rocm-{ver}");
+                    backend_detail = format!("{tok}-{ver}");
                 } else {
-                    backend_detail = "rocm".to_owned();
+                    backend_detail = (*tok).to_owned();
                 }
                 break;
             }
@@ -532,6 +558,11 @@ fn classify_asset(name: &str) -> Option<ClassifiedAsset> {
                 backend_detail = "cpu".to_owned();
                 break;
             }
+            "avx512" | "avx2" | "avx" | "noavx" => {
+                backend = Some(EngineBackend::Cpu);
+                backend_detail = format!("cpu-{tok}");
+                break;
+            }
             _ => {}
         }
     }
@@ -542,10 +573,12 @@ fn classify_asset(name: &str) -> Option<ClassifiedAsset> {
             backend_detail = "metal".to_owned();
             EngineBackend::Metal
         }
-        None => {
+        // Linux and macOS x64 release builds often omit the explicit `cpu` token (e.g., `llama-bNNNNN-bin-ubuntu-x64.tar.gz`).
+        None if matches!(os, TargetOs::Linux | TargetOs::MacOs) => {
             backend_detail = "cpu".to_owned();
             EngineBackend::Cpu
         }
+        None => return None,
     };
 
     Some(ClassifiedAsset {
@@ -639,35 +672,34 @@ pub fn ensure_llama_release_download_url(url: &str) -> Result<Url, EngineError> 
 
 /// Selects the newest non-draft release containing compatible assets for `(os, arch)`.
 ///
-/// Prefers non-prerelease releases if they contain binary assets; otherwise falls back to
-/// the newest non-draft build release (since `ggml-org/llama.cpp` publishes `bNNNNN` binary
-/// builds as prereleases while `releases/latest` may hold only metadata).
+/// Orders eligible releases by `published_at` descending (breaking ties by preferring
+/// non-prerelease releases, then API order) so an older stable release never shadows
+/// a newer `bNNNNN` release build.
 pub fn list_compatible_assets(
     releases: &[GithubRelease],
     os: TargetOs,
     arch: TargetArch,
 ) -> Result<ReleaseCatalog, EngineError> {
-    let non_draft: Vec<&GithubRelease> = releases.iter().filter(|r| !r.draft).collect();
-
-    let mut chosen: Option<(&GithubRelease, Vec<ReleaseAssetOption>)> = None;
-
-    for stable_only in [true, false] {
-        for release in &non_draft {
-            if stable_only && release.prerelease {
-                continue;
-            }
+    let mut candidates: Vec<(usize, &GithubRelease, Vec<ReleaseAssetOption>)> = releases
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.draft)
+        .filter_map(|(idx, release)| {
             let options = extract_release_options(release, os, arch);
-            if !options.is_empty() {
-                chosen = Some((release, options));
-                break;
-            }
-        }
-        if chosen.is_some() {
-            break;
-        }
-    }
+            (!options.is_empty()).then_some((idx, release, options))
+        })
+        .collect();
 
-    let Some((release, assets)) = chosen else {
+    candidates.sort_by(|(idx_a, a, _), (idx_b, b, _)| {
+        b.published_at
+            .as_deref()
+            .unwrap_or("")
+            .cmp(a.published_at.as_deref().unwrap_or(""))
+            .then_with(|| a.prerelease.cmp(&b.prerelease))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+
+    let Some((_, release, assets)) = candidates.into_iter().next() else {
         return Err(EngineError::NotFound {
             engine: format!("llama.cpp release for {os:?}/{arch:?}"),
         });
@@ -698,6 +730,14 @@ fn extract_release_options(
         {
             continue;
         }
+        // Reject malformed or non-SHA-256 digests rather than silently degrading to `None`.
+        let parsed_sha = match asset.digest.as_deref() {
+            Some(raw) => match parse_sha256_digest(Some(raw)) {
+                Some(hex) => Some(hex),
+                None => continue,
+            },
+            None => None,
+        };
         let Some(class) = classify_asset(&asset.name) else {
             continue;
         };
@@ -705,23 +745,23 @@ fn extract_release_options(
             continue;
         }
         if class.is_cudart_companion {
-            companions.push((class, asset));
+            companions.push((class, asset, parsed_sha));
         } else {
-            primaries.push((class, asset));
+            primaries.push((class, asset, parsed_sha));
         }
     }
 
     let mut options: Vec<ReleaseAssetOption> = primaries
         .into_iter()
-        .map(|(class, asset)| {
+        .map(|(class, asset, parsed_sha)| {
             let companion_asset = if class.backend == EngineBackend::Cuda {
                 companions
                     .iter()
-                    .find(|(c_class, _)| c_class.backend_detail == class.backend_detail)
-                    .map(|(_, c_asset)| CompanionAsset {
+                    .find(|(c_class, _, _)| c_class.backend_detail == class.backend_detail)
+                    .map(|(_, c_asset, c_sha)| CompanionAsset {
                         asset_name: c_asset.name.clone(),
                         size_bytes: c_asset.size,
-                        sha256: parse_sha256_digest(c_asset.digest.as_deref()),
+                        sha256: c_sha.clone(),
                         download_url: c_asset.browser_download_url.clone(),
                     })
             } else {
@@ -736,7 +776,7 @@ fn extract_release_options(
                 backend: class.backend,
                 backend_detail: class.backend_detail,
                 size_bytes: asset.size,
-                sha256: parse_sha256_digest(asset.digest.as_deref()),
+                sha256: parsed_sha,
                 download_url: asset.browser_download_url.clone(),
                 companion_asset,
             }
@@ -746,6 +786,12 @@ fn extract_release_options(
     options.sort_by(|a, b| {
         a.backend
             .cmp(&b.backend)
+            .then_with(|| {
+                // Prioritize standard generic "cpu" build before specialized SIMD variants like "cpu-avx512".
+                let a_generic_cpu = a.backend == EngineBackend::Cpu && a.backend_detail == "cpu";
+                let b_generic_cpu = b.backend == EngineBackend::Cpu && b.backend_detail == "cpu";
+                b_generic_cpu.cmp(&a_generic_cpu)
+            })
             .then_with(|| version_cmp_desc(&a.backend_detail, &b.backend_detail))
             .then_with(|| a.asset_name.cmp(&b.asset_name))
     });
@@ -985,25 +1031,32 @@ pub fn download_and_install_asset(
     )?;
     extract_archive_safe(&archive_path, &staging_dir)?;
 
+    let mut companion_record: Option<(String, String)> = None;
     if let (Some(companion), Some(comp_sha)) = (
         &option.companion_asset,
         companion_expected_sha256.as_deref(),
     ) {
         let comp_path = paths.cache_dir.join(&companion.asset_name);
         let _comp_guard = FileCleanupGuard::new(comp_path.clone());
-        download_verified_file(
+        let comp_actual_sha = download_verified_file(
             &companion.download_url,
             &comp_path,
             companion.size_bytes,
             Some(comp_sha),
         )?;
         extract_archive_safe(&comp_path, &staging_dir)?;
+        companion_record = Some((companion.asset_name.clone(), comp_actual_sha));
     }
 
     let server_name = crate::discovery::server_exe_name();
     let binary_path =
         promote_staged_install(&staging_dir, &install_dir, server_name, &option.asset_name)?;
     staging_guard.disarm();
+
+    let (companion_asset_name, companion_sha256) = match companion_record {
+        Some((name, sha)) => (Some(name), Some(sha)),
+        None => (None, None),
+    };
 
     let entry = InstalledEngineEntry {
         id: format!("managed:{safe_dir_name}"),
@@ -1014,6 +1067,9 @@ pub fn download_and_install_asset(
         install_dir,
         binary_path,
         sha256,
+        sha256_verified: true,
+        companion_asset_name,
+        companion_sha256,
         size_bytes: option.size_bytes,
         accepted_by_user: false,
         installed_at_unix: now_unix_secs(),
@@ -2224,5 +2280,97 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_and_select_rejects_malformed_digest_avoids_avx512_as_cpu_and_prefers_newer_release()
+    {
+        let digest = "c".repeat(64);
+        let releases = vec![
+            GithubRelease {
+                tag_name: "b13090".to_owned(),
+                published_at: Some("2026-12-08T10:00:00Z".to_owned()),
+                prerelease: true,
+                draft: false,
+                assets: vec![
+                    GithubAsset {
+                        name: "llama-b13090-bin-win-avx512-x64.zip".to_owned(),
+                        size: 25_000_000,
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-avx512-x64.zip".to_owned(),
+                        digest: Some(format!("sha256:{digest}")),
+                    },
+                    GithubAsset {
+                        name: "llama-b13090-bin-win-hip-radeon-x64.zip".to_owned(),
+                        size: 40_000_000,
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-hip-radeon-x64.zip".to_owned(),
+                        digest: Some(format!("sha256:{digest}")),
+                    },
+                    GithubAsset {
+                        name: "random-tool-win-x64.zip".to_owned(),
+                        size: 5_000_000,
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/random-tool-win-x64.zip".to_owned(),
+                        digest: Some(format!("sha256:{digest}")),
+                    },
+                    GithubAsset {
+                        name: "llama-b13090-bin-win-cpu-x64.zip".to_owned(),
+                        size: 25_644_456,
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-cpu-x64.zip".to_owned(),
+                        digest: Some(format!("sha256:{digest}")),
+                    },
+                    GithubAsset {
+                        name: "llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
+                        size: 38_000_000,
+                        browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/b13090/llama-b13090-bin-win-vulkan-x64.zip".to_owned(),
+                        digest: Some("sha512:notasha256".to_owned()),
+                    },
+                ],
+            },
+            GithubRelease {
+                tag_name: "v1.0.0".to_owned(),
+                published_at: Some("2025-01-01T00:00:00Z".to_owned()),
+                prerelease: false,
+                draft: false,
+                assets: vec![GithubAsset {
+                    name: "llama-v1.0.0-bin-win-cpu-x64.zip".to_owned(),
+                    size: 20_000_000,
+                    browser_download_url: "https://github.com/ggml-org/llama.cpp/releases/download/v1.0.0/llama-v1.0.0-bin-win-cpu-x64.zip".to_owned(),
+                    digest: Some(format!("sha256:{digest}")),
+                }],
+            },
+        ];
+
+        let catalog = list_compatible_assets(&releases, TargetOs::Windows, TargetArch::X86_64)
+            .expect("catalog");
+        assert_eq!(
+            catalog.tag, "b13090",
+            "newer published release must beat older non-prerelease"
+        );
+        assert!(
+            !catalog
+                .assets
+                .iter()
+                .any(|a| a.asset_name == "random-tool-win-x64.zip"),
+            "non-llama archive must be ignored"
+        );
+        assert!(
+            !catalog
+                .assets
+                .iter()
+                .any(|a| a.asset_name == "llama-b13090-bin-win-vulkan-x64.zip"),
+            "asset with malformed/non-sha256 digest must not silently degrade"
+        );
+        let cpu = select_asset_for_backend(&catalog, EngineBackend::Cpu).expect("cpu asset");
+        assert_eq!(
+            cpu.asset_name, "llama-b13090-bin-win-cpu-x64.zip",
+            "generic cpu asset must be selected over avx512 or hip-radeon"
+        );
+        assert!(
+            catalog
+                .assets
+                .iter()
+                .find(|a| a.asset_name == "llama-b13090-bin-win-hip-radeon-x64.zip")
+                .is_none_or(|a| a.backend == EngineBackend::Rocm),
+            "hip-radeon must never be classified as Cpu"
+        );
     }
 }

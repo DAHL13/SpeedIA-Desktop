@@ -61,6 +61,10 @@ pub struct DiscoveredEngine {
     pub asset_name: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub companion_asset_name: Option<String>,
+    #[serde(default)]
+    pub companion_sha256: Option<String>,
     pub accepted: bool,
 }
 
@@ -251,6 +255,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                 backend: None,
                 asset_name: None,
                 sha256: None,
+                companion_asset_name: None,
+                companion_sha256: None,
                 accepted,
             });
         }
@@ -273,6 +279,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                     backend: Some(entry.backend_detail),
                     asset_name: Some(entry.asset_name),
                     sha256: Some(entry.sha256),
+                    companion_asset_name: entry.companion_asset_name,
+                    companion_sha256: entry.companion_sha256,
                     accepted: entry.accepted_by_user,
                 });
             }
@@ -301,6 +309,8 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                         backend: None,
                         asset_name: None,
                         sha256: None,
+                        companion_asset_name: None,
+                        companion_sha256: None,
                         accepted,
                     });
                 }
@@ -462,6 +472,9 @@ mod tests {
                 install_dir: paths.engines_dir.clone(),
                 binary_path: bin.clone(),
                 sha256: "0".repeat(64),
+                sha256_verified: true,
+                companion_asset_name: None,
+                companion_sha256: None,
                 size_bytes: 5,
                 accepted_by_user: false,
                 installed_at_unix: 1,
@@ -576,6 +589,9 @@ mod tests {
                 install_dir: install_dir.clone(),
                 binary_path: bin.clone(),
                 sha256: "0".repeat(64),
+                sha256_verified: true,
+                companion_asset_name: None,
+                companion_sha256: None,
                 size_bytes: 5,
                 accepted_by_user: false,
                 installed_at_unix: 1,

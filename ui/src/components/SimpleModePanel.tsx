@@ -266,6 +266,15 @@ export function SimpleModePanel({
                 sha256: selectedEngine.sha256 ?? t("common.unknown"),
               })}
             </p>
+            {selectedEngine.companion_asset_name && (
+              <p className="note-muted mono-text">
+                {t("engine.companionAcceptDetails", {
+                  asset: selectedEngine.companion_asset_name,
+                  sha256:
+                    selectedEngine.companion_sha256 ?? t("common.unknown"),
+                })}
+              </p>
+            )}
             <label className="checkbox-row">
               <input
                 type="checkbox"
@@ -342,7 +351,11 @@ export function SimpleModePanel({
                     disabled={
                       downloading ||
                       !selectedReleaseAsset ||
-                      !selectedReleaseAsset.sha256
+                      !selectedReleaseAsset.sha256 ||
+                      Boolean(
+                        selectedReleaseAsset.companion_asset &&
+                          !selectedReleaseAsset.companion_asset.sha256,
+                      )
                     }
                     onClick={() => void handleDownload()}
                   >
@@ -352,9 +365,31 @@ export function SimpleModePanel({
                   </button>
                 </div>
                 {selectedReleaseAsset && (
-                  <p className="note-muted mono-text">
-                    SHA-256: {selectedReleaseAsset.sha256 ?? t("common.unknown")}
-                  </p>
+                  <div className="stack-sm">
+                    <p className="note-muted mono-text">
+                      SHA-256:{" "}
+                      {selectedReleaseAsset.sha256 ?? t("common.unknown")}
+                    </p>
+                    {!selectedReleaseAsset.sha256 && (
+                      <p className="warning-banner" role="status">
+                        {t("engine.missingSha256Warning")}
+                      </p>
+                    )}
+                    {selectedReleaseAsset.companion_asset && (
+                      <p className="note-muted mono-text">
+                        {t("engine.companionDownloadDetails", {
+                          asset:
+                            selectedReleaseAsset.companion_asset.asset_name,
+                          size: formatBytes(
+                            selectedReleaseAsset.companion_asset.size_bytes,
+                          ),
+                          sha256:
+                            selectedReleaseAsset.companion_asset.sha256 ??
+                            t("common.unknown"),
+                        })}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             )}

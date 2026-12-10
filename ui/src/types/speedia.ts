@@ -200,6 +200,8 @@ export interface DiscoveredEngine {
   backend: string | null;
   asset_name?: string | null;
   sha256?: string | null;
+  companion_asset_name?: string | null;
+  companion_sha256?: string | null;
   accepted: boolean;
 }
 
@@ -369,6 +371,9 @@ export interface InstalledEngineEntry {
   install_dir: string;
   binary_path: string;
   sha256: string;
+  sha256_verified?: boolean;
+  companion_asset_name?: string | null;
+  companion_sha256?: string | null;
   size_bytes: number;
   accepted_by_user: boolean;
   installed_at_unix: number;
