@@ -1764,7 +1764,7 @@ mod tests {
         // 12. FLOAT64 (type 12) -> ignored metadata scalar
         write_gguf_str(&mut buf, "llama.custom.f64").unwrap();
         buf.extend_from_slice(&12_u32.to_le_bytes());
-        buf.extend_from_slice(&3.14159_f64.to_le_bytes());
+        buf.extend_from_slice(&42.25_f64.to_le_bytes());
 
         // 13. ARRAY of FLOAT32 (type 9, elem 6)
         write_gguf_str(&mut buf, "tokenizer.ggml.scores").unwrap();
