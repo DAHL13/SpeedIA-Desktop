@@ -38,6 +38,9 @@
     "homepage": "https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher",
     "license": "MIT",
     "licenseFile": "../LICENSE",
+    "resources": {
+      "../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"
+    },
     "category": "DeveloperTool",
     "shortDescription": "Local AI Tuner & Launcher",
     "icon": [

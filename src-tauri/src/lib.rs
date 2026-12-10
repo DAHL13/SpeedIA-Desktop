@@ -3325,4 +3325,66 @@ mod tests {
             "package-windows.ps1 must throw when requested NSIS or MSI installer is missing"
         );
     }
+
+    #[test]
+    fn third_party_licenses_are_bundled_and_unused_ui_dialog_plugin_is_removed() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let licenses_path = repo_root.join("THIRD_PARTY_LICENSES.txt");
+        assert!(
+            licenses_path.is_file(),
+            "THIRD_PARTY_LICENSES.txt must exist at repository root"
+        );
+        let licenses =
+            std::fs::read_to_string(&licenses_path).expect("read THIRD_PARTY_LICENSES.txt");
+
+        // All 5 runtime MPL-2.0 crates must be disclosed with MPL-2.0 source links (MPL-2.0 §3.3).
+        for required_token in [
+            "MPL-2.0",
+            "option-ext",
+            "cssparser",
+            "cssparser-macros",
+            "dtoa-short",
+            "selectors",
+            "Apache-2.0",
+            "ISC",
+            "BSD-3-Clause",
+            "Unicode-3.0",
+            "Zlib",
+            "CDLA-Permissive-2.0",
+        ] {
+            assert!(
+                licenses.contains(required_token),
+                "THIRD_PARTY_LICENSES.txt must document '{required_token}'"
+            );
+        }
+
+        let pkg_ps1 = std::fs::read_to_string(repo_root.join("scripts/package-windows.ps1"))
+            .expect("read package-windows.ps1");
+        assert!(
+            pkg_ps1.contains("THIRD_PARTY_LICENSES.txt"),
+            "package-windows.ps1 must bundle THIRD_PARTY_LICENSES.txt in portable ZIP"
+        );
+
+        let tauri_conf = std::fs::read_to_string(repo_root.join("src-tauri/tauri.conf.json"))
+            .expect("read tauri.conf.json");
+        assert!(
+            tauri_conf.contains("THIRD_PARTY_LICENSES.txt"),
+            "tauri.conf.json must include THIRD_PARTY_LICENSES.txt in bundle.resources"
+        );
+
+        let ui_pkg = std::fs::read_to_string(repo_root.join("ui/package.json"))
+            .expect("read ui/package.json");
+        assert!(
+            !ui_pkg.contains("@tauri-apps/plugin-dialog"),
+            "unused @tauri-apps/plugin-dialog must be removed from ui/package.json"
+        );
+
+        let download_rs =
+            std::fs::read_to_string(repo_root.join("crates/speedia-engine/src/download.rs"))
+                .expect("read download.rs");
+        assert!(
+            !download_rs.contains("append_dir_all"),
+            "download.rs must not invoke tar::Builder::append_dir_all (CVE-2026-70622)"
+        );
+    }
 }

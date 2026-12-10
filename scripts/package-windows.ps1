@@ -81,6 +81,7 @@ New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 Copy-Item -Path $ExePath -Destination (Join-Path $StagingDir "speedia.exe") -Force
 Set-Content -Path (Join-Path $StagingDir "portable.flag") -Value "" -NoNewline -Encoding ASCII
 Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StagingDir "LICENSE") -Force
+Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.txt") -Destination (Join-Path $StagingDir "THIRD_PARTY_LICENSES.txt") -Force
 
 $PortableReadme = @"
 SpeedIA v$Version — Portable Windows x64 Edition

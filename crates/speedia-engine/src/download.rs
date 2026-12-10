@@ -124,7 +124,13 @@ impl Drop for DirCleanupGuard {
     }
 }
 
-/// Ensures the `rustls` ring crypto provider is installed once per process.
+/// Ensures the `rustls` crypto provider is installed once per process.
+///
+/// NOTE (`H2-11`): `rustls 0.23.48` deprecated its built-in `ring` feature in favor
+/// of `aws-lc-rs`, but `aws-lc-sys` requires `cmake` and `nasm` on Windows MSVC
+/// toolchains (not installed by default on developer hosts). We intentionally keep
+/// `ring` (`0.17.14`, patched) until an external `rustls 0.24` provider or
+/// zero-toolchain-dependency alternative is viable across Windows/Linux/macOS.
 pub(crate) fn ensure_rustls_provider() {
     INIT_TLS_PROVIDER.call_once(|| {
         #[allow(deprecated)]
