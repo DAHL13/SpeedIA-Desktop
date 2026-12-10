@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod hardware;
+pub mod instance_lock;
 pub mod linux;
 pub mod macos;
 pub mod mock;
@@ -11,6 +12,7 @@ pub mod windows;
 
 pub use error::PlatformError;
 pub use hardware::detect_hardware;
+pub use instance_lock::{InstanceLock, JournalFileLock};
 pub use linux::LinuxPlatform;
 pub use macos::MacOsPlatform;
 pub use mock::{MockPlatform, MockPlatformCall};

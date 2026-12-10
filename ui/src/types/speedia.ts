@@ -257,6 +257,7 @@ export interface RestoreEntry {
   id: string;
   created_at_unix_ms: number;
   owner_pid: number;
+  session_id?: string | null;
   engine_pid: number | null;
   engine_process_created_at_100ns?: number | null;
   engine_image_name?: string | null;

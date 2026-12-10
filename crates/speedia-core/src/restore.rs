@@ -3,8 +3,7 @@
 //! Implements the OS-independent domain model for Section 6.4 (system reversibility and safety).
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -95,12 +94,26 @@ pub struct RestoreEntry {
     pub id: String,
     pub created_at_unix_ms: u64,
     pub owner_pid: u32,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub engine_pid: Option<u32>,
     #[serde(default)]
     pub engine_process_created_at_100ns: Option<u64>,
     #[serde(default)]
     pub engine_image_name: Option<String>,
     pub action: RestoreAction,
+}
+
+impl RestoreEntry {
+    /// Returns `true` when this entry belongs to `(owner_pid, session_id)`.
+    ///
+    /// Legacy entries without a recorded `session_id` match by `owner_pid` alone.
+    pub fn owned_by(&self, owner_pid: u32, session_id: &str) -> bool {
+        match self.session_id.as_deref() {
+            Some(recorded_session) => self.owner_pid == owner_pid && recorded_session == session_id,
+            None => self.owner_pid == owner_pid,
+        }
+    }
 }
 
 /// Persistent journal (`restore.json`) guaranteeing every temporary OS change can be reverted.
@@ -204,6 +217,24 @@ impl RestoreJournal {
         before.saturating_sub(self.entries.len())
     }
 
+    /// Removes process-priority entries targeting `pid` owned by `(owner_pid, session_id)`.
+    pub fn remove_process_priority_for_owner_and_pid(
+        &mut self,
+        owner_pid: u32,
+        session_id: &str,
+        pid: u32,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            !(entry.owned_by(owner_pid, session_id)
+                && matches!(
+                    entry.action,
+                    RestoreAction::ProcessPriority { pid: entry_pid, .. } if entry_pid == pid
+                ))
+        });
+        before.saturating_sub(self.entries.len())
+    }
+
     /// Updates `engine_pid` and optional OS identity metadata across existing journal entries.
     pub fn update_engine_pid(&mut self, engine_pid: Option<u32>) {
         self.update_engine_process_identity(engine_pid, None, None);
@@ -223,6 +254,24 @@ impl RestoreJournal {
         }
     }
 
+    /// Updates `engine_pid` and identity metadata ONLY for entries owned by `(owner_pid, session_id)`.
+    pub fn update_engine_process_identity_for_owner(
+        &mut self,
+        owner_pid: u32,
+        session_id: &str,
+        engine_pid: Option<u32>,
+        created_at_100ns: Option<u64>,
+        image_name: Option<String>,
+    ) {
+        for entry in &mut self.entries {
+            if entry.owned_by(owner_pid, session_id) {
+                entry.engine_pid = engine_pid;
+                entry.engine_process_created_at_100ns = created_at_100ns;
+                entry.engine_image_name = image_name.clone();
+            }
+        }
+    }
+
     /// Loads and validates `restore.json` from `path`, returning an empty journal if absent.
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
         match fs::symlink_metadata(path) {
@@ -236,38 +285,17 @@ impl RestoreJournal {
         Ok(journal)
     }
 
-    /// Atomically persists the journal to `path`, or deletes `path` when no entries remain.
+    /// Atomically persists the journal to `path` via a unique temp file, or deletes `path` when empty.
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
-        let tmp_path = temp_journal_path(path);
-
         if self.entries.is_empty() {
             remove_if_exists(path)?;
-            remove_if_exists(&tmp_path)?;
             return Ok(());
         }
 
         self.validate()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-
         let payload = serde_json::to_string_pretty(self)?;
-        {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(payload.as_bytes())?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        crate::write_atomic_unique(path, payload.as_bytes())
     }
-}
-
-fn temp_journal_path(path: &Path) -> std::path::PathBuf {
-    let mut os_name = path.as_os_str().to_os_string();
-    os_name.push(".tmp");
-    std::path::PathBuf::from(os_name)
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
@@ -384,6 +412,7 @@ mod tests {
                 id: "entry-1".to_owned(),
                 created_at_unix_ms: 1,
                 owner_pid: 100,
+                session_id: None,
                 engine_pid: Some(200),
                 engine_process_created_at_100ns: None,
                 engine_image_name: None,
@@ -430,6 +459,7 @@ mod tests {
             id: "power-1".to_owned(),
             created_at_unix_ms: 12345,
             owner_pid: 1000,
+            session_id: Some("sess-1".to_owned()),
             engine_pid: Some(2000),
             engine_process_created_at_100ns: Some(133_500_000_000_000_000),
             engine_image_name: Some("C:\\SpeedIA\\llama-server.exe".to_owned()),
@@ -443,7 +473,13 @@ mod tests {
 
         journal.save_to_path(&path).expect("save journal");
         assert!(path.is_file());
-        assert!(!temp_journal_path_check(&path).exists());
+        // No leftover temp files remain in the journal directory.
+        let leftover_tmps = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
 
         let loaded = RestoreJournal::load_from_path(&path).expect("load journal");
         assert_eq!(loaded, journal);
@@ -464,10 +500,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn temp_journal_path_check(path: &Path) -> std::path::PathBuf {
-        super::temp_journal_path(path)
-    }
-
     #[test]
     fn update_engine_pid_and_remove_priority_entries() {
         let mut journal = RestoreJournal::new();
@@ -475,6 +507,7 @@ mod tests {
             id: "power-1".to_owned(),
             created_at_unix_ms: 1,
             owner_pid: 10,
+            session_id: Some("sess-a".to_owned()),
             engine_pid: Some(200),
             engine_process_created_at_100ns: None,
             engine_image_name: None,
@@ -489,6 +522,7 @@ mod tests {
             id: "prio-200".to_owned(),
             created_at_unix_ms: 2,
             owner_pid: 10,
+            session_id: Some("sess-a".to_owned()),
             engine_pid: Some(200),
             engine_process_created_at_100ns: None,
             engine_image_name: None,
@@ -513,6 +547,7 @@ mod tests {
                 id: "entry-1".to_owned(),
                 created_at_unix_ms: 1,
                 owner_pid: 100,
+                session_id: None,
                 engine_pid: Some(200),
                 engine_process_created_at_100ns: None,
                 engine_image_name: None,
@@ -535,6 +570,7 @@ mod tests {
                 id: "entry-2".to_owned(),
                 created_at_unix_ms: 1,
                 owner_pid: 100,
+                session_id: None,
                 engine_pid: Some(200),
                 engine_process_created_at_100ns: None,
                 engine_image_name: None,

@@ -553,3 +553,57 @@ fn engine_simulated_crash_recovers_power_plan_on_reopen() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn second_engine_instance_on_same_data_dir_is_blocked_until_first_stops() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("dual_instance");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+
+    let guard_a = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager_a = EngineManager::with_system_guard(paths.clone(), guard_a);
+
+    let mut cfg_a = EngineConfig::new("instance_a.gguf");
+    cfg_a.port = free_loopback_port();
+    manager_a
+        .start(bin, cfg_a, LifecycleOptions::default())
+        .expect("first instance starts");
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager_a.snapshot().status, EngineStatus::Running { .. })
+    }));
+
+    // Second EngineManager targeting the exact same SpeediaPaths must be rejected.
+    let guard_b = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager_b = EngineManager::with_system_guard(paths.clone(), guard_b);
+    let mut cfg_b = EngineConfig::new("instance_b.gguf");
+    cfg_b.port = free_loopback_port();
+    let err = manager_b
+        .start(bin, cfg_b.clone(), LifecycleOptions::default())
+        .expect_err("second concurrent instance must be blocked by InstanceLock");
+    assert!(
+        err.to_string().contains("already running"),
+        "expected instance exclusion error, got: {err}"
+    );
+
+    // Stopping instance A releases the lock so instance B can start cleanly.
+    manager_a.stop().expect("stop A");
+    manager_b
+        .start(bin, cfg_b, LifecycleOptions::default())
+        .expect("instance B starts after A stops");
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager_b.snapshot().status, EngineStatus::Running { .. })
+    }));
+    manager_b.stop().expect("stop B");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

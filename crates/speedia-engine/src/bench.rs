@@ -20,6 +20,8 @@ use speedia_core::tuner::{
     parse_llama_bench_json, run_autotune,
 };
 
+use speedia_platform::InstanceLock;
+
 use crate::EngineError;
 use crate::discovery::{
     ApprovedEngineBinary, discover_engines, load_settings_or_quarantine,
@@ -484,6 +486,8 @@ where
     F: FnMut(TunerProgressEvent),
 {
     paths.ensure_dirs()?;
+    let _instance_lock = InstanceLock::try_acquire(&paths.config_dir)
+        .map_err(|err| EngineError::Runtime(err.to_string()))?;
     let bench_bin = resolve_approved_bench_binary(paths, explicit_bench_or_server_bin)?;
     let probe = probe_llama_bench_approved(&bench_bin)?;
     let driver = LlamaBenchDriver::new(bench_bin, probe.capabilities.clone(), cancel_flag);

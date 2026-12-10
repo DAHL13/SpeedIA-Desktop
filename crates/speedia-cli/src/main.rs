@@ -33,7 +33,9 @@ use speedia_engine::{
     probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
     run_autotune_with_engine, select_asset_for_backend,
 };
-use speedia_platform::{RecoveryReport, SystemGuard, current_platform, detect_hardware};
+use speedia_platform::{
+    InstanceLock, RecoveryReport, SystemGuard, current_platform, detect_hardware,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "speedia-cli", version, about = "SpeedIA development CLI")]
@@ -1275,6 +1277,18 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         config.n_cpu_moe = Some(n_cpu_moe);
     }
 
+    let instance_lock = if args.dry_run {
+        None
+    } else {
+        match InstanceLock::try_acquire(&paths.config_dir) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                eprintln!("Cannot start engine: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
     let tuning = SystemTuningOptions {
         switch_power_plan: !args.no_power_plan,
         switch_power_plan_on_battery: args.allow_power_plan_on_battery,
@@ -1296,6 +1310,9 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     }
 
     let manager = EngineManager::with_system_guard(paths, Arc::clone(&guard));
+    if let Some(lock) = instance_lock {
+        manager.adopt_instance_lock(lock);
+    }
     let preview = match manager.preview_command(&binary, &config) {
         Ok(res) => res,
         Err(err) => {

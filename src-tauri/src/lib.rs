@@ -2009,26 +2009,33 @@ pub fn run() {
     let platform: Arc<dyn Platform> = Arc::from(current_platform());
     let state = AppEngineState::with_platform(paths, platform);
 
-    let startup_recovery = state.system_guard.recover_on_startup();
-    if startup_recovery.found_pending_entries {
-        if startup_recovery.recovered {
-            tracing::warn!(
-                "Recovered {} system setting(s) after unexpected previous shutdown",
-                startup_recovery.restored_actions.len()
-            );
-        } else {
-            tracing::warn!(
-                "Detected pending restore journal entries (remaining={})",
-                startup_recovery.remaining_entries
-            );
-        }
-    }
-
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
             let state = app.state::<AppEngineState>();
+
+            let startup_recovery = state.system_guard.recover_on_startup();
+            if startup_recovery.found_pending_entries {
+                if startup_recovery.recovered {
+                    tracing::warn!(
+                        "Recovered {} system setting(s) after unexpected previous shutdown",
+                        startup_recovery.restored_actions.len()
+                    );
+                } else {
+                    tracing::warn!(
+                        "Detected pending restore journal entries (remaining={})",
+                        startup_recovery.remaining_entries
+                    );
+                }
+            }
 
             if state.platform.supports_tray() {
                 let initial_store = load_profiles_checked(&state.paths);

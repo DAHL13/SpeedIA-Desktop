@@ -12,7 +12,7 @@ use speedia_core::engine_config::{
     EngineConfig, OmittedFlagWarning, SupportedFlags, build_command, format_command_line,
 };
 use speedia_core::restore::{SafetyWarning, SafetyWarningCode, SystemTuningOptions};
-use speedia_platform::{SystemGuard, SystemTuningOutcome, current_platform};
+use speedia_platform::{InstanceLock, SystemGuard, SystemTuningOutcome, current_platform};
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS};
@@ -155,6 +155,7 @@ struct ManagerState {
     status: EngineStatus,
     child: Option<Child>,
     job_guard: Option<ProcessJobGuard>,
+    instance_lock: Option<InstanceLock>,
     active_binary: Option<PathBuf>,
     active_config: Option<EngineConfig>,
     active_supported_flags: Option<SupportedFlags>,
@@ -179,6 +180,7 @@ pub struct EngineManager {
     supervisor: Mutex<Option<JoinHandle<()>>>,
     probe_cache: Mutex<Option<CachedProbe>>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
+    session_lock: Mutex<Option<InstanceLock>>,
 }
 
 impl std::fmt::Debug for EngineManager {
@@ -213,6 +215,7 @@ impl EngineManager {
                 status: EngineStatus::Stopped,
                 child: None,
                 job_guard: None,
+                instance_lock: None,
                 active_binary: None,
                 active_config: None,
                 active_supported_flags: None,
@@ -229,6 +232,15 @@ impl EngineManager {
             supervisor: Mutex::new(None),
             probe_cache: Mutex::new(None),
             status_listener: Arc::new(Mutex::new(None)),
+            session_lock: Mutex::new(None),
+        }
+    }
+
+    /// Adopts a caller-owned cross-process [`InstanceLock`] (for example from `speedia-cli run`)
+    /// so `start()` does not attempt to acquire a duplicate lock for the same data directory.
+    pub fn adopt_instance_lock(&self, lock: InstanceLock) {
+        if let Ok(mut guard) = self.session_lock.lock() {
+            *guard = Some(lock);
         }
     }
 
@@ -322,6 +334,20 @@ impl EngineManager {
         // Enforce single active model at a time.
         let _ = self.stop();
 
+        let has_session_lock = self
+            .session_lock
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let run_instance_lock = if has_session_lock {
+            None
+        } else {
+            Some(
+                InstanceLock::try_acquire(&self.paths.config_dir)
+                    .map_err(|err| EngineError::Runtime(err.to_string()))?,
+            )
+        };
+
         let probe = self.probe_cached(approved.as_path())?;
         let bin_str = approved.as_path().to_string_lossy().into_owned();
         let built = build_command(&bin_str, &config, Some(&probe.supported_flags))
@@ -358,6 +384,7 @@ impl EngineManager {
             guard.status = EngineStatus::Starting;
             guard.child = Some(child);
             guard.job_guard = Some(job_guard);
+            guard.instance_lock = run_instance_lock;
             guard.active_binary = Some(binary_path.to_path_buf());
             guard.active_config = Some(config);
             guard.active_supported_flags = Some(probe.supported_flags);
@@ -415,6 +442,7 @@ impl EngineManager {
                 ));
             };
             guard.status = EngineStatus::Stopped;
+            guard.instance_lock = None;
             guard.last_note = None;
             guard.safety_warnings = restore_warnings;
         }
@@ -518,6 +546,18 @@ impl Drop for EngineManager {
     }
 }
 
+struct ClearInstanceLockOnExit {
+    state: Arc<Mutex<ManagerState>>,
+}
+
+impl Drop for ClearInstanceLockOnExit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.instance_lock = None;
+        }
+    }
+}
+
 fn supervisor_loop(
     paths: SpeediaPaths,
     state: Arc<Mutex<ManagerState>>,
@@ -526,6 +566,9 @@ fn supervisor_loop(
     system_guard: Arc<SystemGuard>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
 ) {
+    let _release_instance_lock = ClearInstanceLockOnExit {
+        state: Arc::clone(&state),
+    };
     let emit = |guard: &ManagerState| {
         let snap = build_snapshot_from_state(guard, logs.log_file_path());
         if let Ok(cb_guard) = status_listener.lock()

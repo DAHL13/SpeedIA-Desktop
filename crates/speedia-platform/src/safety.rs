@@ -2,16 +2,20 @@
 //! power-plan & process-priority application, crash recovery, and global `dry-run` mode.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use speedia_core::CoreError;
 use speedia_core::restore::{
     DryRunPhase, DryRunRecord, ProcessPriority, RestoreAction, RestoreEntry, RestoreJournal,
     SafetyWarning, SafetyWarningCode, SystemTuningOptions, now_unix_ms,
 };
 use tracing::{info, warn};
 
-use crate::{Platform, PlatformError, PowerPlan, PowerSource};
+use crate::{JournalFileLock, Platform, PlatformError, PowerPlan, PowerSource};
+
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Summary of an individual restored action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +102,7 @@ struct GuardState {
 /// application and reliably reverted on stop, exit, or post-crash startup.
 pub struct SystemGuard {
     journal_path: PathBuf,
+    session_id: String,
     platform: Arc<dyn Platform>,
     state: Mutex<GuardState>,
     io_lock: Mutex<()>,
@@ -107,6 +112,7 @@ impl std::fmt::Debug for SystemGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SystemGuard")
             .field("journal_path", &self.journal_path)
+            .field("session_id", &self.session_id)
             .field("platform", &self.platform.name())
             .finish()
     }
@@ -115,8 +121,11 @@ impl std::fmt::Debug for SystemGuard {
 impl SystemGuard {
     /// Creates a [`SystemGuard`] writing `restore.json` to `journal_path`.
     pub fn new(journal_path: PathBuf, platform: Arc<dyn Platform>, dry_run: bool) -> Self {
+        let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("sess-{}-{}-{seq}", std::process::id(), now_unix_ms());
         Self {
             journal_path,
+            session_id,
             platform,
             state: Mutex::new(GuardState {
                 switch_power_plan: true,
@@ -227,15 +236,56 @@ impl SystemGuard {
             ..Default::default()
         };
 
+        let _file_lock = match JournalFileLock::acquire(&self.journal_path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                warn!("Failed to lock restore journal before applying OS tuning: {err}");
+                outcome.warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::PowerPlanSwitchFailed,
+                    message: format!(
+                        "Aborted OS tuning because restore journal lock could not be acquired: {err}"
+                    ),
+                });
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.last_applied = Some(outcome.clone());
+                }
+                return outcome;
+            }
+        };
+
         let mut journal = match RestoreJournal::load_from_path(&self.journal_path) {
             Ok(j) => j,
             Err(err) => {
-                warn!("Failed to load restore journal: {err}");
+                let message = match &err {
+                    CoreError::Serialization(_)
+                    | CoreError::Validation(_)
+                    | CoreError::InvalidSchema { .. } => {
+                        if let Some(backup) =
+                            speedia_core::quarantine_corrupt_file(&self.journal_path)
+                        {
+                            format!(
+                                "Restore journal was corrupted ({err}); moved corrupt file to '{}' and skipped OS tuning for safety.",
+                                backup.display()
+                            )
+                        } else {
+                            format!(
+                                "Restore journal was corrupted ({err}) and could not be quarantined; skipped OS tuning for safety."
+                            )
+                        }
+                    }
+                    _ => format!(
+                        "Could not read restore journal ({err}); skipped OS tuning to avoid losing recovery state."
+                    ),
+                };
+                warn!("{message}");
                 outcome.warnings.push(SafetyWarning {
                     code: SafetyWarningCode::PowerPlanSwitchFailed,
-                    message: format!("Could not read restore journal: {err}"),
+                    message,
                 });
-                RestoreJournal::new()
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.last_applied = Some(outcome.clone());
+                }
+                return outcome;
             }
         };
 
@@ -279,6 +329,7 @@ impl SystemGuard {
                                         id: entry_id.clone(),
                                         created_at_unix_ms: now_unix_ms(),
                                         owner_pid: std::process::id(),
+                                        session_id: Some(self.session_id.clone()),
                                         engine_pid: Some(engine_pid),
                                         engine_process_created_at_100ns: engine_created_at_100ns,
                                         engine_image_name: engine_image_name.clone(),
@@ -565,6 +616,7 @@ impl SystemGuard {
             id: entry_id.clone(),
             created_at_unix_ms: now_unix_ms(),
             owner_pid: std::process::id(),
+            session_id: Some(self.session_id.clone()),
             engine_pid: Some(engine_pid),
             engine_process_created_at_100ns,
             engine_image_name,
@@ -641,6 +693,16 @@ impl SystemGuard {
         }
 
         let mut warnings = Vec::new();
+        let _file_lock = match JournalFileLock::acquire(&self.journal_path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::ProcessPriorityFailed,
+                    message: format!("Could not lock restore journal on respawn: {err}"),
+                });
+                return warnings;
+            }
+        };
         let mut journal = match RestoreJournal::load_from_path(&self.journal_path) {
             Ok(j) => j,
             Err(err) => {
@@ -652,14 +714,17 @@ impl SystemGuard {
             }
         };
 
+        let owner_pid = std::process::id();
         let new_identity = self.platform.process_identity(new_pid);
         let new_created_at_100ns = new_identity.as_ref().map(|i| i.created_at_100ns);
         let new_image_name = new_identity.and_then(|i| i.image_name);
 
         if let Some(old) = old_pid {
-            journal.remove_process_priority_for_pid(old);
+            journal.remove_process_priority_for_owner_and_pid(owner_pid, &self.session_id, old);
         }
-        journal.update_engine_process_identity(
+        journal.update_engine_process_identity_for_owner(
+            owner_pid,
+            &self.session_id,
             Some(new_pid),
             new_created_at_100ns,
             new_image_name.clone(),
@@ -728,6 +793,20 @@ impl SystemGuard {
             }
         }
 
+        let _file_lock = match JournalFileLock::acquire(&self.journal_path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                warn!("Could not lock restore journal during restore_all: {err}");
+                return RestoreReport {
+                    warnings: vec![SafetyWarning {
+                        code: SafetyWarningCode::PowerPlanRestoreFailed,
+                        message: format!("Could not lock restore journal: {err}"),
+                    }],
+                    ..Default::default()
+                };
+            }
+        };
+
         let mut journal = match RestoreJournal::load_from_path(&self.journal_path) {
             Ok(j) => j,
             Err(err) => {
@@ -749,11 +828,47 @@ impl SystemGuard {
             return RestoreReport::default();
         }
 
-        let mut report = RestoreReport::default();
-        let mut remaining = Vec::new();
+        let owner_pid = std::process::id();
+        let (owned, foreign): (Vec<RestoreEntry>, Vec<RestoreEntry>) = journal
+            .entries
+            .drain(..)
+            .partition(|entry| entry.owned_by(owner_pid, &self.session_id));
 
-        // Restore in reverse (LIFO) order so priority cleans up before power scheme reverts.
-        for entry in journal.entries.drain(..).rev() {
+        if owned.is_empty() {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.last_applied = None;
+            }
+            return RestoreReport {
+                remaining_entries: foreign.len(),
+                ..Default::default()
+            };
+        }
+
+        let foreign_has_active_engine = foreign.iter().any(|entry| {
+            Self::entry_liveness_pid(entry).is_some_and(|pid| {
+                self.platform.is_matching_process_running(
+                    pid,
+                    entry.engine_process_created_at_100ns,
+                    entry.engine_image_name.as_deref(),
+                )
+            })
+        });
+        let foreign_has_active_power_plan = foreign.iter().any(|entry| {
+            matches!(entry.action, RestoreAction::PowerPlan { .. })
+                && Self::entry_liveness_pid(entry).is_some_and(|pid| {
+                    self.platform.is_matching_process_running(
+                        pid,
+                        entry.engine_process_created_at_100ns,
+                        entry.engine_image_name.as_deref(),
+                    )
+                })
+        });
+
+        let mut report = RestoreReport::default();
+        let mut remaining_owned = Vec::new();
+
+        // Restore owned entries in reverse (LIFO) order so priority cleans up before power scheme reverts.
+        for entry in owned.into_iter().rev() {
             match &entry.action {
                 RestoreAction::ProcessPriority {
                     pid,
@@ -785,43 +900,55 @@ impl SystemGuard {
                     original_plan_id,
                     original_plan_name,
                     ..
-                } => match self.platform.set_power_plan(original_plan_id) {
-                    Ok(()) => {
-                        info!(
-                            "Restored original power plan '{}' ({})",
-                            original_plan_name, original_plan_id
-                        );
-                        report.restored_actions.push(RestoredActionSummary {
-                            kind: "power_plan".to_owned(),
-                            summary: format!(
-                                "Restored power plan '{}' ({})",
-                                original_plan_name, original_plan_id
-                            ),
-                            original_plan_id: Some(original_plan_id.clone()),
-                            original_plan_name: Some(original_plan_name.clone()),
-                            pid: entry.engine_pid,
-                        });
+                } => {
+                    if foreign_has_active_engine {
+                        if !foreign_has_active_power_plan {
+                            // Keep our power-plan entry so the original plan can still be restored
+                            // once the other live session stops.
+                            remaining_owned.push(entry);
+                        }
+                        continue;
                     }
-                    Err(err) => {
-                        warn!(
-                            "Failed to restore power plan '{}' ({}): {err}",
-                            original_plan_name, original_plan_id
-                        );
-                        report.warnings.push(SafetyWarning {
-                            code: SafetyWarningCode::PowerPlanRestoreFailed,
-                            message: format!(
+                    match self.platform.set_power_plan(original_plan_id) {
+                        Ok(()) => {
+                            info!(
+                                "Restored original power plan '{}' ({})",
+                                original_plan_name, original_plan_id
+                            );
+                            report.restored_actions.push(RestoredActionSummary {
+                                kind: "power_plan".to_owned(),
+                                summary: format!(
+                                    "Restored power plan '{}' ({})",
+                                    original_plan_name, original_plan_id
+                                ),
+                                original_plan_id: Some(original_plan_id.clone()),
+                                original_plan_name: Some(original_plan_name.clone()),
+                                pid: entry.engine_pid,
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
                                 "Failed to restore power plan '{}' ({}): {err}",
                                 original_plan_name, original_plan_id
-                            ),
-                        });
-                        remaining.push(entry);
+                            );
+                            report.warnings.push(SafetyWarning {
+                                code: SafetyWarningCode::PowerPlanRestoreFailed,
+                                message: format!(
+                                    "Failed to restore power plan '{}' ({}): {err}",
+                                    original_plan_name, original_plan_id
+                                ),
+                            });
+                            remaining_owned.push(entry);
+                        }
                     }
-                },
+                }
             }
         }
 
-        remaining.reverse();
-        journal.entries = remaining;
+        remaining_owned.reverse();
+        let mut combined = foreign;
+        combined.extend(remaining_owned);
+        journal.entries = combined;
         report.remaining_entries = journal.entries.len();
 
         if let Err(err) = journal.save_to_path(&self.journal_path) {
@@ -841,6 +968,26 @@ impl SystemGuard {
     /// when the recorded engine process is no longer running (Section 6.4 step 4).
     pub fn recover_on_startup(&self) -> RecoveryReport {
         let _io = self.io_lock.lock();
+        let _file_lock = match JournalFileLock::acquire(&self.journal_path) {
+            Ok(lock) => lock,
+            Err(err) => {
+                warn!("Could not lock restore journal on startup: {err}");
+                let report = RecoveryReport {
+                    found_pending_entries: true,
+                    recovered: false,
+                    warnings: vec![SafetyWarning {
+                        code: SafetyWarningCode::PowerPlanRestoreFailed,
+                        message: format!("Could not lock restore journal: {err}"),
+                    }],
+                    ..Default::default()
+                };
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.last_recovery = Some(report.clone());
+                    guard.recovery_dismissed = false;
+                }
+                return report;
+            }
+        };
         let mut journal = match RestoreJournal::load_from_path(&self.journal_path) {
             Ok(j) => j,
             Err(err) => {
@@ -1544,6 +1691,7 @@ mod tests {
             id: "prio-tampered".to_owned(),
             created_at_unix_ms: 1,
             owner_pid: std::process::id(),
+            session_id: None,
             engine_pid: Some(5050),
             engine_process_created_at_100ns: Some(42_000),
             engine_image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
@@ -1577,6 +1725,7 @@ mod tests {
             id: "prio-mismatch-pid".to_owned(),
             created_at_unix_ms: 2,
             owner_pid: 999_999,
+            session_id: None,
             engine_pid: Some(888_888),
             engine_process_created_at_100ns: Some(77_000),
             engine_image_name: Some("C:\\SpeedIA\\engines\\llama-server.exe".to_owned()),
@@ -1594,6 +1743,118 @@ mod tests {
         assert_eq!(rec.skipped_active_pids, vec![6060]);
         assert!(!rec.recovered);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_all_preserves_foreign_session_entries() {
+        let (dir, journal_path) = temp_journal("foreign_restore");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(1001, ProcessPriority::Normal);
+
+        let guard_a = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        guard_a.apply_for_engine(1001, &SystemTuningOptions::default());
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+        );
+        assert_eq!(
+            platform.recorded_priority(1001),
+            Some(ProcessPriority::AboveNormal)
+        );
+
+        // Second instance calls restore_all(): must NOT revert or delete guard_a's entries!
+        let guard_b = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        let b_report = guard_b.restore_all();
+        assert!(
+            b_report.restored_actions.is_empty(),
+            "foreign instance must not restore guard_a's entries"
+        );
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"),
+            "foreign instance must not revert guard_a's power plan"
+        );
+        assert_eq!(
+            platform.recorded_priority(1001),
+            Some(ProcessPriority::AboveNormal),
+            "foreign instance must not degrade guard_a's engine priority"
+        );
+        assert!(journal_path.is_file());
+
+        // Original owner restores cleanly.
+        let a_report = guard_a.restore_all();
+        assert_eq!(a_report.remaining_entries, 0);
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
+        assert!(!journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_for_engine_quarantines_corrupt_journal_and_aborts_os_mutation() {
+        let (dir, journal_path) = temp_journal("corrupt_apply");
+        std::fs::write(&journal_path, "{corrupt json").expect("write corrupt journal");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(3003, ProcessPriority::Normal);
+
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        let outcome = guard.apply_for_engine(3003, &SystemTuningOptions::default());
+
+        assert!(
+            platform.calls().is_empty(),
+            "must abort OS mutations when restore.json is corrupt"
+        );
+        assert!(outcome.applied_power_plan.is_none());
+        assert!(outcome.applied_priority.is_none());
+        assert!(!outcome.warnings.is_empty());
+
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "corrupt restore.json must be quarantined as a backup copy"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_engine_process_does_not_overwrite_foreign_session_entries() {
+        let (dir, journal_path) = temp_journal("foreign_update");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(1001, ProcessPriority::Normal);
+        platform.add_running_pid(2002, ProcessPriority::Normal);
+        platform.add_running_pid(2003, ProcessPriority::Normal);
+
+        let guard_a = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        guard_a.apply_for_engine(1001, &SystemTuningOptions::default());
+
+        let guard_b = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        guard_b.apply_for_engine(2002, &SystemTuningOptions::default());
+        let warnings =
+            guard_b.update_engine_process(Some(2002), 2003, &SystemTuningOptions::default());
+        assert!(warnings.is_empty());
+
+        let loaded = RestoreJournal::load_from_path(&journal_path).expect("load journal");
+        assert!(
+            loaded.entries.iter().any(|e| e.engine_pid == Some(1001)),
+            "guard_a's entry must preserve its original engine_pid=1001"
+        );
+        assert!(
+            loaded.entries.iter().any(|e| e.engine_pid == Some(2003)),
+            "guard_b's entry must be updated to engine_pid=2003"
+        );
+
+        let _ = guard_b.restore_all();
+        let _ = guard_a.restore_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
