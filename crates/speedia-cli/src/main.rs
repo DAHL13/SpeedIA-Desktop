@@ -21,7 +21,8 @@ use speedia_core::profile::{
 };
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
 use speedia_core::tuner::{
-    DEFAULT_TIME_BUDGET_SECS, TunerOptions, TunerOutcome, TunerReport, TunerStep,
+    DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS, TunerOptions,
+    TunerOutcome, TunerReport, TunerStep,
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
@@ -1679,7 +1680,9 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
 
     let options = TunerOptions {
         goal: args.goal.into(),
-        time_budget_secs: args.budget_secs.max(5),
+        time_budget_secs: args
+            .budget_secs
+            .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS),
         allow_kv_quality_loss: args.allow_kv_quality_loss,
         force_rerun: args.no_cache,
         resume: args.resume,

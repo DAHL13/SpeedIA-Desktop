@@ -48,8 +48,14 @@ pub const TUNER_REPORT_SCHEMA_V1: &str = "speedia.tuner_report.v1";
 /// Default benchmark repetitions after the discarded warmup run.
 pub const DEFAULT_REPETITIONS: u32 = 3;
 
+/// Minimum autotuner time budget in seconds.
+pub const MIN_TIME_BUDGET_SECS: u64 = 5;
+
 /// Default autotuner time budget in seconds (10 minutes).
 pub const DEFAULT_TIME_BUDGET_SECS: u64 = 600;
+
+/// Maximum autotuner time budget in seconds (1 hour).
+pub const MAX_TIME_BUDGET_SECS: u64 = 3_600;
 
 /// Improvements strictly below 3% are treated as measurement noise (Section 6.5).
 pub const NOISE_THRESHOLD_RATIO: f64 = 0.03;
@@ -1349,7 +1355,10 @@ where
     }
 
     let workload = BenchWorkload::for_hardware(input.hardware, &input.options);
-    let budget_secs = input.options.time_budget_secs.max(5);
+    let budget_secs = input
+        .options
+        .time_budget_secs
+        .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS);
     let budget_duration = Duration::from_secs(budget_secs);
 
     // Initial heuristic baseline (6.6): start from Fast heuristic so baseline measures full speed.

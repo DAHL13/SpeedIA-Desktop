@@ -18,9 +18,10 @@ pub use bench::{
 };
 pub use discovery::{
     ApprovedEngineBinary, DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings,
-    EngineSource, MAX_ENGINE_SETTINGS_BYTES, MAX_RESTART_ATTEMPTS, discover_engines, load_settings,
-    load_settings_or_quarantine, resolve_active_server_binary, resolve_server_binary,
-    save_settings, server_exe_name, validate_local_path, verify_engine_execution_allowed,
+    EngineSource, MAX_ENGINE_SETTINGS_BYTES, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS,
+    discover_engines, load_settings, load_settings_or_quarantine, resolve_active_server_binary,
+    resolve_server_binary, save_settings, server_exe_name, validate_local_path,
+    verify_engine_execution_allowed,
 };
 pub use download::{
     ALLOWED_GITHUB_HOSTS, CompanionAsset, EngineBackend, GithubAsset, GithubRelease,
@@ -38,7 +39,8 @@ pub use llama_cpp::LlamaCppEngine;
 pub use logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream};
 pub use manager::{
     AutoRestartConfig, EngineManager, EngineRuntimeSnapshot, HealthCheckResult, LifecycleOptions,
-    check_llama_health, check_llama_slots_busy,
+    MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS, MIN_RESTART_BACKOFF_MS,
+    MIN_STARTUP_TIMEOUT_SECS, check_llama_health, check_llama_slots_busy,
 };
 pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
 pub use probe::{

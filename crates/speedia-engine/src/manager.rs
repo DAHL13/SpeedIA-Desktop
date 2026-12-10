@@ -15,7 +15,7 @@ use speedia_core::restore::{SafetyWarning, SafetyWarningCode, SystemTuningOption
 use speedia_platform::{SystemGuard, SystemTuningOutcome, current_platform};
 
 use crate::EngineError;
-use crate::discovery::ApprovedEngineBinary;
+use crate::discovery::{ApprovedEngineBinary, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS};
 use crate::job_object::ProcessJobGuard;
 use crate::logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream, spawn_pipe_readers};
 use crate::paths::SpeediaPaths;
@@ -49,6 +49,18 @@ impl Default for AutoRestartConfig {
     }
 }
 
+/// Minimum restart backoff delay in milliseconds.
+pub const MIN_RESTART_BACKOFF_MS: u64 = 50;
+
+/// Maximum restart backoff delay in milliseconds (60 seconds).
+pub const MAX_RESTART_BACKOFF_MS: u64 = 60_000;
+
+/// Minimum engine startup health-check timeout in seconds.
+pub const MIN_STARTUP_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum engine startup health-check timeout in seconds (10 minutes).
+pub const MAX_STARTUP_TIMEOUT_SECS: u64 = 600;
+
 /// Lifecycle options governing idle model unloading, automatic restarts, and OS safety tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleOptions {
@@ -57,6 +69,42 @@ pub struct LifecycleOptions {
     pub startup_timeout_secs: u64,
     #[serde(default)]
     pub system_tuning: SystemTuningOptions,
+}
+
+impl LifecycleOptions {
+    /// Validates IPC/runtime bounds for restart, backoff, startup, and idle timeouts.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.auto_restart.max_attempts > MAX_RESTART_ATTEMPTS {
+            return Err(EngineError::InvalidConfig(format!(
+                "auto_restart.max_attempts must be <= {MAX_RESTART_ATTEMPTS}, got {}",
+                self.auto_restart.max_attempts
+            )));
+        }
+        if !(MIN_RESTART_BACKOFF_MS..=MAX_RESTART_BACKOFF_MS)
+            .contains(&self.auto_restart.backoff_ms)
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "auto_restart.backoff_ms must be within {MIN_RESTART_BACKOFF_MS}..={MAX_RESTART_BACKOFF_MS}, got {}",
+                self.auto_restart.backoff_ms
+            )));
+        }
+        if !(MIN_STARTUP_TIMEOUT_SECS..=MAX_STARTUP_TIMEOUT_SECS)
+            .contains(&self.startup_timeout_secs)
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "startup_timeout_secs must be within {MIN_STARTUP_TIMEOUT_SECS}..={MAX_STARTUP_TIMEOUT_SECS}, got {}",
+                self.startup_timeout_secs
+            )));
+        }
+        if let Some(secs) = self.idle_timeout_secs
+            && !(1..=MAX_IDLE_TIMEOUT_SECS).contains(&secs)
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "idle_timeout_secs must be within 1..={MAX_IDLE_TIMEOUT_SECS}, got {secs}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for LifecycleOptions {
@@ -265,6 +313,7 @@ impl EngineManager {
         config: EngineConfig,
         options: LifecycleOptions,
     ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        options.validate()?;
         let approved = ApprovedEngineBinary::verify(&self.paths, binary_path)?;
         config
             .validate()

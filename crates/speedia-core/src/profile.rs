@@ -23,6 +23,27 @@ pub const MAX_IMPORT_PROFILE_BYTES: u64 = 256 * 1024;
 /// Maximum size permitted when loading `profiles.json` (2 MiB).
 pub const MAX_PROFILE_STORE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Maximum length in bytes/chars for [`Profile::id`].
+pub const MAX_PROFILE_ID_LEN: usize = 80;
+
+/// Maximum length in Unicode scalar values for [`Profile::name`].
+pub const MAX_PROFILE_NAME_LEN: usize = 100;
+
+/// Maximum length in Unicode scalar values for [`Profile::description`].
+pub const MAX_PROFILE_DESCRIPTION_LEN: usize = 500;
+
+/// Maximum number of custom profiles retained in [`ProfileStore`].
+pub const MAX_CUSTOM_PROFILES: usize = 200;
+
+/// Returns `true` if `id` is a safe ASCII identifier (`[A-Za-z0-9:_-]+`, <= 80 bytes).
+pub fn is_valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_PROFILE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
 /// Versioned schema identifier for a single exported or stored [`Profile`].
 pub const PROFILE_SCHEMA_V1: &str = "speedia.profile.v1";
 
@@ -73,20 +94,52 @@ impl Profile {
     /// Validates schema version, identity fields, parameter bounds, and optional bench schema.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, PROFILE_SCHEMA_V1)?;
-        if self.id.trim().is_empty() {
-            return Err(CoreError::Validation(
-                "profile id must not be empty".to_owned(),
-            ));
+        if !is_valid_profile_id(&self.id) {
+            return Err(CoreError::Validation(format!(
+                "profile id must be 1..={MAX_PROFILE_ID_LEN} characters from [A-Za-z0-9:_-]"
+            )));
         }
-        if self.name.trim().is_empty() {
+        let trimmed_name = self.name.trim();
+        if trimmed_name.is_empty() {
             return Err(CoreError::Validation(
                 "profile name must not be empty".to_owned(),
             ));
+        }
+        if self.name.chars().count() > MAX_PROFILE_NAME_LEN {
+            return Err(CoreError::Validation(format!(
+                "profile name exceeds maximum length of {MAX_PROFILE_NAME_LEN} characters"
+            )));
+        }
+        if self.name.chars().any(char::is_control) {
+            return Err(CoreError::Validation(
+                "profile name must not contain control characters".to_owned(),
+            ));
+        }
+        if let Some(desc) = &self.description {
+            if desc.chars().count() > MAX_PROFILE_DESCRIPTION_LEN {
+                return Err(CoreError::Validation(format!(
+                    "profile description exceeds maximum length of {MAX_PROFILE_DESCRIPTION_LEN} characters"
+                )));
+            }
+            if desc.chars().any(char::is_control) {
+                return Err(CoreError::Validation(
+                    "profile description must not contain control characters".to_owned(),
+                ));
+            }
         }
         self.config.validate_parameters()?;
         if let Some(bench) = &self.bench_result {
             validate_schema(&bench.schema, BENCH_RESULT_SCHEMA_V1)?;
             bench.config.validate_parameters()?;
+            if !bench.pp_tokens_per_sec.is_finite()
+                || bench.pp_tokens_per_sec < 0.0
+                || !bench.tg_tokens_per_sec.is_finite()
+                || bench.tg_tokens_per_sec < 0.0
+            {
+                return Err(CoreError::Validation(
+                    "profile bench_result speeds must be finite and non-negative".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -165,10 +218,15 @@ impl ProfileStore {
     /// Validates store schema, unique IDs, and all stored custom profiles.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, PROFILE_STORE_SCHEMA_V1)?;
-        if self.active_profile_id.trim().is_empty() {
+        if !is_valid_profile_id(&self.active_profile_id) {
             return Err(CoreError::Validation(
-                "active_profile_id must not be empty".to_owned(),
+                "active_profile_id must be a valid profile identifier".to_owned(),
             ));
+        }
+        if self.custom_profiles.len() > MAX_CUSTOM_PROFILES {
+            return Err(CoreError::Validation(format!(
+                "profiles store exceeds maximum of {MAX_CUSTOM_PROFILES} custom profiles"
+            )));
         }
         let mut seen_ids = HashSet::new();
         for profile in &self.custom_profiles {
@@ -261,6 +319,11 @@ impl ProfileStore {
         if let Some(existing) = self.custom_profiles.iter_mut().find(|p| p.id == id) {
             *existing = profile;
         } else {
+            if self.custom_profiles.len() >= MAX_CUSTOM_PROFILES {
+                return Err(CoreError::Validation(format!(
+                    "cannot store more than {MAX_CUSTOM_PROFILES} custom profiles"
+                )));
+            }
             self.custom_profiles.push(profile);
         }
         Ok(id)
@@ -285,9 +348,15 @@ impl ProfileStore {
     /// Imports a validated profile into `custom_profiles`, assigning a non-colliding ID when needed.
     pub fn import_profile(&mut self, mut profile: Profile) -> Result<String, CoreError> {
         profile.validate()?;
+        if self.custom_profiles.len() >= MAX_CUSTOM_PROFILES {
+            return Err(CoreError::Validation(format!(
+                "cannot store more than {MAX_CUSTOM_PROFILES} custom profiles"
+            )));
+        }
         profile.builtin = false;
         profile.config.model_path.clear();
-        if is_builtin_profile_id(&profile.id)
+        if !profile.id.starts_with("custom:")
+            || is_builtin_profile_id(&profile.id)
             || self.custom_profiles.iter().any(|p| p.id == profile.id)
         {
             profile.id = self.unique_custom_id(&profile.name);
@@ -305,11 +374,15 @@ impl ProfileStore {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let collapsed = slug
+        let collapsed: String = slug
             .split('-')
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join("-");
+            .join("-")
+            .chars()
+            .take(60)
+            .collect();
+        let collapsed = collapsed.trim_end_matches('-');
         let base = if collapsed.is_empty() {
             "custom:profile".to_owned()
         } else {
@@ -634,5 +707,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_validate_enforces_safe_id_name_and_description_bounds() {
+        for bad_id in [
+            "../../CON",
+            "custom/evil",
+            "custom\\evil",
+            "custom:bad*name",
+            "custom:ctrl\nline",
+            &"a".repeat(81),
+        ] {
+            let p = custom_profile(bad_id, "Valid Name");
+            assert!(
+                p.validate().is_err(),
+                "profile id '{bad_id}' must be rejected"
+            );
+        }
+
+        for bad_name in ["Bad\x07Name", "Line1\nLine2", &"n".repeat(101)] {
+            let p = custom_profile("custom:ok", bad_name);
+            assert!(
+                p.validate().is_err(),
+                "profile name of len {} must be rejected",
+                bad_name.len()
+            );
+        }
+
+        for bad_desc in ["Escape\x1b[31mRed", &"d".repeat(501)] {
+            let mut p = custom_profile("custom:ok", "Valid");
+            p.description = Some(bad_desc.to_owned());
+            assert!(
+                p.validate().is_err(),
+                "profile description of len {} must be rejected",
+                bad_desc.len()
+            );
+        }
+
+        // Generating a custom ID from a 100-char name must still stay within MAX_PROFILE_ID_LEN (80).
+        let mut store = ProfileStore::new();
+        let long_name = "a".repeat(100);
+        let generated_id = store
+            .upsert_custom(custom_profile("", &long_name))
+            .expect("upsert with 100-char name succeeds");
+        assert!(generated_id.len() <= 80);
     }
 }

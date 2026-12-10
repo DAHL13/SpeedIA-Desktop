@@ -21,6 +21,9 @@ pub const MAX_ENGINE_SETTINGS_BYTES: u64 = 256 * 1024;
 /// Maximum auto-restart attempts permitted in `engine.json` and IPC options.
 pub const MAX_RESTART_ATTEMPTS: u32 = 20;
 
+/// Maximum allowed idle auto-unload timeout in seconds (24 hours).
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
 /// Origin of a discovered `llama-server` executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +144,13 @@ impl EngineSettings {
             return Err(EngineError::InvalidConfig(format!(
                 "max_restart_attempts must be <= {MAX_RESTART_ATTEMPTS}, got {}",
                 self.max_restart_attempts
+            )));
+        }
+        if let Some(secs) = self.idle_timeout_secs
+            && !(1..=MAX_IDLE_TIMEOUT_SECS).contains(&secs)
+        {
+            return Err(EngineError::InvalidConfig(format!(
+                "idle_timeout_secs must be within 1..={MAX_IDLE_TIMEOUT_SECS}, got {secs}"
             )));
         }
         if let Some(custom) = &self.custom_binary_path {

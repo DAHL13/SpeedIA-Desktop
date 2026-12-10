@@ -17,12 +17,13 @@ use speedia_core::hardware::HardwareFingerprint;
 use speedia_core::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
 use speedia_core::profile::{
     BUILTIN_PROFILE_LIGHTWEIGHT_ID, PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile,
-    builtin_goal_for_id, builtin_id_for_goal, resolve_builtin_profiles,
+    builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id, resolve_builtin_profiles,
 };
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions, now_unix_ms};
 use speedia_core::tuner::{
-    BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions,
-    TunerOutcome, TunerProgressEvent, TunerReport,
+    BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS,
+    MIN_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions, TunerOutcome, TunerProgressEvent,
+    TunerReport,
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
@@ -288,6 +289,27 @@ pub fn collect_hardware_fingerprint() -> HardwareFingerprint {
     let engine_devices =
         discover_llama_binary(None).and_then(|bin| probe_engine_devices(&bin).ok());
     platform_detect_hardware(platform.as_ref(), engine_devices.as_deref())
+}
+
+const MAX_ENGINE_LOGS_LIMIT: usize = 2_000;
+
+fn validate_ipc_profile_id(profile_id: &str) -> Result<(), String> {
+    if !is_valid_profile_id(profile_id) {
+        return Err(
+            "Invalid profile_id: must contain only [A-Za-z0-9:_-] (max 80 chars).".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn resolve_tuner_budget_secs(raw: Option<u64>) -> Result<u64, String> {
+    let secs = raw.unwrap_or(DEFAULT_TIME_BUDGET_SECS);
+    if !(MIN_TIME_BUDGET_SECS..=MAX_TIME_BUDGET_SECS).contains(&secs) {
+        return Err(format!(
+            "time_budget_secs must be within {MIN_TIME_BUDGET_SECS}..={MAX_TIME_BUDGET_SECS}, got {secs}."
+        ));
+    }
+    Ok(secs)
 }
 
 fn validate_ipc_local_path(path: &Path, label: &str) -> Result<(), String> {
@@ -1006,6 +1028,7 @@ fn start_engine_blocking(
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
     config.validate().map_err(|err| err.to_string())?;
+    options.validate().map_err(|err| err.to_string())?;
     validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
     let bin = resolve_active_server_binary(paths, None).map_err(|e| e.to_string())?;
 
@@ -1089,7 +1112,8 @@ fn get_engine_logs(
     since_seq: Option<u64>,
     limit: Option<usize>,
 ) -> LogSnapshot {
-    state.manager.logs_since(since_seq, limit.unwrap_or(500))
+    let bounded = limit.unwrap_or(500).clamp(1, MAX_ENGINE_LOGS_LIMIT);
+    state.manager.logs_since(since_seq, bounded)
 }
 
 #[tauri::command]
@@ -1213,6 +1237,7 @@ async fn set_active_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        validate_ipc_profile_id(&profile_id)?;
         let mut store = load_profiles_checked(&temp_state.paths);
         let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
             builtin_id_for_goal(goal).to_owned()
@@ -1319,6 +1344,7 @@ async fn delete_custom_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        validate_ipc_profile_id(&profile_id)?;
         let mut store = load_profiles_checked(&temp_state.paths);
         store
             .delete_custom(&profile_id)
@@ -1350,6 +1376,7 @@ async fn export_profile_json(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        validate_ipc_profile_id(&profile_id)?;
         let model_buf = validate_optional_model_path(model_path.as_deref())?;
         let catalog_res = build_profile_catalog_for_state(&temp_state, model_buf.as_deref(), None)?;
         let resolved = catalog_res
@@ -1439,6 +1466,7 @@ async fn launch_with_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        validate_ipc_profile_id(&profile_id)?;
         let bin =
             resolve_active_server_binary(&temp_state.paths, None).map_err(|e| e.to_string())?;
         let model = PathBuf::from(model_path.trim());
@@ -1637,6 +1665,8 @@ async fn start_autotune(
         return Err("Please select a .gguf model file before running Optimize.".to_owned());
     }
     validate_ipc_local_path(Path::new(&trimmed_model), "model_path")?;
+    let start_opts = options.unwrap_or_default();
+    let time_budget_secs = resolve_tuner_budget_secs(start_opts.time_budget_secs)?;
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
@@ -1666,7 +1696,6 @@ async fn start_autotune(
     let initial_snap = temp_state.tuner.snapshot();
     let _ = app_handle.emit("tuner://progress", &initial_snap);
 
-    let start_opts = options.unwrap_or_default();
     let app_for_thread = app_handle.clone();
 
     std::thread::spawn(move || {
@@ -1702,10 +1731,7 @@ async fn start_autotune(
 
             let tuner_opts = TunerOptions {
                 goal,
-                time_budget_secs: start_opts
-                    .time_budget_secs
-                    .unwrap_or(DEFAULT_TIME_BUDGET_SECS)
-                    .max(5),
+                time_budget_secs,
                 allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
                 force_rerun: start_opts.force_rerun.unwrap_or(false),
                 resume: start_opts.resume.unwrap_or(false),
@@ -2534,6 +2560,81 @@ mod tests {
                 .any(|n| n.starts_with("profiles.json.corrupt.") && n.ends_with(".bak")),
             "profiles.json backup missing: {config_entries:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_bounds_reject_unbounded_lifecycle_options_and_tuner_budget() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_08_ipc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let valid_cfg = EngineConfig::new("model.gguf");
+        let bad_cases = [
+            LifecycleOptions {
+                auto_restart: AutoRestartConfig {
+                    enabled: true,
+                    max_attempts: 999,
+                    backoff_ms: 500,
+                },
+                ..LifecycleOptions::default()
+            },
+            LifecycleOptions {
+                auto_restart: AutoRestartConfig {
+                    enabled: true,
+                    max_attempts: 2,
+                    backoff_ms: 999_999,
+                },
+                ..LifecycleOptions::default()
+            },
+            LifecycleOptions {
+                startup_timeout_secs: u64::MAX,
+                ..LifecycleOptions::default()
+            },
+            LifecycleOptions {
+                idle_timeout_secs: Some(0),
+                ..LifecycleOptions::default()
+            },
+            LifecycleOptions {
+                idle_timeout_secs: Some(u64::MAX),
+                ..LifecycleOptions::default()
+            },
+        ];
+        for bad_opts in bad_cases {
+            assert!(
+                start_engine_blocking(
+                    &state.paths,
+                    &state.manager,
+                    &state.system_guard,
+                    valid_cfg.clone(),
+                    bad_opts
+                )
+                .is_err(),
+                "unbounded LifecycleOptions must be rejected"
+            );
+        }
+
+        // Tuner time_budget_secs bounds
+        assert_eq!(
+            resolve_tuner_budget_secs(None).unwrap(),
+            DEFAULT_TIME_BUDGET_SECS
+        );
+        assert_eq!(resolve_tuner_budget_secs(Some(60)).unwrap(), 60);
+        assert!(resolve_tuner_budget_secs(Some(0)).is_err());
+        assert!(resolve_tuner_budget_secs(Some(4)).is_err());
+        assert!(resolve_tuner_budget_secs(Some(u64::MAX)).is_err());
+
+        // Profile ID IPC validation
+        assert!(validate_ipc_profile_id("builtin:fast").is_ok());
+        assert!(validate_ipc_profile_id("custom:my_preset-1").is_ok());
+        assert!(validate_ipc_profile_id("../../CON").is_err());
+        assert!(validate_ipc_profile_id("bad\nid").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
