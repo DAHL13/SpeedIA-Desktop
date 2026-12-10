@@ -668,6 +668,7 @@ pub fn build_profile_catalog_for_state(
         .and_then(|bin| state.manager.probe_cached(bin).ok());
     let supported_flags = probed.as_ref().map(|p| p.supported_flags.clone());
     let engine_version = probed.as_ref().and_then(|p| p.version.as_deref());
+    let engine_backends: &[String] = probed.as_ref().map_or(&[], |p| p.backends.as_slice());
 
     let hardware = collect_hardware_for_platform(
         state.platform.as_ref(),
@@ -684,8 +685,13 @@ pub fn build_profile_catalog_for_state(
     );
 
     if let Some(model_info) = model.as_ref()
-        && let Some(cached_report) =
-            find_cached_tuner_report(&state.paths, &hardware, model_info, engine_version)
+        && let Some(cached_report) = find_cached_tuner_report(
+            &state.paths,
+            &hardware,
+            model_info,
+            engine_version,
+            engine_backends,
+        )
     {
         for resolved in &mut profiles {
             if let Some(tuned) = cached_report
@@ -752,14 +758,19 @@ fn resolve_profile_launch_config(
         let probed = state.manager.probe_cached(binary_path).ok();
         let supported = probed.as_ref().map(|p| p.supported_flags.clone());
         let engine_version = probed.as_ref().and_then(|p| p.version.as_deref());
+        let engine_backends: &[String] = probed.as_ref().map_or(&[], |p| p.backends.as_slice());
         let hardware =
             collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(binary_path));
-        if let Some(cached_report) =
-            find_cached_tuner_report(&state.paths, &hardware, &model, engine_version)
-            && let Some(tuned) = cached_report
-                .profiles
-                .iter()
-                .find(|p| p.profile.goal == goal)
+        if let Some(cached_report) = find_cached_tuner_report(
+            &state.paths,
+            &hardware,
+            &model,
+            engine_version,
+            engine_backends,
+        ) && let Some(tuned) = cached_report
+            .profiles
+            .iter()
+            .find(|p| p.profile.goal == goal)
         {
             let mut cfg = tuned.profile.config.clone();
             cfg.host = settings.host;
@@ -1771,22 +1782,24 @@ async fn launch_with_profile(
             && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
             && let Ok(model_info) = read_model_info(&model)
         {
-            let engine_ver = temp_state
-                .manager
-                .probe_cached(&bin)
-                .ok()
-                .and_then(|p| p.version);
+            let probed = temp_state.manager.probe_cached(&bin).ok();
+            let engine_ver = probed.as_ref().and_then(|p| p.version.as_deref());
+            let engine_backends: &[String] = probed.as_ref().map_or(&[], |p| p.backends.as_slice());
             let hw = collect_hardware_for_platform(
                 temp_state.platform.as_ref(),
                 &temp_state.paths,
                 Some(&bin),
             );
-            if let Some(report) =
-                find_cached_tuner_report(&temp_state.paths, &hw, &model_info, engine_ver.as_deref())
-                && let Some(light) = report
-                    .profiles
-                    .iter()
-                    .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            if let Some(report) = find_cached_tuner_report(
+                &temp_state.paths,
+                &hw,
+                &model_info,
+                engine_ver,
+                engine_backends,
+            ) && let Some(light) = report
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
                 && light.recommended_priority == ProcessPriority::Normal
             {
                 priority_override = Some(ProcessPriority::Normal);
@@ -1823,9 +1836,18 @@ fn find_cached_tuner_report(
     hardware: &HardwareFingerprint,
     model: &ModelInfo,
     engine_version: Option<&str>,
+    engine_backends: &[String],
 ) -> Option<TunerReport> {
     let store = load_bench_cache_checked(paths);
-    let probe_key = BenchCacheKey::build(model, engine_version, hardware, false);
+    let probe_key = BenchCacheKey::build_full(
+        model,
+        engine_version,
+        engine_backends,
+        hardware,
+        false,
+        None,
+        None,
+    );
     store.find_for_environment(&probe_key).map(|e| {
         let mut rep = e.report.clone();
         rep.from_cache = true;
@@ -1844,10 +1866,11 @@ fn build_tuner_status_snapshot(
     }
 
     let resolved_bin = resolve_active_server_binary(&state.paths, binary_path).ok();
-    let engine_ver = resolved_bin
+    let probed = resolved_bin
         .as_deref()
-        .and_then(|bin| state.manager.probe_cached(bin).ok())
-        .and_then(|p| p.version);
+        .and_then(|bin| state.manager.probe_cached(bin).ok());
+    let engine_ver = probed.as_ref().and_then(|p| p.version.as_deref());
+    let engine_backends: &[String] = probed.as_ref().map_or(&[], |p| p.backends.as_slice());
     let hardware = collect_hardware_for_platform(
         state.platform.as_ref(),
         &state.paths,
@@ -1862,9 +1885,10 @@ fn build_tuner_status_snapshot(
     let mut compatible_key: Option<BenchCacheKey> = None;
 
     if let Some(m) = model_info.as_ref() {
-        let key = BenchCacheKey::build(m, engine_ver.as_deref(), &hardware, false);
+        let key =
+            BenchCacheKey::build_full(m, engine_ver, engine_backends, &hardware, false, None, None);
         if let Some(cached) =
-            find_cached_tuner_report(&state.paths, &hardware, m, engine_ver.as_deref())
+            find_cached_tuner_report(&state.paths, &hardware, m, engine_ver, engine_backends)
         {
             cached_report_available = true;
             if snap.report.is_none() || snap.model_path.as_deref() != Some(m.path.as_str()) {
@@ -2104,14 +2128,33 @@ async fn start_autotune(
                         },
                     );
                 }
+                let is_cached = !report.budget_exhausted;
+                let remaining_cp = if report.budget_exhausted {
+                    load_checkpoint_checked(&temp_state.paths).map(|cp| TunerCheckpointSummary {
+                        model_path: cp.model_path,
+                        completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
+                        elapsed_secs: cp.elapsed_ms / 1000,
+                        best_tg_tps: cp
+                            .current_best_measurement
+                            .as_ref()
+                            .map(|m| m.tg_tokens_per_sec),
+                        best_pp_tps: cp
+                            .current_best_measurement
+                            .as_ref()
+                            .map(|m| m.pp_tokens_per_sec),
+                        compatible: true,
+                    })
+                } else {
+                    None
+                };
                 TunerRuntimeSnapshot {
                     state: TunerStateKind::Completed,
                     model_path: Some(trimmed_model.clone()),
                     goal: Some(goal),
                     progress: temp_state.tuner.snapshot().progress,
                     report: Some(*report),
-                    cached_report_available: true,
-                    checkpoint: None,
+                    cached_report_available: is_cached,
+                    checkpoint: remaining_cp,
                     error: None,
                 }
             }

@@ -861,26 +861,81 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn normalize_backends(backends: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = backends
+        .iter()
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn format_workload_signature(workload: &BenchWorkload) -> String {
+    format!(
+        "p={}:n={}:r={}:ext={}",
+        workload.n_prompt,
+        workload.n_gen,
+        workload.repetitions,
+        u8::from(workload.extended_for_throttling)
+    )
+}
+
+fn hash_length_prefixed(hasher: &mut Sha256, tag: &[u8], value: &[u8]) {
+    hasher.update(tag);
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
 /// Cache key specified in Section 6.5:
-/// model fast hash + quantization + engine version + hardware hash + power state (+ KV policy).
+/// model fast hash + quantization + engine version + engine backends + hardware hash + power state
+/// (+ KV policy, goal, and workload signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchCacheKey {
     pub model_fast_hash: String,
     pub quantization: String,
     pub engine_version: String,
+    #[serde(default)]
+    pub engine_backends: Vec<String>,
     pub hardware_hash: String,
     pub power_state: String,
     #[serde(default)]
     pub allow_kv_quality_loss: bool,
+    #[serde(default)]
+    pub goal: Option<OptimizationGoal>,
+    #[serde(default)]
+    pub workload_signature: String,
 }
 
 impl BenchCacheKey {
-    /// Builds a [`BenchCacheKey`] from current model, engine, hardware, and options.
+    /// Builds a [`BenchCacheKey`] from current model, engine, hardware, and KV policy.
     pub fn build(
         model: &ModelInfo,
         engine_version: Option<&str>,
         hardware: &HardwareFingerprint,
         allow_kv_quality_loss: bool,
+    ) -> Self {
+        Self::build_full(
+            model,
+            engine_version,
+            &[],
+            hardware,
+            allow_kv_quality_loss,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a full [`BenchCacheKey`] including engine backends, goal, and workload signature.
+    pub fn build_full(
+        model: &ModelInfo,
+        engine_version: Option<&str>,
+        engine_backends: &[String],
+        hardware: &HardwareFingerprint,
+        allow_kv_quality_loss: bool,
+        goal: Option<OptimizationGoal>,
+        workload: Option<&BenchWorkload>,
     ) -> Self {
         let power_state = match hardware.power.as_option().copied() {
             Some(PowerState::Ac) => "ac",
@@ -895,39 +950,57 @@ impl BenchCacheKey {
                 .filter(|v| !v.is_empty())
                 .unwrap_or("unknown")
                 .to_owned(),
+            engine_backends: normalize_backends(engine_backends),
             hardware_hash: compute_hardware_hash(hardware),
             power_state: power_state.to_owned(),
             allow_kv_quality_loss,
+            goal,
+            workload_signature: workload.map(format_workload_signature).unwrap_or_default(),
         }
     }
 
-    /// Returns `true` when the environment & model match (ignoring `allow_kv_quality_loss`).
+    /// Returns `true` when the environment, backends, model, and KV quality-loss policy match
+    /// (allowing profile hydration across goals/workloads while preventing backend or KV-policy bleed).
     pub fn matches_environment(&self, other: &Self) -> bool {
         self.model_fast_hash == other.model_fast_hash
             && self.quantization == other.quantization
             && self.engine_version == other.engine_version
+            && self.engine_backends == other.engine_backends
             && self.hardware_hash == other.hardware_hash
             && self.power_state == other.power_state
+            && self.allow_kv_quality_loss == other.allow_kv_quality_loss
     }
 
-    /// Deterministic SHA-256 hex digest of all cache key components.
+    /// Deterministic length-prefixed SHA-256 hex digest of all cache key components.
     pub fn digest(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(self.model_fast_hash.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.quantization.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.engine_version.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.hardware_hash.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.power_state.as_bytes());
-        hasher.update(b"|kv_loss=");
-        hasher.update(if self.allow_kv_quality_loss {
-            b"1"
-        } else {
-            b"0"
-        });
+        hash_length_prefixed(&mut hasher, b"m:", self.model_fast_hash.as_bytes());
+        hash_length_prefixed(&mut hasher, b"q:", self.quantization.as_bytes());
+        hash_length_prefixed(&mut hasher, b"v:", self.engine_version.as_bytes());
+        hasher.update(b"b:");
+        hasher.update((self.engine_backends.len() as u64).to_le_bytes());
+        for backend in &self.engine_backends {
+            hash_length_prefixed(&mut hasher, b"bi:", backend.as_bytes());
+        }
+        hash_length_prefixed(&mut hasher, b"h:", self.hardware_hash.as_bytes());
+        hash_length_prefixed(&mut hasher, b"p:", self.power_state.as_bytes());
+        hash_length_prefixed(
+            &mut hasher,
+            b"k:",
+            if self.allow_kv_quality_loss {
+                b"1"
+            } else {
+                b"0"
+            },
+        );
+        let goal_str = match self.goal {
+            Some(OptimizationGoal::Fast) => "fast",
+            Some(OptimizationGoal::LongContext) => "long_context",
+            Some(OptimizationGoal::Lightweight) => "lightweight",
+            None => "",
+        };
+        hash_length_prefixed(&mut hasher, b"g:", goal_str.as_bytes());
+        hash_length_prefixed(&mut hasher, b"w:", self.workload_signature.as_bytes());
         hex_encode(&hasher.finalize())
     }
 }
@@ -1364,11 +1437,15 @@ where
 {
     let caps = runner.capabilities();
     let engine_ver = input.engine_version.or(caps.version.as_deref());
-    let cache_key = BenchCacheKey::build(
+    let workload = BenchWorkload::for_hardware(input.hardware, &input.options);
+    let cache_key = BenchCacheKey::build_full(
         input.model,
         engine_ver,
+        &caps.backends,
         input.hardware,
         input.options.allow_kv_quality_loss,
+        Some(input.options.goal),
+        Some(&workload),
     );
 
     // 1. Check cache unless forced or resuming.
@@ -1414,7 +1491,6 @@ where
         }
     }
 
-    let workload = BenchWorkload::for_hardware(input.hardware, &input.options);
     let budget_secs = input
         .options
         .time_budget_secs
@@ -1483,19 +1559,34 @@ where
     } else {
         None
     };
+    let current_binary_path = input.binary_path.to_string_lossy();
+    let had_loaded_cp = loaded_cp.is_some();
     let mut cp = if let Some(mut loaded) = loaded_cp
         && loaded.cache_key == cache_key
+        && loaded.binary_path == current_binary_path.as_ref()
+        && loaded.options.goal == input.options.goal
+        && loaded.options.allow_kv_quality_loss == input.options.allow_kv_quality_loss
+        && loaded.options.extended_thermal_test == input.options.extended_thermal_test
+        && loaded.options.repetitions_override == input.options.repetitions_override
+        && loaded.options.n_prompt_override == input.options.n_prompt_override
+        && loaded.options.n_gen_override == input.options.n_gen_override
     {
         resumed_from_checkpoint = true;
         loaded.warnings.extend(initial_warnings);
         loaded
     } else {
+        if had_loaded_cp {
+            initial_warnings.push(
+                "Ignored incompatible tuner checkpoint (engine binary, backend, or workload options changed)."
+                    .to_owned(),
+            );
+        }
         let now = now_unix_ms();
         TunerCheckpoint {
             schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
             cache_key: cache_key.clone(),
             model_path: input.model.path.clone(),
-            binary_path: input.binary_path.to_string_lossy().into_owned(),
+            binary_path: current_binary_path.into_owned(),
             options: input.options.clone(),
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
@@ -1520,7 +1611,13 @@ where
             .saturating_add(u64::try_from(session_start.elapsed().as_millis()).unwrap_or(u64::MAX))
     };
     let remaining_budget = || -> Option<Duration> {
-        let used = Duration::from_millis(total_elapsed_ms());
+        // Grant a fresh budget window on explicit resume so a previously budget-exhausted
+        // checkpoint can make progress instead of terminating immediately with zero new trials.
+        let used = if resumed_from_checkpoint {
+            session_start.elapsed()
+        } else {
+            Duration::from_millis(total_elapsed_ms())
+        };
         budget_duration.checked_sub(used).filter(|d| !d.is_zero())
     };
 
@@ -4175,5 +4272,192 @@ usage: llama-bench.exe [options]
             .expect("lightweight profile");
         assert!(light.profile.config.batch_size.unwrap_or(0) <= 256);
         assert!(light.profile.config.ubatch_size.unwrap_or(0) <= 256);
+    }
+
+    #[test]
+    fn cache_key_isolates_backends_kv_policy_and_length_prefixed_digest() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_tuner_cache_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("bench_cache.json");
+
+        // Same DXGI hardware (no engine backend in hardware yet) and same engine version "b13091",
+        // first run with CPU llama-bench, second run with Vulkan llama-bench -> MUST NOT collide!
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+
+        let cpu_caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cpu".to_owned()],
+        );
+        let cpu_runner = MockBenchRunner::new(cpu_caps);
+        let input_cpu = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("cpu/llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: Some(cache_path.clone()),
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(rep_cpu) =
+            run_autotune(&input_cpu, &cpu_runner, |_| {}).expect("cpu run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(!rep_cpu.from_cache);
+
+        let vulkan_caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        let vulkan_runner = MockBenchRunner::new(vulkan_caps);
+        let input_vulkan = TunerInput {
+            binary_path: Path::new("vulkan/llama-bench.exe"),
+            ..input_cpu
+        };
+        let TunerOutcome::Completed(rep_vulkan) =
+            run_autotune(&input_vulkan, &vulkan_runner, |_| {}).expect("vulkan run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(
+            !rep_vulkan.from_cache,
+            "Vulkan llama-bench must NOT collide with cached CPU llama-bench of same version"
+        );
+
+        // A cached report with allow_kv_quality_loss=true must NOT match find_for_environment(..., false).
+        let mut store = BenchCacheStore::new();
+        let key_kv_loss = BenchCacheKey::build(&model, Some("b13091"), &hw, true);
+        let mut rep_kv = *rep_cpu;
+        rep_kv.cache_key = key_kv_loss.clone();
+        rep_kv.cache_key_digest = key_kv_loss.digest();
+        store.upsert(key_kv_loss, rep_kv);
+        let probe_no_loss = BenchCacheKey::build(&model, Some("b13091"), &hw, false);
+        assert!(
+            store.find_for_environment(&probe_no_loss).is_none(),
+            "find_for_environment(allow_kv_quality_loss=false) must not return an entry with allow_kv_quality_loss=true"
+        );
+
+        // Digest must resist delimiter collisions across adjacent string fields.
+        let mut k1 = BenchCacheKey::build(&model, Some("b|1"), &hw, false);
+        k1.quantization = "Q4".to_owned();
+        let mut k2 = BenchCacheKey::build(&model, Some("1"), &hw, false);
+        k2.quantization = "Q4|b".to_owned();
+        assert_ne!(k1.digest(), k2.digest());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_resume_checks_binary_and_options_and_recovers_exhausted_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_tuner_cp_compat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cuda".to_owned()],
+        );
+
+        let mut r1 = MockBenchRunner::new(caps.clone());
+        r1.cancel_after_calls = Some(2);
+        let input1 = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("dir_a/llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: Some(cp_path.clone()),
+        };
+        let TunerOutcome::Cancelled { mut checkpoint } =
+            run_autotune(&input1, &r1, |_| {}).expect("cancel")
+        else {
+            panic!("expected cancel");
+        };
+        // Simulate a previously budget-exhausted checkpoint (elapsed_ms >= 60_000).
+        checkpoint.elapsed_ms = 90_000;
+        checkpoint
+            .save_to_path(&cp_path)
+            .expect("save exhausted cp");
+
+        // 1. Resuming with a DIFFERENT binary_path must NOT resume the stale checkpoint.
+        let r_diff = MockBenchRunner::new(caps.clone());
+        let mut saw_resumed = false;
+        let input_diff_bin = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("dir_b/llama-bench.exe"),
+            options: TunerOptions {
+                resume: true,
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: Some(cp_path.clone()),
+        };
+        let _ = run_autotune(&input_diff_bin, &r_diff, |ev| {
+            if ev.resumed_from_checkpoint {
+                saw_resumed = true;
+            }
+        })
+        .expect("fresh run with different binary");
+        assert!(
+            !saw_resumed,
+            "checkpoint from dir_a/llama-bench.exe must not be resumed for dir_b/llama-bench.exe"
+        );
+
+        // 2. Re-save exhausted checkpoint and resume with MATCHING binary & options:
+        //    must resume AND execute remaining trials instead of finishing with budget_exhausted=true.
+        checkpoint
+            .save_to_path(&cp_path)
+            .expect("re-save exhausted cp");
+        let r_same = MockBenchRunner::new(caps);
+        let mut resumed_seen = false;
+        let input_same = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("dir_a/llama-bench.exe"),
+            options: TunerOptions {
+                resume: true,
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: Some(cp_path.clone()),
+        };
+        let TunerOutcome::Completed(rep) = run_autotune(&input_same, &r_same, |ev| {
+            if ev.resumed_from_checkpoint {
+                resumed_seen = true;
+            }
+        })
+        .expect("resume exhausted checkpoint") else {
+            panic!("expected completion");
+        };
+        assert!(resumed_seen, "compatible checkpoint should be resumed");
+        assert!(
+            !rep.budget_exhausted,
+            "resuming a previously budget-exhausted checkpoint should get a fresh session budget"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
