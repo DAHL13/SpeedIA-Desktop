@@ -6,7 +6,8 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +198,11 @@ impl EngineLogStore {
         }
     }
 
+    /// Returns the sequence number that will be assigned to the next appended log entry.
+    pub fn next_seq(&self) -> u64 {
+        self.inner.lock().map(|g| g.next_seq).unwrap_or(1)
+    }
+
     /// Clears the in-memory ring buffer (preserving on-disk log files).
     pub fn clear_buffer(&self) {
         if let Ok(mut guard) = self.inner.lock() {
@@ -205,24 +211,68 @@ impl EngineLogStore {
     }
 }
 
-/// Spawns two daemon reader threads draining `stdout` and `stderr` pipes into `store`.
+/// Join handles for the stdout/stderr pipe reader threads of a spawned engine process.
+#[derive(Debug, Default)]
+pub struct PipeReaderHandles {
+    stdout: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<()>>,
+}
+
+impl PipeReaderHandles {
+    /// Waits up to `timeout` for active stdout/stderr reader threads to drain to EOF and exit.
+    ///
+    /// Returns `true` if all active reader threads finished before `timeout`, or `false` if any
+    /// pipe remained open past the deadline.
+    pub fn join_with_timeout(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let out_done = join_handle_until(&mut self.stdout, deadline);
+        let err_done = join_handle_until(&mut self.stderr, deadline);
+        out_done && err_done
+    }
+}
+
+fn join_handle_until(slot: &mut Option<JoinHandle<()>>, deadline: Instant) -> bool {
+    let Some(handle) = slot.as_ref() else {
+        return true;
+    };
+    while !handle.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(5));
+        std::thread::sleep(step);
+    }
+    if let Some(handle) = slot.take() {
+        let _ = handle.join();
+    }
+    true
+}
+
+/// Spawns two daemon reader threads draining `stdout` and `stderr` pipes into `store`,
+/// returning join handles so callers can wait for pipe flushing after process exit.
 pub fn spawn_pipe_readers(
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     store: EngineLogStore,
-) {
-    if let Some(out) = stdout {
+) -> PipeReaderHandles {
+    let stdout_handle = stdout.map(|out| {
         let store_out = store.clone();
         std::thread::spawn(move || {
             drain_pipe_to_logs(out, LogStream::Stdout, &store_out, MAX_LOG_LINE_BYTES);
-        });
-    }
+        })
+    });
 
-    if let Some(err) = stderr {
+    let stderr_handle = stderr.map(|err| {
         let store_err = store;
         std::thread::spawn(move || {
             drain_pipe_to_logs(err, LogStream::Stderr, &store_err, MAX_LOG_LINE_BYTES);
-        });
+        })
+    });
+
+    PipeReaderHandles {
+        stdout: stdout_handle,
+        stderr: stderr_handle,
     }
 }
 
@@ -439,6 +489,36 @@ mod tests {
         assert!(snap.lines[1].line.starts_with(&"A".repeat(64)));
         assert!(snap.lines[1].line.ends_with("...[truncated]"));
         assert_eq!(snap.lines[2].line, "error: failed to mlock model");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pipe_reader_handles_join_waits_past_50ms_and_bounds_stalled_threads() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_logs_join_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log_path = root.join("llama-server.log");
+        let store = EngineLogStore::with_limits(log_path, DEFAULT_MAX_LOG_BYTES, 1, 64);
+
+        let start_seq = store.next_seq();
+        let store_clone = store.clone();
+        let mut handles = PipeReaderHandles {
+            stdout: None,
+            stderr: Some(std::thread::spawn(move || {
+                // Simulate a slow stderr drain taking > 50 ms after child exit.
+                std::thread::sleep(Duration::from_millis(80));
+                store_clone.append(LogStream::Stderr, "error: failed to mlock model");
+            })),
+        };
+
+        assert!(
+            handles.join_with_timeout(Duration::from_millis(500)),
+            "join_with_timeout must wait for slow reader thread to finish flushing"
+        );
+        let snap = store.read_since(Some(start_seq), 10);
+        assert_eq!(snap.lines.len(), 1);
+        assert_eq!(snap.lines[0].line, "error: failed to mlock model");
 
         let _ = std::fs::remove_dir_all(&root);
     }

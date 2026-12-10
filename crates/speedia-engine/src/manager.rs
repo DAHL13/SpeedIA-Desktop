@@ -17,7 +17,9 @@ use speedia_platform::{InstanceLock, SystemGuard, SystemTuningOutcome, current_p
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS};
 use crate::job_object::ProcessJobGuard;
-use crate::logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream, spawn_pipe_readers};
+use crate::logs::{
+    EngineLogStore, LogEntry, LogSnapshot, LogStream, PipeReaderHandles, spawn_pipe_readers,
+};
 use crate::paths::SpeediaPaths;
 use crate::probe::{EngineProbeResult, configure_background_command, probe_llama_server_approved};
 use crate::traits::EngineStatus;
@@ -155,6 +157,8 @@ struct ManagerState {
     status: EngineStatus,
     child: Option<Child>,
     job_guard: Option<ProcessJobGuard>,
+    pipe_readers: Option<PipeReaderHandles>,
+    run_start_seq: u64,
     instance_lock: Option<InstanceLock>,
     active_binary: Option<PathBuf>,
     active_config: Option<EngineConfig>,
@@ -217,6 +221,8 @@ impl EngineManager {
                 status: EngineStatus::Stopped,
                 child: None,
                 job_guard: None,
+                pipe_readers: None,
+                run_start_seq: 1,
                 instance_lock: None,
                 active_binary: None,
                 active_config: None,
@@ -389,7 +395,9 @@ impl EngineManager {
             );
         }
 
-        let (child, job_guard) = spawn_server_process(&approved, &built.args[1..], &self.logs)?;
+        let run_start_seq = self.logs.next_seq();
+        let (child, job_guard, pipe_readers) =
+            spawn_server_process(&approved, &built.args[1..], &self.logs)?;
         let pid = child.id();
 
         self.logs.append(
@@ -410,6 +418,8 @@ impl EngineManager {
             guard.status = EngineStatus::Starting;
             guard.child = Some(child);
             guard.job_guard = Some(job_guard);
+            guard.pipe_readers = Some(pipe_readers);
+            guard.run_start_seq = run_start_seq;
             guard.instance_lock = run_instance_lock;
             guard.active_binary = Some(binary_path.to_path_buf());
             guard.active_config = Some(config);
@@ -725,11 +735,13 @@ fn supervisor_loop(
             let reason = format!("llama-server exited unexpectedly ({exit_status})");
             logs.append(LogStream::System, &reason);
 
-            let mlock_candidate = {
-                let Ok(guard) = state.lock() else {
+            let (mlock_candidate, mut pipe_readers, run_start_seq) = {
+                let Ok(mut guard) = state.lock() else {
                     return;
                 };
-                if !guard.stop_requested
+                let readers = guard.pipe_readers.take();
+                let start_seq = guard.run_start_seq;
+                let candidate = if !guard.stop_requested
                     && !guard.mlock_fallback_used
                     && guard.active_config.as_ref().is_some_and(|c| c.mlock)
                 {
@@ -740,17 +752,22 @@ fn supervisor_loop(
                         .map(|(bin, cfg)| (bin, cfg, guard.active_supported_flags.clone()))
                 } else {
                     None
-                }
+                };
+                (candidate, readers, start_seq)
             };
 
+            if let Some(mut readers) = pipe_readers.take() {
+                // Deterministically wait for stdout/stderr readers to drain to EOF before scanning
+                // this process run's logs (bounded so an inherited pipe handle cannot hang forever).
+                readers.join_with_timeout(Duration::from_millis(500));
+            }
+
             if let Some((bin, mut fallback_cfg, supported_flags)) = mlock_candidate {
-                // Give pipe reader threads a brief moment to flush stderr before scanning for mlock errors.
-                std::thread::sleep(Duration::from_millis(50));
                 let stopped_during_wait = state.lock().map(|g| g.stop_requested).unwrap_or(true);
                 if stopped_during_wait {
                     return;
                 }
-                if recent_logs_indicate_mlock_failure(&logs) {
+                if recent_logs_indicate_mlock_failure(&logs, run_start_seq) {
                     fallback_cfg.mlock = false;
                     let bin_str = bin.to_string_lossy().into_owned();
                     if let Ok(approved_bin) = ApprovedEngineBinary::verify(&paths, &bin)
@@ -765,8 +782,9 @@ fn supervisor_loop(
                         {
                             built.args.push("--slots".to_owned());
                         }
+                        let retry_start_seq = logs.next_seq();
                         if let Some((_, args)) = built.args.split_first()
-                            && let Ok((mut new_child, new_job)) =
+                            && let Ok((mut new_child, new_job, mut new_readers)) =
                                 spawn_server_process(&approved_bin, args, &logs)
                         {
                             let new_pid = new_child.id();
@@ -774,12 +792,14 @@ fn supervisor_loop(
                                 let _ = new_child.kill();
                                 let _ = new_child.wait();
                                 drop(new_job);
+                                new_readers.join_with_timeout(Duration::from_millis(200));
                                 return;
                             };
                             if guard.stop_requested {
                                 let _ = new_child.kill();
                                 let _ = new_child.wait();
                                 drop(new_job);
+                                new_readers.join_with_timeout(Duration::from_millis(200));
                                 return;
                             }
                             drop(guard);
@@ -801,16 +821,20 @@ fn supervisor_loop(
                                     let _ = new_child.kill();
                                     let _ = new_child.wait();
                                     drop(new_job);
+                                    new_readers.join_with_timeout(Duration::from_millis(200));
                                     return;
                                 };
                                 if guard.stop_requested {
                                     let _ = new_child.kill();
                                     let _ = new_child.wait();
                                     drop(new_job);
+                                    new_readers.join_with_timeout(Duration::from_millis(200));
                                     return;
                                 }
                                 guard.child = Some(new_child);
                                 guard.job_guard = Some(new_job);
+                                guard.pipe_readers = Some(new_readers);
+                                guard.run_start_seq = retry_start_seq;
                                 guard.active_config = Some(fallback_cfg);
                                 guard.command_args = built.args;
                                 guard.omitted_flags = built.omitted_flags;
@@ -908,18 +932,20 @@ fn supervisor_loop(
                 }
             };
 
+            let respawn_start_seq = logs.next_seq();
             let respawn_result = respawn_inputs.and_then(|(bin, args)| {
                 ApprovedEngineBinary::verify(&paths, &bin)
                     .and_then(|approved| spawn_server_process(&approved, &args, &logs))
             });
 
             match respawn_result {
-                Ok((mut new_child, new_job)) => {
+                Ok((mut new_child, new_job, mut new_readers)) => {
                     let new_pid = new_child.id();
                     if state.lock().map(|g| g.stop_requested).unwrap_or(true) {
                         let _ = new_child.kill();
                         let _ = new_child.wait();
                         drop(new_job);
+                        new_readers.join_with_timeout(Duration::from_millis(200));
                         return;
                     }
                     logs.append(
@@ -933,16 +959,20 @@ fn supervisor_loop(
                             let _ = new_child.kill();
                             let _ = new_child.wait();
                             drop(new_job);
+                            new_readers.join_with_timeout(Duration::from_millis(200));
                             return;
                         };
                         if guard.stop_requested {
                             let _ = new_child.kill();
                             let _ = new_child.wait();
                             drop(new_job);
+                            new_readers.join_with_timeout(Duration::from_millis(200));
                             return;
                         }
                         guard.child = Some(new_child);
                         guard.job_guard = Some(new_job);
+                        guard.pipe_readers = Some(new_readers);
+                        guard.run_start_seq = respawn_start_seq;
                         guard.last_activity = Instant::now();
                         guard.safety_warnings.append(&mut prio_warnings);
                         phase_started = Instant::now();
@@ -1198,7 +1228,7 @@ fn spawn_server_process(
     binary: &ApprovedEngineBinary,
     args: &[String],
     logs: &EngineLogStore,
-) -> Result<(Child, ProcessJobGuard), EngineError> {
+) -> Result<(Child, ProcessJobGuard, PipeReaderHandles), EngineError> {
     let binary_path = binary.as_path();
     let mut cmd = Command::new(binary_path);
     cmd.args(args)
@@ -1220,24 +1250,41 @@ fn spawn_server_process(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    spawn_pipe_readers(stdout, stderr, logs.clone());
+    let pipe_readers = spawn_pipe_readers(stdout, stderr, logs.clone());
 
-    Ok((child, job_guard))
+    Ok((child, job_guard, pipe_readers))
 }
 
 fn take_process_for_termination(
     guard: &mut ManagerState,
-) -> (Option<Child>, Option<ProcessJobGuard>) {
-    (guard.child.take(), guard.job_guard.take())
+) -> (
+    Option<Child>,
+    Option<ProcessJobGuard>,
+    Option<PipeReaderHandles>,
+) {
+    (
+        guard.child.take(),
+        guard.job_guard.take(),
+        guard.pipe_readers.take(),
+    )
 }
 
-fn finish_process_termination((child, job_guard): (Option<Child>, Option<ProcessJobGuard>)) {
+fn finish_process_termination(
+    (child, job_guard, pipe_readers): (
+        Option<Child>,
+        Option<ProcessJobGuard>,
+        Option<PipeReaderHandles>,
+    ),
+) {
     if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
     // Dropping the Job Object handle guarantees any descendants also terminate on Windows.
     drop(job_guard);
+    if let Some(mut readers) = pipe_readers {
+        readers.join_with_timeout(Duration::from_millis(200));
+    }
 }
 
 fn build_snapshot_from_state(
@@ -1328,18 +1375,23 @@ fn restore_and_log(system_guard: &SystemGuard, logs: &EngineLogStore) -> Vec<Saf
     report.warnings
 }
 
-fn recent_logs_indicate_mlock_failure(logs: &EngineLogStore) -> bool {
-    let snap = logs.read_since(None, 100);
-    snap.lines.iter().any(|entry| {
-        let lower = entry.line.to_ascii_lowercase();
-        (lower.contains("mlock") || lower.contains("virtuallock") || lower.contains("working set"))
-            && (lower.contains("fail")
-                || lower.contains("error")
-                || lower.contains("unable")
-                || lower.contains("cannot")
-                || lower.contains("insufficient")
-                || lower.contains("limit"))
-    })
+fn recent_logs_indicate_mlock_failure(logs: &EngineLogStore, run_start_seq: u64) -> bool {
+    let snap = logs.read_since(Some(run_start_seq), 200);
+    snap.lines
+        .iter()
+        .filter(|entry| entry.stream != LogStream::System)
+        .any(|entry| {
+            let lower = entry.line.to_ascii_lowercase();
+            (lower.contains("mlock")
+                || lower.contains("virtuallock")
+                || lower.contains("working set"))
+                && (lower.contains("fail")
+                    || lower.contains("error")
+                    || lower.contains("unable")
+                    || lower.contains("cannot")
+                    || lower.contains("insufficient")
+                    || lower.contains("limit"))
+        })
 }
 
 fn format_endpoint(host: &str, port: u16) -> String {

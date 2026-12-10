@@ -866,3 +866,84 @@ fn status_listener_can_call_manager_snapshot_without_deadlocking() {
     manager.stop().expect("stop");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn previous_session_mlock_log_does_not_trigger_false_mlock_fallback_in_new_run() {
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&[
+        "SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL",
+        "SPEEDIA_FAKE_SRV_CRASH_AFTER_MS",
+    ]);
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("h14_mlock_seq");
+    let manager = EngineManager::new(paths);
+
+    // Run 1: trigger a real mlock failure so an mlock error line stays in the shared log ring buffer.
+    let mut cfg1 = EngineConfig::new("mlock_session_1.gguf");
+    cfg1.port = free_loopback_port();
+    cfg1.mlock = true;
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL", "1") };
+    manager
+        .start(bin, cfg1, LifecycleOptions::default())
+        .expect("start session 1");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            matches!(manager.snapshot().status, EngineStatus::Running { .. })
+        }),
+        "session 1 should recover via mlock fallback: {:?}",
+        manager.snapshot()
+    );
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_SIMULATE_MLOCK_FAIL") };
+    manager.stop().expect("stop session 1");
+
+    // Run 2: mlock succeeds, but process crashes for an unrelated reason (exit 42).
+    // Clear CRASH_AFTER_MS right after start so a spurious retry would stay Running and be obvious.
+    let mut cfg2 = EngineConfig::new("mlock_session_2.gguf");
+    cfg2.port = free_loopback_port();
+    cfg2.mlock = true;
+    let opts2 = LifecycleOptions {
+        auto_restart: AutoRestartConfig {
+            enabled: false,
+            ..AutoRestartConfig::default()
+        },
+        ..LifecycleOptions::default()
+    };
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS", "100") };
+    manager.start(bin, cfg2, opts2).expect("start session 2");
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS") };
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let snap = manager.snapshot();
+            matches!(
+                snap.status,
+                EngineStatus::Failed { .. } | EngineStatus::Running { .. }
+            )
+        }),
+        "session 2 should settle into Failed (or wrongly Running on spurious mlock retry)"
+    );
+    // Give supervisor enough time to handle crash if it transiently reached Running before 100ms.
+    let failed = wait_until(Duration::from_secs(2), || {
+        matches!(manager.snapshot().status, EngineStatus::Failed { .. })
+    });
+    let snap2 = manager.snapshot();
+    assert!(
+        failed,
+        "unrelated crash in session 2 must fail instead of spuriously retrying without --mlock: {snap2:?}"
+    );
+    assert!(
+        !snap2
+            .safety_warnings
+            .iter()
+            .any(|w| w.code == SafetyWarningCode::MlockFallback),
+        "session 2 must not emit MlockFallback from session 1's log entries: {:?}",
+        snap2.safety_warnings
+    );
+
+    manager.stop().expect("stop session 2");
+    let _ = std::fs::remove_dir_all(&root);
+}
