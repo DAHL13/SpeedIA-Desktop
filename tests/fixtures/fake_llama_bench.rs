@@ -119,6 +119,11 @@ fn main() {
     }
 
     eprintln!("load_backend: loaded Vulkan backend (fake)");
+    if let Ok(extra_err) = std::env::var("SPEEDIA_FAKE_BENCH_STDERR_LINE") {
+        if !extra_err.is_empty() {
+            eprintln!("{extra_err}");
+        }
+    }
 
     let heuristic_best =
         std::env::var("SPEEDIA_FAKE_BENCH_HEURISTIC_BEST").ok().as_deref() == Some("1");

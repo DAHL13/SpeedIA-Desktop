@@ -321,18 +321,17 @@ impl LlamaBenchDriver {
         let stderr = stderr_handle.join().unwrap_or_default();
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        if is_oom_output(&stderr, &stdout) {
-            let detail = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("out of memory")
-                .trim()
-                .to_owned();
-            return Err(BenchFailureKind::OutOfMemory { detail });
-        }
-
         if !exit_status.success() {
+            if is_oom_output(&stderr, &stdout) {
+                let detail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("out of memory")
+                    .trim()
+                    .to_owned();
+                return Err(BenchFailureKind::OutOfMemory { detail });
+            }
             let tail = stderr
                 .lines()
                 .rev()

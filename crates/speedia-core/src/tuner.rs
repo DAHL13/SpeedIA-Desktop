@@ -60,6 +60,9 @@ pub const MAX_TIME_BUDGET_SECS: u64 = 3_600;
 /// Improvements strictly below 3% are treated as measurement noise (Section 6.5).
 pub const NOISE_THRESHOLD_RATIO: f64 = 0.03;
 
+/// Maximum wall-clock time allowed for any single candidate `llama-bench` trial (seconds).
+pub const DEFAULT_TRIAL_TIMEOUT_SECS: u64 = 120;
+
 /// Runtime capabilities detected from `llama-bench --help`, `--version`, and `--list-devices`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchCapabilities {
@@ -377,7 +380,7 @@ pub fn is_oom_output(stderr: &str, stdout: &str) -> bool {
         "cuda error: out of memory",
         "hipoutofmemory",
         "failed to allocate",
-        "memory allocation",
+        "memory allocation failed",
         "std::bad_alloc",
         "bad_alloc",
         "insufficient memory",
@@ -1545,7 +1548,8 @@ where
 
             let sig = config_bench_signature(&candidate);
             let params = BenchRunParams::from_config(&candidate, &workload);
-            match runner.run_bench(&params, rem) {
+            let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+            match runner.run_bench(&params, trial_budget) {
                 Ok(meas) => {
                     tested_set.insert(sig.clone());
                     cp.tested_signatures.push(sig);
@@ -1698,7 +1702,8 @@ where
 
         emit_progress(step, label.clone(), cp, None, on_progress);
         let params = BenchRunParams::from_config(&candidate, workload);
-        match runner.run_bench(&params, rem) {
+        let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+        match runner.run_bench(&params, trial_budget) {
             Ok(meas) => {
                 tested_set.insert(sig.clone());
                 cp.tested_signatures.push(sig);
@@ -1736,11 +1741,34 @@ where
                 (RunTrialAction::Cancelled, Some(BenchFailureKind::Cancelled))
             }
             Err(BenchFailureKind::Timeout) => {
-                save_cp(cp);
-                (
-                    RunTrialAction::BudgetExhausted,
-                    Some(BenchFailureKind::Timeout),
-                )
+                if remaining_budget().is_none() {
+                    save_cp(cp);
+                    (
+                        RunTrialAction::BudgetExhausted,
+                        Some(BenchFailureKind::Timeout),
+                    )
+                } else {
+                    tested_set.insert(sig.clone());
+                    cp.tested_signatures.push(sig);
+                    let detail = format!(
+                        "Candidate '{label}' exceeded the {DEFAULT_TRIAL_TIMEOUT_SECS}s per-trial timeout; skipped."
+                    );
+                    cp.warnings.push(detail.clone());
+                    let trial = BenchTrial {
+                        step,
+                        candidate_label: label.clone(),
+                        config: candidate,
+                        measurement: None,
+                        outcome: TrialOutcome::Failed,
+                        tg_delta_percent: None,
+                        pp_delta_percent: None,
+                        note: Some(detail),
+                    };
+                    cp.completed_trials.push(trial.clone());
+                    save_cp(cp);
+                    emit_progress(step, label, cp, Some(trial), on_progress);
+                    (RunTrialAction::Continue, Some(BenchFailureKind::Timeout))
+                }
             }
             Err(BenchFailureKind::OutOfMemory { detail }) => {
                 tested_set.insert(sig.clone());
@@ -3267,5 +3295,105 @@ usage: llama-bench.exe [options]
             bad_cp.validate().is_err(),
             "TunerCheckpoint with invalid config/speed must fail validation"
         );
+    }
+
+    #[test]
+    fn oom_detection_avoids_benign_memory_allocation_logs_and_trials_have_per_trial_cap() {
+        assert!(
+            !is_oom_output(
+                "ggml_vulkan: memory allocation aligned to 256 bytes",
+                "[{\"avg_ts\": 50.0}]"
+            ),
+            "benign informational log containing 'memory allocation' must not trigger OOM"
+        );
+        assert!(is_oom_output("error: memory allocation failed", ""));
+
+        // Verify per-trial timeout cap (<= 120s) even when total budget is 600s,
+        // and that a single candidate timeout does not abort the whole session.
+        struct CapCheckRunner {
+            caps: BenchCapabilities,
+            max_seen_budget: std::sync::Mutex<Duration>,
+            timed_out_once: std::sync::atomic::AtomicBool,
+        }
+        impl BenchRunner for CapCheckRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                let mut guard = self.max_seen_budget.lock().unwrap();
+                if remaining_budget > *guard {
+                    *guard = remaining_budget;
+                }
+                drop(guard);
+
+                // Timeout on the first non-baseline candidate only.
+                if params.threads == Some(2)
+                    && !self
+                        .timed_out_once
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(BenchFailureKind::Timeout);
+                }
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: 150.0,
+                    tg_tokens_per_sec: 40.0,
+                    pp_samples: vec![150.0],
+                    tg_samples: vec![40.0],
+                    repetitions: 1,
+                    n_prompt: 128,
+                    n_gen: 64,
+                    warmup_discarded: true,
+                    elapsed_ms: 5,
+                    throttling_detected: false,
+                    build_number: None,
+                    build_commit: None,
+                    backends: None,
+                })
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let runner = CapCheckRunner {
+            caps: BenchCapabilities::default(),
+            max_seen_budget: std::sync::Mutex::new(Duration::ZERO),
+            timed_out_once: std::sync::atomic::AtomicBool::new(false),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 600,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: None,
+        };
+
+        let outcome = run_autotune(&input, &runner, |_| {}).expect("autotune completes");
+        let max_seen = *runner.max_seen_budget.lock().unwrap();
+        assert!(
+            max_seen <= Duration::from_secs(120),
+            "per-trial budget must be capped at 120s, saw {max_seen:?}"
+        );
+        match outcome {
+            TunerOutcome::Completed(report) => {
+                assert!(
+                    !report.budget_exhausted,
+                    "single candidate timeout should not exhaust total 600s budget"
+                );
+            }
+            TunerOutcome::Cancelled { .. } => panic!("unexpected cancel"),
+        }
     }
 }

@@ -458,6 +458,10 @@ pub fn setup_tray(
                     state.exiting.store(true, Ordering::SeqCst);
                     tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppEngineState>();
+                        state.tuner.cancel();
+                        state
+                            .tuner
+                            .join_with_timeout(std::time::Duration::from_secs(3));
                         let _ = state.manager.stop();
                         let _ = state.system_guard.restore_all();
                         handle.exit(0);

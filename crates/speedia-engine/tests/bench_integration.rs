@@ -192,6 +192,42 @@ fn probes_fake_bench_improves_over_heuristic_and_uses_cache() {
 }
 
 #[test]
+fn exit_zero_with_oom_phrase_in_stderr_does_not_trigger_false_oom() {
+    let _lock = ENV_MUTEX.lock().expect("lock env");
+    let _reset = EnvReset(&["SPEEDIA_FAKE_BENCH_STDERR_LINE"]);
+
+    let bench_bin = fake_bench_binary();
+    let model = read_model_info(&fixture_model_path()).expect("read model");
+    let hw = sample_hw(PowerState::Ac);
+    let (root, paths) = temp_paths("exit_zero_stderr");
+
+    // Even if stderr mentions "out of memory" / "memory allocation" on a successful exit-0 run
+    // with valid JSON output, execute_once must NOT misclassify it as OutOfMemory.
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var(
+            "SPEEDIA_FAKE_BENCH_STDERR_LINE",
+            "info: ggml_vulkan memory allocation stats (not out of memory)",
+        );
+    }
+
+    let outcome = run_autotune_with_engine(
+        &paths,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("exit-0 bench with benign stderr must succeed");
+    assert!(matches!(outcome, TunerOutcome::Completed(_)));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn handles_oom_backoff_heuristic_best_throttling_and_cancel_resume() {
     let _lock = ENV_MUTEX.lock().expect("lock env");
     let _reset = EnvReset(&[

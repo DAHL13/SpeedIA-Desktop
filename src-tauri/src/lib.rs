@@ -4,7 +4,8 @@ pub mod tray;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use speedia_core::catalog::ParamCatalog;
@@ -62,7 +63,7 @@ pub struct AppEngineState {
     pub bench_io_lock: Arc<Mutex<()>>,
 }
 
-fn lock_unpoisoned(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -196,6 +197,8 @@ impl Default for TunerRuntimeSnapshot {
 pub struct TunerController {
     snapshot: Mutex<TunerRuntimeSnapshot>,
     cancel_flag: Mutex<Option<Arc<AtomicBool>>>,
+    completion: Arc<(Mutex<bool>, Condvar)>,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Default for TunerController {
@@ -209,26 +212,139 @@ impl TunerController {
         Self {
             snapshot: Mutex::new(TunerRuntimeSnapshot::default()),
             cancel_flag: Mutex::new(None),
+            completion: Arc::new((Mutex::new(true), Condvar::new())),
+            worker_handle: Mutex::new(None),
         }
     }
 
     pub fn snapshot(&self) -> TunerRuntimeSnapshot {
-        self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
+        lock_unpoisoned(&self.snapshot).clone()
     }
 
     pub fn is_running(&self) -> bool {
-        self.snapshot
-            .lock()
-            .map(|g| g.state == TunerStateKind::Running)
-            .unwrap_or(false)
+        lock_unpoisoned(&self.snapshot).state == TunerStateKind::Running
     }
 
     pub fn cancel(&self) {
-        if let Ok(guard) = self.cancel_flag.lock()
-            && let Some(flag) = guard.as_ref()
-        {
+        if let Some(flag) = lock_unpoisoned(&self.cancel_flag).as_ref() {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn mark_worker_started(&self) {
+        let (done_lock, _) = &*self.completion;
+        *lock_unpoisoned(done_lock) = false;
+    }
+
+    fn mark_worker_finished(&self) {
+        let (done_lock, cvar) = &*self.completion;
+        *lock_unpoisoned(done_lock) = true;
+        cvar.notify_all();
+    }
+
+    fn store_worker_handle(&self, handle: std::thread::JoinHandle<()>) {
+        let prev = lock_unpoisoned(&self.worker_handle).replace(handle);
+        if let Some(old) = prev
+            && old.is_finished()
+        {
+            let _ = old.join();
+        }
+    }
+
+    /// Waits up to `timeout` for any running autotuner thread to finish (e.g., after `cancel()`)
+    /// so it can terminate `llama-bench` and persist `tuner_checkpoint.json` cleanly before exit.
+    pub fn join_with_timeout(&self, timeout: Duration) {
+        let (done_lock, cvar) = &*self.completion;
+        let deadline = Instant::now() + timeout;
+        let mut done = lock_unpoisoned(done_lock);
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait_res) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let finished = *done;
+        drop(done);
+
+        if finished {
+            let handle = lock_unpoisoned(&self.worker_handle).take();
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// RAII guard ensuring an unwinding panic inside the autotune worker thread never leaves
+/// [`TunerController`] permanently stuck in [`TunerStateKind::Running`].
+struct TunerRunGuard {
+    tuner: Arc<TunerController>,
+    app_handle: Option<tauri::AppHandle>,
+    model_path: Option<String>,
+    goal: Option<OptimizationGoal>,
+    disarmed: bool,
+}
+
+impl TunerRunGuard {
+    fn new(
+        tuner: Arc<TunerController>,
+        app_handle: Option<tauri::AppHandle>,
+        model_path: Option<String>,
+        goal: Option<OptimizationGoal>,
+    ) -> Self {
+        Self {
+            tuner,
+            app_handle,
+            model_path,
+            goal,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TunerRunGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            *lock_unpoisoned(&self.tuner.cancel_flag) = None;
+            let failed = {
+                let mut snap = lock_unpoisoned(&self.tuner.snapshot);
+                if snap.state == TunerStateKind::Running {
+                    *snap = TunerRuntimeSnapshot {
+                        state: TunerStateKind::Failed,
+                        model_path: self.model_path.clone(),
+                        goal: self.goal,
+                        progress: snap.progress.clone(),
+                        report: None,
+                        cached_report_available: false,
+                        checkpoint: None,
+                        error: Some(
+                            "Optimization worker terminated unexpectedly; you can retry or resume."
+                                .to_owned(),
+                        ),
+                    };
+                    Some(snap.clone())
+                } else {
+                    None
+                }
+            };
+            if let (Some(app), Some(snap)) = (&self.app_handle, failed) {
+                let _ = app.emit("tuner://finished", &snap);
+            }
+        }
+        self.tuner.mark_worker_finished();
     }
 }
 
@@ -1818,8 +1934,16 @@ async fn start_autotune(
     let _ = app_handle.emit("tuner://progress", &initial_snap);
 
     let app_for_thread = app_handle.clone();
+    temp_state.tuner.mark_worker_started();
+    let tuner_for_store = Arc::clone(&temp_state.tuner);
 
-    std::thread::spawn(move || {
+    let worker_handle = std::thread::spawn(move || {
+        let mut run_guard = TunerRunGuard::new(
+            Arc::clone(&temp_state.tuner),
+            Some(app_for_thread.clone()),
+            Some(trimmed_model.clone()),
+            Some(goal),
+        );
         let mut stopped_active_engine = false;
         let current_engine_status = temp_state.manager.snapshot().status;
         if matches!(
@@ -1845,7 +1969,8 @@ async fn start_autotune(
                 if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
                     *guard = failed.clone();
                 }
-                let _ = app_for_thread.emit("tuner://progress", &failed);
+                let _ = app_for_thread.emit("tuner://finished", &failed);
+                run_guard.disarm();
                 return;
             }
             stopped_active_engine = true;
@@ -1993,7 +2118,9 @@ async fn start_autotune(
             *guard = final_snapshot.clone();
         }
         let _ = app_for_thread.emit("tuner://finished", &final_snapshot);
+        run_guard.disarm();
     });
+    tuner_for_store.store_worker_handle(worker_handle);
 
     Ok(initial_snap)
 }
@@ -2159,12 +2286,13 @@ pub fn run() {
             {
                 let state = window.state::<AppEngineState>();
                 let status = state.manager.snapshot().status;
-                let is_active = matches!(
+                let engine_active = matches!(
                     status,
                     EngineStatus::Starting
                         | EngineStatus::Running { .. }
                         | EngineStatus::Unhealthy { .. }
                 );
+                let is_active = engine_active || state.tuner.is_running();
                 if state.platform.supports_tray()
                     && !state.exiting.load(Ordering::SeqCst)
                     && is_active
@@ -2222,6 +2350,7 @@ pub fn run() {
             let state = app_handle.state::<AppEngineState>();
             state.exiting.store(true, Ordering::SeqCst);
             state.tuner.cancel();
+            state.tuner.join_with_timeout(Duration::from_secs(3));
             let _ = state.manager.stop();
             let _ = state.system_guard.restore_all();
         }
@@ -2889,5 +3018,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tuner_run_guard_recovers_from_worker_panic_and_notifies_join() {
+        let tuner = Arc::new(TunerController::new());
+        {
+            let mut snap = tuner.snapshot.lock().expect("lock snapshot");
+            snap.state = TunerStateKind::Running;
+        }
+        *tuner.cancel_flag.lock().expect("lock cancel") = Some(Arc::new(AtomicBool::new(false)));
+        tuner.mark_worker_started();
+
+        let tuner_for_thread = Arc::clone(&tuner);
+        let handle = std::thread::spawn(move || {
+            let _guard = TunerRunGuard::new(
+                tuner_for_thread,
+                None,
+                Some("demo.gguf".to_owned()),
+                Some(OptimizationGoal::Fast),
+            );
+            panic!("simulated autotune worker panic");
+        });
+        tuner.store_worker_handle(handle);
+
+        tuner.join_with_timeout(Duration::from_secs(2));
+        assert!(
+            !tuner.is_running(),
+            "TunerController must exit Running state after worker panic"
+        );
+        let snap = tuner.snapshot();
+        assert_eq!(snap.state, TunerStateKind::Failed);
+        assert!(snap.error.is_some());
+        assert!(tuner.cancel_flag.lock().unwrap().is_none());
     }
 }
