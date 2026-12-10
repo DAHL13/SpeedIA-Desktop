@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_ROTATED_FILES: usize = 3;
 /// Default in-memory ring buffer capacity for UI streaming.
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 2000;
 
+/// Maximum bytes retained per single captured stdout/stderr line (64 KiB).
+pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+
 /// Source stream for a captured log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,34 +214,88 @@ pub fn spawn_pipe_readers(
     if let Some(out) = stdout {
         let store_out = store.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(out);
-            let mut line = String::new();
-            while let Ok(bytes) = reader.read_line(&mut line) {
-                if bytes == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-                store_out.append(LogStream::Stdout, trimmed);
-                line.clear();
-            }
+            drain_pipe_to_logs(out, LogStream::Stdout, &store_out, MAX_LOG_LINE_BYTES);
         });
     }
 
     if let Some(err) = stderr {
         let store_err = store;
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(err);
-            let mut line = String::new();
-            while let Ok(bytes) = reader.read_line(&mut line) {
-                if bytes == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-                store_err.append(LogStream::Stderr, trimmed);
-                line.clear();
-            }
+            drain_pipe_to_logs(err, LogStream::Stderr, &store_err, MAX_LOG_LINE_BYTES);
         });
     }
+}
+
+/// Drains raw bytes from `reader` line-by-line into `store` until EOF, surviving invalid UTF-8
+/// via lossy conversion and capping retained bytes per line to `max_line_bytes` without closing
+/// the pipe prematurely.
+pub(crate) fn drain_pipe_to_logs<R: std::io::Read>(
+    reader: R,
+    stream: LogStream,
+    store: &EngineLogStore,
+    max_line_bytes: usize,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let slice = &available[..nl_pos];
+            if !truncated {
+                let remaining = max_line_bytes.saturating_sub(line_buf.len());
+                if slice.len() > remaining {
+                    line_buf.extend_from_slice(&slice[..remaining]);
+                    truncated = true;
+                } else {
+                    line_buf.extend_from_slice(slice);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            emit_log_line(store, stream, &mut line_buf, truncated);
+            truncated = false;
+        } else {
+            let len = available.len();
+            if !truncated {
+                let remaining = max_line_bytes.saturating_sub(line_buf.len());
+                if len > remaining {
+                    line_buf.extend_from_slice(&available[..remaining]);
+                    truncated = true;
+                } else {
+                    line_buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+
+    if !line_buf.is_empty() || truncated {
+        emit_log_line(store, stream, &mut line_buf, truncated);
+    }
+}
+
+fn emit_log_line(
+    store: &EngineLogStore,
+    stream: LogStream,
+    line_buf: &mut Vec<u8>,
+    truncated: bool,
+) {
+    while matches!(line_buf.last(), Some(b'\r' | b'\n')) {
+        line_buf.pop();
+    }
+    let mut text = String::from_utf8_lossy(line_buf).into_owned();
+    if truncated {
+        text.push_str("...[truncated]");
+    }
+    store.append(stream, text);
+    line_buf.clear();
 }
 
 fn write_entry_to_file(inner: &mut Inner, entry: &LogEntry) {
@@ -349,6 +406,39 @@ mod tests {
         assert_eq!(snap.lines[0].seq, 8);
         assert_eq!(snap.lines[2].seq, 10);
         assert_eq!(snap.next_seq, 11);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drain_pipe_survives_non_utf8_and_bounds_oversized_lines() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_logs_non_utf8_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log_path = root.join("llama-server.log");
+        let store = EngineLogStore::with_limits(log_path, DEFAULT_MAX_LOG_BYTES, 1, 64);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"path: C:\\M\xA0ximo\\\xFF\xFEmodel.gguf\r\n");
+        payload.extend_from_slice(&vec![b'A'; 512]);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"error: failed to mlock model");
+
+        let mut cursor = std::io::Cursor::new(payload.clone());
+        drain_pipe_to_logs(&mut cursor, LogStream::Stderr, &store, 64);
+        assert_eq!(
+            cursor.position() as usize,
+            payload.len(),
+            "reader must drain full pipe to EOF"
+        );
+
+        let snap = store.read_since(None, 16);
+        assert_eq!(snap.lines.len(), 3);
+        assert!(snap.lines[0].line.contains("model.gguf"));
+        assert!(snap.lines[0].line.contains('\u{FFFD}'));
+        assert!(snap.lines[1].line.starts_with(&"A".repeat(64)));
+        assert!(snap.lines[1].line.ends_with("...[truncated]"));
+        assert_eq!(snap.lines[2].line, "error: failed to mlock model");
 
         let _ = std::fs::remove_dir_all(&root);
     }

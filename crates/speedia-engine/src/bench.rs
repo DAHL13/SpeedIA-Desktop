@@ -382,21 +382,90 @@ impl BenchRunner for LlamaBenchDriver {
     }
 }
 
+/// Maximum bytes retained per line when draining `llama-bench` stdout/stderr (64 KiB).
+pub const MAX_BENCH_PIPE_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum total bytes retained from a `llama-bench` stdout/stderr pipe (8 MiB).
+pub const MAX_BENCH_PIPE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
 fn read_pipe_all<R: std::io::Read>(pipe: Option<R>) -> String {
+    read_pipe_bounded(pipe, MAX_BENCH_PIPE_LINE_BYTES, MAX_BENCH_PIPE_TOTAL_BYTES)
+}
+
+fn read_pipe_bounded<R: std::io::Read>(
+    pipe: Option<R>,
+    max_line_bytes: usize,
+    max_total_bytes: usize,
+) -> String {
     let Some(reader) = pipe else {
         return String::new();
     };
-    let mut out = String::new();
     let mut buf = BufReader::new(reader);
-    let mut line = String::new();
-    while let Ok(n) = buf.read_line(&mut line) {
-        if n == 0 {
-            break;
+    let mut out = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_truncated = false;
+
+    loop {
+        let available = match buf.fill_buf() {
+            Ok([]) => break,
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if out.len() < max_total_bytes && !line_truncated {
+                let slice = &available[..nl_pos];
+                let remaining = max_line_bytes.saturating_sub(line_buf.len());
+                line_buf.extend_from_slice(&slice[..slice.len().min(remaining)]);
+            }
+            buf.consume(nl_pos + 1);
+            append_lossy_bounded_line(&mut out, &mut line_buf, true, max_total_bytes);
+            line_truncated = false;
+        } else {
+            let len = available.len();
+            if out.len() < max_total_bytes && !line_truncated {
+                let remaining = max_line_bytes.saturating_sub(line_buf.len());
+                if len > remaining {
+                    line_buf.extend_from_slice(&available[..remaining]);
+                    line_truncated = true;
+                } else {
+                    line_buf.extend_from_slice(available);
+                }
+            }
+            buf.consume(len);
         }
-        out.push_str(&line);
-        line.clear();
+    }
+
+    if !line_buf.is_empty() {
+        append_lossy_bounded_line(&mut out, &mut line_buf, false, max_total_bytes);
     }
     out
+}
+
+fn append_lossy_bounded_line(
+    out: &mut String,
+    line_buf: &mut Vec<u8>,
+    with_newline: bool,
+    max_total_bytes: usize,
+) {
+    if out.len() < max_total_bytes {
+        let text = String::from_utf8_lossy(line_buf);
+        let remaining = max_total_bytes - out.len();
+        if text.len() <= remaining {
+            out.push_str(&text);
+        } else {
+            let mut cut = remaining;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&text[..cut]);
+        }
+        if with_newline && out.len() < max_total_bytes {
+            out.push('\n');
+        }
+    }
+    line_buf.clear();
 }
 
 /// Convenience helper orchestrating `llama-bench` probing and `speedia_core::tuner::run_autotune`.
@@ -491,5 +560,34 @@ mod tests {
         assert_eq!(ok, bench);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_pipe_all_survives_non_utf8_bytes_and_enforces_bounds() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"gpu: AMD M\xA0ximo \xFF\xFE device\n");
+        payload.extend_from_slice(b"[{\"avg_ts\": 42.5}]\n");
+
+        let captured = read_pipe_all(Some(std::io::Cursor::new(payload)));
+        assert!(
+            captured.contains("[{\"avg_ts\": 42.5}]"),
+            "non-UTF-8 line prematurely terminated pipe reader: {captured:?}"
+        );
+        assert!(captured.contains('\u{FFFD}'));
+
+        // Verify per-line cap, total cap, and full draining to EOF so child pipes never break.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&vec![b'X'; 400]);
+        huge.push(b'\n');
+        huge.extend_from_slice(&vec![b'Y'; 400]);
+        huge.push(b'\n');
+        let mut cursor = std::io::Cursor::new(huge.clone());
+        let bounded = read_pipe_bounded(Some(&mut cursor), 64, 100);
+        assert!(bounded.len() <= 100);
+        assert_eq!(
+            cursor.position() as usize,
+            huge.len(),
+            "bounded reader must still drain pipe to EOF"
+        );
     }
 }
