@@ -233,6 +233,18 @@ pub fn plan_memory(
     model: &ModelInfo,
     request: &PlanRequest,
 ) -> MemoryPlan {
+    plan_memory_with_overrides(hardware, model, request, None, None)
+}
+
+/// Computes a [`MemoryPlan`] with optional explicit `forced_gpu_layers` and `forced_cpu_moe`
+/// overrides (used by the autotuner to re-evaluate RAM headroom after OOM layer backoff).
+pub fn plan_memory_with_overrides(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    request: &PlanRequest,
+    forced_gpu_layers: Option<u32>,
+    forced_cpu_moe: Option<bool>,
+) -> MemoryPlan {
     let target_ctx = resolve_target_context(&model.metadata, request);
     let total_ram = hardware.ram.total_bytes.as_option().copied().unwrap_or(0);
     let (available_ram, available_ram_missing) = match hardware.ram.available_bytes.as_option() {
@@ -262,8 +274,8 @@ pub fn plan_memory(
         os_reserve,
         ram_budget,
         dedicated_gpu.as_ref(),
-        None,
-        false,
+        forced_gpu_layers,
+        forced_cpu_moe.unwrap_or(false),
     );
 
     let base_max_context_tokens = find_max_context(
@@ -275,56 +287,59 @@ pub fn plan_memory(
         os_reserve,
         ram_budget,
         dedicated_gpu.as_ref(),
-        false,
+        forced_cpu_moe.unwrap_or(false),
     );
 
     let fits = eval.ram.fits && eval.vram.as_ref().is_none_or(|v| v.fits);
     let status = classify_fit_status(fits, &eval.ram, eval.vram.as_ref());
 
-    let suggested_cpu_moe = model.metadata.is_moe()
-        && dedicated_gpu.is_some()
-        && eval
-            .vram
-            .as_ref()
-            .is_some_and(|v| v.layers_offloaded < v.total_layers);
+    let suggested_cpu_moe = forced_cpu_moe.unwrap_or_else(|| {
+        model.metadata.is_moe()
+            && dedicated_gpu.is_some()
+            && eval
+                .vram
+                .as_ref()
+                .is_some_and(|v| v.layers_offloaded < v.total_layers)
+    });
 
-    let (suggested_gpu_layers, max_context_tokens, effective_ram_required) = if suggested_cpu_moe {
-        let moe_eval = evaluate_configuration(
-            model.file_size_bytes,
-            &model.metadata,
-            target_ctx,
-            request.kv_cache_type,
-            total_ram,
-            available_ram,
-            os_reserve,
-            ram_budget,
-            dedicated_gpu.as_ref(),
-            None,
-            true,
-        );
-        let moe_max_ctx = find_max_context(
-            model.file_size_bytes,
-            &model.metadata,
-            request.kv_cache_type,
-            total_ram,
-            available_ram,
-            os_reserve,
-            ram_budget,
-            dedicated_gpu.as_ref(),
-            true,
-        );
-        (
-            moe_eval.recommended_ngl,
-            base_max_context_tokens.max(moe_max_ctx),
-            moe_eval.ram.required_bytes,
-        )
-    } else {
-        (
-            eval.recommended_ngl,
-            base_max_context_tokens,
-            eval.ram.required_bytes,
-        )
-    };
+    let (suggested_gpu_layers, max_context_tokens, effective_ram_required) =
+        if suggested_cpu_moe && forced_cpu_moe != Some(true) {
+            let moe_eval = evaluate_configuration(
+                model.file_size_bytes,
+                &model.metadata,
+                target_ctx,
+                request.kv_cache_type,
+                total_ram,
+                available_ram,
+                os_reserve,
+                ram_budget,
+                dedicated_gpu.as_ref(),
+                forced_gpu_layers,
+                true,
+            );
+            let moe_max_ctx = find_max_context(
+                model.file_size_bytes,
+                &model.metadata,
+                request.kv_cache_type,
+                total_ram,
+                available_ram,
+                os_reserve,
+                ram_budget,
+                dedicated_gpu.as_ref(),
+                true,
+            );
+            (
+                moe_eval.recommended_ngl,
+                base_max_context_tokens.max(moe_max_ctx),
+                moe_eval.ram.required_bytes,
+            )
+        } else {
+            (
+                eval.recommended_ngl,
+                base_max_context_tokens,
+                eval.ram.required_bytes,
+            )
+        };
 
     let recommendations = PlanRecommendations {
         suggested_mmap: true,

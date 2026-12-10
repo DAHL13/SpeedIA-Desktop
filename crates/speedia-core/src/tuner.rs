@@ -16,7 +16,9 @@ use crate::engine_config::{
 use crate::gguf::ModelInfo;
 use crate::hardware::{HardwareFingerprint, PowerState};
 use crate::heuristics::suggest_config;
-use crate::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
+use crate::planner::{
+    KvCacheType, MemoryPlan, PlanRequest, plan_memory, plan_memory_with_overrides,
+};
 use crate::profile::{
     BENCH_RESULT_SCHEMA_V1, BUILTIN_PROFILE_FAST_ID, BUILTIN_PROFILE_LIGHTWEIGHT_ID,
     BUILTIN_PROFILE_LONG_CONTEXT_ID, BenchResult, PROFILE_SCHEMA_V1, Profile,
@@ -735,9 +737,9 @@ pub fn gpu_layers_candidates(
     out
 }
 
-/// Generates batch/ubatch candidates (`128, 256, 512, 1024`) capped by `limit`.
+/// Generates batch/ubatch candidates (`128, 256, 512, 1024, 2048`) capped by `limit`.
 pub fn batch_candidates(limit: u32) -> Vec<u32> {
-    let base = [128_u32, 256, 512, 1024];
+    let base = [128_u32, 256, 512, 1024, 2048];
     let filtered: Vec<u32> = base.into_iter().filter(|&v| v <= limit).collect();
     if filtered.is_empty() {
         vec![limit.clamp(1, 512)]
@@ -1179,6 +1181,8 @@ pub struct TunerCheckpoint {
     pub completed_trials: Vec<BenchTrial>,
     pub tested_signatures: Vec<String>,
     pub oom_ngl_ceiling: Option<u32>,
+    #[serde(default)]
+    pub last_ok_ngl: Option<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -1504,6 +1508,7 @@ where
             completed_trials: Vec::new(),
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,
+            last_ok_ngl: None,
             warnings: initial_warnings,
         }
     };
@@ -1622,8 +1627,9 @@ where
                     };
                     cp.baseline_config = Some(candidate.clone());
                     cp.baseline_measurement = Some(meas.clone());
-                    cp.current_best_config = Some(candidate);
+                    cp.current_best_config = Some(candidate.clone());
                     cp.current_best_measurement = Some(meas);
+                    cp.last_ok_ngl = candidate.gpu_layers;
                     cp.current_step_index = 1;
                     cp.completed_trials.push(trial.clone());
                     save_cp(&mut cp);
@@ -1655,6 +1661,14 @@ where
                         pp_delta_percent: None,
                         note: Some(detail.clone()),
                     });
+                    let has_gpu_backend =
+                        caps.backends.iter().any(|b| !b.eq_ignore_ascii_case("cpu"))
+                            || input.hardware.gpus.iter().any(|g| {
+                                g.backend
+                                    .as_option()
+                                    .is_some_and(|b| !b.eq_ignore_ascii_case("cpu"))
+                            })
+                            || input.hardware.best_integrated_gpu().is_some();
                     if let Some(ngl) = candidate.gpu_layers.filter(|&n| n > 0) {
                         cp.oom_ngl_ceiling =
                             Some(cp.oom_ngl_ceiling.map_or(ngl, |prev| prev.min(ngl)));
@@ -1663,6 +1677,14 @@ where
                         cp.warnings.push(format!(
                             "Baseline OOM with -ngl {ngl}; retrying baseline with -ngl {next_ngl}."
                         ));
+                        save_cp(&mut cp);
+                        continue;
+                    } else if candidate.gpu_layers.is_none() && has_gpu_backend {
+                        candidate.gpu_layers = Some(0);
+                        cp.warnings.push(
+                            "Baseline OOM with default GPU offload; retrying baseline with -ngl 0."
+                                .to_owned(),
+                        );
                         save_cp(&mut cp);
                         continue;
                     } else if candidate.cache_type_k.is_none_or(|k| k == KvCacheType::F16)
@@ -1715,11 +1737,97 @@ where
         .clone()
         .unwrap_or_else(|| baseline_meas.clone());
 
-    // Helper closure-style macro/function for executing a candidate trial with budget & cancel checks.
+    // Track global best tg/pp across steps so multi-step tolerances cannot accumulate drift.
+    let mut peak_tg = cp
+        .completed_trials
+        .iter()
+        .filter_map(|t| t.measurement.as_ref())
+        .map(|m| m.tg_tokens_per_sec)
+        .fold(best_meas.tg_tokens_per_sec, f64::max);
+    let mut peak_pp = cp
+        .completed_trials
+        .iter()
+        .filter_map(|t| t.measurement.as_ref())
+        .map(|m| m.pp_tokens_per_sec)
+        .fold(best_meas.pp_tokens_per_sec, f64::max);
+
     enum RunTrialAction {
         Continue,
         BudgetExhausted,
         Cancelled,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StepCriterion {
+        Tg,
+        Pp,
+        Kv,
+    }
+
+    struct StepBest {
+        trial_idx: usize,
+        config: EngineConfig,
+        measurement: BenchMeasurement,
+    }
+
+    fn evaluate_step_candidate(
+        criterion: StepCriterion,
+        cand: &BenchMeasurement,
+        step_entry: &BenchMeasurement,
+        peak_tg: f64,
+        peak_pp: f64,
+    ) -> (bool, bool, f64) {
+        let tg_ratio = if step_entry.tg_tokens_per_sec > 0.0 {
+            (cand.tg_tokens_per_sec / step_entry.tg_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        let pp_ratio = if step_entry.pp_tokens_per_sec > 0.0 {
+            (cand.pp_tokens_per_sec / step_entry.pp_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        match criterion {
+            StepCriterion::Tg => {
+                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.70;
+                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.tg_tokens_per_sec)
+            }
+            StepCriterion::Pp => {
+                let guard_ok = cand.tg_tokens_per_sec >= peak_tg * 0.97;
+                let eligible = pp_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && pp_ratio > 0.0 && pp_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.pp_tokens_per_sec)
+            }
+            StepCriterion::Kv => {
+                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.85;
+                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.tg_tokens_per_sec)
+            }
+        }
+    }
+
+    fn commit_step_best(
+        step_best: Option<StepBest>,
+        best_config: &mut EngineConfig,
+        best_meas: &mut BenchMeasurement,
+        peak_tg: &mut f64,
+        peak_pp: &mut f64,
+        cp: &mut TunerCheckpoint,
+    ) {
+        if let Some(winner) = step_best {
+            *best_config = winner.config;
+            *best_meas = winner.measurement;
+            *peak_tg = peak_tg.max(best_meas.tg_tokens_per_sec);
+            *peak_pp = peak_pp.max(best_meas.pp_tokens_per_sec);
+            cp.current_best_config = Some(best_config.clone());
+            cp.current_best_measurement = Some(best_meas.clone());
+        }
     }
 
     type ProgressEmitter<'a, F> =
@@ -1730,13 +1838,15 @@ where
         step: TunerStep,
         label: String,
         candidate: EngineConfig,
-        accept_pred: fn(&BenchMeasurement, &BenchMeasurement) -> bool,
+        criterion: StepCriterion,
+        step_entry_meas: &BenchMeasurement,
+        peak_tg: f64,
+        peak_pp: f64,
+        step_best: &mut Option<StepBest>,
         workload: &BenchWorkload,
         model_n_layers: u32,
         runner: &dyn BenchRunner,
         cp: &mut TunerCheckpoint,
-        best_config: &mut EngineConfig,
-        best_meas: &mut BenchMeasurement,
         tested_set: &mut HashSet<String>,
         remaining_budget: &dyn Fn() -> Option<Duration>,
         save_cp: &dyn Fn(&mut TunerCheckpoint),
@@ -1766,16 +1876,30 @@ where
             Ok(meas) => {
                 tested_set.insert(sig.clone());
                 cp.tested_signatures.push(sig);
-                let tg_delta = pct_delta(meas.tg_tokens_per_sec, best_meas.tg_tokens_per_sec);
-                let pp_delta = pct_delta(meas.pp_tokens_per_sec, best_meas.pp_tokens_per_sec);
-                let accepted = accept_pred(&meas, best_meas);
-                let outcome = if accepted {
-                    *best_config = candidate.clone();
-                    *best_meas = meas.clone();
-                    cp.current_best_config = Some(best_config.clone());
-                    cp.current_best_measurement = Some(best_meas.clone());
+                let tg_delta = pct_delta(meas.tg_tokens_per_sec, step_entry_meas.tg_tokens_per_sec);
+                let pp_delta = pct_delta(meas.pp_tokens_per_sec, step_entry_meas.pp_tokens_per_sec);
+                let (eligible, is_noise, score) =
+                    evaluate_step_candidate(criterion, &meas, step_entry_meas, peak_tg, peak_pp);
+
+                let prev_best_score = step_best.as_ref().map(|b| match criterion {
+                    StepCriterion::Pp => b.measurement.pp_tokens_per_sec,
+                    StepCriterion::Tg | StepCriterion::Kv => b.measurement.tg_tokens_per_sec,
+                });
+
+                let outcome = if eligible && prev_best_score.is_none_or(|prev| score > prev) {
+                    if let Some(prev) = step_best.as_ref()
+                        && let Some(prev_trial) = cp.completed_trials.get_mut(prev.trial_idx)
+                    {
+                        prev_trial.outcome = TrialOutcome::RejectedSlower;
+                    }
+                    let trial_idx = cp.completed_trials.len();
+                    *step_best = Some(StepBest {
+                        trial_idx,
+                        config: candidate.clone(),
+                        measurement: meas.clone(),
+                    });
                     TrialOutcome::Accepted
-                } else if tg_delta > 0.0 || pp_delta > 0.0 {
+                } else if is_noise {
                     TrialOutcome::RejectedNoise
                 } else {
                     TrialOutcome::RejectedSlower
@@ -1872,38 +1996,29 @@ where
         }
     }
 
-    // Acceptance predicates honoring the 3% noise threshold (Section 6.5).
-    fn accept_tg(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
-        cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
-            && cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * 0.70
-    }
-    fn accept_pp(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
-        cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
-            && cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * 0.97
-    }
-    fn accept_kv(cand: &BenchMeasurement, best: &BenchMeasurement) -> bool {
-        cand.tg_tokens_per_sec >= best.tg_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO)
-            && cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * 0.85
-    }
-
     let model_n_layers = input.model.metadata.n_layer;
 
     // Step 1: Threads
     if cp.current_step_index <= 1 && !budget_exhausted {
+        let step_entry_config = best_config.clone();
+        let step_entry_meas = best_meas.clone();
+        let mut step_best: Option<StepBest> = None;
         for t in thread_cands {
-            let mut cand = best_config.clone();
+            let mut cand = step_entry_config.clone();
             cand.threads = Some(t);
             let (action, _) = try_candidate(
                 TunerStep::Threads,
                 format!("Threads: -t {t}"),
                 cand,
-                accept_tg,
+                StepCriterion::Tg,
+                &step_entry_meas,
+                peak_tg,
+                peak_pp,
+                &mut step_best,
                 &workload,
                 model_n_layers,
                 runner,
                 &mut cp,
-                &mut best_config,
-                &mut best_meas,
                 &mut tested_set,
                 &remaining_budget,
                 &save_cp,
@@ -1917,38 +2032,75 @@ where
                     break;
                 }
                 RunTrialAction::Cancelled => {
+                    commit_step_best(
+                        step_best,
+                        &mut best_config,
+                        &mut best_meas,
+                        &mut peak_tg,
+                        &mut peak_pp,
+                        &mut cp,
+                    );
+                    save_cp(&mut cp);
                     return Ok(TunerOutcome::Cancelled {
                         checkpoint: Box::new(cp),
                     });
                 }
             }
         }
+        commit_step_best(
+            step_best,
+            &mut best_config,
+            &mut best_meas,
+            &mut peak_tg,
+            &mut peak_pp,
+            &mut cp,
+        );
         if !budget_exhausted {
             cp.current_step_index = 2;
             save_cp(&mut cp);
         }
     }
 
-    // Step 2: GPU Layers (0, half, max_fitting) with OOM ceiling & backoff
+    // Step 2: GPU Layers (0, half, max_fitting) with persisted last_ok_ngl, OOM ceiling & bisection
     if cp.current_step_index <= 2 && !budget_exhausted {
-        let mut last_ok_ngl = best_config.gpu_layers.unwrap_or(0);
-        for ngl in gpu_cands {
+        let step_entry_config = best_config.clone();
+        let step_entry_meas = best_meas.clone();
+        let mut step_best: Option<StepBest> = None;
+        let mut last_ok_ngl = cp
+            .last_ok_ngl
+            .unwrap_or_else(|| step_entry_config.gpu_layers.unwrap_or(0));
+
+        let mut step2_cands = gpu_cands;
+        if let Some(ceil) = cp.oom_ngl_ceiling
+            && last_ok_ngl < ceil
+        {
+            let mid = last_ok_ngl.midpoint(ceil);
+            if mid > last_ok_ngl && mid < ceil {
+                step2_cands.push(mid);
+                step2_cands.sort_unstable();
+                step2_cands.dedup();
+            }
+        }
+
+        for ngl in step2_cands {
             if cp.oom_ngl_ceiling.is_some_and(|ceil| ngl >= ceil) {
                 continue;
             }
-            let mut cand = best_config.clone();
+            let mut cand = step_entry_config.clone();
             cand.gpu_layers = Some(ngl);
             let (action, err) = try_candidate(
                 TunerStep::GpuLayers,
                 format!("GPU layers: -ngl {ngl}"),
                 cand,
-                accept_tg,
+                StepCriterion::Tg,
+                &step_entry_meas,
+                peak_tg,
+                peak_pp,
+                &mut step_best,
                 &workload,
                 model_n_layers,
                 runner,
                 &mut cp,
-                &mut best_config,
-                &mut best_meas,
                 &mut tested_set,
                 &remaining_budget,
                 &save_cp,
@@ -1963,21 +2115,27 @@ where
                         cp.warnings.push(format!(
                             "Discarded -ngl {ngl} after out-of-memory error; backing off."
                         ));
-                        let mid = last_ok_ngl.midpoint(ngl);
-                        if mid > last_ok_ngl && mid < ngl {
-                            let mut backoff = best_config.clone();
+                        let mut hi = ngl;
+                        for _ in 0..3 {
+                            let mid = last_ok_ngl.midpoint(hi);
+                            if mid <= last_ok_ngl || mid >= hi {
+                                break;
+                            }
+                            let mut backoff = step_entry_config.clone();
                             backoff.gpu_layers = Some(mid);
-                            let (b_action, _) = try_candidate(
+                            let (b_action, b_err) = try_candidate(
                                 TunerStep::GpuLayers,
                                 format!("GPU layers backoff: -ngl {mid}"),
                                 backoff,
-                                accept_tg,
+                                StepCriterion::Tg,
+                                &step_entry_meas,
+                                peak_tg,
+                                peak_pp,
+                                &mut step_best,
                                 &workload,
                                 model_n_layers,
                                 runner,
                                 &mut cp,
-                                &mut best_config,
-                                &mut best_meas,
                                 &mut tested_set,
                                 &remaining_budget,
                                 &save_cp,
@@ -1985,20 +2143,46 @@ where
                                 &mut on_progress,
                             );
                             match b_action {
-                                RunTrialAction::Continue => {}
+                                RunTrialAction::Continue => {
+                                    if let Some(BenchFailureKind::OutOfMemory { .. }) = b_err {
+                                        cp.oom_ngl_ceiling = Some(
+                                            cp.oom_ngl_ceiling.map_or(mid, |prev| prev.min(mid)),
+                                        );
+                                        hi = mid;
+                                    } else if b_err.is_none() {
+                                        last_ok_ngl = last_ok_ngl.max(mid);
+                                        cp.last_ok_ngl = Some(last_ok_ngl);
+                                        break;
+                                    } else {
+                                        break;
+                                    }
+                                }
                                 RunTrialAction::BudgetExhausted => {
                                     budget_exhausted = true;
                                     break;
                                 }
                                 RunTrialAction::Cancelled => {
+                                    commit_step_best(
+                                        step_best,
+                                        &mut best_config,
+                                        &mut best_meas,
+                                        &mut peak_tg,
+                                        &mut peak_pp,
+                                        &mut cp,
+                                    );
+                                    save_cp(&mut cp);
                                     return Ok(TunerOutcome::Cancelled {
                                         checkpoint: Box::new(cp),
                                     });
                                 }
                             }
                         }
+                        if budget_exhausted {
+                            break;
+                        }
                     } else if err.is_none() {
-                        last_ok_ngl = ngl;
+                        last_ok_ngl = last_ok_ngl.max(ngl);
+                        cp.last_ok_ngl = Some(last_ok_ngl);
                     }
                 }
                 RunTrialAction::BudgetExhausted => {
@@ -2006,12 +2190,29 @@ where
                     break;
                 }
                 RunTrialAction::Cancelled => {
+                    commit_step_best(
+                        step_best,
+                        &mut best_config,
+                        &mut best_meas,
+                        &mut peak_tg,
+                        &mut peak_pp,
+                        &mut cp,
+                    );
+                    save_cp(&mut cp);
                     return Ok(TunerOutcome::Cancelled {
                         checkpoint: Box::new(cp),
                     });
                 }
             }
         }
+        commit_step_best(
+            step_best,
+            &mut best_config,
+            &mut best_meas,
+            &mut peak_tg,
+            &mut peak_pp,
+            &mut cp,
+        );
         if !budget_exhausted {
             cp.current_step_index = 3;
             save_cp(&mut cp);
@@ -2020,10 +2221,13 @@ where
 
     // Step 3: Batch (-b) and Ubatch (-ub)
     if cp.current_step_index <= 3 && !budget_exhausted {
-        let ctx_cap = best_config.ctx_size.unwrap_or(8192);
+        let step_entry_config = best_config.clone();
+        let step_entry_meas = best_meas.clone();
+        let mut step_best: Option<StepBest> = None;
+        let ctx_cap = step_entry_config.ctx_size.unwrap_or(8192);
         let b_cands = batch_candidates(ctx_cap);
         for b in b_cands {
-            let mut cand = best_config.clone();
+            let mut cand = step_entry_config.clone();
             cand.batch_size = Some(b);
             if cand.ubatch_size.is_some_and(|ub| ub > b) {
                 cand.ubatch_size = Some(b);
@@ -2032,13 +2236,15 @@ where
                 TunerStep::BatchSize,
                 format!("Batch size: -b {b}"),
                 cand,
-                accept_pp,
+                StepCriterion::Pp,
+                &step_entry_meas,
+                peak_tg,
+                peak_pp,
+                &mut step_best,
                 &workload,
                 model_n_layers,
                 runner,
                 &mut cp,
-                &mut best_config,
-                &mut best_meas,
                 &mut tested_set,
                 &remaining_budget,
                 &save_cp,
@@ -2052,30 +2258,52 @@ where
                     break;
                 }
                 RunTrialAction::Cancelled => {
+                    commit_step_best(
+                        step_best,
+                        &mut best_config,
+                        &mut best_meas,
+                        &mut peak_tg,
+                        &mut peak_pp,
+                        &mut cp,
+                    );
+                    save_cp(&mut cp);
                     return Ok(TunerOutcome::Cancelled {
                         checkpoint: Box::new(cp),
                     });
                 }
             }
         }
+        commit_step_best(
+            step_best,
+            &mut best_config,
+            &mut best_meas,
+            &mut peak_tg,
+            &mut peak_pp,
+            &mut cp,
+        );
 
         if !budget_exhausted {
-            let best_b = best_config.batch_size.unwrap_or(1024);
-            let ub_cands = batch_candidates(best_b);
+            let ub_entry_config = best_config.clone();
+            let ub_entry_meas = best_meas.clone();
+            let mut ub_best: Option<StepBest> = None;
+            let best_b = ub_entry_config.batch_size.unwrap_or(1024);
+            let ub_cands = batch_candidates(best_b.min(1024));
             for ub in ub_cands {
-                let mut cand = best_config.clone();
+                let mut cand = ub_entry_config.clone();
                 cand.ubatch_size = Some(ub);
                 let (action, _) = try_candidate(
                     TunerStep::UbatchSize,
                     format!("Micro-batch size: -ub {ub}"),
                     cand,
-                    accept_pp,
+                    StepCriterion::Pp,
+                    &ub_entry_meas,
+                    peak_tg,
+                    peak_pp,
+                    &mut ub_best,
                     &workload,
                     model_n_layers,
                     runner,
                     &mut cp,
-                    &mut best_config,
-                    &mut best_meas,
                     &mut tested_set,
                     &remaining_budget,
                     &save_cp,
@@ -2089,12 +2317,29 @@ where
                         break;
                     }
                     RunTrialAction::Cancelled => {
+                        commit_step_best(
+                            ub_best,
+                            &mut best_config,
+                            &mut best_meas,
+                            &mut peak_tg,
+                            &mut peak_pp,
+                            &mut cp,
+                        );
+                        save_cp(&mut cp);
                         return Ok(TunerOutcome::Cancelled {
                             checkpoint: Box::new(cp),
                         });
                     }
                 }
             }
+            commit_step_best(
+                ub_best,
+                &mut best_config,
+                &mut best_meas,
+                &mut peak_tg,
+                &mut peak_pp,
+                &mut cp,
+            );
         }
 
         if !budget_exhausted {
@@ -2105,33 +2350,46 @@ where
 
     // Step 4: Flash Attention (On vs Off)
     if cp.current_step_index <= 4 && !budget_exhausted && caps.supports_flash_attn() {
-        let alt_fa = match best_config.flash_attn {
+        let step_entry_config = best_config.clone();
+        let step_entry_meas = best_meas.clone();
+        let mut step_best: Option<StepBest> = None;
+        let alt_fa = match step_entry_config.flash_attn {
             Some(FlashAttnMode::On) => FlashAttnMode::Off,
             _ => FlashAttnMode::On,
         };
-        let mut cand = best_config.clone();
+        let mut cand = step_entry_config;
         cand.flash_attn = Some(alt_fa);
-        let fa_pred = if input.options.goal == OptimizationGoal::LongContext {
-            accept_pp
+        let fa_criterion = if input.options.goal == OptimizationGoal::LongContext {
+            StepCriterion::Pp
         } else {
-            accept_tg
+            StepCriterion::Tg
         };
         let (action, _) = try_candidate(
             TunerStep::FlashAttn,
             format!("Flash Attention: -fa {}", alt_fa.llama_flag_value()),
             cand,
-            fa_pred,
+            fa_criterion,
+            &step_entry_meas,
+            peak_tg,
+            peak_pp,
+            &mut step_best,
             &workload,
             model_n_layers,
             runner,
             &mut cp,
-            &mut best_config,
-            &mut best_meas,
             &mut tested_set,
             &remaining_budget,
             &save_cp,
             &mut emit_progress,
             &mut on_progress,
+        );
+        commit_step_best(
+            step_best,
+            &mut best_config,
+            &mut best_meas,
+            &mut peak_tg,
+            &mut peak_pp,
+            &mut cp,
         );
         match action {
             RunTrialAction::Continue => {
@@ -2140,6 +2398,7 @@ where
             }
             RunTrialAction::BudgetExhausted => budget_exhausted = true,
             RunTrialAction::Cancelled => {
+                save_cp(&mut cp);
                 return Ok(TunerOutcome::Cancelled {
                     checkpoint: Box::new(cp),
                 });
@@ -2153,31 +2412,44 @@ where
         && caps.supports_kv_cache_type()
         && (!f16_plan.fits || input.options.allow_kv_quality_loss)
     {
-        let current_kv = best_config.cache_type_k.unwrap_or(KvCacheType::F16);
+        let step_entry_config = best_config.clone();
+        let step_entry_meas = best_meas.clone();
+        let mut step_best: Option<StepBest> = None;
+        let current_kv = step_entry_config.cache_type_k.unwrap_or(KvCacheType::F16);
         let alt_kv = if current_kv == KvCacheType::Q8_0 {
             KvCacheType::F16
         } else {
             KvCacheType::Q8_0
         };
-        let mut cand = best_config.clone();
+        let mut cand = step_entry_config;
         cand.cache_type_k = Some(alt_kv);
         cand.cache_type_v = Some(alt_kv);
         let (action, _) = try_candidate(
             TunerStep::KvCache,
             format!("KV Cache: -ctk/-ctv {}", alt_kv.llama_flag_value()),
             cand,
-            accept_kv,
+            StepCriterion::Kv,
+            &step_entry_meas,
+            peak_tg,
+            peak_pp,
+            &mut step_best,
             &workload,
             model_n_layers,
             runner,
             &mut cp,
-            &mut best_config,
-            &mut best_meas,
             &mut tested_set,
             &remaining_budget,
             &save_cp,
             &mut emit_progress,
             &mut on_progress,
+        );
+        commit_step_best(
+            step_best,
+            &mut best_config,
+            &mut best_meas,
+            &mut peak_tg,
+            &mut peak_pp,
+            &mut cp,
         );
         match action {
             RunTrialAction::Continue => {
@@ -2186,6 +2458,7 @@ where
             }
             RunTrialAction::BudgetExhausted => budget_exhausted = true,
             RunTrialAction::Cancelled => {
+                save_cp(&mut cp);
                 return Ok(TunerOutcome::Cancelled {
                     checkpoint: Box::new(cp),
                 });
@@ -2354,7 +2627,7 @@ pub fn generate_three_profiles(
         engine_version: engine_version.map(str::to_owned),
     };
 
-    // 1. Fast profile
+    // 1. Fast profile: recompute RAM headroom / mlock using the final measured gpu_layers & cpu_moe.
     let fast_heur = suggest_config(
         hardware,
         Some(model),
@@ -2365,10 +2638,7 @@ pub fn generate_three_profiles(
     );
     let mut fast_cfg = best_config.clone();
     fast_cfg.ctx_size = fast_heur.config.ctx_size;
-    fast_cfg.no_mmap = fast_heur.config.no_mmap;
-    fast_cfg.mlock = fast_heur.config.mlock;
-    fast_cfg.cpu_moe = fast_heur.config.cpu_moe;
-    let fast_plan = plan_memory(
+    let fast_plan = plan_memory_with_overrides(
         hardware,
         model,
         &PlanRequest {
@@ -2376,7 +2646,12 @@ pub fn generate_three_profiles(
             kv_cache_type: fast_cfg.cache_type_k.unwrap_or_default(),
             goal: Some(OptimizationGoal::Fast),
         },
+        fast_cfg.gpu_layers,
+        Some(fast_cfg.cpu_moe),
     );
+    fast_cfg.no_mmap = fast_plan.recommendations.suggested_mlock;
+    fast_cfg.mlock = fast_plan.recommendations.suggested_mlock;
+    let fast_estimated = config_bench_signature(&fast_cfg) != config_bench_signature(best_config);
     let fast_entry = TunedProfileEntry {
         profile: Profile {
             schema: PROFILE_SCHEMA_V1.to_owned(),
@@ -2393,7 +2668,7 @@ pub fn generate_three_profiles(
             updated_at_unix_ms: now,
         },
         recommended_priority: ProcessPriority::AboveNormal,
-        estimated_only: false,
+        estimated_only: fast_estimated,
         plan: fast_plan,
     };
 
@@ -2417,7 +2692,7 @@ pub fn generate_three_profiles(
         .max_by(|(_, a), (_, b)| a.pp_tokens_per_sec.total_cmp(&b.pp_tokens_per_sec))
         .map_or_else(|| (best_config.clone(), best_meas), |(c, m)| (c.clone(), m));
 
-    let mut lc_cfg = lc_base_cfg;
+    let mut lc_cfg = lc_base_cfg.clone();
     lc_cfg.cache_type_k = long_heur.config.cache_type_k;
     lc_cfg.cache_type_v = long_heur.config.cache_type_v;
     lc_cfg.ctx_size = long_heur.config.ctx_size;
@@ -2431,7 +2706,8 @@ pub fn generate_three_profiles(
     }
     lc_cfg.no_mmap = false;
     lc_cfg.mlock = false;
-    let lc_plan = plan_memory(
+    let lc_estimated = config_bench_signature(&lc_cfg) != config_bench_signature(&lc_base_cfg);
+    let lc_plan = plan_memory_with_overrides(
         hardware,
         model,
         &PlanRequest {
@@ -2439,6 +2715,8 @@ pub fn generate_three_profiles(
             kv_cache_type: lc_cfg.cache_type_k.unwrap_or_default(),
             goal: Some(OptimizationGoal::LongContext),
         },
+        lc_cfg.gpu_layers,
+        Some(lc_cfg.cpu_moe),
     );
     let lc_entry = TunedProfileEntry {
         profile: Profile {
@@ -2456,7 +2734,7 @@ pub fn generate_three_profiles(
             updated_at_unix_ms: now,
         },
         recommended_priority: ProcessPriority::AboveNormal,
-        estimated_only: false,
+        estimated_only: lc_estimated,
         plan: lc_plan,
     };
 
@@ -2481,7 +2759,7 @@ pub fn generate_three_profiles(
         })
         .max_by(|(_, a), (_, b)| a.tg_tokens_per_sec.total_cmp(&b.tg_tokens_per_sec));
 
-    let (mut light_cfg, light_meas, light_estimated) = match measured_light {
+    let (light_base_cfg, light_meas, mut light_estimated) = match measured_light {
         Some((cfg, meas)) => (cfg.clone(), meas.clone(), false),
         None => {
             let mut est_meas = best_meas.clone();
@@ -2492,15 +2770,27 @@ pub fn generate_three_profiles(
             (best_config.clone(), est_meas, true)
         }
     };
+    let mut light_cfg = light_base_cfg.clone();
     light_cfg.threads = Some(light_thread_cap);
     light_cfg.ctx_size = light_heur.config.ctx_size;
-    light_cfg.batch_size = Some(light_cfg.batch_size.unwrap_or(512).min(512));
-    light_cfg.ubatch_size = Some(light_cfg.ubatch_size.unwrap_or(256).min(256));
+    let ctx_bound = light_cfg.ctx_size.unwrap_or(2048).max(1);
+    let capped_b = light_cfg.batch_size.unwrap_or(512).min(512).min(ctx_bound);
+    let capped_ub = light_cfg
+        .ubatch_size
+        .unwrap_or(256)
+        .min(256)
+        .min(capped_b)
+        .min(ctx_bound);
+    light_cfg.batch_size = Some(capped_b);
+    light_cfg.ubatch_size = Some(capped_ub);
     light_cfg.cache_type_k = light_heur.config.cache_type_k;
     light_cfg.cache_type_v = light_heur.config.cache_type_v;
     light_cfg.no_mmap = false;
     light_cfg.mlock = false;
-    let light_plan = plan_memory(
+    if config_bench_signature(&light_cfg) != config_bench_signature(&light_base_cfg) {
+        light_estimated = true;
+    }
+    let light_plan = plan_memory_with_overrides(
         hardware,
         model,
         &PlanRequest {
@@ -2508,6 +2798,8 @@ pub fn generate_three_profiles(
             kv_cache_type: light_cfg.cache_type_k.unwrap_or_default(),
             goal: Some(OptimizationGoal::Lightweight),
         },
+        light_cfg.gpu_layers,
+        Some(light_cfg.cpu_moe),
     );
     let light_entry = TunedProfileEntry {
         profile: Profile {
@@ -2726,6 +3018,8 @@ fn config_summary(cfg: &EngineConfig) -> String {
 }
 
 fn config_bench_signature(cfg: &EngineConfig) -> String {
+    let ctk = cfg.cache_type_k.unwrap_or(KvCacheType::F16);
+    let ctv = cfg.cache_type_v.unwrap_or(KvCacheType::F16);
     format!(
         "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|cmoe={}|ncmoe={:?}|ot={:?}",
         cfg.threads,
@@ -2733,8 +3027,8 @@ fn config_bench_signature(cfg: &EngineConfig) -> String {
         cfg.batch_size,
         cfg.ubatch_size,
         cfg.flash_attn,
-        cfg.cache_type_k,
-        cfg.cache_type_v,
+        ctk,
+        ctv,
         cfg.no_mmap,
         cfg.mlock,
         cfg.cpu_moe,
@@ -3364,6 +3658,7 @@ usage: llama-bench.exe [options]
             completed_trials: Vec::new(),
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,
+            last_ok_ngl: None,
             warnings: Vec::new(),
         };
         assert!(
@@ -3635,5 +3930,250 @@ usage: llama-bench.exe [options]
                 .all(|c| c.cpu_moe && c.fallback_cpu_moe_layers == Some(32)),
             "all MoE trials should preserve cpu_moe=true and fallback_cpu_moe_layers=Some(32)"
         );
+    }
+
+    #[test]
+    fn step_search_avoids_order_bias_ubatch_contamination_drift_and_misclassified_noise() {
+        struct StepOrderRunner {
+            caps: BenchCapabilities,
+            calls: RefCell<Vec<BenchRunParams>>,
+        }
+
+        impl BenchRunner for StepOrderRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                self.calls.borrow_mut().push(params.clone());
+                let t = params.threads.unwrap_or(6);
+                let b = params.batch_size.unwrap_or(2048);
+                let ub = params.ubatch_size.unwrap_or(512);
+                let fa = params.flash_attn.unwrap_or(FlashAttnMode::On);
+
+                let (mut tg, mut pp) = match t {
+                    3 => (103.5, 200.0),
+                    5 => (106.4, 200.0),
+                    9 => (50.0, 200.2),
+                    _ => (100.0, 200.0),
+                };
+
+                if b == 128 {
+                    pp = 210.0;
+                    tg *= 0.98;
+                } else if b == 512 && ub == 512 {
+                    pp = 230.0;
+                    tg *= 0.98;
+                } else if b == 512 && ub == 128 {
+                    pp = 190.0;
+                }
+
+                if b == 512 && ub == 256 {
+                    pp = 260.0;
+                    tg *= 0.96;
+                }
+
+                if fa == FlashAttnMode::Off {
+                    tg *= 0.95;
+                }
+
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: pp,
+                    tg_tokens_per_sec: tg,
+                    pp_samples: vec![pp, pp, pp],
+                    tg_samples: vec![tg, tg, tg],
+                    repetitions: 3,
+                    n_prompt: params.n_prompt,
+                    n_gen: params.n_gen,
+                    warmup_discarded: true,
+                    elapsed_ms: 10,
+                    throttling_detected: false,
+                    build_number: Some(13091),
+                    build_commit: None,
+                    backends: Some("CPU".to_owned()),
+                })
+            }
+
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cpu".to_owned()],
+        );
+        let runner = StepOrderRunner {
+            caps,
+            calls: RefCell::new(Vec::new()),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(report) = run_autotune(&input, &runner, |_| {}).expect("run")
+        else {
+            panic!("expected completion");
+        };
+
+        assert_eq!(
+            report.chosen_config.threads,
+            Some(5),
+            "t=5 (+6.4%) must win over t=3 (+3.5%)"
+        );
+
+        let t9_trial = report
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::Threads && t.config.threads == Some(9))
+            .expect("t=9 trial");
+        assert_eq!(
+            t9_trial.outcome,
+            TrialOutcome::RejectedSlower,
+            "-50% tg with +0.1% pp must be RejectedSlower, not RejectedNoise"
+        );
+
+        let b512_trial = report
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::BatchSize && t.config.batch_size == Some(512))
+            .expect("b=512 trial");
+        assert_eq!(
+            b512_trial.config.ubatch_size,
+            Some(512),
+            "b=512 must keep entry ubatch_size=512 without contamination from b=128"
+        );
+        assert_eq!(report.chosen_config.batch_size, Some(512));
+
+        assert_eq!(
+            report.chosen_config.ubatch_size,
+            Some(512),
+            "cumulative tg drop below 97% of peak tg must be rejected"
+        );
+
+        let lc = report
+            .profiles
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::LongContext)
+            .expect("long context profile");
+        assert!(
+            lc.estimated_only,
+            "LongContext profile mutated cache_type_k/v and mlock/no_mmap without measuring -> estimated_only must be true"
+        );
+    }
+
+    #[test]
+    fn kv_signature_normalizes_none_and_f16_and_baseline_oom_backs_off_igpu_none_ngl() {
+        let mut a = EngineConfig::new("m.gguf");
+        let mut b = EngineConfig::new("m.gguf");
+        a.cache_type_k = None;
+        a.cache_type_v = None;
+        b.cache_type_k = Some(KvCacheType::F16);
+        b.cache_type_v = Some(KvCacheType::F16);
+        assert_eq!(
+            config_bench_signature(&a),
+            config_bench_signature(&b),
+            "None and Some(F16) KV cache must share the same bench signature"
+        );
+
+        struct IgpuOomRunner {
+            caps: BenchCapabilities,
+            calls: RefCell<Vec<BenchRunParams>>,
+        }
+        impl BenchRunner for IgpuOomRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _rem: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                self.calls.borrow_mut().push(params.clone());
+                if params.gpu_layers.is_none() || params.gpu_layers.unwrap_or(0) > 0 {
+                    return Err(BenchFailureKind::OutOfMemory {
+                        detail: "vk::OutOfDeviceMemoryError".to_owned(),
+                    });
+                }
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: 120.0,
+                    tg_tokens_per_sec: 30.0,
+                    pp_samples: vec![120.0],
+                    tg_samples: vec![30.0],
+                    repetitions: 1,
+                    n_prompt: params.n_prompt,
+                    n_gen: params.n_gen,
+                    warmup_discarded: true,
+                    elapsed_ms: 10,
+                    throttling_detected: false,
+                    build_number: None,
+                    build_commit: None,
+                    backends: Some("Vulkan".to_owned()),
+                })
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let mut hw = sample_hw(PowerState::Ac, None);
+        hw.gpus.push(GpuInfo {
+            name: "AMD Radeon Integrated".to_owned(),
+            vendor: Some("AMD".to_owned()),
+            kind: GpuKind::Integrated,
+            vram_total_bytes: Detected::known(2 * 1024 * 1024 * 1024),
+            vram_free_bytes: Detected::unknown("shared"),
+            shared_memory_bytes: Detected::known(16 * 1024 * 1024 * 1024),
+            backend: Detected::known("vulkan".to_owned()),
+            engine_device_id: Some("Vulkan0".to_owned()),
+            source: GpuSource::Merged,
+        });
+        let mut model = sample_model();
+        model.metadata.context_length = 256;
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        let runner = IgpuOomRunner {
+            caps,
+            calls: RefCell::new(Vec::new()),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(report) =
+            run_autotune(&input, &runner, |_| {}).expect("iGPU baseline OOM must recover to ngl=0")
+        else {
+            panic!("expected completion");
+        };
+        assert_eq!(report.baseline_config.gpu_layers, Some(0));
+        let light = report
+            .profiles
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            .expect("lightweight profile");
+        assert!(light.profile.config.batch_size.unwrap_or(0) <= 256);
+        assert!(light.profile.config.ubatch_size.unwrap_or(0) <= 256);
     }
 }
