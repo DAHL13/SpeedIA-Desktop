@@ -37,6 +37,39 @@ pub const ALLOWED_GITHUB_HOSTS: &[&str] = &[
 const LLAMA_RELEASE_PATH_PREFIX: &str = "/ggml-org/llama.cpp/releases/download/";
 const MAX_REDIRECT_HOPS: usize = 10;
 
+/// Maximum JSON payload size read from GitHub Releases API (4 MiB).
+pub const MAX_CATALOG_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum allowed single release asset download size (2 GiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default maximum number of entries permitted in a release archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 2_000;
+
+/// Default maximum decompressed bytes permitted for a single archive entry (1 GiB).
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default maximum total decompressed bytes permitted for an archive (4 GiB).
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Extraction resource limits preventing zip/gzip bombs and excessive file counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractLimits {
+    pub max_entries: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: MAX_ARCHIVE_ENTRIES,
+            max_file_bytes: MAX_ARCHIVE_ENTRY_BYTES,
+            max_total_bytes: MAX_ARCHIVE_TOTAL_BYTES,
+        }
+    }
+}
+
 /// Versioned schema identifier for [`InstalledEngineManifest`].
 pub const INSTALLED_ENGINES_SCHEMA_V1: &str = "speedia.installed_engines.v1";
 
@@ -758,7 +791,18 @@ pub fn fetch_llama_release_catalog(
         )));
     }
 
-    let releases: Vec<GithubRelease> = response.json().map_err(|err| {
+    let mut body = Vec::new();
+    let mut limited = response.take(MAX_CATALOG_JSON_BYTES.saturating_add(1));
+    limited.read_to_end(&mut body).map_err(|err| {
+        EngineError::Runtime(format!("failed to read GitHub Releases response: {err}"))
+    })?;
+    if body.len() as u64 > MAX_CATALOG_JSON_BYTES {
+        return Err(EngineError::VerificationFailed(format!(
+            "GitHub Releases API response exceeded {MAX_CATALOG_JSON_BYTES} byte limit"
+        )));
+    }
+
+    let releases: Vec<GithubRelease> = serde_json::from_slice(&body).map_err(|err| {
         EngineError::Runtime(format!("failed to parse GitHub Releases JSON: {err}"))
     })?;
 
@@ -869,10 +913,11 @@ pub fn download_and_install_asset(
     validate_release_tag(&option.tag)?;
     validate_asset_name(&option.asset_name)?;
     ensure_llama_release_download_url(&option.download_url)?;
-    if option.size_bytes == 0 {
-        return Err(EngineError::VerificationFailed(
-            "refusing release asset with size_bytes == 0".to_owned(),
-        ));
+    if option.size_bytes == 0 || option.size_bytes > MAX_DOWNLOAD_BYTES {
+        return Err(EngineError::VerificationFailed(format!(
+            "refusing release asset with out-of-range size {} bytes (allowed 1..={MAX_DOWNLOAD_BYTES})",
+            option.size_bytes
+        )));
     }
     let expected_sha256 = option
         .sha256
@@ -888,10 +933,11 @@ pub fn download_and_install_asset(
     let companion_expected_sha256 = if let Some(companion) = &option.companion_asset {
         validate_asset_name(&companion.asset_name)?;
         ensure_llama_release_download_url(&companion.download_url)?;
-        if companion.size_bytes == 0 {
-            return Err(EngineError::VerificationFailed(
-                "refusing companion asset with size_bytes == 0".to_owned(),
-            ));
+        if companion.size_bytes == 0 || companion.size_bytes > MAX_DOWNLOAD_BYTES {
+            return Err(EngineError::VerificationFailed(format!(
+                "refusing companion asset with out-of-range size {} bytes (allowed 1..={MAX_DOWNLOAD_BYTES})",
+                companion.size_bytes
+            )));
         }
         let sha = companion
             .sha256
@@ -954,36 +1000,10 @@ pub fn download_and_install_asset(
         extract_archive_safe(&comp_path, &staging_dir)?;
     }
 
-    if install_dir.exists() {
-        std::fs::remove_dir_all(&install_dir).map_err(|err| {
-            EngineError::Runtime(format!(
-                "failed to replace existing engine dir '{}': {err}",
-                install_dir.display()
-            ))
-        })?;
-    }
-    if let Some(parent) = install_dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            EngineError::Runtime(format!(
-                "failed to create engines parent dir '{}': {err}",
-                parent.display()
-            ))
-        })?;
-    }
-    move_dir_with_fallback(&staging_dir, &install_dir)?;
+    let server_name = crate::discovery::server_exe_name();
+    let binary_path =
+        promote_staged_install(&staging_dir, &install_dir, server_name, &option.asset_name)?;
     staging_guard.disarm();
-
-    let server_name = if cfg!(target_os = "windows") {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    };
-    let binary_path = find_file_recursive(&install_dir, server_name).ok_or_else(|| {
-        EngineError::VerificationFailed(format!(
-            "archive '{}' did not contain '{server_name}'",
-            option.asset_name
-        ))
-    })?;
 
     let entry = InstalledEngineEntry {
         id: format!("managed:{safe_dir_name}"),
@@ -1035,10 +1055,10 @@ fn download_verified_file(
     expected_sha256: Option<&str>,
 ) -> Result<String, EngineError> {
     ensure_llama_release_download_url(url)?;
-    if expected_size == 0 {
-        return Err(EngineError::VerificationFailed(
-            "expected download size must be greater than 0".to_owned(),
-        ));
+    if expected_size == 0 || expected_size > MAX_DOWNLOAD_BYTES {
+        return Err(EngineError::VerificationFailed(format!(
+            "expected download size must be within 1..={MAX_DOWNLOAD_BYTES} bytes"
+        )));
     }
     let normalized_expected_sha = expected_sha256
         .and_then(|s| parse_sha256_digest(Some(s)))
@@ -1131,10 +1151,10 @@ pub fn verify_downloaded_bytes_and_hash(
     actual_sha256: &str,
     expected_sha256: Option<&str>,
 ) -> Result<(), EngineError> {
-    if expected_size == 0 {
-        return Err(EngineError::VerificationFailed(
-            "expected download size must be greater than 0".to_owned(),
-        ));
+    if expected_size == 0 || expected_size > MAX_DOWNLOAD_BYTES {
+        return Err(EngineError::VerificationFailed(format!(
+            "expected download size must be within 1..={MAX_DOWNLOAD_BYTES} bytes"
+        )));
     }
     if actual_size != expected_size {
         return Err(EngineError::VerificationFailed(format!(
@@ -1159,8 +1179,18 @@ pub fn verify_downloaded_bytes_and_hash(
     Ok(())
 }
 
-/// Safely extracts a `.zip`, `.tar.gz`, or `.tgz` archive into `dest_dir`, rejecting path traversal.
+/// Safely extracts a `.zip`, `.tar.gz`, or `.tgz` archive into `dest_dir`, rejecting path traversal
+/// and enforcing [`ExtractLimits::default()`].
 pub fn extract_archive_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineError> {
+    extract_archive_safe_with_limits(archive_path, dest_dir, ExtractLimits::default())
+}
+
+/// Safely extracts a `.zip`, `.tar.gz`, or `.tgz` archive into `dest_dir` with explicit resource bounds.
+pub fn extract_archive_safe_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+) -> Result<(), EngineError> {
     let lower = archive_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1168,9 +1198,9 @@ pub fn extract_archive_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), 
         .to_ascii_lowercase();
 
     if lower.ends_with(".zip") {
-        extract_zip_safe(archive_path, dest_dir)
+        extract_zip_safe_with_limits(archive_path, dest_dir, limits)
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        extract_tar_gz_safe(archive_path, dest_dir)
+        extract_tar_gz_safe_with_limits(archive_path, dest_dir, limits)
     } else {
         Err(EngineError::VerificationFailed(format!(
             "unsupported archive format '{}'",
@@ -1201,7 +1231,94 @@ fn validate_relative_archive_path(rel: &Path) -> Result<PathBuf, EngineError> {
     Ok(clean)
 }
 
-fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineError> {
+fn copy_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_file_bytes: u64,
+    remaining_total: u64,
+    entry_display: &Path,
+) -> Result<u64, EngineError> {
+    let cap = max_file_bytes.min(remaining_total);
+    let mut limited = reader.take(cap.saturating_add(1));
+    let written = std::io::copy(&mut limited, writer).map_err(|err| {
+        EngineError::Runtime(format!(
+            "failed to extract '{}': {err}",
+            entry_display.display()
+        ))
+    })?;
+    if written > max_file_bytes {
+        return Err(EngineError::VerificationFailed(format!(
+            "archive entry '{}' exceeds max file size ({max_file_bytes} bytes)",
+            entry_display.display()
+        )));
+    }
+    if written > remaining_total {
+        return Err(EngineError::VerificationFailed(format!(
+            "archive exceeds total decompressed size limit while extracting '{}'",
+            entry_display.display()
+        )));
+    }
+    Ok(written)
+}
+
+fn validate_relative_symlink_target(
+    entry_rel: &Path,
+    link_target: &Path,
+) -> Result<PathBuf, EngineError> {
+    let raw = link_target.to_string_lossy();
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.chars().any(char::is_control)
+        || link_target.is_absolute()
+    {
+        return Err(EngineError::VerificationFailed(format!(
+            "unsafe symlink target '{}' in archive",
+            link_target.display()
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for component in link_target.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(EngineError::VerificationFailed(format!(
+                    "unsafe symlink target '{}' in archive",
+                    link_target.display()
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(EngineError::VerificationFailed(
+            "empty symlink target in archive".to_owned(),
+        ));
+    }
+    // Verify the resolved target remains within the archive root (no escape via parent traversal).
+    let mut resolved_depth: usize = entry_rel
+        .parent()
+        .map(|p| p.components().count())
+        .unwrap_or(0);
+    for component in clean.components() {
+        if let Component::Normal(_) = component {
+            resolved_depth = resolved_depth.saturating_add(1);
+        }
+    }
+    if resolved_depth == 0 {
+        return Err(EngineError::VerificationFailed(format!(
+            "unsafe symlink target '{}' in archive",
+            link_target.display()
+        )));
+    }
+    Ok(clean)
+}
+
+fn extract_zip_safe_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+) -> Result<(), EngineError> {
     let file = File::open(archive_path).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to open zip '{}': {err}",
@@ -1215,10 +1332,25 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineEr
         ))
     })?;
 
+    if archive.len() > limits.max_entries {
+        return Err(EngineError::VerificationFailed(format!(
+            "zip archive contains {} entries, exceeding limit of {}",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
+
+    let mut total_extracted: u64 = 0;
+
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).map_err(|err| {
             EngineError::VerificationFailed(format!("corrupt zip entry #{idx}: {err}"))
         })?;
+        if entry.is_symlink() {
+            return Err(EngineError::VerificationFailed(format!(
+                "symlinks are not permitted in zip archives (entry #{idx})"
+            )));
+        }
         let Some(enclosed) = entry.enclosed_name() else {
             return Err(EngineError::VerificationFailed(format!(
                 "unsafe zip entry path '{}'",
@@ -1247,15 +1379,21 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineEr
                     ))
                 })?;
             }
+            let remaining = limits.max_total_bytes.saturating_sub(total_extracted);
             let mut out_file = File::create(&out_path).map_err(|err| {
                 EngineError::Runtime(format!(
                     "failed to create extracted file '{}': {err}",
                     out_path.display()
                 ))
             })?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|err| {
-                EngineError::Runtime(format!("failed to extract '{}': {err}", out_path.display()))
-            })?;
+            let written = copy_bounded(
+                &mut entry,
+                &mut out_file,
+                limits.max_file_bytes,
+                remaining,
+                &out_path,
+            )?;
+            total_extracted = total_extracted.saturating_add(written);
             apply_unix_permissions(&out_path, entry.unix_mode());
         }
     }
@@ -1263,7 +1401,11 @@ fn extract_zip_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineEr
     Ok(())
 }
 
-fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), EngineError> {
+fn extract_tar_gz_safe_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: ExtractLimits,
+) -> Result<(), EngineError> {
     let file = File::open(archive_path).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to open tar.gz '{}': {err}",
@@ -1280,7 +1422,18 @@ fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), Engin
         ))
     })?;
 
+    let mut entry_count: usize = 0;
+    let mut total_extracted: u64 = 0;
+
     for item in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(EngineError::VerificationFailed(format!(
+                "tar.gz archive exceeds max entry count ({})",
+                limits.max_entries
+            )));
+        }
+
         let mut entry = item.map_err(|err| {
             EngineError::VerificationFailed(format!("corrupt tar.gz entry: {err}"))
         })?;
@@ -1288,23 +1441,52 @@ fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), Engin
             EngineError::VerificationFailed(format!("invalid tar entry path: {err}"))
         })?;
         let rel = validate_relative_archive_path(&raw_path)?;
-        let out_path = dest_dir.join(rel);
+        let out_path = dest_dir.join(&rel);
 
         let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            // Skip or reject unsafe links pointing outside dest_dir; normal tarballs don't need external links,
-            // though macOS/Linux builds may include versioned shared-library symlinks within the same directory.
-            if let Ok(Some(link_target)) = entry.link_name()
-                && (link_target.is_absolute()
-                    || link_target
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir)))
+        if entry_type.is_hard_link() {
+            return Err(EngineError::VerificationFailed(format!(
+                "hard links are not allowed in archive ('{}')",
+                rel.display()
+            )));
+        }
+        if entry_type.is_symlink() {
+            let link_target = entry
+                .link_name()
+                .map_err(|err| {
+                    EngineError::VerificationFailed(format!("invalid symlink target: {err}"))
+                })?
+                .ok_or_else(|| {
+                    EngineError::VerificationFailed(format!(
+                        "symlink entry '{}' missing link target",
+                        rel.display()
+                    ))
+                })?;
+            let clean_target = validate_relative_symlink_target(&rel, &link_target)?;
+            #[cfg(unix)]
             {
-                return Err(EngineError::VerificationFailed(format!(
-                    "unsafe symlink target '{}' in archive",
-                    link_target.display()
-                )));
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        EngineError::Runtime(format!(
+                            "failed to create parent dir '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                if out_path.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&out_path);
+                }
+                std::os::unix::fs::symlink(&clean_target, &out_path).map_err(|err| {
+                    EngineError::Runtime(format!(
+                        "failed to create symlink '{}' -> '{}': {err}",
+                        out_path.display(),
+                        clean_target.display()
+                    ))
+                })?;
             }
+            #[cfg(not(unix))]
+            let _ = clean_target;
+            continue;
         }
 
         if entry_type.is_dir() {
@@ -1323,32 +1505,119 @@ fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), Engin
                     ))
                 })?;
             }
+            let remaining = limits.max_total_bytes.saturating_sub(total_extracted);
             let mut out_file = File::create(&out_path).map_err(|err| {
                 EngineError::Runtime(format!(
                     "failed to create extracted file '{}': {err}",
                     out_path.display()
                 ))
             })?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|err| {
-                EngineError::Runtime(format!("failed to extract '{}': {err}", out_path.display()))
-            })?;
+            let written = copy_bounded(
+                &mut entry,
+                &mut out_file,
+                limits.max_file_bytes,
+                remaining,
+                &out_path,
+            )?;
+            total_extracted = total_extracted.saturating_add(written);
             apply_unix_permissions(&out_path, entry.header().mode().ok());
+        } else {
+            return Err(EngineError::VerificationFailed(format!(
+                "unsupported special archive entry type {:?} for '{}'",
+                entry_type,
+                rel.display()
+            )));
         }
     }
 
     Ok(())
 }
 
+/// Masks Unix file permissions to owner-only (`0o700` executable / `0o600` regular),
+/// stripping SUID (`0o4000`), SGID (`0o2000`), sticky (`0o1000`), and group/other bits (`0o077`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn sanitize_unix_mode(mode: u32) -> u32 {
+    if (mode & 0o100) != 0 { 0o700 } else { 0o600 }
+}
+
 #[cfg(unix)]
 fn apply_unix_permissions(path: &Path, mode: Option<u32>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(m) = mode {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(m));
+        let safe_mode = sanitize_unix_mode(m);
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(safe_mode));
     }
 }
 
 #[cfg(not(unix))]
 fn apply_unix_permissions(_path: &Path, _mode: Option<u32>) {}
+
+/// Verifies that `staging_dir` contains `server_name` BEFORE replacing `install_dir`,
+/// swapping via a temporary backup directory so any failure preserves the previous installation.
+fn promote_staged_install(
+    staging_dir: &Path,
+    install_dir: &Path,
+    server_name: &str,
+    asset_name: &str,
+) -> Result<PathBuf, EngineError> {
+    let staged_binary = find_file_recursive(staging_dir, server_name).ok_or_else(|| {
+        EngineError::VerificationFailed(format!(
+            "archive '{asset_name}' did not contain '{server_name}'"
+        ))
+    })?;
+    let rel_binary = staged_binary
+        .strip_prefix(staging_dir)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            EngineError::VerificationFailed(format!(
+                "failed to resolve relative binary path inside archive '{asset_name}'"
+            ))
+        })?;
+
+    if let Some(parent) = install_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to create engines parent dir '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let backup_dir = if install_dir.exists() {
+        let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut bak_os = install_dir.as_os_str().to_os_string();
+        bak_os.push(format!(".{}.{}.old", std::process::id(), nonce));
+        let bak_path = PathBuf::from(bak_os);
+        move_dir_with_fallback(install_dir, &bak_path)?;
+        Some(bak_path)
+    } else {
+        None
+    };
+
+    if let Err(err) = move_dir_with_fallback(staging_dir, install_dir) {
+        if let Some(bak) = &backup_dir {
+            let _ = move_dir_with_fallback(bak, install_dir);
+        }
+        return Err(err);
+    }
+
+    let final_binary = install_dir.join(rel_binary);
+    if !final_binary.is_file() {
+        let _ = std::fs::remove_dir_all(install_dir);
+        if let Some(bak) = &backup_dir {
+            let _ = move_dir_with_fallback(bak, install_dir);
+        }
+        return Err(EngineError::VerificationFailed(format!(
+            "promoted archive '{asset_name}' missing expected '{server_name}'"
+        )));
+    }
+
+    if let Some(bak) = backup_dir {
+        let _ = std::fs::remove_dir_all(bak);
+    }
+
+    Ok(final_binary)
+}
 
 fn move_dir_with_fallback(src: &Path, dst: &Path) -> Result<(), EngineError> {
     if std::fs::rename(src, dst).is_ok() {
@@ -1386,6 +1655,22 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EngineError> {
                     target.display()
                 ))
             })?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = std::fs::read_link(entry.path()).map_err(|err| {
+                    EngineError::Runtime(format!(
+                        "failed to read symlink '{}': {err}",
+                        entry.path().display()
+                    ))
+                })?;
+                std::os::unix::fs::symlink(&link_target, &target).map_err(|err| {
+                    EngineError::Runtime(format!(
+                        "failed to copy symlink '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+            }
         }
     }
     Ok(())
@@ -1778,6 +2063,165 @@ mod tests {
             let _guard = FileCleanupGuard::new(guarded_file.clone());
         }
         assert!(!guarded_file.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_gz_rejects_rooted_symlink_and_hard_links() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_04_tar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp");
+
+        // 1. Tarball with Windows rooted symlink (`\Windows\System32\evil`)
+        let bad_sym_tgz = root.join("bad_sym.tar.gz");
+        {
+            let file = File::create(&bad_sym_tgz).expect("create tgz");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "bin/lib.so", r"\Windows\System32\evil")
+                .expect("append bad symlink");
+            builder.finish().expect("finish tar");
+        }
+        assert!(
+            matches!(
+                extract_archive_safe(&bad_sym_tgz, &root.join("out_sym")),
+                Err(EngineError::VerificationFailed(_))
+            ),
+            "rooted symlink target must be rejected"
+        );
+
+        // 2. Tarball with hard link
+        let hard_link_tgz = root.join("hard_link.tar.gz");
+        {
+            let file = File::create(&hard_link_tgz).expect("create tgz");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "bin/hard", "bin/target")
+                .expect("append hard link");
+            builder.finish().expect("finish tar");
+        }
+        assert!(
+            matches!(
+                extract_archive_safe(&hard_link_tgz, &root.join("out_hard")),
+                Err(EngineError::VerificationFailed(_))
+            ),
+            "hard links in archive must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extraction_enforces_size_entry_limits_unix_mask_and_non_destructive_swap() {
+        let root = std::env::temp_dir().join(format!("speedia_h2_04_lim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp");
+
+        // 1. Zip exceeding total byte limit (simulated zip bomb)
+        let bomb_zip = root.join("bomb.zip");
+        {
+            let file = File::create(&bomb_zip).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("a.bin", SimpleFileOptions::default())
+                .expect("start a");
+            writer.write_all(&vec![b'A'; 4096]).expect("write a");
+            writer.finish().expect("finish");
+        }
+        let tight = ExtractLimits {
+            max_entries: 10,
+            max_file_bytes: 1024,
+            max_total_bytes: 2048,
+        };
+        assert!(matches!(
+            extract_archive_safe_with_limits(&bomb_zip, &root.join("out_bomb"), tight),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        // 2. Zip exceeding entry count limit
+        let many_zip = root.join("many.zip");
+        {
+            let file = File::create(&many_zip).expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            for i in 0..5 {
+                writer
+                    .start_file(format!("f{i}.txt"), SimpleFileOptions::default())
+                    .expect("start");
+                writer.write_all(b"x").expect("write");
+            }
+            writer.finish().expect("finish");
+        }
+        let max_three = ExtractLimits {
+            max_entries: 3,
+            max_file_bytes: 1024,
+            max_total_bytes: 4096,
+        };
+        assert!(matches!(
+            extract_archive_safe_with_limits(&many_zip, &root.join("out_many"), max_three),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        // 3. Tar.gz exceeding total byte limit
+        let bomb_tgz = root.join("bomb.tar.gz");
+        {
+            let file = File::create(&bomb_tgz).expect("create tgz");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let payload = vec![b'B'; 4096];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/big.bin", &payload[..])
+                .expect("append");
+            builder.finish().expect("finish");
+        }
+        assert!(matches!(
+            extract_archive_safe_with_limits(&bomb_tgz, &root.join("out_tgz_bomb"), tight),
+            Err(EngineError::VerificationFailed(_))
+        ));
+
+        // 4. Unix permission masking strips SUID/SGID/sticky/group/other bits
+        assert_eq!(sanitize_unix_mode(0o4777), 0o700);
+        assert_eq!(sanitize_unix_mode(0o2755), 0o700);
+        assert_eq!(sanitize_unix_mode(0o1666), 0o600);
+        assert_eq!(sanitize_unix_mode(0o0644), 0o600);
+
+        // 5. Non-destructive replacement preserves existing install_dir when staging lacks llama-server
+        let existing_dir = root.join("install");
+        std::fs::create_dir_all(&existing_dir).expect("create existing");
+        let existing_srv = existing_dir.join(crate::discovery::server_exe_name());
+        std::fs::write(&existing_srv, b"old-good-binary").expect("write existing");
+
+        let bad_staging = root.join("bad_staging");
+        std::fs::create_dir_all(&bad_staging).expect("create bad staging");
+        std::fs::write(bad_staging.join("README.txt"), b"no binary here").expect("write readme");
+
+        assert!(matches!(
+            promote_staged_install(
+                &bad_staging,
+                &existing_dir,
+                crate::discovery::server_exe_name(),
+                "bad.zip"
+            ),
+            Err(EngineError::VerificationFailed(_))
+        ));
+        assert_eq!(
+            std::fs::read(&existing_srv).expect("existing preserved"),
+            b"old-good-binary"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
