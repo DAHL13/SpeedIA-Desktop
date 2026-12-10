@@ -255,19 +255,12 @@ export function TunerPanel({
                 : "0%"}
             </span>
           </div>
-          <div
+          <progress
             className="tuner-progress-track"
-            role="progressbar"
-            aria-valuenow={Math.round(percent)}
-            aria-valuemin={0}
-            aria-valuemax={100}
+            value={Math.round(percent)}
+            max={100}
             aria-label={t("tuner.progressAriaLabel")}
-          >
-            <div
-              className="tuner-progress-fill"
-              style={{ width: `${percent}%` }}
-            />
-          </div>
+          />
           {progress && (
             <div className="tuner-progress-meta">
               <span className="mono-text">

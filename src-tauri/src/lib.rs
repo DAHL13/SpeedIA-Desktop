@@ -2723,4 +2723,51 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn tauri_capabilities_are_minimal_and_csp_is_strict() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        let cap_raw = std::fs::read_to_string(manifest_dir.join("capabilities/default.json"))
+            .expect("read capabilities/default.json");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+        let perms: Vec<&str> = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            perms,
+            vec!["core:event:allow-listen", "core:event:allow-unlisten"],
+            "capabilities/default.json must grant only event listen/unlisten"
+        );
+
+        let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+            .expect("read tauri.conf.json");
+        let conf_json: serde_json::Value =
+            serde_json::from_str(&conf_raw).expect("parse tauri.conf.json");
+        let csp = conf_json["app"]["security"]["csp"]
+            .as_str()
+            .expect("CSP string must be configured");
+        assert!(
+            !csp.contains("'unsafe-inline'") && !csp.contains("'unsafe-eval'"),
+            "CSP must not allow unsafe-inline or unsafe-eval: {csp}"
+        );
+        for required_directive in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(
+                csp.contains(required_directive),
+                "CSP missing required directive '{required_directive}': {csp}"
+            );
+        }
+    }
 }
