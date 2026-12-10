@@ -19,6 +19,7 @@ import type {
 } from "../types/speedia";
 import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
+import { formatOmittedFlagReason } from "../utils/localize";
 import { formatTokensPerSec } from "../utils/tuner";
 import { TunerPanel } from "./TunerPanel";
 
@@ -737,7 +738,7 @@ export function SimpleModePanel({
                   {t("engine.omittedFlag", {
                     flag: w.flag,
                     param: w.param,
-                    reason: w.reason,
+                    reason: formatOmittedFlagReason(w, t),
                   })}
                 </li>
               ))}

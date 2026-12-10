@@ -244,9 +244,8 @@ pub fn suggest_config(
                 } else {
                     notes.push(HeuristicNote {
                         code: HeuristicNoteCode::MemoryLockSkippedTight,
-                        message:
-                            "Skipped --no-mmap and --mlock because RAM headroom is below the 70% threshold."
-                                .to_owned(),
+                        message: "Skipped --no-mmap and --mlock because required RAM exceeds 70% of available RAM (headroom below 30%)."
+                            .to_owned(),
                     });
                     (false, false)
                 }
@@ -355,6 +354,7 @@ mod tests {
             },
             gpus,
             gpu_detection_note: None,
+            gpu_detection_note_code: None,
             os: OsInfo {
                 family: "windows".to_owned(),
                 name: Detected::known("Windows 11".to_owned()),
@@ -496,5 +496,34 @@ mod tests {
         assert_eq!(light_res.config.ctx_size, Some(2048));
         assert_eq!(light_res.config.batch_size, Some(512));
         assert_eq!(light_res.config.ubatch_size, Some(256));
+    }
+
+    #[test]
+    fn memory_lock_skipped_note_states_exceeds_70_percent_not_headroom_below_70() {
+        let tight_hw = sample_hardware(10, PowerState::Ac, None);
+        let model = sample_model(6, 8192, None);
+        let res = suggest_config(
+            &tight_hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        );
+        let note = res
+            .notes
+            .iter()
+            .find(|n| n.code == HeuristicNoteCode::MemoryLockSkippedTight)
+            .expect("expected MemoryLockSkippedTight note");
+        assert!(
+            !note.message.contains("headroom is below the 70%"),
+            "inverted mlock wording: {}",
+            note.message
+        );
+        assert!(
+            note.message.contains("exceeds 70%") && note.message.contains("30%"),
+            "expected accurate usage/headroom wording, got: {}",
+            note.message
+        );
     }
 }

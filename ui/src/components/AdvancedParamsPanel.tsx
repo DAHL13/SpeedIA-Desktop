@@ -15,6 +15,7 @@ import type {
   SupportedFlags,
 } from "../types/speedia";
 import { sanitizeDisplayText } from "../utils/format";
+import { formatOmittedFlagReason } from "../utils/localize";
 import {
   diffConfigs,
   formatParamValue,
@@ -596,7 +597,7 @@ export function AdvancedParamsPanel({
                 {t("engine.omittedFlag", {
                   flag: w.flag,
                   param: w.param,
-                  reason: w.reason,
+                  reason: formatOmittedFlagReason(w, t),
                 })}
               </li>
             ))}

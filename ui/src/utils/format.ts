@@ -37,14 +37,17 @@ export function formatPercent(part: number, total: number): string {
   return `${Math.round((part / total) * 100)}%`;
 }
 
-export function formatQuantization(quant: QuantizationType): string {
+export function formatQuantization(
+  quant: QuantizationType,
+  unknownLabel = "UNKNOWN",
+): string {
   if (typeof quant === "string") {
     return quant.toUpperCase();
   }
   if (quant.unknown.file_type !== null) {
-    return `UNKNOWN (${quant.unknown.file_type})`;
+    return `${unknownLabel} (${quant.unknown.file_type})`;
   }
-  return "UNKNOWN";
+  return unknownLabel;
 }
 
 // Strips ANSI CSI/OSC/2-byte escape sequences, Unicode BiDi formatting controls,

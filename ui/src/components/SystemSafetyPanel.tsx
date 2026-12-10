@@ -10,6 +10,7 @@ import type {
   SystemSafetySnapshot,
 } from "../types/speedia";
 import { sanitizeDisplayText } from "../utils/format";
+import { formatDryRunRecord, formatPriorityLabel } from "../utils/localize";
 
 interface SystemSafetyPanelProps {
   safety: SystemSafetySnapshot | null;
@@ -28,8 +29,8 @@ function formatJournalEntry(entry: RestoreEntry, t: TFunction): string {
   }
   return t("safety.journalEntryPriority", {
     pid: entry.action.pid,
-    original: entry.action.original_priority,
-    target: entry.action.target_priority,
+    original: formatPriorityLabel(entry.action.original_priority, t),
+    target: formatPriorityLabel(entry.action.target_priority, t),
   });
 }
 
@@ -311,7 +312,7 @@ export function SystemSafetyPanel({
             >
               {safety.dry_run_log.map((rec, idx) => (
                 <div key={`${rec.timestamp_unix_ms}-${idx}`} className="log-line">
-                  {rec.description}
+                  {formatDryRunRecord(rec, t)}
                 </div>
               ))}
             </div>

@@ -42,6 +42,11 @@ import {
   formatTokens,
   sanitizeDisplayText,
 } from "./utils/format";
+import {
+  formatGpuDetectionNote,
+  formatPlanAlternativeLabel,
+  formatRestoredActionSummary,
+} from "./utils/localize";
 import { getActiveModifiedPowerPlan } from "./utils/safety";
 
 type AppMode = "simple" | "advanced";
@@ -996,7 +1001,9 @@ function App() {
             {safety.last_recovery.restored_actions.length > 0 && (
               <ul className="warning-list">
                 {safety.last_recovery.restored_actions.map((act, idx) => (
-                  <li key={`${act.kind}-${idx}`}>{act.summary}</li>
+                  <li key={`${act.kind}-${idx}`}>
+                    {formatRestoredActionSummary(act, t)}
+                  </li>
                 ))}
               </ul>
             )}
@@ -1303,7 +1310,11 @@ function App() {
                   )}
                   {hardware.data.gpu_detection_note && (
                     <p className="note-muted">
-                      {hardware.data.gpu_detection_note}
+                      {formatGpuDetectionNote(
+                        hardware.data.gpu_detection_note,
+                        hardware.data.gpu_detection_note_code,
+                        t,
+                      )}
                     </p>
                   )}
                 </div>
@@ -1456,6 +1467,7 @@ function App() {
                       <dd>
                         {formatQuantization(
                           planner.data.model.metadata.quantization,
+                          unknownText.toUpperCase(),
                         )}
                       </dd>
                     </div>
@@ -1650,7 +1662,9 @@ function App() {
                                 : t("planner.altNoFit")}
                             </span>
                             <strong>{t(`planner.altKind.${alt.kind}`)}</strong>
-                            <span className="muted-inline">{alt.label}</span>
+                            <span className="muted-inline">
+                              {formatPlanAlternativeLabel(alt, t)}
+                            </span>
                           </div>
                           <div className="alt-meta">
                             <span>

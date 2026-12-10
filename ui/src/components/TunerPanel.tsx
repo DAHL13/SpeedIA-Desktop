@@ -6,7 +6,11 @@ import type {
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
-import { sanitizeDisplayText } from "../utils/format";
+import {
+  formatTunerAlternativeLabel,
+  formatTunerCandidateLabel,
+  formatTunerWarning,
+} from "../utils/localize";
 import {
   formatDeltaPercent,
   formatDurationSecs,
@@ -266,7 +270,7 @@ export function TunerPanel({
           {progress && (
             <div className="tuner-progress-meta">
               <span className="mono-text">
-                {sanitizeDisplayText(progress.current_candidate_label)}
+                {formatTunerCandidateLabel(progress.current_candidate_label, t)}
               </span>
               {progress.best_tg !== null && (
                 <span className="mono-text">
@@ -316,7 +320,7 @@ export function TunerPanel({
           {report.warnings.length > 0 && (
             <ul className="warning-list">
               {report.warnings.map((w, idx) => (
-                <li key={`tw-${idx}`}>{w}</li>
+                <li key={`tw-${idx}`}>{formatTunerWarning(w, t)}</li>
               ))}
             </ul>
           )}
@@ -340,13 +344,14 @@ export function TunerPanel({
                       })}
                     </strong>
                     <span className="mono-text">
-                      {formatTokensPerSec(
-                        entry.profile.bench_result?.tg_tokens_per_sec,
-                      )}{" "}
-                      tok/s · pp{" "}
-                      {formatTokensPerSec(
-                        entry.profile.bench_result?.pp_tokens_per_sec,
-                      )}
+                      {t("tuner.miniProfileSpeed", {
+                        tg: formatTokensPerSec(
+                          entry.profile.bench_result?.tg_tokens_per_sec,
+                        ),
+                        pp: formatTokensPerSec(
+                          entry.profile.bench_result?.pp_tokens_per_sec,
+                        ),
+                      })}
                     </span>
                   </button>
                 ))}
@@ -374,7 +379,7 @@ export function TunerPanel({
                           ? t("tuner.measuredTag")
                           : t("tuner.estimatedTag")}
                       </span>
-                      <span>{alt.label}</span>
+                      <span>{formatTunerAlternativeLabel(alt, t)}</span>
                     </div>
                   </li>
                 ))}
@@ -415,7 +420,9 @@ export function TunerPanel({
                     <tbody>
                       {report.trials.map((tr, idx) => (
                         <tr key={`tr-${idx}`}>
-                          <td className="mono-text">{tr.candidate_label}</td>
+                          <td className="mono-text">
+                            {formatTunerCandidateLabel(tr.candidate_label, t)}
+                          </td>
                           <td className="mono-text">
                             {tr.measurement
                               ? `${formatTokensPerSec(tr.measurement.tg_tokens_per_sec)} tok/s`

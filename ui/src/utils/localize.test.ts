@@ -1,0 +1,138 @@
+import { describe, expect, it } from "vitest";
+
+import i18n from "../i18n";
+import { formatQuantization } from "./format";
+import {
+  formatDryRunRecord,
+  formatGpuDetectionNote,
+  formatOmittedFlagReason,
+  formatPlanAlternativeLabel,
+  formatPriorityLabel,
+  formatRestoredActionSummary,
+  formatTunerAlternativeLabel,
+  formatTunerCandidateLabel,
+  formatTunerWarning,
+} from "./localize";
+
+describe("Spanish localization of backend-generated strings (H3-15)", () => {
+  it("localizes GPU notes, planner alternatives, omitted flag reasons, and unknown quantization", async () => {
+    await i18n.changeLanguage("es");
+    const t = i18n.t.bind(i18n);
+
+    expect(
+      formatGpuDetectionNote(
+        "Detected via OS graphics API (llama.cpp binary not probed yet)",
+        "os_api_fallback",
+        t,
+      ),
+    ).toContain("API gráfica del SO");
+
+    expect(
+      formatPlanAlternativeLabel(
+        {
+          kind: "lower_context",
+          label: "Reduce context to 2048 tokens",
+          fits: true,
+          target_ctx: 2048,
+          kv_cache_type: "f16",
+          gpu_layers: null,
+          cpu_moe: false,
+          quantization: "Q4_K_M",
+          estimated_ram_required_bytes: 1024,
+          estimated_vram_required_bytes: null,
+        },
+        t,
+      ),
+    ).toContain("Reducir contexto");
+
+    expect(
+      formatOmittedFlagReason(
+        {
+          param: "flash_attn",
+          flag: "-fa",
+          reason: "this build only supports boolean -fa without 'auto'",
+          reason_code: "boolean_flash_attn_only",
+        },
+        t,
+      ),
+    ).toContain("esta compilación solo admite");
+
+    expect(
+      formatQuantization({ unknown: { file_type: 99 } }, t("common.unknown").toUpperCase()),
+    ).toBe("DESCONOCIDO (99)");
+  });
+
+  it("localizes tuner candidate labels, alternatives, and warnings in Spanish", async () => {
+    await i18n.changeLanguage("es");
+    const t = i18n.t.bind(i18n);
+
+    expect(formatTunerCandidateLabel("Threads: -t 8", t)).toBe("Hilos: -t 8");
+    expect(formatTunerCandidateLabel("GPU layers backoff: -ngl 16", t)).toBe(
+      "Retroceso de capas GPU: -ngl 16",
+    );
+    expect(formatTunerCandidateLabel("Loaded from cache", t)).toBe(
+      "Cargado desde caché",
+    );
+
+    expect(
+      formatTunerAlternativeLabel(
+        {
+          kind: "lower_quantization",
+          label: "With Q4_K_M quantization: ~42.5 tok/s gen (~320 tok/s prompt)",
+          quantization: "Q4_K_M",
+          estimated_tg_tps: 42.5,
+          estimated_pp_tps: 320,
+          estimated_size_bytes: null,
+          max_context_tokens: 4096,
+          is_measured: false,
+          fits: true,
+        },
+        t,
+      ),
+    ).toContain("Con cuantización Q4_K_M");
+
+    expect(
+      formatTunerWarning(
+        "Time budget (180s) reached; finalized using best measured configuration so far.",
+        t,
+      ),
+    ).toContain("presupuesto de tiempo (180 s)");
+    expect(
+      formatTunerWarning(
+        "Thermal or power throttling detected during benchmark repetitions (generation speed dropped >10% across runs).",
+        t,
+      ),
+    ).toContain("estrangulamiento térmico");
+  });
+
+  it("localizes restored actions, priority labels, and dry-run log descriptions in Spanish", async () => {
+    await i18n.changeLanguage("es");
+    const t = i18n.t.bind(i18n);
+
+    expect(formatPriorityLabel("above_normal", t)).toContain("Por encima");
+    expect(
+      formatRestoredActionSummary(
+        {
+          kind: "power_plan",
+          summary: "Restored power plan 'Balanced' (381b4222)",
+          original_plan_id: "381b4222",
+          original_plan_name: "Balanced",
+          pid: null,
+        },
+        t,
+      ),
+    ).toContain("Plan de energía restaurado");
+
+    expect(
+      formatDryRunRecord(
+        {
+          timestamp_unix_ms: 1,
+          phase: "apply",
+          description:
+            "[dry-run] Would journal and set process priority of PID 4321 to 'above_normal'.",
+        },
+        t,
+      ),
+    ).toContain("Por encima de lo normal");
+  });
+});

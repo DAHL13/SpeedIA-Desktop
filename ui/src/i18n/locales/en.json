@@ -60,7 +60,13 @@
     "vramTotal": "VRAM",
     "vramFree": "Free VRAM",
     "sharedMem": "Shared RAM",
-    "backend": "Backend"
+    "backend": "Backend",
+    "gpuNoteCodes": {
+      "os_api_fallback": "Detected via OS graphics API (llama.cpp binary not probed yet).",
+      "engine_reported_no_gpus": "llama.cpp reported no GPU devices; falling back to OS GPU inventory.",
+      "probe_and_os_failed": "llama.cpp device probe unavailable; OS GPU detection also failed.",
+      "probe_and_os_failed_detail": "llama.cpp device probe unavailable; OS GPU detection also failed: {{error}}"
+    }
   },
   "planner": {
     "heading": "GGUF Memory Planner",
@@ -124,6 +130,14 @@
       "moe_expert_offload": "MoE expert offload",
       "lower_quantization": "Lower quantization"
     },
+    "altLabels": {
+      "lower_context": "Reduce context to {{ctx}} tokens",
+      "quantized_kv_cache": "Use {{kv}} KV cache at {{ctx}} context",
+      "cpu_gpu_split": "Offload {{ngl}} layers to GPU (-ngl {{ngl}})",
+      "moe_expert_offload": "Keep MoE experts in RAM (--cpu-moe)",
+      "moe_expert_offload_gpu": "Keep MoE experts in RAM (--cpu-moe) with -ngl {{ngl}}",
+      "lower_quantization": "Use a {{quant}} quantization"
+    },
     "altRamVram": "Est. RAM: {{ram}}"
   },
   "engine": {
@@ -186,6 +200,10 @@
     "copied": "Copied",
     "commandEmpty": "Select a model and engine to preview the command.",
     "omittedFlag": "Omitted {{flag}} ({{param}}): {{reason}}",
+    "omittedReasons": {
+      "unsupported_by_build": "flag is not supported by the installed llama.cpp build",
+      "boolean_flash_attn_only": "this build only supports boolean -fa without 'auto'"
+    },
     "logsHeading": "Engine Logs",
     "autoScroll": "Auto-scroll",
     "refreshLogs": "Refresh",
@@ -204,6 +222,9 @@
     "pendingMessage": "SpeedIA detected pending restore journal entries from a previous session. Check the safety status below.",
     "dryRunMessage": "Dry-run mode is active: simulated startup recovery for pending entries from a previous session without modifying Windows.",
     "trayStartNotice": "Select or confirm a GGUF model below to start the inference server.",
+    "restoredPowerPlan": "Restored power plan '{{name}}' ({{id}})",
+    "restoredProcessPriority": "Cleared priority change for PID {{pid}}",
+    "restoredProcessPriorityWithOriginal": "Cleared priority change for PID {{pid}} (original: {{original}})",
     "dismiss": "Dismiss"
   },
   "safety": {
@@ -243,6 +264,21 @@
     "warningsHeading": "Safety Notes & Warnings",
     "dryRunLogHeading": "Dry-Run Simulation Log",
     "clearDryRunLog": "Clear Log",
+    "dryRunMessages": {
+      "skippedBattery": "[dry-run] Running on battery power; would skip switching power plan.",
+      "powerPlanUnsupported": "[dry-run] Power plan switching is unsupported on this platform.",
+      "powerPlanAlreadyOptimal": "[dry-run] Power plan is already '{{name}}' ({{id}}); no change needed.",
+      "wouldSwitchPowerPlan": "[dry-run] Would journal original plan '{{originalName}}' ({{originalId}}) and switch to {{targetName}} ({{targetId}}).",
+      "highPerfAbsent": "[dry-run] High Performance power plan absent; would keep '{{name}}' ({{id}}).",
+      "inspectPowerPlanFailed": "[dry-run] Could not inspect power plan: {{error}}",
+      "wouldSetPriority": "[dry-run] Would journal and set process priority of PID {{pid}} to '{{priority}}'.",
+      "wouldUpdatePidPriority": "[dry-run] Would update tracked engine PID to {{pid}} and set priority '{{priority}}'.",
+      "wouldRestorePowerPlan": "[dry-run] Would restore power plan '{{name}}' ({{id}}).",
+      "wouldRecoverPowerPlan": "[dry-run] Would restore power plan '{{name}}' ({{id}}) after unexpected exit.",
+      "wouldClearPriority": "[dry-run] Would clear process priority entry for PID {{pid}}.",
+      "wouldPreserveActiveEntry": "[dry-run] Engine PID {{pid}} is active; would preserve journal entry '{{entryId}}'.",
+      "wouldRemoveStalePriority": "[dry-run] Would remove stale process priority entry for dead PID {{pid}}."
+    },
     "warningCodes": {
       "power_plan_missing": "No High Performance power plan exists on this Modern Standby system; keeping the current power plan.",
       "power_plan_skipped_on_battery": "Running on battery power; kept the current power plan (enable battery switching in settings to override).",
@@ -343,7 +379,7 @@
       "context_capped_by_model": "Context size capped at the model's maximum trained context.",
       "flash_attn_unsupported": "Installed llama.cpp binary does not advertise Flash Attention (-fa).",
       "memory_lock_enabled": "Model fits with generous RAM headroom; enabled --no-mmap and --mlock.",
-      "memory_lock_skipped_tight": "Skipped --no-mmap and --mlock because RAM headroom is below 70%.",
+      "memory_lock_skipped_tight": "Skipped --no-mmap and --mlock because required RAM exceeds 70% of available RAM (headroom below 30%).",
       "moe_cpu_offload_enabled": "Enabled --cpu-moe to keep routed MoE experts in system RAM.",
       "model_does_not_fit": "Model exceeds the 90% safe memory budget; using a minimal fallback context.",
       "lightweight_reduced_threads": "Reduced CPU threads for lower power draw and quieter thermals."
@@ -377,7 +413,38 @@
     "heuristicAlreadyBest": "Heuristic was already optimal",
     "improvedBadge": "{{delta}} vs heuristic",
     "generatedProfilesHeading": "Measured Profiles",
+    "miniProfileSpeed": "{{tg}} tok/s · pp {{pp}}",
     "alternativesHeading": "Alternatives & Projections",
+    "altLabels": {
+      "lower_quantization": "With {{quant}} quantization: ~{{tg}} tok/s gen (~{{pp}} tok/s prompt)",
+      "quantized_kv_long_context": "Long Context (q8_0 KV, max {{ctx}} ctx): {{tg}} tok/s gen",
+      "lightweight_cooler": "Lightweight ({{threads}} threads, {{ctx}} ctx): {{tg}} tok/s gen",
+      "cpu_only_fallback": "CPU-only (-ngl 0): {{tg}} tok/s gen ({{pp}} tok/s prompt)",
+      "gpu_offload": "With GPU offload (-ngl {{ngl}}): {{tg}} tok/s gen"
+    },
+    "candidateLabels": {
+      "loadedFromCache": "Loaded from cache",
+      "optimizationComplete": "Optimization complete",
+      "generatingProfiles": "Generating Fast, Long Context, and Lightweight profiles",
+      "baseline": "Baseline ({{summary}})",
+      "threads": "Threads: {{flag}}",
+      "gpuLayers": "GPU layers: {{flag}}",
+      "gpuLayersBackoff": "GPU layers backoff: {{flag}}",
+      "batchSize": "Batch size: {{flag}}",
+      "ubatchSize": "Micro-batch size: {{flag}}",
+      "flashAttn": "Flash Attention: {{flag}}",
+      "kvCache": "KV Cache: {{flag}}"
+    },
+    "warningMessages": {
+      "throttlingDetected": "Thermal or power throttling detected during benchmark repetitions (generation speed dropped >10% across runs).",
+      "stoppedServerBeforeBench": "Stopped the running inference server before benchmarking so llama-bench could access full memory.",
+      "incompatibleCheckpoint": "Ignored incompatible tuner checkpoint (engine binary, backend, or workload options changed).",
+      "baselineOomDefaultGpu": "Baseline out of memory with default GPU offload; retrying baseline with -ngl 0.",
+      "baselineOomF16Kv": "Baseline out of memory with f16 KV cache; retrying with q8_0 KV cache.",
+      "budgetReached": "Time budget ({{secs}}s) reached; finalized using best measured configuration so far.",
+      "baselineOomNgl": "Baseline out of memory with -ngl {{failedNgl}}; retrying baseline with -ngl {{nextNgl}}.",
+      "discardedNglOom": "Discarded -ngl {{ngl}} after out-of-memory error; backing off."
+    },
     "measuredTag": "Measured",
     "estimatedTag": "Estimated",
     "showTrials": "Show Trial Log ({{count}})",

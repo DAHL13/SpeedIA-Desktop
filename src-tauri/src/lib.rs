@@ -55,6 +55,7 @@ pub struct AppEngineState {
     pub manager: Arc<EngineManager>,
     pub exiting: Arc<AtomicBool>,
     pub tray: Arc<Mutex<Option<TrayController>>>,
+    pub ui_language: Arc<Mutex<TrayLanguage>>,
     pub tuner: Arc<TunerController>,
     pub cached_release_catalog: Arc<Mutex<Option<ReleaseCatalog>>>,
     pub download_lock: Arc<Mutex<()>>,
@@ -123,6 +124,7 @@ impl AppEngineState {
             manager,
             exiting: Arc::new(AtomicBool::new(false)),
             tray: Arc::new(Mutex::new(None)),
+            ui_language: Arc::new(Mutex::new(TrayLanguage::En)),
             tuner: Arc::new(TunerController::new()),
             cached_release_catalog: Arc::new(Mutex::new(None)),
             download_lock: Arc::new(Mutex::new(())),
@@ -948,12 +950,20 @@ async fn list_engines(
 }
 
 #[tauri::command]
-async fn pick_model_file(app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn pick_model_file(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<Option<String>, String> {
+    let lang = *lock_unpoisoned(&state.ui_language);
+    let filter_name = match lang {
+        TrayLanguage::Es => "Modelos GGUF",
+        TrayLanguage::En => "GGUF Models",
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let Some(selected) = app_handle
             .dialog()
             .file()
-            .add_filter("GGUF Models", &["gguf"])
+            .add_filter(filter_name, &["gguf"])
             .blocking_pick_file()
         else {
             return Ok(None);
@@ -1005,12 +1015,14 @@ async fn pick_custom_engine_binary(
 ) -> Result<Option<EngineListResponse>, String> {
     let paths = state.paths.clone();
     let settings_lock = Arc::clone(&state.settings_io_lock);
+    let lang = *lock_unpoisoned(&state.ui_language);
+    let filter_name = match lang {
+        TrayLanguage::Es => "Ejecutable llama-server",
+        TrayLanguage::En => "llama-server executable",
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = if cfg!(target_os = "windows") {
-            app_handle
-                .dialog()
-                .file()
-                .add_filter("llama-server executable", &["exe"])
+            app_handle.dialog().file().add_filter(filter_name, &["exe"])
         } else {
             app_handle.dialog().file()
         };
@@ -1450,6 +1462,7 @@ fn clear_dry_run_log(
 #[tauri::command]
 fn set_ui_language(state: tauri::State<'_, AppEngineState>, lang: String) {
     let parsed = TrayLanguage::from_code(&lang);
+    *lock_unpoisoned(&state.ui_language) = parsed;
     let status = state.manager.snapshot().status;
     let store = load_profiles_checked(&state.paths);
     let active_id = store.resolve_active_profile_id();
@@ -1659,11 +1672,15 @@ async fn export_profile_json(
             .find(|r| r.profile.id == profile_id)
             .ok_or_else(|| format!("Profile '{profile_id}' was not found."))?;
         let default_name = safe_export_file_name(&resolved.profile.id);
+        let filter_name = match *lock_unpoisoned(&temp_state.ui_language) {
+            TrayLanguage::Es => "Perfil JSON de SpeedIA",
+            TrayLanguage::En => "SpeedIA Profile JSON",
+        };
         let Some(selected) = app_handle
             .dialog()
             .file()
             .set_file_name(&default_name)
-            .add_filter("SpeedIA Profile JSON", &["json"])
+            .add_filter(filter_name, &["json"])
             .blocking_save_file()
         else {
             return Ok(None);
@@ -1690,10 +1707,14 @@ async fn import_profile_json(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let filter_name = match *lock_unpoisoned(&temp_state.ui_language) {
+            TrayLanguage::Es => "Perfil JSON de SpeedIA",
+            TrayLanguage::En => "SpeedIA Profile JSON",
+        };
         let Some(selected) = app_handle
             .dialog()
             .file()
-            .add_filter("SpeedIA Profile JSON", &["json"])
+            .add_filter(filter_name, &["json"])
             .blocking_pick_file()
         else {
             return Ok(None);

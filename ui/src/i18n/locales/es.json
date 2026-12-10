@@ -60,7 +60,13 @@
     "vramTotal": "VRAM",
     "vramFree": "VRAM libre",
     "sharedMem": "RAM compartida",
-    "backend": "Backend"
+    "backend": "Backend",
+    "gpuNoteCodes": {
+      "os_api_fallback": "Detectada mediante la API gráfica del SO (el binario llama.cpp aún no se ha inspeccionado).",
+      "engine_reported_no_gpus": "llama.cpp no informó dispositivos GPU; se usa el inventario de GPU del SO.",
+      "probe_and_os_failed": "No se pudo sondear llama.cpp y también falló la detección de GPU del SO.",
+      "probe_and_os_failed_detail": "No se pudo sondear llama.cpp y también falló la detección de GPU del SO: {{error}}"
+    }
   },
   "planner": {
     "heading": "Planificador de memoria GGUF",
@@ -124,6 +130,14 @@
       "moe_expert_offload": "Reparto de expertos MoE",
       "lower_quantization": "Cuantización menor"
     },
+    "altLabels": {
+      "lower_context": "Reducir contexto a {{ctx}} tokens",
+      "quantized_kv_cache": "Usar caché KV {{kv}} con contexto {{ctx}}",
+      "cpu_gpu_split": "Descargar {{ngl}} capas a la GPU (-ngl {{ngl}})",
+      "moe_expert_offload": "Mantener expertos MoE en RAM (--cpu-moe)",
+      "moe_expert_offload_gpu": "Mantener expertos MoE en RAM (--cpu-moe) con -ngl {{ngl}}",
+      "lower_quantization": "Usar una cuantización {{quant}}"
+    },
     "altRamVram": "RAM est.: {{ram}}"
   },
   "engine": {
@@ -186,6 +200,10 @@
     "copied": "Copiado",
     "commandEmpty": "Elige un modelo y un motor para previsualizar el comando.",
     "omittedFlag": "Omitido {{flag}} ({{param}}): {{reason}}",
+    "omittedReasons": {
+      "unsupported_by_build": "el binario llama.cpp instalado no soporta este flag",
+      "boolean_flash_attn_only": "esta compilación solo admite -fa booleano sin 'auto'"
+    },
     "logsHeading": "Logs del motor",
     "autoScroll": "Desplazar al final",
     "refreshLogs": "Actualizar",
@@ -204,6 +222,9 @@
     "pendingMessage": "SpeedIA detectó entradas pendientes en el journal de restauración de una sesión anterior. Revisa el estado de seguridad abajo.",
     "dryRunMessage": "Modo dry-run activo: se simuló la recuperación de entradas pendientes sin modificar Windows.",
     "trayStartNotice": "Elige o confirma un modelo GGUF abajo para iniciar el servidor de inferencia.",
+    "restoredPowerPlan": "Plan de energía restaurado: '{{name}}' ({{id}})",
+    "restoredProcessPriority": "Cambio de prioridad limpiado para PID {{pid}}",
+    "restoredProcessPriorityWithOriginal": "Cambio de prioridad limpiado para PID {{pid}} (original: {{original}})",
     "dismiss": "Entendido"
   },
   "safety": {
@@ -243,6 +264,21 @@
     "warningsHeading": "Notas y advertencias de seguridad",
     "dryRunLogHeading": "Registro de simulación (dry-run)",
     "clearDryRunLog": "Limpiar registro",
+    "dryRunMessages": {
+      "skippedBattery": "[dry-run] Equipo con batería; se omitiría el cambio de plan de energía.",
+      "powerPlanUnsupported": "[dry-run] El cambio de plan de energía no está soportado en esta plataforma.",
+      "powerPlanAlreadyOptimal": "[dry-run] El plan de energía ya es '{{name}}' ({{id}}); no hace falta cambiarlo.",
+      "wouldSwitchPowerPlan": "[dry-run] Se registraría el plan original '{{originalName}}' ({{originalId}}) y se cambiaría a {{targetName}} ({{targetId}}).",
+      "highPerfAbsent": "[dry-run] No existe plan de Alto rendimiento; se mantendría '{{name}}' ({{id}}).",
+      "inspectPowerPlanFailed": "[dry-run] No se pudo inspeccionar el plan de energía: {{error}}",
+      "wouldSetPriority": "[dry-run] Se registraría y aplicaría prioridad '{{priority}}' al proceso PID {{pid}}.",
+      "wouldUpdatePidPriority": "[dry-run] Se actualizaría el PID del motor a {{pid}} con prioridad '{{priority}}'.",
+      "wouldRestorePowerPlan": "[dry-run] Se restauraría el plan de energía '{{name}}' ({{id}}).",
+      "wouldRecoverPowerPlan": "[dry-run] Se restauraría el plan de energía '{{name}}' ({{id}}) tras un cierre inesperado.",
+      "wouldClearPriority": "[dry-run] Se limpiaría la entrada de prioridad del proceso PID {{pid}}.",
+      "wouldPreserveActiveEntry": "[dry-run] El PID del motor {{pid}} sigue activo; se conservaría la entrada '{{entryId}}'.",
+      "wouldRemoveStalePriority": "[dry-run] Se eliminaría la entrada obsoleta de prioridad del PID inactivo {{pid}}."
+    },
     "warningCodes": {
       "power_plan_missing": "Este equipo Modern Standby no tiene plan de Alto rendimiento; se conserva el plan actual.",
       "power_plan_skipped_on_battery": "El equipo está funcionando con batería; se conserva el plan de energía actual (actívalo en ajustes si deseas cambiarlo).",
@@ -343,7 +379,7 @@
       "context_capped_by_model": "El contexto se ajustó al máximo entrenado por el modelo.",
       "flash_attn_unsupported": "El binario de llama.cpp instalado no anuncia Flash Attention (-fa).",
       "memory_lock_enabled": "El modelo cabe con holgura en RAM; se activaron --no-mmap y --mlock.",
-      "memory_lock_skipped_tight": "Se omitieron --no-mmap y --mlock porque la holgura en RAM es menor al 70 %.",
+      "memory_lock_skipped_tight": "Se omitieron --no-mmap y --mlock porque el uso supera el 70 % de la RAM disponible (holgura menor al 30 %).",
       "moe_cpu_offload_enabled": "Se activó --cpu-moe para mantener los expertos MoE en RAM.",
       "model_does_not_fit": "El modelo supera el 90 % del presupuesto seguro; se usa un contexto mínimo de respaldo.",
       "lightweight_reduced_threads": "Se redujeron los hilos de CPU para menor consumo y temperatura."
@@ -377,7 +413,38 @@
     "heuristicAlreadyBest": "La heurística ya era la mejor",
     "improvedBadge": "{{delta}} frente a heurística",
     "generatedProfilesHeading": "Perfiles medidos",
+    "miniProfileSpeed": "{{tg}} tok/s · lectura {{pp}}",
     "alternativesHeading": "Alternativas y estimaciones",
+    "altLabels": {
+      "lower_quantization": "Con cuantización {{quant}}: ~{{tg}} tok/s gen (~{{pp}} tok/s lectura)",
+      "quantized_kv_long_context": "Contexto largo (KV q8_0, máx. {{ctx}} ctx): {{tg}} tok/s gen",
+      "lightweight_cooler": "Ligero ({{threads}} hilos, ctx {{ctx}}): {{tg}} tok/s gen",
+      "cpu_only_fallback": "Solo CPU (-ngl 0): {{tg}} tok/s gen ({{pp}} tok/s lectura)",
+      "gpu_offload": "Con capas en GPU (-ngl {{ngl}}): {{tg}} tok/s gen"
+    },
+    "candidateLabels": {
+      "loadedFromCache": "Cargado desde caché",
+      "optimizationComplete": "Optimización completada",
+      "generatingProfiles": "Generando perfiles Rápido, Contexto largo y Ligero",
+      "baseline": "Línea base ({{summary}})",
+      "threads": "Hilos: {{flag}}",
+      "gpuLayers": "Capas en GPU: {{flag}}",
+      "gpuLayersBackoff": "Retroceso de capas GPU: {{flag}}",
+      "batchSize": "Tamaño de lote: {{flag}}",
+      "ubatchSize": "Tamaño de microlote: {{flag}}",
+      "flashAttn": "Flash Attention: {{flag}}",
+      "kvCache": "Caché KV: {{flag}}"
+    },
+    "warningMessages": {
+      "throttlingDetected": "Se detectó estrangulamiento térmico o de energía durante las repeticiones (la velocidad de generación cayó >10 %).",
+      "stoppedServerBeforeBench": "Se detuvo el servidor de inferencia activo antes de medir para que llama-bench dispusiera de toda la memoria.",
+      "incompatibleCheckpoint": "Se ignoró un punto de control incompatible (cambió el binario del motor, el backend o las opciones de carga).",
+      "baselineOomDefaultGpu": "Sin memoria en línea base con descarga GPU por defecto; reintentando con -ngl 0.",
+      "baselineOomF16Kv": "Sin memoria en línea base con caché KV f16; reintentando con caché KV q8_0.",
+      "budgetReached": "Se alcanzó el presupuesto de tiempo ({{secs}} s); se finalizó con la mejor configuración medida hasta ese momento.",
+      "baselineOomNgl": "Sin memoria en línea base con -ngl {{failedNgl}}; reintentando con -ngl {{nextNgl}}.",
+      "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas."
+    },
     "measuredTag": "Medido",
     "estimatedTag": "Estimado",
     "showTrials": "Ver detalle de pruebas ({{count}})",

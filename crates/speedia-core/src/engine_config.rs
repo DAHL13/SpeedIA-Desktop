@@ -185,12 +185,23 @@ impl EngineConfig {
     }
 }
 
+/// Machine-readable reason code for [`OmittedFlagWarning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmittedFlagReasonCode {
+    #[default]
+    UnsupportedByBuild,
+    BooleanFlashAttnOnly,
+}
+
 /// Warning emitted when a configured parameter has no matching flag in the target binary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmittedFlagWarning {
     pub param: String,
     pub flag: String,
     pub reason: String,
+    #[serde(default)]
+    pub reason_code: OmittedFlagReasonCode,
 }
 
 /// Result of [`build_command`], containing the exact argv vector and any omitted flags.
@@ -394,6 +405,7 @@ pub fn build_command(
                             flag: flag.to_owned(),
                             reason: "this build only supports boolean -fa without 'auto'"
                                 .to_owned(),
+                            reason_code: OmittedFlagReasonCode::BooleanFlashAttnOnly,
                         }),
                     },
                     FlashAttnFlagStyle::ValueFlag | FlashAttnFlagStyle::Unknown => {
@@ -406,6 +418,7 @@ pub fn build_command(
                 param: spec.id.clone(),
                 flag: spec.flag.clone(),
                 reason: "flag is not supported by the installed llama.cpp build".to_owned(),
+                reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
             }),
         }
     }
@@ -717,6 +730,7 @@ fn push_value_opt(
             param: spec.id.clone(),
             flag: spec.flag.clone(),
             reason: "flag is not supported by the installed llama.cpp build".to_owned(),
+            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
         }),
     }
 }
@@ -735,6 +749,7 @@ fn push_bool_opt(
             param: spec.id.clone(),
             flag: spec.flag.clone(),
             reason: "flag is not supported by the installed llama.cpp build".to_owned(),
+            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
         }),
     }
 }

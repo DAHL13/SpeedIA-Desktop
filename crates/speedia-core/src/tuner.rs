@@ -1358,6 +1358,10 @@ pub struct EstimatedAlternative {
     pub estimated_pp_tps: f64,
     pub estimated_size_bytes: Option<u64>,
     pub max_context_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_layers: Option<u32>,
     pub is_measured: bool,
     pub fits: bool,
 }
@@ -2982,6 +2986,8 @@ pub fn build_estimated_alternatives(
             estimated_pp_tps: est_pp,
             estimated_size_bytes: Some(est_size),
             max_context_tokens: Some(alt_plan.max_context_tokens),
+            threads: None,
+            gpu_layers: None,
             is_measured: false,
             fits: alt_plan.fits,
         });
@@ -3005,6 +3011,8 @@ pub fn build_estimated_alternatives(
             estimated_pp_tps: lc_br.pp_tokens_per_sec,
             estimated_size_bytes: Some(model.file_size_bytes),
             max_context_tokens: Some(lc.plan.max_context_tokens),
+            threads: None,
+            gpu_layers: None,
             is_measured: !lc.estimated_only,
             fits: lc.plan.fits,
         });
@@ -3016,11 +3024,11 @@ pub fn build_estimated_alternatives(
         .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
         && let Some(light_br) = &light.profile.bench_result
     {
+        let light_threads = light.profile.config.threads.unwrap_or(1);
         alts.push(EstimatedAlternative {
             kind: EstimatedAlternativeKind::LightweightCooler,
             label: format!(
-                "Lightweight ({} threads, 2K ctx): {:.1} tok/s gen",
-                light.profile.config.threads.unwrap_or(1),
+                "Lightweight ({light_threads} threads, 2K ctx): {:.1} tok/s gen",
                 light_br.tg_tokens_per_sec
             ),
             quantization: None,
@@ -3028,6 +3036,8 @@ pub fn build_estimated_alternatives(
             estimated_pp_tps: light_br.pp_tokens_per_sec,
             estimated_size_bytes: Some(model.file_size_bytes),
             max_context_tokens: light.profile.config.ctx_size,
+            threads: Some(light_threads),
+            gpu_layers: None,
             is_measured: !light.estimated_only,
             fits: light.plan.fits,
         });
@@ -3052,6 +3062,8 @@ pub fn build_estimated_alternatives(
                 estimated_pp_tps: cpu_meas.pp_tokens_per_sec,
                 estimated_size_bytes: Some(model.file_size_bytes),
                 max_context_tokens: best_config.ctx_size,
+                threads: None,
+                gpu_layers: Some(0),
                 is_measured: true,
                 fits: true,
             });
@@ -3067,11 +3079,11 @@ pub fn build_estimated_alternatives(
         })
         && let Some(gpu_meas) = &gpu_trial.measurement
     {
+        let ngl = gpu_trial.config.gpu_layers.unwrap_or(0);
         alts.push(EstimatedAlternative {
             kind: EstimatedAlternativeKind::GpuOffload,
             label: format!(
-                "With GPU offload (-ngl {}): {:.1} tok/s gen",
-                gpu_trial.config.gpu_layers.unwrap_or(0),
+                "With GPU offload (-ngl {ngl}): {:.1} tok/s gen",
                 gpu_meas.tg_tokens_per_sec
             ),
             quantization: None,
@@ -3079,6 +3091,8 @@ pub fn build_estimated_alternatives(
             estimated_pp_tps: gpu_meas.pp_tokens_per_sec,
             estimated_size_bytes: Some(model.file_size_bytes),
             max_context_tokens: best_config.ctx_size,
+            threads: None,
+            gpu_layers: Some(ngl),
             is_measured: true,
             fits: true,
         });
@@ -3242,6 +3256,7 @@ usage: llama-bench.exe [options]
             },
             gpus,
             gpu_detection_note: None,
+            gpu_detection_note_code: None,
             os: OsInfo {
                 family: "windows".to_owned(),
                 name: Detected::known("Windows 11".to_owned()),

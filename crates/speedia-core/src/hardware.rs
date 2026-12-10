@@ -164,6 +164,15 @@ pub enum PowerState {
     Battery,
 }
 
+/// Machine-readable reason code for [`HardwareFingerprint::gpu_detection_note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuDetectionNoteCode {
+    OsApiFallback,
+    EngineReportedNoGpus,
+    ProbeAndOsFailed,
+}
+
 /// Serializable hardware snapshot for a host machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareFingerprint {
@@ -172,6 +181,8 @@ pub struct HardwareFingerprint {
     pub ram: RamInfo,
     pub gpus: Vec<GpuInfo>,
     pub gpu_detection_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_detection_note_code: Option<GpuDetectionNoteCode>,
     pub os: OsInfo,
     pub power: Detected<PowerState>,
 }
@@ -738,6 +749,7 @@ mod tests {
                 source: GpuSource::System,
             }],
             gpu_detection_note: None,
+            gpu_detection_note_code: None,
             os: OsInfo {
                 family: "windows".to_owned(),
                 name: Detected::known("Windows 11 Pro".to_owned()),

@@ -70,12 +70,18 @@ export interface OsInfo {
   version: Detected<string>;
 }
 
+export type GpuDetectionNoteCode =
+  | "os_api_fallback"
+  | "engine_reported_no_gpus"
+  | "probe_and_os_failed";
+
 export interface HardwareFingerprint {
   schema: string;
   cpu: CpuInfo;
   ram: RamInfo;
   gpus: GpuInfo[];
   gpu_detection_note: string | null;
+  gpu_detection_note_code?: GpuDetectionNoteCode | null;
   os: OsInfo;
   power: Detected<PowerState>;
 }
@@ -440,10 +446,15 @@ export interface EngineConfig {
   override_tensors: string[];
 }
 
+export type OmittedFlagReasonCode =
+  | "unsupported_by_build"
+  | "boolean_flash_attn_only";
+
 export interface OmittedFlagWarning {
   param: string;
   flag: string;
   reason: string;
+  reason_code?: OmittedFlagReasonCode;
 }
 
 export interface CommandBuildResult {
@@ -689,6 +700,8 @@ export interface EstimatedAlternative {
   estimated_pp_tps: number;
   estimated_size_bytes: number | null;
   max_context_tokens: number | null;
+  threads?: number | null;
+  gpu_layers?: number | null;
   is_measured: boolean;
   fits: boolean;
 }

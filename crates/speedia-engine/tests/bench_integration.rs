@@ -88,6 +88,7 @@ fn sample_hw(power: PowerState) -> HardwareFingerprint {
             source: GpuSource::Merged,
         }],
         gpu_detection_note: None,
+        gpu_detection_note_code: None,
         os: OsInfo {
             family: "windows".to_owned(),
             name: Detected::known("Windows 11".to_owned()),

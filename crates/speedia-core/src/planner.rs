@@ -1083,6 +1083,7 @@ mod tests {
                 source: GpuSource::System,
             }],
             gpu_detection_note: None,
+            gpu_detection_note_code: None,
             os: OsInfo {
                 family: "windows".to_owned(),
                 name: Detected::known("Windows 11 Pro".to_owned()),

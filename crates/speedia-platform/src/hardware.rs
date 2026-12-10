@@ -1,8 +1,8 @@
 //! Host hardware detection combining `sysinfo`, `Platform`, and optional engine devices.
 
 use speedia_core::hardware::{
-    CpuInfo, Detected, EngineDeviceInfo, HARDWARE_SCHEMA_V1, HardwareFingerprint, OsInfo,
-    PowerState, RamInfo, merge_gpu_info,
+    CpuInfo, Detected, EngineDeviceInfo, GpuDetectionNoteCode, HARDWARE_SCHEMA_V1,
+    HardwareFingerprint, OsInfo, PowerState, RamInfo, merge_gpu_info,
 };
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -126,17 +126,26 @@ pub fn detect_hardware(
     };
 
     let gpus = merge_gpu_info(engine_list, &system_gpus);
-    let gpu_detection_note = if engine_devices.is_none() {
-        Some(match sys_gpu_err {
-            Some(err) => {
-                format!("llama.cpp device probe unavailable; OS GPU detection also failed: {err}")
-            }
-            None => "Detected via OS graphics API (llama.cpp binary not probed yet)".to_owned(),
-        })
+    let (gpu_detection_note, gpu_detection_note_code) = if engine_devices.is_none() {
+        match sys_gpu_err {
+            Some(err) => (
+                Some(format!(
+                    "llama.cpp device probe unavailable; OS GPU detection also failed: {err}"
+                )),
+                Some(GpuDetectionNoteCode::ProbeAndOsFailed),
+            ),
+            None => (
+                Some("Detected via OS graphics API (llama.cpp binary not probed yet)".to_owned()),
+                Some(GpuDetectionNoteCode::OsApiFallback),
+            ),
+        }
     } else if engine_list.is_empty() {
-        Some("llama.cpp reported no GPU devices; falling back to OS GPU inventory".to_owned())
+        (
+            Some("llama.cpp reported no GPU devices; falling back to OS GPU inventory".to_owned()),
+            Some(GpuDetectionNoteCode::EngineReportedNoGpus),
+        )
     } else {
-        None
+        (None, None)
     };
 
     let os = OsInfo {
@@ -169,6 +178,7 @@ pub fn detect_hardware(
         ram,
         gpus,
         gpu_detection_note,
+        gpu_detection_note_code,
         os,
         power,
     }
