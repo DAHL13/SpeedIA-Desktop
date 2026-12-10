@@ -191,6 +191,10 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn select_high_performance_from_plans(&self, plans: &[PowerPlan]) -> Option<String> {
+        select_high_performance_plan_id(plans)
+    }
+
     fn set_process_priority(
         &self,
         pid: u32,

@@ -1263,7 +1263,9 @@ async fn start_engine(
     let tuner = Arc::clone(&state.tuner);
     let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = start_engine_blocking(
+        // `manager.start` already emits `system://safety-updated` via the status listener.
+        let _ = &app_handle;
+        start_engine_blocking(
             &paths,
             &manager,
             &guard,
@@ -1272,9 +1274,7 @@ async fn start_engine(
             config,
             options,
             None,
-        )?;
-        let _ = app_handle.emit("system://safety-updated", guard.snapshot());
-        Ok(snap)
+        )
     })
     .await
     .map_err(|err| format!("Engine start task failed: {err}"))?
@@ -1303,11 +1303,10 @@ async fn restart_engine(
         ensure_tuner_not_running(&tuner)?;
         let settings = load_settings_checked(&paths);
         let options = lifecycle_options_from_settings(&settings, &guard);
-        let snap = manager
+        let _ = &app_handle;
+        manager
             .restart_with_options(options)
-            .map_err(|err| err.to_string())?;
-        let _ = app_handle.emit("system://safety-updated", guard.snapshot());
-        Ok(snap)
+            .map_err(|err| err.to_string())
     })
     .await
     .map_err(|err| format!("Engine restart task failed: {err}"))?
@@ -1791,10 +1790,6 @@ async fn launch_with_profile(
         )?;
 
         sync_tray_from_state(&temp_state, &store);
-        let _ = app_handle.emit(
-            "system://safety-updated",
-            temp_state.system_guard.snapshot(),
-        );
         let _ = app_handle.emit(
             "profiles://active-changed",
             ProfileChangedEvent {

@@ -38,6 +38,8 @@ struct MockPlatformState {
     fail_set_priority: bool,
     auto_register_pids: bool,
     calls: Vec<MockPlatformCall>,
+    list_power_plans_calls: usize,
+    high_performance_plan_id_calls: usize,
 }
 
 /// Thread-safe simulated [`Platform`] used to test power plans, priorities, and crash recovery.
@@ -74,6 +76,8 @@ impl MockPlatform {
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
+                list_power_plans_calls: 0,
+                high_performance_plan_id_calls: 0,
             })),
         }
     }
@@ -101,6 +105,8 @@ impl MockPlatform {
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
+                list_power_plans_calls: 0,
+                high_performance_plan_id_calls: 0,
             })),
         }
     }
@@ -124,6 +130,8 @@ impl MockPlatform {
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
+                list_power_plans_calls: 0,
+                high_performance_plan_id_calls: 0,
             })),
         }
     }
@@ -230,7 +238,16 @@ impl MockPlatform {
     pub fn clear_calls(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.calls.clear();
+            guard.list_power_plans_calls = 0;
+            guard.high_performance_plan_id_calls = 0;
         }
+    }
+
+    pub fn power_plan_query_counts(&self) -> (usize, usize) {
+        self.state
+            .lock()
+            .map(|g| (g.list_power_plans_calls, g.high_performance_plan_id_calls))
+            .unwrap_or((0, 0))
     }
 }
 
@@ -286,7 +303,7 @@ impl Platform for MockPlatform {
     }
 
     fn list_power_plans(&self) -> Result<Vec<PowerPlan>, PlatformError> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
@@ -296,6 +313,7 @@ impl Platform for MockPlatform {
                 operation: "list_power_plans",
             });
         }
+        guard.list_power_plans_calls += 1;
         Ok(guard.plans.clone())
     }
 
@@ -336,7 +354,7 @@ impl Platform for MockPlatform {
     }
 
     fn high_performance_plan_id(&self) -> Result<Option<String>, PlatformError> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| PlatformError::InvalidState("mock mutex poisoned".to_owned()))?;
@@ -346,7 +364,18 @@ impl Platform for MockPlatform {
                 operation: "high_performance_plan_id",
             });
         }
+        guard.high_performance_plan_id_calls += 1;
         Ok(guard.high_performance_plan_id.clone())
+    }
+
+    fn select_high_performance_from_plans(&self, plans: &[PowerPlan]) -> Option<String> {
+        if plans.is_empty() {
+            return None;
+        }
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.high_performance_plan_id.clone())
     }
 
     fn set_process_priority(

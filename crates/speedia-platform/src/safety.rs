@@ -1208,7 +1208,9 @@ impl SystemGuard {
     pub fn snapshot(&self) -> SystemSafetySnapshot {
         let active_power_plan = self.platform.active_power_plan().ok();
         let available_power_plans = self.platform.list_power_plans().unwrap_or_default();
-        let high_performance_plan_id = self.platform.high_performance_plan_id().ok().flatten();
+        let high_performance_plan_id = self
+            .platform
+            .select_high_performance_from_plans(&available_power_plans);
         let pending_journal_entries = RestoreJournal::load_from_path(&self.journal_path)
             .map(|j| j.entries)
             .unwrap_or_default();
@@ -1915,6 +1917,28 @@ mod tests {
             Some(ProcessPriority::Normal)
         );
         assert!(!journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_derives_high_performance_plan_without_duplicate_powercfg_list() {
+        let (dir, journal_path) = temp_journal("single_list_query");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        let guard = SystemGuard::new(journal_path, platform.clone(), false);
+
+        platform.clear_calls();
+        let snap = guard.snapshot();
+        assert_eq!(
+            snap.high_performance_plan_id.as_deref(),
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+        );
+        let (list_calls, hp_calls) = platform.power_plan_query_counts();
+        assert_eq!(list_calls, 1, "snapshot should list power plans once");
+        assert_eq!(
+            hp_calls, 0,
+            "snapshot must derive high_performance_plan_id from already-listed plans"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

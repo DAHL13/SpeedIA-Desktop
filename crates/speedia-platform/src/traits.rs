@@ -73,6 +73,15 @@ pub trait Platform: Send + Sync {
     /// Returns the identifier of a high-performance power plan if one exists on the system.
     fn high_performance_plan_id(&self) -> Result<Option<String>, PlatformError>;
 
+    /// Selects a high-performance power plan ID from a pre-fetched slice of plans without
+    /// spawning another OS query when supported by the platform adapter.
+    fn select_high_performance_from_plans(&self, plans: &[PowerPlan]) -> Option<String> {
+        if plans.is_empty() {
+            return None;
+        }
+        self.high_performance_plan_id().ok().flatten()
+    }
+
     /// Adjusts the scheduling priority of a running process.
     fn set_process_priority(
         &self,

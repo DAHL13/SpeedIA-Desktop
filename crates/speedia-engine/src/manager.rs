@@ -451,15 +451,16 @@ impl EngineManager {
     }
 
     fn stop_locked(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
-        {
+        let proc_to_kill = {
             let Ok(mut guard) = self.state.lock() else {
                 return Err(EngineError::Runtime(
                     "engine manager mutex poisoned".to_owned(),
                 ));
             };
             guard.stop_requested = true;
-            terminate_process_locked(&mut guard);
-        }
+            take_process_for_termination(&mut guard)
+        };
+        finish_process_termination(proc_to_kill);
         self.wake.notify_all();
 
         let previous_supervisor = self.supervisor.lock().ok().and_then(|mut g| g.take());
@@ -639,6 +640,19 @@ impl Drop for ClearInstanceLockOnExit {
     }
 }
 
+fn emit_status_snapshot(
+    status_listener: &Arc<Mutex<Option<StatusListener>>>,
+    snap: &EngineRuntimeSnapshot,
+) {
+    let cb = status_listener
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().cloned());
+    if let Some(cb) = cb {
+        cb(snap);
+    }
+}
+
 fn supervisor_loop(
     paths: SpeediaPaths,
     state: Arc<Mutex<ManagerState>>,
@@ -647,17 +661,11 @@ fn supervisor_loop(
     system_guard: Arc<SystemGuard>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
 ) {
+    crate::download::ensure_rustls_provider();
     let _release_instance_lock = ClearInstanceLockOnExit {
         state: Arc::clone(&state),
     };
-    let emit = |guard: &ManagerState| {
-        let snap = build_snapshot_from_state(guard, logs.log_file_path());
-        if let Ok(cb_guard) = status_listener.lock()
-            && let Some(cb) = cb_guard.as_ref()
-        {
-            cb(&snap);
-        }
-    };
+    let http_client = Client::builder().no_proxy().build().ok();
 
     let mut last_health_check = Instant::now() - Duration::from_secs(10);
     let mut last_slots_check = Instant::now() - Duration::from_secs(10);
@@ -788,42 +796,45 @@ fn supervisor_loop(
                                 format!("{} (respawned PID {new_pid})", mlock_warning.message),
                             );
 
-                            let Ok(mut guard) = state.lock() else {
-                                let _ = new_child.kill();
-                                let _ = new_child.wait();
-                                drop(new_job);
-                                return;
+                            let snap = {
+                                let Ok(mut guard) = state.lock() else {
+                                    let _ = new_child.kill();
+                                    let _ = new_child.wait();
+                                    drop(new_job);
+                                    return;
+                                };
+                                if guard.stop_requested {
+                                    let _ = new_child.kill();
+                                    let _ = new_child.wait();
+                                    drop(new_job);
+                                    return;
+                                }
+                                guard.child = Some(new_child);
+                                guard.job_guard = Some(new_job);
+                                guard.active_config = Some(fallback_cfg);
+                                guard.command_args = built.args;
+                                guard.omitted_flags = built.omitted_flags;
+                                guard.mlock_fallback_used = true;
+                                guard.idle_unload_suspended = false;
+                                guard.status = EngineStatus::Starting;
+                                guard.last_activity = Instant::now();
+                                guard.last_note = Some("Retrying without --mlock".to_owned());
+                                guard.safety_warnings.push(mlock_warning);
+                                guard.safety_warnings.append(&mut prio_warnings);
+                                phase_started = Instant::now();
+                                last_health_check = Instant::now() - Duration::from_secs(10);
+                                consecutive_slots_unavailable = 0;
+                                idle_unload_suspended = false;
+                                build_snapshot_from_state(&guard, logs.log_file_path())
                             };
-                            if guard.stop_requested {
-                                let _ = new_child.kill();
-                                let _ = new_child.wait();
-                                drop(new_job);
-                                return;
-                            }
-                            guard.child = Some(new_child);
-                            guard.job_guard = Some(new_job);
-                            guard.active_config = Some(fallback_cfg);
-                            guard.command_args = built.args;
-                            guard.omitted_flags = built.omitted_flags;
-                            guard.mlock_fallback_used = true;
-                            guard.idle_unload_suspended = false;
-                            guard.status = EngineStatus::Starting;
-                            guard.last_activity = Instant::now();
-                            guard.last_note = Some("Retrying without --mlock".to_owned());
-                            guard.safety_warnings.push(mlock_warning);
-                            guard.safety_warnings.append(&mut prio_warnings);
-                            phase_started = Instant::now();
-                            last_health_check = Instant::now() - Duration::from_secs(10);
-                            consecutive_slots_unavailable = 0;
-                            idle_unload_suspended = false;
-                            emit(&guard);
+                            emit_status_snapshot(&status_listener, &snap);
                             continue;
                         }
                     }
                 }
             }
 
-            let should_restart = {
+            let (should_restart, restart_snap) = {
                 let Ok(mut guard) = state.lock() else {
                     return;
                 };
@@ -839,21 +850,30 @@ fn supervisor_loop(
                         "Restarting automatically (attempt {}/{})",
                         guard.restart_attempts, auto_restart.max_attempts
                     ));
-                    emit(&guard);
-                    true
+                    (
+                        true,
+                        Some(build_snapshot_from_state(&guard, logs.log_file_path())),
+                    )
                 } else {
-                    false
+                    (false, None)
                 }
             };
+            if let Some(snap) = restart_snap {
+                emit_status_snapshot(&status_listener, &snap);
+            }
 
             if !should_restart {
                 let restore_warnings = restore_and_log(&system_guard, &logs);
-                if let Ok(mut guard) = state.lock()
-                    && !guard.stop_requested
-                {
+                let failed_snap = state.lock().ok().and_then(|mut guard| {
+                    if guard.stop_requested {
+                        return None;
+                    }
                     guard.status = EngineStatus::Failed { reason };
                     guard.safety_warnings.extend(restore_warnings);
-                    emit(&guard);
+                    Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                });
+                if let Some(snap) = failed_snap {
+                    emit_status_snapshot(&status_listener, &snap);
                 }
                 return;
             }
@@ -907,37 +927,43 @@ fn supervisor_loop(
                     );
                     let mut prio_warnings =
                         system_guard.update_engine_process(pid, new_pid, &system_tuning);
-                    let Ok(mut guard) = state.lock() else {
-                        let _ = new_child.kill();
-                        let _ = new_child.wait();
-                        drop(new_job);
-                        return;
+                    let respawn_snap = {
+                        let Ok(mut guard) = state.lock() else {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            drop(new_job);
+                            return;
+                        };
+                        if guard.stop_requested {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            drop(new_job);
+                            return;
+                        }
+                        guard.child = Some(new_child);
+                        guard.job_guard = Some(new_job);
+                        guard.last_activity = Instant::now();
+                        guard.safety_warnings.append(&mut prio_warnings);
+                        phase_started = Instant::now();
+                        last_health_check = Instant::now() - Duration::from_secs(10);
+                        build_snapshot_from_state(&guard, logs.log_file_path())
                     };
-                    if guard.stop_requested {
-                        let _ = new_child.kill();
-                        let _ = new_child.wait();
-                        drop(new_job);
-                        return;
-                    }
-                    guard.child = Some(new_child);
-                    guard.job_guard = Some(new_job);
-                    guard.last_activity = Instant::now();
-                    guard.safety_warnings.append(&mut prio_warnings);
-                    phase_started = Instant::now();
-                    last_health_check = Instant::now() - Duration::from_secs(10);
-                    emit(&guard);
+                    emit_status_snapshot(&status_listener, &respawn_snap);
                 }
                 Err(err) => {
                     let restore_warnings = restore_and_log(&system_guard, &logs);
-                    let Ok(mut guard) = state.lock() else {
-                        return;
-                    };
-                    if !guard.stop_requested {
+                    let failed_snap = state.lock().ok().and_then(|mut guard| {
+                        if guard.stop_requested {
+                            return None;
+                        }
                         guard.status = EngineStatus::Failed {
                             reason: format!("auto-restart failed: {err}"),
                         };
                         guard.safety_warnings.extend(restore_warnings);
-                        emit(&guard);
+                        Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                    });
+                    if let Some(snap) = failed_snap {
+                        emit_status_snapshot(&status_listener, &snap);
                     }
                     return;
                 }
@@ -952,36 +978,57 @@ fn supervisor_loop(
                         "llama-server failed to become healthy within {startup_timeout_secs}s"
                     );
                     logs.append(LogStream::System, &reason);
-                    if let Ok(mut guard) = state.lock() {
-                        terminate_process_locked(&mut guard);
+                    let proc_to_kill = state
+                        .lock()
+                        .ok()
+                        .map(|mut guard| take_process_for_termination(&mut guard));
+                    if let Some(proc_to_kill) = proc_to_kill {
+                        finish_process_termination(proc_to_kill);
                     }
                     let restore_warnings = restore_and_log(&system_guard, &logs);
-                    if let Ok(mut guard) = state.lock()
-                        && !guard.stop_requested
-                    {
+                    let failed_snap = state.lock().ok().and_then(|mut guard| {
+                        if guard.stop_requested {
+                            return None;
+                        }
                         guard.status = EngineStatus::Failed { reason };
                         guard.safety_warnings.extend(restore_warnings);
-                        emit(&guard);
+                        Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                    });
+                    if let Some(snap) = failed_snap {
+                        emit_status_snapshot(&status_listener, &snap);
                     }
                     return;
                 }
 
                 if last_health_check.elapsed() >= Duration::from_millis(150) {
                     last_health_check = Instant::now();
-                    if let HealthCheckResult::Ready =
-                        check_llama_health(&host, port, Duration::from_millis(500))
-                        && let Ok(mut guard) = state.lock()
-                        && !guard.stop_requested
-                    {
-                        let endpoint = format_endpoint(&host, port);
-                        guard.status = EngineStatus::Running { pid, endpoint };
-                        guard.last_activity = Instant::now();
-                        guard.last_note = None;
-                        logs.append(
-                            LogStream::System,
-                            format!("Engine healthy at {}", format_endpoint(&host, port)),
-                        );
-                        emit(&guard);
+                    let health = match http_client.as_ref() {
+                        Some(client) => check_llama_health_with_client(
+                            client,
+                            &host,
+                            port,
+                            Duration::from_millis(500),
+                        ),
+                        None => check_llama_health(&host, port, Duration::from_millis(500)),
+                    };
+                    if let HealthCheckResult::Ready = health {
+                        let ready_snap = state.lock().ok().and_then(|mut guard| {
+                            if guard.stop_requested {
+                                return None;
+                            }
+                            let endpoint = format_endpoint(&host, port);
+                            guard.status = EngineStatus::Running { pid, endpoint };
+                            guard.last_activity = Instant::now();
+                            guard.last_note = None;
+                            Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                        });
+                        if let Some(snap) = ready_snap {
+                            logs.append(
+                                LogStream::System,
+                                format!("Engine healthy at {}", format_endpoint(&host, port)),
+                            );
+                            emit_status_snapshot(&status_listener, &snap);
+                        }
                     }
                 }
             }
@@ -991,7 +1038,11 @@ fn supervisor_loop(
                 {
                     if last_slots_check.elapsed() >= Duration::from_millis(500) {
                         last_slots_check = Instant::now();
-                        match poll_llama_slots(&host, port) {
+                        let slots_poll = match http_client.as_ref() {
+                            Some(client) => poll_llama_slots_with_client(client, &host, port),
+                            None => poll_llama_slots(&host, port),
+                        };
+                        match slots_poll {
                             SlotsPollResult::Busy => {
                                 consecutive_slots_unavailable = 0;
                                 if let Ok(mut guard) = state.lock() {
@@ -1010,12 +1061,19 @@ fn supervisor_loop(
                                         "Automatic idle unload suspended: /slots endpoint returned HTTP {code} (cannot verify active inference)."
                                     );
                                     logs.append(LogStream::System, &note);
-                                    if let Ok(mut guard) = state.lock()
-                                        && !guard.stop_requested
-                                    {
+                                    let suspended_snap = state.lock().ok().and_then(|mut guard| {
+                                        if guard.stop_requested {
+                                            return None;
+                                        }
                                         guard.idle_unload_suspended = true;
                                         guard.last_note = Some(note);
-                                        emit(&guard);
+                                        Some(build_snapshot_from_state(
+                                            &guard,
+                                            logs.log_file_path(),
+                                        ))
+                                    });
+                                    if let Some(snap) = suspended_snap {
+                                        emit_status_snapshot(&status_listener, &snap);
                                     }
                                 }
                             }
@@ -1038,17 +1096,25 @@ fn supervisor_loop(
                                     "Inactivity timeout ({idle_secs}s) reached; unloading active model."
                                 ),
                             );
-                            if let Ok(mut guard) = state.lock() {
-                                terminate_process_locked(&mut guard);
+                            let proc_to_kill = state
+                                .lock()
+                                .ok()
+                                .map(|mut guard| take_process_for_termination(&mut guard));
+                            if let Some(proc_to_kill) = proc_to_kill {
+                                finish_process_termination(proc_to_kill);
                             }
                             let restore_warnings = restore_and_log(&system_guard, &logs);
-                            if let Ok(mut guard) = state.lock()
-                                && !guard.stop_requested
-                            {
+                            let stopped_snap = state.lock().ok().and_then(|mut guard| {
+                                if guard.stop_requested {
+                                    return None;
+                                }
                                 guard.status = EngineStatus::Stopped;
                                 guard.last_note = Some("Unloaded due to inactivity".to_owned());
                                 guard.safety_warnings.extend(restore_warnings);
-                                emit(&guard);
+                                Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                            });
+                            if let Some(snap) = stopped_snap {
+                                emit_status_snapshot(&status_listener, &snap);
                             }
                             return;
                         }
@@ -1057,10 +1123,19 @@ fn supervisor_loop(
 
                 if last_health_check.elapsed() >= Duration::from_secs(2) {
                     last_health_check = Instant::now();
-                    let health = check_llama_health(&host, port, Duration::from_millis(800));
-                    if let Ok(mut guard) = state.lock()
-                        && !guard.stop_requested
-                    {
+                    let health = match http_client.as_ref() {
+                        Some(client) => check_llama_health_with_client(
+                            client,
+                            &host,
+                            port,
+                            Duration::from_millis(800),
+                        ),
+                        None => check_llama_health(&host, port, Duration::from_millis(800)),
+                    };
+                    let changed_snap = state.lock().ok().and_then(|mut guard| {
+                        if guard.stop_requested {
+                            return None;
+                        }
                         match health {
                             HealthCheckResult::Ready => {
                                 if !matches!(guard.status, EngineStatus::Running { .. }) {
@@ -1068,22 +1143,31 @@ fn supervisor_loop(
                                         pid,
                                         endpoint: format_endpoint(&host, port),
                                     };
-                                    emit(&guard);
+                                    Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                                } else {
+                                    None
                                 }
                             }
                             HealthCheckResult::Loading { message } => {
                                 if !matches!(guard.status, EngineStatus::Unhealthy { .. }) {
                                     guard.status = EngineStatus::Unhealthy { reason: message };
-                                    emit(&guard);
+                                    Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                                } else {
+                                    None
                                 }
                             }
                             HealthCheckResult::Unhealthy { reason } => {
                                 if !matches!(guard.status, EngineStatus::Unhealthy { .. }) {
                                     guard.status = EngineStatus::Unhealthy { reason };
-                                    emit(&guard);
+                                    Some(build_snapshot_from_state(&guard, logs.log_file_path()))
+                                } else {
+                                    None
                                 }
                             }
                         }
+                    });
+                    if let Some(snap) = changed_snap {
+                        emit_status_snapshot(&status_listener, &snap);
                     }
                 }
             }
@@ -1139,13 +1223,19 @@ fn spawn_server_process(
     Ok((child, job_guard))
 }
 
-fn terminate_process_locked(guard: &mut ManagerState) {
-    if let Some(mut child) = guard.child.take() {
+fn take_process_for_termination(
+    guard: &mut ManagerState,
+) -> (Option<Child>, Option<ProcessJobGuard>) {
+    (guard.child.take(), guard.job_guard.take())
+}
+
+fn finish_process_termination((child, job_guard): (Option<Child>, Option<ProcessJobGuard>)) {
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
     // Dropping the Job Object handle guarantees any descendants also terminate on Windows.
-    guard.job_guard.take();
+    drop(job_guard);
 }
 
 fn build_snapshot_from_state(
@@ -1262,14 +1352,22 @@ fn format_endpoint(host: &str, port: u16) -> String {
 /// Polls `llama-server`'s `/health` endpoint on loopback.
 pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthCheckResult {
     crate::download::ensure_rustls_provider();
-    let url = format!("{}/health", format_endpoint(host, port));
     let Ok(client) = Client::builder().no_proxy().timeout(timeout).build() else {
         return HealthCheckResult::Unhealthy {
             reason: "failed to build loopback HTTP client".to_owned(),
         };
     };
+    check_llama_health_with_client(&client, host, port, timeout)
+}
 
-    match client.get(&url).send() {
+fn check_llama_health_with_client(
+    client: &Client,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> HealthCheckResult {
+    let url = format!("{}/health", format_endpoint(host, port));
+    match client.get(&url).timeout(timeout).send() {
         Ok(resp) => {
             let code = resp.status();
             if code.is_success() {
@@ -1301,7 +1399,6 @@ enum SlotsPollResult {
 
 fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
     crate::download::ensure_rustls_provider();
-    let url = format!("{}/slots", format_endpoint(host, port));
     let Ok(client) = Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(300))
@@ -1309,7 +1406,12 @@ fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
     else {
         return SlotsPollResult::TransientError;
     };
-    let Ok(resp) = client.get(&url).send() else {
+    poll_llama_slots_with_client(&client, host, port)
+}
+
+fn poll_llama_slots_with_client(client: &Client, host: &str, port: u16) -> SlotsPollResult {
+    let url = format!("{}/slots", format_endpoint(host, port));
+    let Ok(resp) = client.get(&url).timeout(Duration::from_millis(300)).send() else {
         return SlotsPollResult::TransientError;
     };
     let status = resp.status();

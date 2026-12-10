@@ -814,3 +814,55 @@ fn restart_refreshes_updated_system_guard_preferences() {
     manager.stop().expect("stop");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn status_listener_can_call_manager_snapshot_without_deadlocking() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("h10_no_deadlock");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform,
+        false,
+    ));
+    let manager = Arc::new(EngineManager::with_system_guard(paths, guard));
+
+    let running_observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mgr_weak = Arc::downgrade(&manager);
+    let observed_clone = Arc::clone(&running_observed);
+    manager.set_status_listener(Arc::new(move |snap| {
+        if let Some(mgr) = mgr_weak.upgrade() {
+            // Re-entrantly reading manager.snapshot() inside status_listener deadlocks if
+            // supervisor_loop holds state.lock() while invoking the listener!
+            let reentrant = mgr.snapshot();
+            if matches!(snap.status, EngineStatus::Running { .. })
+                && matches!(reentrant.status, EngineStatus::Running { .. })
+            {
+                observed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }));
+
+    let mut cfg = EngineConfig::new("reentrant.gguf");
+    cfg.port = free_loopback_port();
+    manager
+        .start(bin, cfg, LifecycleOptions::default())
+        .expect("start");
+
+    let observed = wait_until(Duration::from_secs(3), || {
+        running_observed.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    if !observed {
+        // Avoid hanging Drop if supervisor is deadlocked on state.lock() before failing.
+        std::mem::forget(manager);
+        let _ = std::fs::remove_dir_all(&root);
+        panic!(
+            "status_listener deadlocked calling manager.snapshot() during Starting -> Running transition"
+        );
+    }
+
+    manager.stop().expect("stop");
+    let _ = std::fs::remove_dir_all(&root);
+}
