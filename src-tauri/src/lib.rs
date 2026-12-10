@@ -3244,4 +3244,85 @@ mod tests {
             "release.yml must check out the resolved release tag ref"
         );
     }
+
+    #[test]
+    fn ci_workflows_pin_action_shas_restrict_permissions_audit_deps_and_harden_packaging() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        for wf_name in ["ci.yml", "release.yml"] {
+            let content =
+                std::fs::read_to_string(repo_root.join(".github/workflows").join(wf_name))
+                    .expect("read workflow");
+            let mut saw_checkout = false;
+            let mut checkout_has_persist_false = false;
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if let Some(after_uses) = trimmed
+                    .strip_prefix("- uses:")
+                    .or_else(|| trimmed.strip_prefix("uses:"))
+                {
+                    let spec = after_uses.trim().split('#').next().unwrap_or("").trim();
+                    let (_, rev) = spec.split_once('@').unwrap_or_else(|| {
+                        panic!("{wf_name}:{} uses action without '@': {spec}", idx + 1)
+                    });
+                    assert!(
+                        rev.len() == 40
+                            && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                        "{wf_name}:{} must pin action '{spec}' to a 40-char commit SHA, got '{rev}'",
+                        idx + 1
+                    );
+                    if spec.starts_with("actions/checkout@") {
+                        saw_checkout = true;
+                    }
+                }
+                if trimmed == "persist-credentials: false" {
+                    checkout_has_persist_false = true;
+                }
+            }
+            assert!(
+                !saw_checkout || checkout_has_persist_false,
+                "{wf_name} actions/checkout must set persist-credentials: false"
+            );
+        }
+
+        let ci_yml = std::fs::read_to_string(repo_root.join(".github/workflows/ci.yml"))
+            .expect("read ci.yml");
+        assert!(
+            ci_yml.contains("permissions:") && ci_yml.contains("contents: read"),
+            "ci.yml must declare minimal permissions: contents: read"
+        );
+        assert!(ci_yml.contains("npm audit"), "ci.yml must run npm audit");
+        assert!(
+            ci_yml.contains("cargo audit"),
+            "ci.yml must run cargo audit"
+        );
+        assert!(
+            ci_yml.contains("cargo deny check"),
+            "ci.yml must run cargo deny check"
+        );
+        assert!(
+            ci_yml.contains("clippy::unwrap_used"),
+            "ci.yml must enforce clippy::unwrap_used"
+        );
+
+        assert!(
+            repo_root.join("deny.toml").is_file(),
+            "deny.toml must exist for cargo deny"
+        );
+        assert!(
+            repo_root.join(".github/dependabot.yml").is_file(),
+            ".github/dependabot.yml must exist"
+        );
+
+        let pkg_ps1 = std::fs::read_to_string(repo_root.join("scripts/package-windows.ps1"))
+            .expect("read package-windows.ps1");
+        assert!(
+            pkg_ps1.contains("Remove-Item -Recurse -Force $ReleaseDir"),
+            "package-windows.ps1 must clean $ReleaseDir before packaging"
+        );
+        assert!(
+            pkg_ps1.contains("Expected NSIS installer")
+                && pkg_ps1.contains("Expected MSI installer"),
+            "package-windows.ps1 must throw when requested NSIS or MSI installer is missing"
+        );
+    }
 }

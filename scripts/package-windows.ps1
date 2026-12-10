@@ -71,6 +71,9 @@ if (-not (Test-Path $ExePath)) {
 if (Test-Path $StagingDir) {
     Remove-Item -Recurse -Force $StagingDir
 }
+if (Test-Path $ReleaseDir) {
+    Remove-Item -Recurse -Force $ReleaseDir
+}
 New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
@@ -105,21 +108,45 @@ if (Test-Path $PortableZipPath) {
 }
 Compress-Archive -Path (Join-Path $StagingDir "*") -DestinationPath $PortableZipPath -CompressionLevel Optimal
 
+$RequestedBundles = $Bundles.Split(",") |
+    ForEach-Object { $_.Trim().ToLowerInvariant() } |
+    Where-Object { $_ -ne "" }
+
 $BundleRoot = Join-Path $TargetReleaseDir "bundle"
-$NsisDir = Join-Path $BundleRoot "nsis"
-if (Test-Path $NsisDir) {
-    $NsisExe = Get-ChildItem -Path $NsisDir -Filter "*.exe" | Select-Object -First 1
-    if ($null -ne $NsisExe) {
-        Copy-Item -Path $NsisExe.FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64-setup.exe")) -Force
+if ($RequestedBundles -contains "nsis") {
+    $NsisDir = Join-Path $BundleRoot "nsis"
+    $NsisMatches = @()
+    if (Test-Path $NsisDir) {
+        $NsisMatches = @(Get-ChildItem -Path $NsisDir -Filter "*$Version*.exe" -File)
+        if ($NsisMatches.Count -eq 0) {
+            $AllNsis = @(Get-ChildItem -Path $NsisDir -Filter "*.exe" -File)
+            if ($AllNsis.Count -eq 1) {
+                $NsisMatches = $AllNsis
+            }
+        }
     }
+    if ($NsisMatches.Count -ne 1) {
+        throw "Expected NSIS installer for version $Version in $NsisDir (found $($NsisMatches.Count))."
+    }
+    Copy-Item -Path $NsisMatches[0].FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64-setup.exe")) -Force
 }
 
-$MsiDir = Join-Path $BundleRoot "msi"
-if (Test-Path $MsiDir) {
-    $MsiFile = Get-ChildItem -Path $MsiDir -Filter "*.msi" | Select-Object -First 1
-    if ($null -ne $MsiFile) {
-        Copy-Item -Path $MsiFile.FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64.msi")) -Force
+if ($RequestedBundles -contains "msi") {
+    $MsiDir = Join-Path $BundleRoot "msi"
+    $MsiMatches = @()
+    if (Test-Path $MsiDir) {
+        $MsiMatches = @(Get-ChildItem -Path $MsiDir -Filter "*$Version*.msi" -File)
+        if ($MsiMatches.Count -eq 0) {
+            $AllMsi = @(Get-ChildItem -Path $MsiDir -Filter "*.msi" -File)
+            if ($AllMsi.Count -eq 1) {
+                $MsiMatches = $AllMsi
+            }
+        }
     }
+    if ($MsiMatches.Count -ne 1) {
+        throw "Expected MSI installer for version $Version in $MsiDir (found $($MsiMatches.Count))."
+    }
+    Copy-Item -Path $MsiMatches[0].FullName -Destination (Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64.msi")) -Force
 }
 
 # Generate SHA256SUMS.txt (lowercase hex + two spaces + filename, LF line endings, UTF-8 without BOM)
