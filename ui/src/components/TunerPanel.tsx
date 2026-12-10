@@ -6,6 +6,7 @@ import type {
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
+import { sanitizeDisplayText } from "../utils/format";
 import {
   formatDeltaPercent,
   formatDurationSecs,
@@ -264,7 +265,7 @@ export function TunerPanel({
           {progress && (
             <div className="tuner-progress-meta">
               <span className="mono-text">
-                {progress.current_candidate_label}
+                {sanitizeDisplayText(progress.current_candidate_label)}
               </span>
               {progress.best_tg !== null && (
                 <span className="mono-text">

@@ -46,3 +46,16 @@ export function formatQuantization(quant: QuantizationType): string {
   }
   return "UNKNOWN";
 }
+
+// Strips ANSI CSI/OSC/2-byte escape sequences, Unicode BiDi formatting controls,
+// and non-printable control characters (preserving horizontal tab `\t`).
+const ANSI_ESCAPE_RE =
+  // eslint-disable-next-line no-control-regex
+  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const BIDI_AND_CONTROL_RE =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function sanitizeDisplayText(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "").replace(BIDI_AND_CONTROL_RE, "");
+}

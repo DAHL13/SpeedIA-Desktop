@@ -14,6 +14,7 @@ import type {
   ProfileCatalogResponse,
   SupportedFlags,
 } from "../types/speedia";
+import { sanitizeDisplayText } from "../utils/format";
 import {
   diffConfigs,
   formatParamValue,
@@ -134,7 +135,7 @@ export function AdvancedParamsPanel({
     currentStatus.state === "starting" ||
     currentStatus.state === "unhealthy";
 
-  const commandLine = preview?.command_line ?? "";
+  const commandLine = sanitizeDisplayText(preview?.command_line ?? "");
 
   const handleCopyCommand = async () => {
     if (!commandLine) return;
@@ -215,7 +216,7 @@ export function AdvancedParamsPanel({
                     ? `${t(`profiles.builtinNames.${entry.profile.goal}`, {
                         defaultValue: entry.profile.name,
                       })} (${t("profiles.builtinTag")})`
-                    : `${entry.profile.name} (${t("profiles.customTag")})`}
+                    : `${sanitizeDisplayText(entry.profile.name)} (${t("profiles.customTag")})`}
                 </option>
               ))}
             </select>

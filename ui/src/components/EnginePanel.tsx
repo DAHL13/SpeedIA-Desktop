@@ -10,7 +10,7 @@ import type {
   LogEntry,
   ReleaseCatalog,
 } from "../types/speedia";
-import { formatBytes } from "../utils/format";
+import { formatBytes, sanitizeDisplayText } from "../utils/format";
 
 interface EnginePanelProps {
   engines: DiscoveredEngine[];
@@ -174,7 +174,7 @@ export function EnginePanel({
                 ) : (
                   engines.map((eng) => (
                     <option key={eng.id} value={eng.id}>
-                      {eng.label}
+                      {sanitizeDisplayText(eng.label)}
                       {!eng.accepted
                         ? ` (${t("engine.needsAcceptanceTag")})`
                         : ""}
@@ -430,10 +430,14 @@ export function EnginePanel({
           )}
           {(currentStatus.state === "failed" ||
             currentStatus.state === "unhealthy") && (
-            <p className="note-muted">{currentStatus.reason}</p>
+            <p className="note-muted">
+              {sanitizeDisplayText(currentStatus.reason)}
+            </p>
           )}
           {snapshot?.last_note && currentStatus.state === "stopped" && (
-            <p className="note-muted">{snapshot.last_note}</p>
+            <p className="note-muted">
+              {sanitizeDisplayText(snapshot.last_note)}
+            </p>
           )}
 
           {snapshot?.safety_warnings && snapshot.safety_warnings.length > 0 && (
@@ -481,7 +485,7 @@ export function EnginePanel({
 
           {logFilePath && (
             <p className="note-muted mono-text">
-              {t("engine.logFileLabel")}: {logFilePath}
+              {t("engine.logFileLabel")}: {sanitizeDisplayText(logFilePath)}
             </p>
           )}
 
@@ -492,7 +496,7 @@ export function EnginePanel({
               logs.map((entry) => (
                 <div key={entry.seq} className={`log-line log-${entry.stream}`}>
                   <span className="log-stream-tag">[{entry.stream}]</span>{" "}
-                  <span>{entry.line}</span>
+                  <span>{sanitizeDisplayText(entry.line)}</span>
                 </div>
               ))
             )}

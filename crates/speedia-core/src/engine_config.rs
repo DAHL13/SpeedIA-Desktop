@@ -171,6 +171,16 @@ impl EngineConfig {
                 "model_path must not be empty".to_owned(),
             ));
         }
+        if self
+            .model_path
+            .chars()
+            .any(|c| c.is_control() || is_bidi_control(c))
+        {
+            return Err(CoreError::Validation(
+                "model_path must not contain control or bidirectional override characters"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -488,19 +498,80 @@ pub fn build_command(
     })
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn strip_unsafe_display_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence
+                Some(next) if ('@'..='_').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control() || is_bidi_control(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_safe_unquoted_shell_token(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b':' | b'/' | b'\\' | b'=' | b'-')
+        })
+}
+
 /// Formats an argument vector as a readable shell command string for display and copying.
+///
+/// Strips ANSI escape sequences, control characters, and Unicode BiDi overrides, and wraps
+/// any argument outside `[A-Za-z0-9._:/\\=-]` in literal single quotes so PowerShell/POSIX
+/// shells do not expand metacharacters when the user copies and pastes the preview.
 pub fn format_command_line(args: &[String]) -> String {
     args.iter()
-        .map(|arg| {
-            if arg.is_empty()
-                || arg
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-            {
-                let escaped = arg.replace('"', "\\\"");
-                format!("\"{escaped}\"")
+        .map(|raw| {
+            let sanitized = strip_unsafe_display_chars(raw);
+            if is_safe_unquoted_shell_token(&sanitized) {
+                sanitized
+            } else if cfg!(windows) {
+                format!("'{}'", sanitized.replace('\'', "''"))
             } else {
-                arg.clone()
+                format!("'{}'", sanitized.replace('\'', "'\\''"))
             }
         })
         .collect::<Vec<_>>()
@@ -917,7 +988,45 @@ usage: llama-server [options]
         ];
         assert_eq!(
             format_command_line(&args),
-            "\"C:\\Program Files\\llama\\llama-server.exe\" -m \"C:\\My Models\\model.gguf\" --port 8080"
+            "'C:\\Program Files\\llama\\llama-server.exe' -m 'C:\\My Models\\model.gguf' --port 8080"
+        );
+    }
+
+    #[test]
+    fn format_command_line_safely_quotes_shell_metacharacters_and_strips_bidi_control() {
+        let args = vec![
+            "llama-server".to_owned(),
+            "-m".to_owned(),
+            "$(calc.exe)".to_owned(),
+            "-ot".to_owned(),
+            "foo&calc.exe".to_owned(),
+            "%COMSPEC%".to_owned(),
+            "`whoami`".to_owned(),
+            "it's".to_owned(),
+            "safe\n--host\u{202E}0.0.0.0".to_owned(),
+            "\x1b[31mred\x1b[0m".to_owned(),
+        ];
+        let formatted = format_command_line(&args);
+        assert!(formatted.contains("'$(calc.exe)'"), "got: {formatted}");
+        assert!(formatted.contains("'foo&calc.exe'"), "got: {formatted}");
+        assert!(formatted.contains("'%COMSPEC%'"), "got: {formatted}");
+        assert!(formatted.contains("'`whoami`'"), "got: {formatted}");
+        if cfg!(windows) {
+            assert!(formatted.contains("'it''s'"), "got: {formatted}");
+        } else {
+            assert!(formatted.contains("'it'\\''s'"), "got: {formatted}");
+        }
+        assert!(
+            !formatted.contains('\n'),
+            "newlines must be stripped: {formatted}"
+        );
+        assert!(
+            !formatted.contains('\u{202E}'),
+            "BiDi overrides must be stripped: {formatted}"
+        );
+        assert!(
+            !formatted.contains('\x1b'),
+            "ANSI escape bytes must be stripped: {formatted}"
         );
     }
 

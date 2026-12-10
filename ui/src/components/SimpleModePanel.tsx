@@ -17,7 +17,7 @@ import type {
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
-import { formatBytes, formatTokens } from "../utils/format";
+import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
 import { formatTokensPerSec } from "../utils/tuner";
 import { TunerPanel } from "./TunerPanel";
 
@@ -157,10 +157,11 @@ export function SimpleModePanel({
     activeResolved?.profile.goal ?? "fast";
 
   const displayedCommand = useMemo(() => {
-    if (isActive && snapshot?.command_line) {
-      return snapshot.command_line;
-    }
-    return preview?.command_line ?? "";
+    const raw =
+      isActive && snapshot?.command_line
+        ? snapshot.command_line
+        : (preview?.command_line ?? "");
+    return sanitizeDisplayText(raw);
   }, [isActive, snapshot?.command_line, preview?.command_line]);
 
   const commandMatchesExecuted = Boolean(
@@ -212,18 +213,22 @@ export function SimpleModePanel({
   };
 
   const getProfileTitle = (entry: ResolvedProfile) =>
-    entry.profile.builtin
-      ? t(`profiles.builtinNames.${entry.profile.goal}`, {
-          defaultValue: entry.profile.name,
-        })
-      : entry.profile.name;
+    sanitizeDisplayText(
+      entry.profile.builtin
+        ? t(`profiles.builtinNames.${entry.profile.goal}`, {
+            defaultValue: entry.profile.name,
+          })
+        : entry.profile.name,
+    );
 
   const getProfileDesc = (entry: ResolvedProfile) =>
-    entry.profile.builtin
-      ? t(`profiles.builtinDescriptions.${entry.profile.goal}`, {
-          defaultValue: entry.profile.description ?? "",
-        })
-      : (entry.profile.description ?? t("profiles.customDescription"));
+    sanitizeDisplayText(
+      entry.profile.builtin
+        ? t(`profiles.builtinDescriptions.${entry.profile.goal}`, {
+            defaultValue: entry.profile.description ?? "",
+          })
+        : (entry.profile.description ?? t("profiles.customDescription")),
+    );
 
   return (
     <div className="stack-md">
@@ -236,7 +241,7 @@ export function SimpleModePanel({
             </h2>
             <p className="card-muted">
               {selectedEngine
-                ? selectedEngine.label
+                ? sanitizeDisplayText(selectedEngine.label)
                 : t("simple.engineMissingDescription")}
             </p>
           </div>
@@ -450,8 +455,10 @@ export function SimpleModePanel({
           <div className="simple-model-summary">
             <span>
               <strong>
-                {plannerResult.model.metadata.name ??
-                  plannerResult.model.metadata.architecture}
+                {sanitizeDisplayText(
+                  plannerResult.model.metadata.name ??
+                    plannerResult.model.metadata.architecture,
+                )}
               </strong>{" "}
               ({formatBytes(plannerResult.model.file_size_bytes)})
             </span>
@@ -561,7 +568,7 @@ export function SimpleModePanel({
                     aria-pressed={selected}
                     onClick={() => void onSelectProfile(entry.profile.id)}
                   >
-                    {entry.profile.name}
+                    {sanitizeDisplayText(entry.profile.name)}
                   </button>
                 );
               })}
@@ -666,7 +673,9 @@ export function SimpleModePanel({
 
           {(currentStatus.state === "failed" ||
             currentStatus.state === "unhealthy") && (
-            <span className="muted-inline">{currentStatus.reason}</span>
+            <span className="muted-inline">
+              {sanitizeDisplayText(currentStatus.reason)}
+            </span>
           )}
         </div>
 
@@ -749,7 +758,7 @@ export function SimpleModePanel({
                 logs.map((entry) => (
                   <div key={entry.seq} className={`log-line log-${entry.stream}`}>
                     <span className="log-stream-tag">[{entry.stream}]</span>{" "}
-                    <span>{entry.line}</span>
+                    <span>{sanitizeDisplayText(entry.line)}</span>
                   </div>
                 ))
               )}

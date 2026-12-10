@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { formatBytes, formatPercent, formatQuantization, formatTokens } from "./format";
+import {
+  formatBytes,
+  formatPercent,
+  formatQuantization,
+  formatTokens,
+  sanitizeDisplayText,
+} from "./format";
 
 describe("format utilities", () => {
   it("formats byte counts into GiB, MiB, KiB, and B", () => {
@@ -22,5 +28,20 @@ describe("format utilities", () => {
     expect(formatQuantization("q4_k_m")).toBe("Q4_K_M");
     expect(formatQuantization({ unknown: { file_type: 99 } })).toBe("UNKNOWN (99)");
     expect(formatQuantization({ unknown: { file_type: null } })).toBe("UNKNOWN");
+  });
+
+  it("sanitizes ANSI sequences, BiDi overrides, and non-printable control chars", () => {
+    expect(sanitizeDisplayText("\u001b[31merror\u001b[0m\tinfo")).toBe(
+      "error\tinfo",
+    );
+    expect(sanitizeDisplayText("\u001b]0;spoofed\u0007real-line")).toBe(
+      "real-line",
+    );
+    expect(sanitizeDisplayText("model\u202efugg.exe\u0007\n--host 0.0.0.0")).toBe(
+      "modelfugg.exe--host 0.0.0.0",
+    );
+    expect(sanitizeDisplayText("Español · Rápido (8K)")).toBe(
+      "Español · Rápido (8K)",
+    );
   });
 });
