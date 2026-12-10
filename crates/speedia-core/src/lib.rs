@@ -13,18 +13,150 @@ pub mod tuner;
 
 pub use error::CoreError;
 
-use std::fs::File;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 static QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(windows)]
+fn is_transient_windows_sharing_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(not(windows))]
+fn is_transient_windows_sharing_error(_err: &std::io::Error) -> bool {
+    false
+}
+
+struct AtomicTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl AtomicTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AtomicTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomically writes `bytes` to `path` using a process/counter-unique temporary file,
+/// `sync_all()`, RAII cleanup on error, and safe replacement retries on Windows.
+pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let mut attempt_path = None;
+    let mut opened_file = None;
+    for _ in 0..8 {
+        let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut os_name = path.as_os_str().to_os_string();
+        os_name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = PathBuf::from(os_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                attempt_path = Some(candidate);
+                opened_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let (tmp_path, mut file) = match (attempt_path, opened_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(CoreError::Io(format!(
+                "failed to allocate unique temp file for '{}'",
+                path.display()
+            )));
+        }
+    };
+    let mut guard = AtomicTempGuard::new(tmp_path.clone());
+
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    let mut last_err = None;
+    for attempt in 0..16_u64 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                guard.disarm();
+                return Ok(());
+            }
+            Err(err) if is_transient_windows_sharing_error(&err) && attempt < 15 => {
+                last_err = Some(err);
+                let delay_ms = ((attempt + 1) * 2).min(20);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(CoreError::Io(match last_err {
+        Some(err) => err.to_string(),
+        None => format!("failed to replace '{}'", path.display()),
+    }))
+}
 
 /// Reads a UTF-8 file from disk while enforcing a strict upper bound of `max_bytes`.
 pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CoreError> {
-    let file = File::open(path)?;
+    let mut file = None;
+    let mut last_err = None;
+    for attempt in 0..8_u64 {
+        match File::open(path) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(err) if is_transient_windows_sharing_error(&err) && attempt < 7 => {
+                last_err = Some(err);
+                let delay_ms = ((attempt + 1) * 2).min(10);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let file = match file {
+        Some(f) => f,
+        None => {
+            return Err(CoreError::Io(match last_err {
+                Some(err) => err.to_string(),
+                None => format!("failed to open '{}'", path.display()),
+            }));
+        }
+    };
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;

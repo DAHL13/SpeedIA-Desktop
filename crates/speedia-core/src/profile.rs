@@ -1,8 +1,6 @@
 //! Versioned user and built-in tuning profiles (`speedia.profile.v1`, `speedia.profile_store.v1`).
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +13,7 @@ use crate::planner::MemoryPlan;
 use crate::restore::now_unix_ms;
 use crate::{
     CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
+    write_atomic_unique,
 };
 
 /// Maximum size permitted when importing a standalone profile JSON file (256 KiB).
@@ -165,7 +164,7 @@ impl Profile {
     /// Atomically exports this profile to `path`.
     pub fn export_to_path(&self, path: &Path) -> Result<(), CoreError> {
         let payload = self.to_export_json()?;
-        write_atomic(path, payload.as_bytes())
+        write_atomic_unique(path, payload.as_bytes())
     }
 
     /// Imports and validates a bounded profile JSON file from `path`.
@@ -286,7 +285,7 @@ impl ProfileStore {
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
-        write_atomic(path, payload.as_bytes())
+        write_atomic_unique(path, payload.as_bytes())
     }
 
     /// Ensures `active_profile_id` points to either a built-in ID or an existing custom profile.
@@ -480,29 +479,12 @@ pub fn resolve_builtin_profiles(
         .collect()
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut os_name = path.as_os_str().to_os_string();
-    os_name.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(os_name);
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine_config::ENGINE_CONFIG_SCHEMA_V1;
     use crate::hardware::{CpuInfo, Detected, OsInfo, RamInfo};
+    use std::fs;
 
     fn sample_hw() -> HardwareFingerprint {
         HardwareFingerprint {
@@ -752,5 +734,58 @@ mod tests {
             .upsert_custom(custom_profile("", &long_name))
             .expect("upsert with 100-char name succeeds");
         assert!(generated_id.len() <= 80);
+    }
+
+    #[test]
+    fn concurrent_profile_store_saves_do_not_collide_on_fixed_tmp() {
+        let dir = std::env::temp_dir().join(format!("speedia_h3_09_prof_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("profiles.json");
+
+        // Pre-occupy the deterministic legacy `<path>.tmp` file (simulating another writer
+        // holding a directory or read-only collision at `<path>.tmp`). With unique temp names,
+        // `save_to_path` must succeed without touching `<path>.tmp` and concurrent saves must
+        // leave valid JSON and zero leftover `.tmp` files created by SpeedIA.
+        let legacy_tmp = dir.join("profiles.json.tmp");
+        fs::create_dir_all(&legacy_tmp).expect("create blocking legacy .tmp dir");
+
+        let mut handles = Vec::new();
+        for tid in 0..6_u32 {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..10_u32 {
+                    let mut store = ProfileStore::new();
+                    let name = format!("Worker {tid} Iter {iter}");
+                    let _ = store.upsert_custom(custom_profile("", &name));
+                    store.save_to_path(&p)?;
+                }
+                Ok::<(), CoreError>(())
+            }));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("worker thread panicked")
+                .expect("concurrent save_to_path must succeed without fixed .tmp collision");
+        }
+
+        let reloaded =
+            ProfileStore::load_from_path(&path).expect("reloaded profiles.json is valid");
+        assert_eq!(reloaded.custom_profiles.len(), 1);
+        let leftover_unique_tmps: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp") && name != "profiles.json.tmp"
+            })
+            .collect();
+        assert!(
+            leftover_unique_tmps.is_empty(),
+            "leftover unique temp files found: {leftover_unique_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

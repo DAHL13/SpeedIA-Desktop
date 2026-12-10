@@ -57,6 +57,15 @@ pub struct AppEngineState {
     pub tuner: Arc<TunerController>,
     pub cached_release_catalog: Arc<Mutex<Option<ReleaseCatalog>>>,
     pub download_lock: Arc<Mutex<()>>,
+    pub settings_io_lock: Arc<Mutex<()>>,
+    pub profiles_io_lock: Arc<Mutex<()>>,
+    pub bench_io_lock: Arc<Mutex<()>>,
+}
+
+fn lock_unpoisoned(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn load_settings_checked(paths: &SpeediaPaths) -> EngineSettings {
@@ -115,6 +124,9 @@ impl AppEngineState {
             tuner: Arc::new(TunerController::new()),
             cached_release_catalog: Arc::new(Mutex::new(None)),
             download_lock: Arc::new(Mutex::new(())),
+            settings_io_lock: Arc::new(Mutex::new(())),
+            profiles_io_lock: Arc::new(Mutex::new(())),
+            bench_io_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -672,18 +684,23 @@ fn lifecycle_options_from_settings(
 /// Switches the active profile from the system tray menu, restarting an active engine if running.
 pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profile_id: &str) {
     let state = app_handle.state::<AppEngineState>();
-    let mut store = load_profiles_checked(&state.paths);
-    let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
-        builtin_id_for_goal(goal).to_owned()
-    } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
-        profile_id.to_owned()
-    } else {
-        return;
+    let (store, canonical) = {
+        let _guard = lock_unpoisoned(&state.profiles_io_lock);
+        let mut store = load_profiles_checked(&state.paths);
+        let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
+            builtin_id_for_goal(goal).to_owned()
+        } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
+            profile_id.to_owned()
+        } else {
+            return;
+        };
+        store.active_profile_id = canonical.clone();
+        if let Err(err) = store.save_to_path(&state.paths.profiles_path()) {
+            tracing::warn!("Failed to persist active profile from tray: {err}");
+            return;
+        }
+        (store, canonical)
     };
-    store.active_profile_id = canonical.clone();
-    if store.save_to_path(&state.paths.profiles_path()).is_err() {
-        return;
-    }
 
     let snap = state.manager.snapshot();
     let is_active = matches!(
@@ -808,7 +825,9 @@ async fn select_engine(
     selected_id: Option<String>,
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_unpoisoned(&settings_lock);
         let mut settings = load_settings_checked(&paths);
         let trimmed_id = selected_id
             .as_deref()
@@ -836,6 +855,7 @@ async fn pick_custom_engine_binary(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<Option<EngineListResponse>, String> {
     let paths = state.paths.clone();
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = if cfg!(target_os = "windows") {
             app_handle
@@ -858,6 +878,7 @@ async fn pick_custom_engine_binary(
                 server_exe_name()
             )
         })?;
+        let _guard = lock_unpoisoned(&settings_lock);
         let mut settings = load_settings_checked(&paths);
         settings.custom_binary_path = Some(resolved);
         settings.selected_engine_id = Some("custom:user".to_owned());
@@ -874,7 +895,9 @@ async fn clear_custom_engine_path(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_unpoisoned(&settings_lock);
         let mut settings = load_settings_checked(&paths);
         settings.custom_binary_path = None;
         if settings.selected_engine_id.as_deref() == Some("custom:user") {
@@ -937,6 +960,7 @@ async fn download_llama_release(
     let paths = state.paths.clone();
     let cache = Arc::clone(&state.cached_release_catalog);
     let download_lock = Arc::clone(&state.download_lock);
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
         validate_release_tag(&tag).map_err(|err| err.to_string())?;
         validate_asset_name(&asset_name).map_err(|err| err.to_string())?;
@@ -966,9 +990,16 @@ async fn download_llama_release(
         };
 
         let entry = download_and_install_asset(&paths, &option).map_err(|err| err.to_string())?;
-        let mut settings = load_settings_checked(&paths);
-        settings.selected_engine_id = Some(entry.id.clone());
-        let _ = save_settings(&paths, &settings);
+        {
+            let _guard = lock_unpoisoned(&settings_lock);
+            let mut settings = load_settings_checked(&paths);
+            settings.selected_engine_id = Some(entry.id.clone());
+            if let Err(err) = save_settings(&paths, &settings) {
+                tracing::warn!(
+                    "Failed to persist selected downloaded engine in engine.json: {err}"
+                );
+            }
+        }
         Ok(entry)
     })
     .await
@@ -1024,6 +1055,7 @@ fn start_engine_blocking(
     paths: &SpeediaPaths,
     manager: &EngineManager,
     guard: &SystemGuard,
+    settings_lock: &Mutex<()>,
     config: EngineConfig,
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
@@ -1032,19 +1064,25 @@ fn start_engine_blocking(
     validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
     let bin = resolve_active_server_binary(paths, None).map_err(|e| e.to_string())?;
 
-    let mut settings = load_settings_checked(paths);
-    settings.host = config.host.clone();
-    settings.port = config.port;
-    settings.idle_timeout_secs = options.idle_timeout_secs;
-    settings.auto_restart = options.auto_restart.enabled;
-    settings.max_restart_attempts = options.auto_restart.max_attempts;
-    settings.switch_power_plan = options.system_tuning.switch_power_plan;
-    settings.process_priority = options.system_tuning.process_priority;
-    settings.system_dry_run = options.system_tuning.dry_run || guard.is_dry_run();
-    if !config.model_path.trim().is_empty() {
-        settings.last_model_path = Some(PathBuf::from(&config.model_path));
-    }
-    let _ = save_settings(paths, &settings);
+    let settings = {
+        let _guard = lock_unpoisoned(settings_lock);
+        let mut settings = load_settings_checked(paths);
+        settings.host = config.host.clone();
+        settings.port = config.port;
+        settings.idle_timeout_secs = options.idle_timeout_secs;
+        settings.auto_restart = options.auto_restart.enabled;
+        settings.max_restart_attempts = options.auto_restart.max_attempts;
+        settings.switch_power_plan = options.system_tuning.switch_power_plan;
+        settings.process_priority = options.system_tuning.process_priority;
+        settings.system_dry_run = options.system_tuning.dry_run || guard.is_dry_run();
+        if !config.model_path.trim().is_empty() {
+            settings.last_model_path = Some(PathBuf::from(&config.model_path));
+        }
+        if let Err(err) = save_settings(paths, &settings) {
+            tracing::warn!("Failed to persist engine settings before launch: {err}");
+        }
+        settings
+    };
 
     guard.set_preferences(
         settings.switch_power_plan,
@@ -1072,8 +1110,10 @@ async fn start_engine(
     let paths = state.paths.clone();
     let manager = Arc::clone(&state.manager);
     let guard = Arc::clone(&state.system_guard);
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = start_engine_blocking(&paths, &manager, &guard, config, options)?;
+        let snap =
+            start_engine_blocking(&paths, &manager, &guard, &settings_lock, config, options)?;
         let _ = app_handle.emit("system://safety-updated", guard.snapshot());
         Ok(snap)
     })
@@ -1141,12 +1181,16 @@ async fn update_system_safety_settings(
 ) -> Result<SystemSafetySnapshot, String> {
     let paths = state.paths.clone();
     let guard = Arc::clone(&state.system_guard);
+    let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut settings = load_settings_checked(&paths);
-        settings.switch_power_plan = switch_power_plan;
-        settings.process_priority = process_priority;
-        settings.system_dry_run = dry_run;
-        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
+        {
+            let _guard = lock_unpoisoned(&settings_lock);
+            let mut settings = load_settings_checked(&paths);
+            settings.switch_power_plan = switch_power_plan;
+            settings.process_priority = process_priority;
+            settings.system_dry_run = dry_run;
+            save_settings(&paths, &settings).map_err(|err| err.to_string())?;
+        }
         guard.set_preferences(switch_power_plan, process_priority, dry_run);
         let snap = guard.snapshot();
         let _ = app_handle.emit("system://safety-updated", &snap);
@@ -1238,19 +1282,23 @@ async fn set_active_profile(
 
     tauri::async_runtime::spawn_blocking(move || {
         validate_ipc_profile_id(&profile_id)?;
-        let mut store = load_profiles_checked(&temp_state.paths);
-        let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
-            builtin_id_for_goal(goal).to_owned()
-        } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
-            profile_id
-        } else {
-            return Err(format!("Profile '{profile_id}' was not found."));
-        };
+        let (store, canonical) = {
+            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+            let mut store = load_profiles_checked(&temp_state.paths);
+            let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
+                builtin_id_for_goal(goal).to_owned()
+            } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
+                profile_id
+            } else {
+                return Err(format!("Profile '{profile_id}' was not found."));
+            };
 
-        store.active_profile_id = canonical.clone();
-        store
-            .save_to_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+            store.active_profile_id = canonical.clone();
+            store
+                .save_to_path(&temp_state.paths.profiles_path())
+                .map_err(|err| err.to_string())?;
+            (store, canonical)
+        };
         sync_tray_from_state(&temp_state, &store);
 
         let mut restarted = false;
@@ -1302,25 +1350,29 @@ async fn save_custom_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut store = load_profiles_checked(&temp_state.paths);
-        let profile = Profile {
-            schema: PROFILE_SCHEMA_V1.to_owned(),
-            id: id.unwrap_or_default(),
-            name,
-            goal,
-            builtin: false,
-            description,
-            config,
-            bench_result: None,
-            updated_at_unix_ms: now_unix_ms(),
+        let (store, saved_id) = {
+            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+            let mut store = load_profiles_checked(&temp_state.paths);
+            let profile = Profile {
+                schema: PROFILE_SCHEMA_V1.to_owned(),
+                id: id.unwrap_or_default(),
+                name,
+                goal,
+                builtin: false,
+                description,
+                config,
+                bench_result: None,
+                updated_at_unix_ms: now_unix_ms(),
+            };
+            let saved_id = store
+                .upsert_custom(profile)
+                .map_err(|err| err.to_string())?;
+            store.active_profile_id = saved_id.clone();
+            store
+                .save_to_path(&temp_state.paths.profiles_path())
+                .map_err(|err| err.to_string())?;
+            (store, saved_id)
         };
-        let saved_id = store
-            .upsert_custom(profile)
-            .map_err(|err| err.to_string())?;
-        store.active_profile_id = saved_id.clone();
-        store
-            .save_to_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
         sync_tray_from_state(&temp_state, &store);
         let _ = app_handle.emit(
             "profiles://active-changed",
@@ -1345,13 +1397,17 @@ async fn delete_custom_profile(
 
     tauri::async_runtime::spawn_blocking(move || {
         validate_ipc_profile_id(&profile_id)?;
-        let mut store = load_profiles_checked(&temp_state.paths);
-        store
-            .delete_custom(&profile_id)
-            .map_err(|err| err.to_string())?;
-        store
-            .save_to_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let store = {
+            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+            let mut store = load_profiles_checked(&temp_state.paths);
+            store
+                .delete_custom(&profile_id)
+                .map_err(|err| err.to_string())?;
+            store
+                .save_to_path(&temp_state.paths.profiles_path())
+                .map_err(|err| err.to_string())?;
+            store
+        };
         sync_tray_from_state(&temp_state, &store);
         let _ = app_handle.emit(
             "profiles://active-changed",
@@ -1432,14 +1488,18 @@ async fn import_profile_json(
             return Err("Profile import file must have a .json extension.".to_owned());
         }
         let imported = Profile::import_from_path(&source_path).map_err(|err| err.to_string())?;
-        let mut store = load_profiles_checked(&temp_state.paths);
-        let assigned_id = store
-            .import_profile(imported)
-            .map_err(|err| err.to_string())?;
-        store.active_profile_id = assigned_id.clone();
-        store
-            .save_to_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let (store, assigned_id) = {
+            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+            let mut store = load_profiles_checked(&temp_state.paths);
+            let assigned_id = store
+                .import_profile(imported)
+                .map_err(|err| err.to_string())?;
+            store.active_profile_id = assigned_id.clone();
+            store
+                .save_to_path(&temp_state.paths.profiles_path())
+                .map_err(|err| err.to_string())?;
+            (store, assigned_id)
+        };
         sync_tray_from_state(&temp_state, &store);
         let _ = app_handle.emit(
             "profiles://active-changed",
@@ -1475,14 +1535,20 @@ async fn launch_with_profile(
         }
         validate_ipc_local_path(&model, "model_path")?;
 
-        let mut store = load_profiles_checked(&temp_state.paths);
-        let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
-            builtin_id_for_goal(goal).to_owned()
-        } else {
-            profile_id.clone()
+        let (store, canonical) = {
+            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+            let mut store = load_profiles_checked(&temp_state.paths);
+            let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
+                builtin_id_for_goal(goal).to_owned()
+            } else {
+                profile_id.clone()
+            };
+            store.active_profile_id = canonical.clone();
+            if let Err(err) = store.save_to_path(&temp_state.paths.profiles_path()) {
+                tracing::warn!("Failed to persist active profile before launch: {err}");
+            }
+            (store, canonical)
         };
-        store.active_profile_id = canonical.clone();
-        let _ = store.save_to_path(&temp_state.paths.profiles_path());
 
         let has_override = config_override.is_some();
         let config = match config_override {
@@ -1523,6 +1589,7 @@ async fn launch_with_profile(
             &temp_state.paths,
             &temp_state.manager,
             &temp_state.system_guard,
+            &temp_state.settings_io_lock,
             config,
             options,
         )?;
@@ -1775,15 +1842,23 @@ async fn start_autotune(
                     );
                 }
                 {
-                    let mut store = load_profiles_checked(&temp_state.paths);
-                    let active = store.resolve_active_profile_id();
-                    let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
-                        builtin_id_for_goal(goal).to_owned()
-                    } else {
-                        active
+                    let (store, next_id) = {
+                        let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
+                        let mut store = load_profiles_checked(&temp_state.paths);
+                        let active = store.resolve_active_profile_id();
+                        let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
+                            builtin_id_for_goal(goal).to_owned()
+                        } else {
+                            active
+                        };
+                        store.active_profile_id = next_id.clone();
+                        if let Err(err) = store.save_to_path(&temp_state.paths.profiles_path()) {
+                            tracing::warn!(
+                                "Failed to persist active profile after autotune: {err}"
+                            );
+                        }
+                        (store, next_id)
                     };
-                    store.active_profile_id = next_id.clone();
-                    let _ = store.save_to_path(&temp_state.paths.profiles_path());
                     sync_tray_from_state(&temp_state, &store);
                     let _ = app_for_thread.emit(
                         "profiles://active-changed",
@@ -1863,7 +1938,12 @@ fn cancel_autotune(
 fn clear_tuner_checkpoint(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<TunerRuntimeSnapshot, String> {
-    let _ = TunerCheckpoint::remove_file(&state.paths.tuner_checkpoint_path());
+    {
+        let _guard = lock_unpoisoned(&state.bench_io_lock);
+        if let Err(err) = TunerCheckpoint::remove_file(&state.paths.tuner_checkpoint_path()) {
+            tracing::warn!("Failed to remove tuner checkpoint: {err}");
+        }
+    }
     if let Ok(mut guard) = state.tuner.snapshot.lock() {
         guard.checkpoint = None;
         if guard.state == TunerStateKind::Cancelled {
@@ -1877,10 +1957,13 @@ fn clear_tuner_checkpoint(
 fn clear_bench_cache(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<TunerRuntimeSnapshot, String> {
-    let cache_path = state.paths.bench_cache_path();
-    let mut store = load_bench_cache_checked(&state.paths);
-    store.clear();
-    store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
+    {
+        let _guard = lock_unpoisoned(&state.bench_io_lock);
+        let cache_path = state.paths.bench_cache_path();
+        let mut store = load_bench_cache_checked(&state.paths);
+        store.clear();
+        store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
+    }
     if let Ok(mut guard) = state.tuner.snapshot.lock() {
         guard.cached_report_available = false;
         if guard.report.as_ref().is_some_and(|r| r.from_cache) {
@@ -2400,6 +2483,7 @@ mod tests {
             &state.paths,
             &state.manager,
             &state.system_guard,
+            &state.settings_io_lock,
             bad_cfg,
             LifecycleOptions::default(),
         );
@@ -2612,6 +2696,7 @@ mod tests {
                     &state.paths,
                     &state.manager,
                     &state.system_guard,
+                    &state.settings_io_lock,
                     valid_cfg.clone(),
                     bad_opts
                 )

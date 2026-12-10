@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use speedia_core::restore::ProcessPriority;
-use speedia_core::{quarantine_corrupt_file, read_bounded_utf8_file, validate_schema};
+use speedia_core::{
+    quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
+};
 
 use crate::EngineError;
 use crate::download::load_installed_manifest;
@@ -207,14 +209,14 @@ pub fn load_settings_or_quarantine(paths: &SpeediaPaths) -> (EngineSettings, Opt
     }
 }
 
-/// Validates and saves [`EngineSettings`] to `<config_dir>/engine.json`.
+/// Validates and atomically saves [`EngineSettings`] to `<config_dir>/engine.json`.
 pub fn save_settings(paths: &SpeediaPaths, settings: &EngineSettings) -> Result<(), EngineError> {
     settings.validate()?;
     paths.ensure_dirs()?;
     let path = paths.engine_settings_path();
     let json = serde_json::to_string_pretty(settings)
         .map_err(|err| EngineError::Runtime(format!("failed to serialize settings: {err}")))?;
-    std::fs::write(&path, json).map_err(|err| {
+    write_atomic_unique(&path, json.as_bytes()).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to write engine settings '{}': {err}",
             path.display()
@@ -731,6 +733,44 @@ mod tests {
             load_settings(&paths).is_err(),
             "engine.json with engine_config schema must be rejected"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_settings_is_atomic_under_concurrent_writes_and_reads() {
+        let root = std::env::temp_dir().join(format!("speedia_h3_09_set_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let init = EngineSettings::default();
+        save_settings(&paths, &init).expect("initial save");
+
+        let mut handles = Vec::new();
+        for tid in 0..4_u16 {
+            let p = paths.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25_u16 {
+                    let s = EngineSettings {
+                        port: 8000 + tid * 100 + iter,
+                        ..EngineSettings::default()
+                    };
+                    save_settings(&p, &s)?;
+                    let loaded = load_settings(&p)?;
+                    assert_eq!(loaded.host, "127.0.0.1");
+                    assert!(loaded.port >= 8000);
+                }
+                Ok::<(), EngineError>(())
+            }));
+        }
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("worker thread panicked")
+                .expect("atomic save_settings/load_settings must not fail or truncate");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

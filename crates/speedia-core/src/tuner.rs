@@ -3,8 +3,7 @@
 //! for cancel/resume, automatic 3-profile generation, and estimated alternatives.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,6 +24,7 @@ use crate::profile::{
 use crate::restore::{ProcessPriority, now_unix_ms};
 use crate::{
     CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
+    write_atomic_unique,
 };
 
 /// Maximum size permitted when loading `bench_cache.json` (8 MiB).
@@ -960,7 +960,7 @@ impl BenchCacheStore {
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
-        write_atomic(path, payload.as_bytes())
+        write_atomic_unique(path, payload.as_bytes())
     }
 
     /// Finds an exact match for `key`.
@@ -1183,7 +1183,7 @@ impl TunerCheckpoint {
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
-        write_atomic(path, payload.as_bytes())
+        write_atomic_unique(path, payload.as_bytes())
     }
 
     /// Removes the checkpoint file if it exists.
@@ -1469,8 +1469,16 @@ where
     let save_cp = |cp: &mut TunerCheckpoint| {
         cp.updated_at_unix_ms = now_unix_ms();
         cp.elapsed_ms = total_elapsed_ms();
-        if let Some(path) = input.checkpoint_path.as_deref() {
-            let _ = cp.save_to_path(path);
+        if let Some(path) = input.checkpoint_path.as_deref()
+            && let Err(err) = cp.save_to_path(path)
+        {
+            let msg = format!(
+                "Failed to persist tuner checkpoint '{}': {err}",
+                path.display()
+            );
+            if !cp.warnings.iter().any(|w| w == &msg) {
+                cp.warnings.push(msg);
+            }
         }
     };
 
@@ -2677,24 +2685,6 @@ fn validate_tuner_report(report: &TunerReport) -> Result<(), CoreError> {
             validate_bench_measurement(meas)?;
         }
     }
-    Ok(())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut os_name = path.as_os_str().to_os_string();
-    os_name.push(".tmp");
-    let tmp_path = PathBuf::from(os_name);
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
