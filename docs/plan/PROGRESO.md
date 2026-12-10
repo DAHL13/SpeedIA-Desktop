@@ -48,7 +48,7 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- info`
      - `cargo run -p speedia-cli -- detect` (o `--json`, `--engine-bin <ruta>`)
      - `cargo run -p speedia-cli -- plan <modelo.gguf>` (acepta `--ctx`, `--kv-type f16|q8-0|q4-0`, `--json`, `--engine-bin`, `--compare-log`)
-     - `cargo run -p speedia-cli -- engine {list|releases|download --backend vulkan --accept|accept <id>|probe}`
+     - `cargo run -p speedia-cli -- engine {list|releases|download --backend vulkan|accept <id>|probe}`
      - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--profile <id>`, `--port`, `--ctx`, `--ngl`, `--flash-attn`, `--idle-timeout`, `--auto-restart`, `--priority normal|above-normal|high`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, etc.)
      - `cargo run -p speedia-cli -- system {status|recover}` (acepta `--dry-run`, `--json`)
      - `cargo run -p speedia-cli -- profile {list|suggest|use|export|import}`
@@ -164,6 +164,23 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **Autoajuste (`llama-bench` driver + caché y checkpoint atómicos en `cache_dir`)** · `bench_cache.json` (`speedia.bench_cache.v1`) indexado por `model_fast_hash + quantization + engine_version + hardware_hash (sin RAM/VRAM volátiles) + power_state` y `tuner_checkpoint.json` (`speedia.tuner_checkpoint.v1`) preservado en cancelación y cortes por presupuesto de tiempo; detección nativa de `--no-warmup` y respaldo `-r 1` en builds antiguas · Etapa 5.
 - **Uso compartido de `probe_cached` de `llama-server` para hidratar perfiles desde `bench_cache.json`** · verificado en vivo que `llama-bench.exe --version` y `llama-server.exe --version` devuelven la misma cadena en `b13091`, evitando subprocesos extra al listar o lanzar perfiles · Etapa 5.
 
+## Correcciones de auditoría
+
+### Fase 1 — Fronteras de confianza: descargas, IPC, perfiles y archivos de estado (Completada, 2026-12-09)
+
+- **Alcance completado (13 hallazgos: 12 corregidos, 1 informativo `Sin acción`):** `H-01` (`3b5f1b0`), `H2-01` (`d824ba4`), `H2-02` (`4a73417`), `H-02` (`a6a4630`), `H2-04` (`c3b8597`), `H2-06` (`c406894`), `H2-05` (`64e0088`), `H3-08` (`60e1818`), `H2-08` (`83ca5c5`), `H3-09` (`96ad60f`), `H2-07` (`03160e3`), `H2-10` (`a725c37`) y `H2-12` (`Sin acción`).
+- **Decisiones aplicadas:** D3 (host estrictamente `127.0.0.1`), D4 (`download_llama_release(tag, asset_name)` resuelta en backend desde catálogo autorizado), D5 (descarga separada de aceptación explícita mostrando tag/asset/SHA-256 y `cudart` compañero; `--accept` eliminado del CLI), D6 (eliminado el fallback `%TEMP%\speedia` con permisos restrictivos solo-propietario `0o700` / DACL NTFS protegida) y D8 (`extra_args` eliminado; fixtures de test migrados a variables `SPEEDIA_FAKE_SRV_*`).
+- **Endurecimiento clave verificado:**
+  - Ningún comando IPC acepta URL, ruta de binario, hash ni bandera de aceptación desde el frontend; todos los diálogos de archivos (`pick_model_file`, `pick_custom_engine_binary`, `export_profile_json`, `import_profile_json`) corren en Rust con bloqueo de rutas UNC/dispositivos y de exportación hacia `SpeediaPaths`.
+  - Nuevo tipo `ApprovedEngineBinary` fail-closed en todas las rutas de ejecución y sondeo (`llama-server`, `llama-bench`, CLI y Tauri).
+  - Descargas y extracción `.zip`/`.tar.gz` acotadas (4 MiB JSON, 2 GiB descarga, 2000 entradas / 1 GiB archivo / 4 GiB total), lista blanca de hosts y redirecciones GitHub, máscara Unix `0o700`/`0o600`, manejo seguro de symlinks/hard links y promoción no destructiva con backup-swap.
+  - Archivos de estado (`engine.json`, `profiles.json`, `installed_engines.json`, `bench_cache.json`, `tuner_checkpoint.json`) con lectura acotada, validación semántica completa, cuarentena `.corrupt.*.bak` sin bloquear perfiles integrados, escritura atómica `write_atomic_unique` y serialización de mutaciones en `AppEngineState`.
+  - Capacidades de Tauri reducidas a `["core:event:allow-listen", "core:event:allow-unlisten"]`, CSP estricta sin `'unsafe-inline'` (barra `<progress>` nativa), escapado literal seguro en `format_command_line` y `sanitizeDisplayText` (ANSI/BiDi/control) en la UI.
+- **Verificación real ejecutada (batería completa):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (11/11 en 4 archivos: `format.test.ts` 4, `profiles.test.ts` 2, `tuner.test.ts` 3, `i18n/index.test.ts` 2), `npm run build` limpio.
+  - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**118/118**: `speedia-core` 53 unit + 2 `gguf_fixtures`, `speedia-engine` 22 unit + 2 `bench_integration` + 9 `lifecycle`, `speedia-platform` 14, `speedia-app` 15, `speedia-cli` 1) y `cargo build --workspace` en verde.
+- **Pendiente para siguientes fases:** Fases 2 y 3 sin iniciar (ver `docs/audit/CORRECCIONES_ESTADO.md`).
+
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
@@ -178,3 +195,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-09 — Etapa 3:** Journal atómico `restore.json` (`speedia.restore_journal.v1`) y orquestador `SystemGuard` (sección 6.4) con modo `dry-run`, gestión de planes de energía (`powercfg`) con manejo de planes ausentes en Modern Standby, prioridad de proceso Win32 (`ABOVE_NORMAL`/`HIGH`, nunca `REALTIME`), fallback automático ante fallo de `mlock`, recuperación al iniciar tras cierre inesperado, subcomandos `system {status, recover}`, bandeja del sistema en Tauri 2 (`tray-icon`), panel y alerta de recuperación localizados (`en`/`es`), y suite de tests con `MockPlatform` y pruebas en vivo en Windows 11.
 - **2026-12-09 — Etapa 4:** Catálogo de parámetros como datos (`param_catalog.json`) gobernando `build_command` y la UI avanzada, heurísticas iniciales (sección 6.6) con perfiles `Rápido`/`Contexto largo`/`Ligero`, guardado/exportación/importación JSON (`profiles.json`), cambio de perfil desde la bandeja del sistema, modo Simple y modo Avanzado en UI, subcomandos `profile` y `--profile` en CLI, empaquetado Windows (NSIS, MSI, ZIP portable con `portable.flag` y `SHA256SUMS.txt`), workflow de release y publicación `v0.1.0`.
 - **2026-12-09 — Etapa 5:** Núcleo de autoajuste (`speedia-core::tuner`) con descenso coordinado de sección 6.5, mediana de `samples_ts`, regla de ruido del 3 %, caché (`bench_cache.json`), checkpoints reanudables (`tuner_checkpoint.json`), generación de los 3 perfiles medidos y alternativas estimadas; driver `llama-bench` (`speedia-engine::bench`) con Job Object, cancelación y OOM backoff; fixture `fake_llama_bench.rs` e integración; `speedia-cli bench`; `TunerController`, 5 comandos IPC e hidratación automática de perfiles en Tauri; panel **Optimizar** en UI (`en`/`es`) para modo Simple y Avanzado.
+- **2026-12-09 — Auditoría Fase 1:** Completada la Fase 1 de correcciones de fronteras de confianza (`H-01`, `H2-01`, `H2-02`, `H-02`, `H2-04`, `H2-06`, `H2-05`, `H3-08`, `H2-08`, `H3-09`, `H2-07`, `H2-10` corregidos; `H2-12` verificado sin acción). Batería completa en verde (118/118 Rust, 11/11 UI).
