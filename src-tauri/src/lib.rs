@@ -632,10 +632,16 @@ fn sync_tray_from_state(state: &AppEngineState, store: &ProfileStore) {
     let tray_opt = state.tray.lock().ok().and_then(|g| g.as_ref().cloned());
     if let Some(tray) = tray_opt {
         let status = state.manager.snapshot().status;
+        let modified_plan = state.system_guard.active_modified_power_plan_name();
         let active_id = store.resolve_active_profile_id();
         let entries = tray_entries_from_store(store);
         tauri::async_runtime::spawn_blocking(move || {
-            tray.sync_state(&status, Some(&active_id), Some(&entries));
+            tray.sync_state(
+                &status,
+                Some(&active_id),
+                Some(&entries),
+                modified_plan.as_deref(),
+            );
         });
     }
 }
@@ -849,10 +855,12 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
     let tray_opt = state.tray.lock().ok().and_then(|g| g.as_ref().cloned());
     if let Some(tray) = tray_opt {
         let entries = tray_entries_from_store(&store);
+        let modified_plan = state.system_guard.active_modified_power_plan_name();
         tray.sync_state(
             &state.manager.snapshot().status,
             Some(&canonical),
             Some(&entries),
+            modified_plan.as_deref(),
         );
     }
 
@@ -1438,7 +1446,14 @@ fn set_ui_language(state: tauri::State<'_, AppEngineState>, lang: String) {
     if let Ok(guard) = state.tray.lock()
         && let Some(tray) = guard.as_ref()
     {
-        tray.set_language(parsed, status, Some(active_id), Some(entries));
+        let modified_plan = state.system_guard.active_modified_power_plan_name();
+        tray.set_language(
+            parsed,
+            status,
+            Some(active_id),
+            Some(entries),
+            modified_plan,
+        );
     }
 }
 
@@ -2285,10 +2300,12 @@ pub fn run() {
                     .and_then(|g| g.as_ref().cloned());
                 if let Some(tray) = tray_clone {
                     let mgr = Arc::clone(&manager_for_status);
+                    let guard = Arc::clone(&guard_for_status);
                     let exiting = Arc::clone(&exiting_for_status);
                     tauri::async_runtime::spawn_blocking(move || {
                         if !exiting.load(Ordering::SeqCst) {
-                            tray.sync(&mgr.snapshot().status);
+                            let modified_plan = guard.active_modified_power_plan_name();
+                            tray.sync(&mgr.snapshot().status, modified_plan.as_deref());
                         }
                     });
                 }

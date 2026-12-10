@@ -552,7 +552,8 @@ body {
 }
 
 .recovery-banner,
-.warning-banner {
+.warning-banner,
+.active-session-banner {
   padding: 0.9rem 1.1rem;
   border-radius: 0.65rem;
   background: var(--warn-bg);
@@ -561,6 +562,11 @@ body {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+}
+
+.active-session-banner {
+  background: var(--surface);
+  border-color: var(--accent);
 }
 
 .recovery-banner-header {

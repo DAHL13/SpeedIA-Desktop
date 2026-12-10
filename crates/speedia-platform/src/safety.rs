@@ -173,6 +173,22 @@ impl SystemGuard {
         self.state.lock().map(|g| g.dry_run).unwrap_or(false)
     }
 
+    /// Returns the applied OS power plan name when this session actively switched away from the
+    /// user's original power plan in real mode (never in `dry-run`).
+    pub fn active_modified_power_plan_name(&self) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        let outcome = guard.last_applied.as_ref()?;
+        if outcome.dry_run {
+            return None;
+        }
+        let applied = outcome.applied_power_plan.as_ref()?;
+        let original = outcome.original_power_plan.as_ref()?;
+        if applied.id.eq_ignore_ascii_case(&original.id) {
+            return None;
+        }
+        Some(applied.name.clone())
+    }
+
     /// Returns the currently configured [`SystemTuningOptions`] preferences.
     pub fn current_tuning_options(&self) -> SystemTuningOptions {
         self.state
@@ -2081,6 +2097,31 @@ mod tests {
             snap.journal_error.is_some(),
             "snapshot() must expose journal_error instead of hiding corruption as clean: {snap:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_modified_power_plan_name_tracks_real_vs_dry_run_changes() {
+        let (dir, journal_path) = temp_journal("h16_modified_plan");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.add_running_pid(4400, ProcessPriority::Normal);
+
+        // Dry-run never reports Windows power plan as modified.
+        let dry_guard = SystemGuard::new(journal_path.clone(), platform.clone(), true);
+        dry_guard.apply_for_engine(4400, &SystemTuningOptions::default());
+        assert_eq!(dry_guard.active_modified_power_plan_name(), None);
+
+        // Real mode reports the applied High Performance plan until restored.
+        let guard = SystemGuard::new(journal_path, platform, false);
+        assert_eq!(guard.active_modified_power_plan_name(), None);
+        guard.apply_for_engine(4400, &SystemTuningOptions::default());
+        assert_eq!(
+            guard.active_modified_power_plan_name().as_deref(),
+            Some("High performance")
+        );
+        let _ = guard.restore_all();
+        assert_eq!(guard.active_modified_power_plan_name(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

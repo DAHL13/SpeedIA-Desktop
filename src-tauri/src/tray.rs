@@ -16,6 +16,7 @@ use crate::AppEngineState;
 pub const TRAY_ICON_ID: &str = "speedia-tray";
 pub const TRAY_ID_STATUS: &str = "tray_status";
 pub const TRAY_ID_ACTIVE_PROFILE: &str = "tray_active_profile";
+pub const TRAY_ID_POWER_PLAN: &str = "tray_power_plan";
 pub const TRAY_ID_PROFILES_SUBMENU: &str = "tray_profiles_submenu";
 pub const TRAY_PROFILE_PREFIX: &str = "tray_profile:";
 pub const TRAY_ID_TOGGLE_ENGINE: &str = "tray_toggle_engine";
@@ -71,11 +72,12 @@ pub fn parse_tray_profile_id(menu_id: &str) -> Option<&str> {
 }
 
 /// Localized menu item labels and tooltip derived from [`TrayLanguage`], [`EngineStatus`],
-/// and the currently active profile name.
+/// the currently active profile name, and whether SpeedIA modified the Windows power plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayLabels {
     pub status_line: String,
     pub active_profile_line: String,
+    pub power_plan_line: String,
     pub profiles_submenu_label: String,
     pub toggle_label: String,
     pub open_label: String,
@@ -83,16 +85,33 @@ pub struct TrayLabels {
     pub tooltip: String,
 }
 
-/// Computes localized tray menu labels for the current engine status and active profile.
+/// Truncates a tray tooltip safely to at most `max_chars` Unicode scalar values so Windows
+/// `NOTIFYICONDATAW.szTip` (128 UTF-16 code units incl. NUL) never overflows or clips abruptly.
+fn truncate_tooltip(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Computes localized tray menu labels for the current engine status, active profile, and
+/// active power-plan modification state (Decision D1).
 pub fn tray_labels(
     lang: TrayLanguage,
     status: &EngineStatus,
     active_profile_label: &str,
+    modified_power_plan: Option<&str>,
 ) -> TrayLabels {
     let is_active = matches!(
         status,
         EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
     );
+    let modified_plan = modified_power_plan
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
 
     match lang {
         TrayLanguage::Es => {
@@ -104,10 +123,25 @@ pub fn tray_labels(
                 EngineStatus::Failed { .. } => "Motor: Error".to_owned(),
             };
             let active_profile_line = format!("Perfil: {active_profile_label}");
+            let power_plan_line = match modified_plan {
+                Some(plan) => {
+                    format!("Plan de energía: {plan} (modificado — se restaura al detener/salir)")
+                }
+                None => "Plan de energía: Sin cambios".to_owned(),
+            };
+            let raw_tooltip = match modified_plan {
+                Some(plan) => {
+                    format!(
+                        "SpeedIA — {status_text} · {active_profile_line} · Plan modificado: {plan}"
+                    )
+                }
+                None => format!("SpeedIA — {status_text} · {active_profile_line}"),
+            };
             TrayLabels {
-                tooltip: format!("SpeedIA — {status_text} · {active_profile_line}"),
+                tooltip: truncate_tooltip(raw_tooltip, 120),
                 status_line: status_text,
                 active_profile_line,
+                power_plan_line,
                 profiles_submenu_label: "Cambiar perfil".to_owned(),
                 toggle_label: if is_active {
                     "Detener motor".to_owned()
@@ -127,10 +161,23 @@ pub fn tray_labels(
                 EngineStatus::Failed { .. } => "Engine: Failed".to_owned(),
             };
             let active_profile_line = format!("Profile: {active_profile_label}");
+            let power_plan_line = match modified_plan {
+                Some(plan) => format!("Power plan: {plan} (modified — restores on stop/quit)"),
+                None => "Power plan: Unchanged".to_owned(),
+            };
+            let raw_tooltip = match modified_plan {
+                Some(plan) => {
+                    format!(
+                        "SpeedIA — {status_text} · {active_profile_line} · Power plan modified: {plan}"
+                    )
+                }
+                None => format!("SpeedIA — {status_text} · {active_profile_line}"),
+            };
             TrayLabels {
-                tooltip: format!("SpeedIA — {status_text} · {active_profile_line}"),
+                tooltip: truncate_tooltip(raw_tooltip, 120),
                 status_line: status_text,
                 active_profile_line,
+                power_plan_line,
                 profiles_submenu_label: "Switch Profile".to_owned(),
                 toggle_label: if is_active {
                     "Stop Engine".to_owned()
@@ -155,6 +202,7 @@ pub struct TrayController {
     tray: TrayIcon<Wry>,
     status_item: MenuItem<Wry>,
     active_profile_item: MenuItem<Wry>,
+    power_plan_item: MenuItem<Wry>,
     profiles_submenu: Submenu<Wry>,
     toggle_item: MenuItem<Wry>,
     open_item: MenuItem<Wry>,
@@ -174,6 +222,7 @@ impl TrayController {
         current_status: EngineStatus,
         active_profile_id: Option<String>,
         profiles: Option<Vec<TrayProfileEntry>>,
+        modified_power_plan: Option<String>,
     ) {
         if let Ok(mut guard) = self.language.lock() {
             *guard = lang;
@@ -184,23 +233,25 @@ impl TrayController {
                 &current_status,
                 active_profile_id.as_deref(),
                 profiles.as_deref(),
+                modified_power_plan.as_deref(),
             );
         });
     }
 
-    /// Synchronizes tray menu labels and tooltip to `status` using cached profile metadata.
-    /// Must be called off the main thread.
-    pub fn sync(&self, status: &EngineStatus) {
-        self.sync_state(status, None, None);
+    /// Synchronizes tray menu labels and tooltip to `status` and power-plan state using cached
+    /// profile metadata. Must be called off the main thread.
+    pub fn sync(&self, status: &EngineStatus, modified_power_plan: Option<&str>) {
+        self.sync_state(status, None, None, modified_power_plan);
     }
 
-    /// Synchronizes tray menu labels, active profile indicator, and profile submenu items.
-    /// Must be called off the main thread.
+    /// Synchronizes tray menu labels, active profile indicator, power-plan status, and profile
+    /// submenu items. Must be called off the main thread.
     pub fn sync_state(
         &self,
         status: &EngineStatus,
         active_profile_id: Option<&str>,
         profiles: Option<&[TrayProfileEntry]>,
+        modified_power_plan: Option<&str>,
     ) {
         if self.exiting.load(Ordering::SeqCst) {
             return;
@@ -240,7 +291,7 @@ impl TrayController {
             .map(|p| localized_profile_name(lang, p))
             .unwrap_or_else(|| active_id.clone());
 
-        let labels = tray_labels(lang, status, &active_label);
+        let labels = tray_labels(lang, status, &active_label, modified_power_plan);
 
         if self.exiting.load(Ordering::SeqCst) {
             return;
@@ -249,6 +300,7 @@ impl TrayController {
         let _ = self
             .active_profile_item
             .set_text(&labels.active_profile_line);
+        let _ = self.power_plan_item.set_text(&labels.power_plan_line);
         let _ = self
             .profiles_submenu
             .set_text(&labels.profiles_submenu_label);
@@ -326,7 +378,12 @@ pub fn setup_tray(
         .map(|p| localized_profile_name(TrayLanguage::En, p))
         .unwrap_or_else(|| initial_active_profile_id.clone());
 
-    let initial = tray_labels(TrayLanguage::En, &EngineStatus::Stopped, &active_label);
+    let initial = tray_labels(
+        TrayLanguage::En,
+        &EngineStatus::Stopped,
+        &active_label,
+        None,
+    );
 
     let status_item = MenuItem::with_id(
         app,
@@ -339,6 +396,13 @@ pub fn setup_tray(
         app,
         TRAY_ID_ACTIVE_PROFILE,
         &initial.active_profile_line,
+        false,
+        None::<&str>,
+    )?;
+    let power_plan_item = MenuItem::with_id(
+        app,
+        TRAY_ID_POWER_PLAN,
+        &initial.power_plan_line,
         false,
         None::<&str>,
     )?;
@@ -385,6 +449,7 @@ pub fn setup_tray(
         &[
             &status_item,
             &active_profile_item,
+            &power_plan_item,
             &sep1,
             &profiles_submenu,
             &sep2,
@@ -482,6 +547,7 @@ pub fn setup_tray(
         tray,
         status_item,
         active_profile_item,
+        power_plan_item,
         profiles_submenu,
         toggle_item,
         open_item,
@@ -500,9 +566,10 @@ mod tests {
 
     #[test]
     fn tray_labels_localize_english_and_spanish_states_and_profiles() {
-        let stopped_en = tray_labels(TrayLanguage::En, &EngineStatus::Stopped, "Fast");
+        let stopped_en = tray_labels(TrayLanguage::En, &EngineStatus::Stopped, "Fast", None);
         assert_eq!(stopped_en.status_line, "Engine: Stopped");
         assert_eq!(stopped_en.active_profile_line, "Profile: Fast");
+        assert_eq!(stopped_en.power_plan_line, "Power plan: Unchanged");
         assert_eq!(stopped_en.profiles_submenu_label, "Switch Profile");
         assert_eq!(stopped_en.toggle_label, "Start Engine");
         assert_eq!(stopped_en.open_label, "Open Window");
@@ -512,18 +579,49 @@ mod tests {
             pid: Some(1234),
             endpoint: "http://127.0.0.1:8080".to_owned(),
         };
-        let running_es = tray_labels(TrayLanguage::Es, &running, "Contexto largo");
+        let running_es = tray_labels(
+            TrayLanguage::Es,
+            &running,
+            "Contexto largo",
+            Some("Alto rendimiento"),
+        );
         assert_eq!(
             running_es.status_line,
             "Motor: Activo (http://127.0.0.1:8080)"
         );
         assert_eq!(running_es.active_profile_line, "Perfil: Contexto largo");
+        assert!(running_es.power_plan_line.contains("Alto rendimiento"));
+        assert!(running_es.power_plan_line.contains("modificado"));
         assert_eq!(running_es.profiles_submenu_label, "Cambiar perfil");
         assert_eq!(running_es.toggle_label, "Detener motor");
         assert_eq!(running_es.open_label, "Abrir ventana");
         assert_eq!(running_es.quit_label, "Salir de SpeedIA");
         assert!(running_es.tooltip.contains("SpeedIA"));
         assert!(running_es.tooltip.contains("Contexto largo"));
+        assert!(
+            running_es
+                .tooltip
+                .contains("Plan modificado: Alto rendimiento")
+        );
+        assert!(running_es.tooltip.chars().count() <= 120);
+
+        let running_en = tray_labels(TrayLanguage::En, &running, "Fast", Some("High performance"));
+        assert!(running_en.power_plan_line.contains("High performance"));
+        assert!(running_en.power_plan_line.contains("modified"));
+        assert!(
+            running_en
+                .tooltip
+                .contains("Power plan modified: High performance")
+        );
+        assert!(running_en.tooltip.chars().count() <= 120);
+
+        let long_tooltip = tray_labels(
+            TrayLanguage::En,
+            &running,
+            &"VeryLongProfileName".repeat(5),
+            Some("Ultimate High Performance Custom Plan Name"),
+        );
+        assert!(long_tooltip.tooltip.chars().count() <= 120);
 
         let builtin = TrayProfileEntry {
             id: BUILTIN_PROFILE_LIGHTWEIGHT_ID.to_owned(),

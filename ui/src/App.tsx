@@ -42,6 +42,7 @@ import {
   formatTokens,
   sanitizeDisplayText,
 } from "./utils/format";
+import { getActiveModifiedPowerPlan } from "./utils/safety";
 
 type AppMode = "simple" | "advanced";
 
@@ -848,6 +849,17 @@ function App() {
   };
 
   const unknownText = t("common.unknown");
+  const engineActive =
+    snapshot !== null &&
+    (snapshot.status.state === "starting" ||
+      snapshot.status.state === "running" ||
+      snapshot.status.state === "unhealthy");
+  const activeEndpoint =
+    snapshot?.status.state === "running" ? snapshot.status.endpoint : null;
+  const modifiedPowerPlan = useMemo(
+    () => getActiveModifiedPowerPlan(safety),
+    [safety],
+  );
 
   return (
     <main className="app-shell">
@@ -900,6 +912,53 @@ function App() {
           </div>
         </div>
       </header>
+
+      {(engineActive || modifiedPowerPlan !== null) && (
+        <section className="active-session-banner" role="status">
+          <div className="recovery-banner-header">
+            <div className="badge-row">
+              {engineActive && (
+                <span className="badge badge-ok">
+                  {activeEndpoint
+                    ? t("safety.activeBannerEngineEndpoint", {
+                        endpoint: sanitizeDisplayText(activeEndpoint),
+                      })
+                    : t("safety.activeBannerEngineActive")}
+                </span>
+              )}
+              {modifiedPowerPlan !== null && (
+                <span className="badge badge-warn">
+                  {t("safety.activeBannerPowerModifiedBadge", {
+                    plan: sanitizeDisplayText(modifiedPowerPlan.appliedName),
+                  })}
+                </span>
+              )}
+            </div>
+            {engineActive && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleStop()}
+              >
+                {t("engine.stop")}
+              </button>
+            )}
+          </div>
+          {engineActive && safety?.supports_tray && (
+            <p className="recovery-banner-body">
+              {t("safety.activeBannerTrayNote")}
+            </p>
+          )}
+          {modifiedPowerPlan !== null && (
+            <p className="recovery-banner-body">
+              {t("safety.activeBannerPowerModifiedNote", {
+                applied: sanitizeDisplayText(modifiedPowerPlan.appliedName),
+                original: sanitizeDisplayText(modifiedPowerPlan.originalName),
+              })}
+            </p>
+          )}
+        </section>
+      )}
 
       {safety?.last_recovery?.found_pending_entries &&
         !safety.recovery_dismissed && (
@@ -1684,12 +1743,7 @@ function App() {
 
           <SystemSafetyPanel
             safety={safety}
-            engineActive={
-              snapshot !== null &&
-              (snapshot.status.state === "starting" ||
-                snapshot.status.state === "running" ||
-                snapshot.status.state === "unhealthy")
-            }
+            engineActive={engineActive}
             onSafetyChange={setSafety}
             onRefresh={loadSafety}
           />

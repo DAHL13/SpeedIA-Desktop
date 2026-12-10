@@ -219,6 +219,11 @@
     "journalCorruptDetail": "No se pudo leer restore.json: {{error}}",
     "journalPendingCount": "{{count}} restauración(es) pendiente(s)",
     "journalPathLabel": "Archivo de journal",
+    "activeBannerEngineActive": "Motor activo",
+    "activeBannerEngineEndpoint": "Motor activo ({{endpoint}})",
+    "activeBannerPowerModifiedBadge": "Plan de energía modificado: {{plan}}",
+    "activeBannerTrayNote": "Cerrar esta ventana oculta SpeedIA en la bandeja del sistema mientras el motor sigue activo. Detén el motor o elige «Salir de SpeedIA» en la bandeja para cerrar todo.",
+    "activeBannerPowerModifiedNote": "El plan de energía de Windows está temporalmente en «{{applied}}» (original: «{{original}}») y se restaurará automáticamente al detener el motor o salir de SpeedIA.",
     "controlsHeading": "Controles de ajuste y dry-run",
     "priorityLabel": "Prioridad del proceso del motor",
     "priority": {

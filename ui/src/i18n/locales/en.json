@@ -219,6 +219,11 @@
     "journalCorruptDetail": "Could not read restore.json: {{error}}",
     "journalPendingCount": "{{count}} pending restoration(s)",
     "journalPathLabel": "Journal file",
+    "activeBannerEngineActive": "Engine active",
+    "activeBannerEngineEndpoint": "Engine active ({{endpoint}})",
+    "activeBannerPowerModifiedBadge": "Power plan modified: {{plan}}",
+    "activeBannerTrayNote": "Closing this window minimizes SpeedIA to the system tray while keeping the engine running. Stop the engine or choose Quit SpeedIA from the tray to exit completely.",
+    "activeBannerPowerModifiedNote": "Windows power plan is temporarily set to '{{applied}}' (original: '{{original}}') and will be restored automatically when you stop the engine or quit SpeedIA.",
     "controlsHeading": "Tuning & Dry-Run Controls",
     "priorityLabel": "Engine process priority",
     "priority": {
