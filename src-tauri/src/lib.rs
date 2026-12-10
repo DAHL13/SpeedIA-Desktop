@@ -31,7 +31,7 @@ use speedia_engine::{
     LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
     accept_installed_engine, discover_engines, discover_llama_binary,
     discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
-    load_settings, probe_engine_devices, probe_engine_devices_for_paths,
+    load_settings_or_quarantine, probe_engine_devices, probe_engine_devices_for_paths,
     resolve_active_server_binary, resolve_server_binary, run_autotune_with_engine, save_settings,
     server_exe_name, validate_asset_name, validate_local_path, validate_release_tag,
 };
@@ -58,10 +58,38 @@ pub struct AppEngineState {
     pub download_lock: Arc<Mutex<()>>,
 }
 
+fn load_settings_checked(paths: &SpeediaPaths) -> EngineSettings {
+    load_settings_or_quarantine(paths).0
+}
+
+fn load_profiles_checked(paths: &SpeediaPaths) -> ProfileStore {
+    let (store, warning) = ProfileStore::load_or_quarantine(&paths.profiles_path());
+    if let Some((_, msg)) = warning {
+        tracing::warn!("{msg}");
+    }
+    store
+}
+
+fn load_bench_cache_checked(paths: &SpeediaPaths) -> BenchCacheStore {
+    let (store, warning) = BenchCacheStore::load_or_quarantine(&paths.bench_cache_path());
+    if let Some(msg) = warning {
+        tracing::warn!("{msg}");
+    }
+    store
+}
+
+fn load_checkpoint_checked(paths: &SpeediaPaths) -> Option<TunerCheckpoint> {
+    let (cp, warning) = TunerCheckpoint::load_or_quarantine(&paths.tuner_checkpoint_path());
+    if let Some(msg) = warning {
+        tracing::warn!("{msg}");
+    }
+    cp
+}
+
 impl AppEngineState {
     /// Creates an [`AppEngineState`] with a custom [`Platform`] (used for startup and tests).
     pub fn with_platform(paths: SpeediaPaths, platform: Arc<dyn Platform>) -> Self {
-        let settings = load_settings(&paths).unwrap_or_default();
+        let settings = load_settings_checked(&paths);
         let system_guard = Arc::new(SystemGuard::new(
             paths.restore_journal_path(),
             Arc::clone(&platform),
@@ -460,9 +488,8 @@ pub fn build_profile_catalog_for_state(
     model_path: Option<&Path>,
     binary_path: Option<&Path>,
 ) -> Result<ProfileCatalogResponse, String> {
-    let store = ProfileStore::load_from_path(&state.paths.profiles_path())
-        .map_err(|err| err.to_string())?;
-    let settings = load_settings(&state.paths).unwrap_or_default();
+    let store = load_profiles_checked(&state.paths);
+    let settings = load_settings_checked(&state.paths);
 
     let model = match model_path {
         Some(p) if !p.as_os_str().is_empty() => {
@@ -548,9 +575,8 @@ fn resolve_profile_launch_config(
     model_path: &Path,
     binary_path: &Path,
 ) -> Result<EngineConfig, String> {
-    let store = ProfileStore::load_from_path(&state.paths.profiles_path())
-        .map_err(|err| err.to_string())?;
-    let settings = load_settings(&state.paths).unwrap_or_default();
+    let store = load_profiles_checked(&state.paths);
+    let settings = load_settings_checked(&state.paths);
     let canonical_id = if let Some(goal) = builtin_goal_for_id(profile_id) {
         builtin_id_for_goal(goal).to_owned()
     } else {
@@ -624,9 +650,7 @@ fn lifecycle_options_from_settings(
 /// Switches the active profile from the system tray menu, restarting an active engine if running.
 pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profile_id: &str) {
     let state = app_handle.state::<AppEngineState>();
-    let Ok(mut store) = ProfileStore::load_from_path(&state.paths.profiles_path()) else {
-        return;
-    };
+    let mut store = load_profiles_checked(&state.paths);
     let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
         builtin_id_for_goal(goal).to_owned()
     } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
@@ -650,7 +674,7 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
             (snap.binary_path.as_deref(), snap.active_model.as_deref())
         && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
     {
-        let settings = load_settings(&state.paths).unwrap_or_default();
+        let settings = load_settings_checked(&state.paths);
         let options = lifecycle_options_from_settings(&settings, &state.system_guard);
         if state.manager.start(bin, cfg, options).is_ok() {
             restarted = true;
@@ -679,14 +703,14 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
 /// Launches the engine from the system tray using the last used model and active profile.
 pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>) -> bool {
     let state = app_handle.state::<AppEngineState>();
-    let settings = load_settings(&state.paths).unwrap_or_default();
+    let settings = load_settings_checked(&state.paths);
     let Some(model_path) = settings.last_model_path.as_ref().filter(|p| p.is_file()) else {
         return false;
     };
     let Ok(bin) = resolve_active_server_binary(&state.paths, None) else {
         return false;
     };
-    let store = ProfileStore::load_from_path(&state.paths.profiles_path()).unwrap_or_default();
+    let store = load_profiles_checked(&state.paths);
     let active_id = store.resolve_active_profile_id();
     let Ok(cfg) = resolve_profile_launch_config(&state, &active_id, model_path, &bin) else {
         return false;
@@ -727,7 +751,7 @@ async fn list_engines(
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let settings = load_settings(&paths).unwrap_or_default();
+        let settings = load_settings_checked(&paths);
         let engines = discover_engines(&paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
@@ -763,7 +787,7 @@ async fn select_engine(
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut settings = load_settings(&paths).unwrap_or_default();
+        let mut settings = load_settings_checked(&paths);
         let trimmed_id = selected_id
             .as_deref()
             .map(str::trim)
@@ -812,7 +836,7 @@ async fn pick_custom_engine_binary(
                 server_exe_name()
             )
         })?;
-        let mut settings = load_settings(&paths).unwrap_or_default();
+        let mut settings = load_settings_checked(&paths);
         settings.custom_binary_path = Some(resolved);
         settings.selected_engine_id = Some("custom:user".to_owned());
         save_settings(&paths, &settings).map_err(|err| err.to_string())?;
@@ -829,7 +853,7 @@ async fn clear_custom_engine_path(
 ) -> Result<EngineListResponse, String> {
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut settings = load_settings(&paths).unwrap_or_default();
+        let mut settings = load_settings_checked(&paths);
         settings.custom_binary_path = None;
         if settings.selected_engine_id.as_deref() == Some("custom:user") {
             settings.selected_engine_id = None;
@@ -920,7 +944,7 @@ async fn download_llama_release(
         };
 
         let entry = download_and_install_asset(&paths, &option).map_err(|err| err.to_string())?;
-        let mut settings = load_settings(&paths).unwrap_or_default();
+        let mut settings = load_settings_checked(&paths);
         settings.selected_engine_id = Some(entry.id.clone());
         let _ = save_settings(&paths, &settings);
         Ok(entry)
@@ -985,7 +1009,7 @@ fn start_engine_blocking(
     validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
     let bin = resolve_active_server_binary(paths, None).map_err(|e| e.to_string())?;
 
-    let mut settings = load_settings(paths).unwrap_or_default();
+    let mut settings = load_settings_checked(paths);
     settings.host = config.host.clone();
     settings.port = config.port;
     settings.idle_timeout_secs = options.idle_timeout_secs;
@@ -1094,7 +1118,7 @@ async fn update_system_safety_settings(
     let paths = state.paths.clone();
     let guard = Arc::clone(&state.system_guard);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut settings = load_settings(&paths).unwrap_or_default();
+        let mut settings = load_settings_checked(&paths);
         settings.switch_power_plan = switch_power_plan;
         settings.process_priority = process_priority;
         settings.system_dry_run = dry_run;
@@ -1149,7 +1173,7 @@ fn clear_dry_run_log(
 fn set_ui_language(state: tauri::State<'_, AppEngineState>, lang: String) {
     let parsed = TrayLanguage::from_code(&lang);
     let status = state.manager.snapshot().status;
-    let store = ProfileStore::load_from_path(&state.paths.profiles_path()).unwrap_or_default();
+    let store = load_profiles_checked(&state.paths);
     let active_id = store.resolve_active_profile_id();
     let entries = tray_entries_from_store(&store);
     if let Ok(guard) = state.tray.lock()
@@ -1189,8 +1213,7 @@ async fn set_active_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let mut store = load_profiles_checked(&temp_state.paths);
         let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
             builtin_id_for_goal(goal).to_owned()
         } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
@@ -1217,7 +1240,7 @@ async fn set_active_profile(
                 (snap.binary_path.as_deref(), snap.active_model.as_deref())
         {
             let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
-            let settings = load_settings(&temp_state.paths).unwrap_or_default();
+            let settings = load_settings_checked(&temp_state.paths);
             let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
             temp_state
                 .manager
@@ -1254,8 +1277,7 @@ async fn save_custom_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let mut store = load_profiles_checked(&temp_state.paths);
         let profile = Profile {
             schema: PROFILE_SCHEMA_V1.to_owned(),
             id: id.unwrap_or_default(),
@@ -1297,8 +1319,7 @@ async fn delete_custom_profile(
     let temp_state = state.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let mut store = load_profiles_checked(&temp_state.paths);
         store
             .delete_custom(&profile_id)
             .map_err(|err| err.to_string())?;
@@ -1384,8 +1405,7 @@ async fn import_profile_json(
             return Err("Profile import file must have a .json extension.".to_owned());
         }
         let imported = Profile::import_from_path(&source_path).map_err(|err| err.to_string())?;
-        let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let mut store = load_profiles_checked(&temp_state.paths);
         let assigned_id = store
             .import_profile(imported)
             .map_err(|err| err.to_string())?;
@@ -1427,8 +1447,7 @@ async fn launch_with_profile(
         }
         validate_ipc_local_path(&model, "model_path")?;
 
-        let mut store = ProfileStore::load_from_path(&temp_state.paths.profiles_path())
-            .map_err(|err| err.to_string())?;
+        let mut store = load_profiles_checked(&temp_state.paths);
         let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
             builtin_id_for_goal(goal).to_owned()
         } else {
@@ -1504,7 +1523,7 @@ fn find_cached_tuner_report(
     model: &ModelInfo,
     engine_version: Option<&str>,
 ) -> Option<TunerReport> {
-    let store = BenchCacheStore::load_from_path(&paths.bench_cache_path()).ok()?;
+    let store = load_bench_cache_checked(paths);
     let probe_key = BenchCacheKey::build(model, engine_version, hardware, false);
     store.find_for_environment(&probe_key).map(|e| {
         let mut rep = e.report.clone();
@@ -1563,28 +1582,25 @@ fn build_tuner_status_snapshot(
     }
     snap.cached_report_available = cached_report_available;
 
-    snap.checkpoint = TunerCheckpoint::load_from_path(&state.paths.tuner_checkpoint_path())
-        .ok()
-        .flatten()
-        .map(|cp| {
-            let compatible = compatible_key
+    snap.checkpoint = load_checkpoint_checked(&state.paths).map(|cp| {
+        let compatible = compatible_key
+            .as_ref()
+            .is_some_and(|k| cp.cache_key.matches_environment(k));
+        TunerCheckpointSummary {
+            model_path: cp.model_path,
+            completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
+            elapsed_secs: cp.elapsed_ms / 1000,
+            best_tg_tps: cp
+                .current_best_measurement
                 .as_ref()
-                .is_some_and(|k| cp.cache_key.matches_environment(k));
-            TunerCheckpointSummary {
-                model_path: cp.model_path,
-                completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
-                elapsed_secs: cp.elapsed_ms / 1000,
-                best_tg_tps: cp
-                    .current_best_measurement
-                    .as_ref()
-                    .map(|m| m.tg_tokens_per_sec),
-                best_pp_tps: cp
-                    .current_best_measurement
-                    .as_ref()
-                    .map(|m| m.pp_tokens_per_sec),
-                compatible,
-            }
-        });
+                .map(|m| m.tg_tokens_per_sec),
+            best_pp_tps: cp
+                .current_best_measurement
+                .as_ref()
+                .map(|m| m.pp_tokens_per_sec),
+            compatible,
+        }
+    });
 
     snap
 }
@@ -1669,7 +1685,7 @@ async fn start_autotune(
             );
         }
 
-        let settings = load_settings(&temp_state.paths).unwrap_or_default();
+        let settings = load_settings_checked(&temp_state.paths);
 
         let run_result: Result<TunerOutcome, String> = (|| {
             let model = read_model_info(Path::new(&trimmed_model)).map_err(|e| e.to_string())?;
@@ -1732,9 +1748,8 @@ async fn start_autotune(
                             .to_owned(),
                     );
                 }
-                if let Ok(mut store) =
-                    ProfileStore::load_from_path(&temp_state.paths.profiles_path())
                 {
+                    let mut store = load_profiles_checked(&temp_state.paths);
                     let active = store.resolve_active_profile_id();
                     let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
                         builtin_id_for_goal(goal).to_owned()
@@ -1837,7 +1852,7 @@ fn clear_bench_cache(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<TunerRuntimeSnapshot, String> {
     let cache_path = state.paths.bench_cache_path();
-    let mut store = BenchCacheStore::load_from_path(&cache_path).unwrap_or_default();
+    let mut store = load_bench_cache_checked(&state.paths);
     store.clear();
     store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
     if let Ok(mut guard) = state.tuner.snapshot.lock() {
@@ -1892,8 +1907,7 @@ pub fn run() {
             let state = app.state::<AppEngineState>();
 
             if state.platform.supports_tray() {
-                let initial_store =
-                    ProfileStore::load_from_path(&state.paths.profiles_path()).unwrap_or_default();
+                let initial_store = load_profiles_checked(&state.paths);
                 let initial_active = initial_store.resolve_active_profile_id();
                 let initial_entries = tray_entries_from_store(&initial_store);
                 match tray::setup_tray(
@@ -2365,7 +2379,7 @@ mod tests {
         );
         assert!(res.is_err());
 
-        let saved = load_settings(&paths).expect("load settings");
+        let saved = speedia_engine::load_settings(&paths).expect("load settings");
         assert_eq!(
             saved.host, "127.0.0.1",
             "unvalidated host must never be persisted to engine.json"
@@ -2472,6 +2486,54 @@ mod tests {
             state.manager.probe_cached(&bin),
             Err(EngineError::NotAccepted { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_state_files_are_quarantined_without_blocking_builtin_profiles() {
+        let root = std::env::temp_dir().join(format!("speedia_h3_08_tauri_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // Write corrupt engine.json and corrupt profiles.json.
+        std::fs::write(paths.engine_settings_path(), "{ invalid json").expect("corrupt settings");
+        std::fs::write(paths.profiles_path(), "{ \"schema\": \"broken\" }")
+            .expect("corrupt profiles");
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        // Built-in profiles still load cleanly instead of failing.
+        let catalog = build_profile_catalog_for_state(&state, None, None)
+            .expect("built-in profiles work even after corrupt profiles.json");
+        assert_eq!(catalog.profiles.len(), 3);
+        assert_eq!(
+            catalog.active_profile_id,
+            speedia_core::profile::BUILTIN_PROFILE_FAST_ID
+        );
+
+        // Corrupt files were quarantined to *.corrupt.*.bak instead of silently discarded.
+        let config_entries: Vec<String> = std::fs::read_dir(&paths.config_dir)
+            .expect("read config dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            config_entries
+                .iter()
+                .any(|n| n.starts_with("engine.json.corrupt.") && n.ends_with(".bak")),
+            "engine.json backup missing: {config_entries:?}"
+        );
+        assert!(
+            config_entries
+                .iter()
+                .any(|n| n.starts_with("profiles.json.corrupt.") && n.ends_with(".bak")),
+            "profiles.json backup missing: {config_entries:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

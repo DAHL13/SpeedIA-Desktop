@@ -18,9 +18,9 @@ pub use bench::{
 };
 pub use discovery::{
     ApprovedEngineBinary, DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings,
-    EngineSource, discover_engines, load_settings, resolve_active_server_binary,
-    resolve_server_binary, save_settings, server_exe_name, validate_local_path,
-    verify_engine_execution_allowed,
+    EngineSource, MAX_ENGINE_SETTINGS_BYTES, MAX_RESTART_ATTEMPTS, discover_engines, load_settings,
+    load_settings_or_quarantine, resolve_active_server_binary, resolve_server_binary,
+    save_settings, server_exe_name, validate_local_path, verify_engine_execution_allowed,
 };
 pub use download::{
     ALLOWED_GITHUB_HOSTS, CompanionAsset, EngineBackend, GithubAsset, GithubRelease,

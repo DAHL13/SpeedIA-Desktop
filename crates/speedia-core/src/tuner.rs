@@ -23,7 +23,18 @@ use crate::profile::{
     BUILTIN_PROFILE_LONG_CONTEXT_ID, BenchResult, PROFILE_SCHEMA_V1, Profile,
 };
 use crate::restore::{ProcessPriority, now_unix_ms};
-use crate::{CoreError, OptimizationGoal, validate_schema};
+use crate::{
+    CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
+};
+
+/// Maximum size permitted when loading `bench_cache.json` (8 MiB).
+pub const MAX_BENCH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of entries retained in `bench_cache.json` (LRU eviction).
+pub const MAX_BENCH_CACHE_ENTRIES: usize = 100;
+
+/// Maximum size permitted when loading `tuner_checkpoint.json` (2 MiB).
+pub const MAX_TUNER_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Versioned schema identifier for persisted [`BenchCacheStore`] (`bench_cache.json`).
 pub const BENCH_CACHE_SCHEMA_V1: &str = "speedia.bench_cache.v1";
@@ -889,24 +900,54 @@ impl BenchCacheStore {
         }
     }
 
-    /// Validates cache schema version.
+    /// Validates cache schema version, digests, finite speeds, and embedded configs/profiles.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, BENCH_CACHE_SCHEMA_V1)?;
+        if self.entries.len() > MAX_BENCH_CACHE_ENTRIES * 4 {
+            return Err(CoreError::Validation(format!(
+                "bench cache contains too many entries ({})",
+                self.entries.len()
+            )));
+        }
         for entry in &self.entries {
-            validate_schema(&entry.report.schema, TUNER_REPORT_SCHEMA_V1)?;
+            if entry.key_digest != entry.key.digest() {
+                return Err(CoreError::Validation(
+                    "bench cache entry key_digest does not match key".to_owned(),
+                ));
+            }
+            validate_tuner_report(&entry.report)?;
         }
         Ok(())
     }
 
-    /// Loads `bench_cache.json` from `path`, returning an empty store when absent.
+    /// Loads `bench_cache.json` from `path` with size bounds, returning an empty store when absent.
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
         if !path.is_file() {
             return Ok(Self::new());
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_BENCH_CACHE_BYTES)?;
         let store: Self = serde_json::from_str(&raw)?;
         store.validate()?;
         Ok(store)
+    }
+
+    /// Loads `bench_cache.json`, quarantining corrupt files to `.corrupt.*.bak` with a warning.
+    pub fn load_or_quarantine(path: &Path) -> (Self, Option<String>) {
+        match Self::load_from_path(path) {
+            Ok(store) => (store, None),
+            Err(err) => {
+                let warning = match quarantine_corrupt_file(path) {
+                    Some(bak) => format!(
+                        "bench_cache.json was unreadable or invalid ({err}); backed up to '{}' and started a clean cache.",
+                        bak.display()
+                    ),
+                    None => format!(
+                        "bench_cache.json was unreadable or invalid ({err}); starting a clean cache."
+                    ),
+                };
+                (Self::new(), Some(warning))
+            }
+        }
     }
 
     /// Atomically persists `bench_cache.json` to `path`.
@@ -934,19 +975,28 @@ impl BenchCacheStore {
         })
     }
 
-    /// Inserts or updates a cache entry for `report`.
+    /// Inserts or updates a cache entry for `report`, evicting oldest entries beyond [`MAX_BENCH_CACHE_ENTRIES`].
     pub fn upsert(&mut self, key: BenchCacheKey, report: TunerReport) {
         let digest = key.digest();
         let entry = BenchCacheEntry {
-            key,
+            key: key.clone(),
             key_digest: digest.clone(),
             created_at_unix_ms: now_unix_ms(),
             report,
         };
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.key_digest == digest) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.key_digest == digest && e.key == key)
+        {
             *existing = entry;
         } else {
             self.entries.push(entry);
+        }
+        if self.entries.len() > MAX_BENCH_CACHE_ENTRIES {
+            self.entries
+                .sort_by_key(|a| std::cmp::Reverse(a.created_at_unix_ms));
+            self.entries.truncate(MAX_BENCH_CACHE_ENTRIES);
         }
     }
 
@@ -1071,20 +1121,56 @@ pub struct TunerCheckpoint {
 }
 
 impl TunerCheckpoint {
-    /// Validates the checkpoint schema.
+    /// Validates checkpoint schema, embedded configs, and finite positive speeds.
     pub fn validate(&self) -> Result<(), CoreError> {
-        validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V1)
+        validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V1)?;
+        if let Some(cfg) = &self.baseline_config {
+            cfg.validate_parameters()?;
+        }
+        if let Some(cfg) = &self.current_best_config {
+            cfg.validate_parameters()?;
+        }
+        if let Some(meas) = &self.baseline_measurement {
+            validate_bench_measurement(meas)?;
+        }
+        if let Some(meas) = &self.current_best_measurement {
+            validate_bench_measurement(meas)?;
+        }
+        for trial in &self.completed_trials {
+            trial.config.validate_parameters()?;
+            if let Some(meas) = &trial.measurement {
+                validate_bench_measurement(meas)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Loads `tuner_checkpoint.json` if present.
+    /// Loads `tuner_checkpoint.json` if present, enforcing size bounds and full validation.
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, CoreError> {
         if !path.is_file() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_TUNER_CHECKPOINT_BYTES)?;
         let cp: Self = serde_json::from_str(&raw)?;
         cp.validate()?;
         Ok(Some(cp))
+    }
+
+    /// Loads `tuner_checkpoint.json`, quarantining corrupt files to `.corrupt.*.bak`.
+    pub fn load_or_quarantine(path: &Path) -> (Option<Self>, Option<String>) {
+        match Self::load_from_path(path) {
+            Ok(cp) => (cp, None),
+            Err(err) => {
+                let warning = match quarantine_corrupt_file(path) {
+                    Some(bak) => format!(
+                        "tuner_checkpoint.json was unreadable or invalid ({err}); backed up to '{}'.",
+                        bak.display()
+                    ),
+                    None => format!("tuner_checkpoint.json was unreadable or invalid ({err})."),
+                };
+                (None, Some(warning))
+            }
+        }
     }
 
     /// Atomically persists the checkpoint to `path`.
@@ -1220,41 +1306,46 @@ where
     );
 
     // 1. Check cache unless forced or resuming.
+    let mut initial_warnings: Vec<String> = Vec::new();
     if !input.options.force_rerun
         && !input.options.resume
         && let Some(cache_path) = input.cache_path.as_deref()
-        && let Ok(store) = BenchCacheStore::load_from_path(cache_path)
-        && let Some(entry) = store.find(&cache_key)
     {
-        let mut cached = entry.report.clone();
-        cached.from_cache = true;
-        cached.selected_goal = input.options.goal;
-        if let Some(matched_profile) = cached
-            .profiles
-            .iter()
-            .find(|p| p.profile.goal == input.options.goal)
-        {
-            cached.chosen_config = matched_profile.profile.config.clone();
-            if let Some(br) = &matched_profile.profile.bench_result {
-                cached.chosen_pp_tps = br.pp_tokens_per_sec;
-                cached.chosen_tg_tps = br.tg_tokens_per_sec;
-            }
+        let (store, warn) = BenchCacheStore::load_or_quarantine(cache_path);
+        if let Some(msg) = warn {
+            initial_warnings.push(msg);
         }
-        on_progress(TunerProgressEvent {
-            phase: TunerStep::Completed,
-            completed_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
-            estimated_total_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
-            percent: 100.0,
-            elapsed_secs: cached.elapsed_ms / 1000,
-            budget_secs: input.options.time_budget_secs,
-            current_candidate_label: "Loaded from cache".to_owned(),
-            baseline_tg: Some(cached.baseline_tg_tps),
-            best_tg: Some(cached.chosen_tg_tps),
-            best_pp: Some(cached.chosen_pp_tps),
-            last_trial: cached.trials.last().cloned(),
-            resumed_from_checkpoint: false,
-        });
-        return Ok(TunerOutcome::Completed(Box::new(cached)));
+        if let Some(entry) = store.find(&cache_key) {
+            let mut cached = entry.report.clone();
+            cached.from_cache = true;
+            cached.selected_goal = input.options.goal;
+            if let Some(matched_profile) = cached
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == input.options.goal)
+            {
+                cached.chosen_config = matched_profile.profile.config.clone();
+                if let Some(br) = &matched_profile.profile.bench_result {
+                    cached.chosen_pp_tps = br.pp_tokens_per_sec;
+                    cached.chosen_tg_tps = br.tg_tokens_per_sec;
+                }
+            }
+            on_progress(TunerProgressEvent {
+                phase: TunerStep::Completed,
+                completed_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
+                estimated_total_trials: u32::try_from(cached.trials.len()).unwrap_or(0),
+                percent: 100.0,
+                elapsed_secs: cached.elapsed_ms / 1000,
+                budget_secs: input.options.time_budget_secs,
+                current_candidate_label: "Loaded from cache".to_owned(),
+                baseline_tg: Some(cached.baseline_tg_tps),
+                best_tg: Some(cached.chosen_tg_tps),
+                best_pp: Some(cached.chosen_pp_tps),
+                last_trial: cached.trials.last().cloned(),
+                resumed_from_checkpoint: false,
+            });
+            return Ok(TunerOutcome::Completed(Box::new(cached)));
+        }
     }
 
     let workload = BenchWorkload::for_hardware(input.hardware, &input.options);
@@ -1312,12 +1403,22 @@ where
 
     // 2. Resume checkpoint if requested & compatible.
     let mut resumed_from_checkpoint = false;
-    let mut cp = if input.options.resume
+    let loaded_cp = if input.options.resume
         && let Some(cp_path) = input.checkpoint_path.as_deref()
-        && let Some(loaded) = TunerCheckpoint::load_from_path(cp_path)?
+    {
+        let (maybe_cp, warn) = TunerCheckpoint::load_or_quarantine(cp_path);
+        if let Some(msg) = warn {
+            initial_warnings.push(msg);
+        }
+        maybe_cp
+    } else {
+        None
+    };
+    let mut cp = if let Some(mut loaded) = loaded_cp
         && loaded.cache_key == cache_key
     {
         resumed_from_checkpoint = true;
+        loaded.warnings.extend(initial_warnings);
         loaded
     } else {
         let now = now_unix_ms();
@@ -1338,7 +1439,7 @@ where
             completed_trials: Vec::new(),
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,
-            warnings: Vec::new(),
+            warnings: initial_warnings,
         }
     };
 
@@ -2051,7 +2152,7 @@ where
         &profiles,
     );
 
-    let report = TunerReport {
+    let mut report = TunerReport {
         schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
         cache_key: cache_key.clone(),
         cache_key_digest: cache_key.digest(),
@@ -2088,7 +2189,10 @@ where
 
     if !budget_exhausted {
         if let Some(cache_path) = input.cache_path.as_deref() {
-            let mut store = BenchCacheStore::load_from_path(cache_path).unwrap_or_default();
+            let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
+            if let Some(warn) = quarantine_warn {
+                report.warnings.push(warn);
+            }
             store.upsert(cache_key, report.clone());
             store.save_to_path(cache_path)?;
         }
@@ -2524,6 +2628,47 @@ fn config_bench_signature(cfg: &EngineConfig) -> String {
         cfg.mlock,
         cfg.n_cpu_moe
     )
+}
+
+fn validate_positive_speed(value: f64, label: &str) -> Result<(), CoreError> {
+    if value.is_finite() && value > 0.0 {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(format!(
+            "{label} must be finite and > 0.0, got {value}"
+        )))
+    }
+}
+
+fn validate_bench_measurement(meas: &BenchMeasurement) -> Result<(), CoreError> {
+    validate_positive_speed(meas.tg_tokens_per_sec, "tg_tokens_per_sec")?;
+    validate_positive_speed(meas.pp_tokens_per_sec, "pp_tokens_per_sec")?;
+    Ok(())
+}
+
+fn validate_tuner_report(report: &TunerReport) -> Result<(), CoreError> {
+    validate_schema(&report.schema, TUNER_REPORT_SCHEMA_V1)?;
+    if report.cache_key_digest != report.cache_key.digest() {
+        return Err(CoreError::Validation(
+            "tuner report cache_key_digest does not match cache_key".to_owned(),
+        ));
+    }
+    report.baseline_config.validate_parameters()?;
+    report.chosen_config.validate_parameters()?;
+    validate_positive_speed(report.baseline_pp_tps, "baseline_pp_tps")?;
+    validate_positive_speed(report.baseline_tg_tps, "baseline_tg_tps")?;
+    validate_positive_speed(report.chosen_pp_tps, "chosen_pp_tps")?;
+    validate_positive_speed(report.chosen_tg_tps, "chosen_tg_tps")?;
+    for tuned in &report.profiles {
+        tuned.profile.validate()?;
+    }
+    for trial in &report.trials {
+        trial.config.validate_parameters()?;
+        if let Some(meas) = &trial.measurement {
+            validate_bench_measurement(meas)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -3038,5 +3183,90 @@ usage: llama-bench.exe [options]
         };
         assert!(report.heuristic_was_already_best);
         assert_eq!(report.tg_improvement_percent, 0.0);
+    }
+
+    #[test]
+    fn bench_cache_and_checkpoint_validate_configs_speeds_and_size_bounds() {
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let key = BenchCacheKey::build(&model, Some("b13091"), &hw, false);
+
+        // Invalid EngineConfig (host 0.0.0.0) inside BenchCacheStore must fail validate().
+        let mut bad_cfg = EngineConfig::new("m.gguf");
+        bad_cfg.host = "0.0.0.0".to_owned();
+        let bad_report = TunerReport {
+            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: key.clone(),
+            cache_key_digest: key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "Demo".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("b13091".to_owned()),
+            power_state: Some(PowerState::Ac),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 100,
+            baseline_config: bad_cfg.clone(),
+            baseline_pp_tps: 100.0,
+            baseline_tg_tps: 30.0,
+            chosen_config: bad_cfg.clone(),
+            chosen_pp_tps: 100.0,
+            chosen_tg_tps: 30.0,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            heuristic_was_already_best: true,
+            profiles: Vec::new(),
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut cache = BenchCacheStore::new();
+        cache.upsert(key.clone(), bad_report);
+        assert!(
+            cache.validate().is_err(),
+            "BenchCacheStore with invalid host config must fail validation"
+        );
+
+        // Checkpoint with invalid baseline_config or non-positive speed must fail validate().
+        let bad_cp = TunerCheckpoint {
+            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            cache_key: key,
+            model_path: "m.gguf".to_owned(),
+            binary_path: "llama-bench".to_owned(),
+            options: TunerOptions::default(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            elapsed_ms: 10,
+            baseline_config: Some(bad_cfg.clone()),
+            baseline_measurement: Some(BenchMeasurement {
+                pp_tokens_per_sec: 100.0,
+                tg_tokens_per_sec: -5.0,
+                pp_samples: vec![100.0],
+                tg_samples: vec![-5.0],
+                repetitions: 1,
+                n_prompt: 512,
+                n_gen: 128,
+                warmup_discarded: true,
+                elapsed_ms: 10,
+                throttling_detected: false,
+                build_number: None,
+                build_commit: None,
+                backends: None,
+            }),
+            current_best_config: Some(bad_cfg),
+            current_best_measurement: None,
+            current_step_index: 0,
+            completed_trials: Vec::new(),
+            tested_signatures: Vec::new(),
+            oom_ngl_ceiling: None,
+            warnings: Vec::new(),
+        };
+        assert!(
+            bad_cp.validate().is_err(),
+            "TunerCheckpoint with invalid config/speed must fail validation"
+        );
     }
 }

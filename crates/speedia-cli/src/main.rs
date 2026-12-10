@@ -28,7 +28,7 @@ use speedia_engine::{
     AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
     LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
     discover_engines, discover_llama_binary_for_paths, download_and_install_asset,
-    fetch_llama_release_catalog, load_settings, probe_engine_devices_approved,
+    fetch_llama_release_catalog, load_settings_or_quarantine, probe_engine_devices_approved,
     probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
     run_autotune_with_engine, select_asset_for_backend,
 };
@@ -616,6 +616,22 @@ fn resolve_profile_config_by_id(
         .ok_or_else(|| format!("profile '{id_or_shorthand}' not found"))
 }
 
+fn load_cli_settings(paths: &SpeediaPaths) -> speedia_engine::EngineSettings {
+    let (settings, warning) = load_settings_or_quarantine(paths);
+    if let Some(msg) = warning {
+        eprintln!("Warning: {msg}");
+    }
+    settings
+}
+
+fn load_cli_profiles(paths: &SpeediaPaths) -> ProfileStore {
+    let (store, warning) = ProfileStore::load_or_quarantine(&paths.profiles_path());
+    if let Some((_, msg)) = warning {
+        eprintln!("Warning: {msg}");
+    }
+    store
+}
+
 fn handle_profile_command(action: ProfileCommand) -> ExitCode {
     let Ok(paths) = resolve_cli_paths() else {
         return ExitCode::FAILURE;
@@ -626,14 +642,8 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
             engine_bin,
             json,
         } => {
-            let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Failed to load profiles: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let settings = load_settings(&paths).unwrap_or_default();
+            let store = load_cli_profiles(&paths);
+            let settings = load_cli_settings(&paths);
             let model_info = match model.as_deref() {
                 Some(path) => match read_model_info(path) {
                     Ok(m) => Some(m),
@@ -723,7 +733,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let settings = load_settings(&paths).unwrap_or_default();
+            let settings = load_cli_settings(&paths);
             let hardware = gather_hardware(engine_bin.as_deref());
             let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
             let result: HeuristicResult = suggest_config(
@@ -763,13 +773,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
             ExitCode::SUCCESS
         }
         ProfileCommand::Use { id } => {
-            let mut store = match ProfileStore::load_from_path(&paths.profiles_path()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Failed to load profiles: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let mut store = load_cli_profiles(&paths);
             let canonical = if let Some(goal) = builtin_goal_for_id(&id) {
                 speedia_core::profile::builtin_id_for_goal(goal).to_owned()
             } else if store.custom_profiles.iter().any(|p| p.id == id) {
@@ -792,14 +796,8 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
             model,
             engine_bin,
         } => {
-            let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Failed to load profiles: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let settings = load_settings(&paths).unwrap_or_default();
+            let store = load_cli_profiles(&paths);
+            let settings = load_cli_settings(&paths);
             let model_info = match model.as_deref() {
                 Some(path) => match read_model_info(path) {
                     Ok(m) => Some(m),
@@ -846,13 +844,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut store = match ProfileStore::load_from_path(&paths.profiles_path()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Failed to load profiles: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let mut store = load_cli_profiles(&paths);
             let assigned_id = match store.import_profile(profile) {
                 Ok(id) => id,
                 Err(err) => {
@@ -973,7 +965,7 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
     };
     match action {
         EngineCommand::List { json } => {
-            let settings = load_settings(&paths).unwrap_or_default();
+            let settings = load_cli_settings(&paths);
             let engines = discover_engines(&paths, &settings);
             if json {
                 match serde_json::to_string_pretty(&engines) {
@@ -1202,13 +1194,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
 
     let kv = args.kv_type.map(KvCacheType::from);
     let mut config = if let Some(ref profile_id) = args.profile {
-        let store = match ProfileStore::load_from_path(&paths.profiles_path()) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Failed to load profiles: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let store = load_cli_profiles(&paths);
         let model_info = match read_model_info(&args.model) {
             Ok(m) => m,
             Err(err) => {
@@ -1216,7 +1202,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let settings = load_settings(&paths).unwrap_or_default();
+        let settings = load_cli_settings(&paths);
         let hardware = gather_hardware(args.engine_bin.as_deref());
         let supported = probe_llama_server_for_paths(&paths, &binary)
             .ok()
@@ -1675,7 +1661,7 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
         }
     };
 
-    let settings = load_settings(&paths).unwrap_or_default();
+    let settings = load_cli_settings(&paths);
     let hardware = gather_hardware(args.bench_bin.as_deref());
     let supported_server_flags = resolve_supported_flags(&paths, args.bench_bin.as_deref());
 

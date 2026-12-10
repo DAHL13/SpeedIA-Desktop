@@ -13,7 +13,50 @@ pub mod tuner;
 
 pub use error::CoreError;
 
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
+
+static QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Reads a UTF-8 file from disk while enforcing a strict upper bound of `max_bytes`.
+pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CoreError> {
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(CoreError::Validation(format!(
+            "file '{}' exceeds maximum allowed size of {} bytes",
+            path.display(),
+            max_bytes
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        CoreError::Validation(format!(
+            "file '{}' is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Moves a corrupt state file aside to `<path>.corrupt.<ts>.<pid>.<n>.bak` so evidence
+/// is preserved instead of silently overwritten.
+pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let ts = restore::now_unix_ms();
+    let seq = QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut os_name = path.as_os_str().to_os_string();
+    os_name.push(format!(".corrupt.{ts}.{}.{seq}.bak", std::process::id()));
+    let backup = PathBuf::from(os_name);
+    std::fs::rename(path, &backup).ok()?;
+    Some(backup)
+}
 
 /// Application display name.
 pub const APP_NAME: &str = "SpeedIA";

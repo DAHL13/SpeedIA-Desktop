@@ -22,7 +22,8 @@ use speedia_core::tuner::{
 
 use crate::EngineError;
 use crate::discovery::{
-    ApprovedEngineBinary, discover_engines, load_settings, resolve_active_server_binary,
+    ApprovedEngineBinary, discover_engines, load_settings_or_quarantine,
+    resolve_active_server_binary,
 };
 use crate::job_object::ProcessJobGuard;
 use crate::paths::SpeediaPaths;
@@ -62,7 +63,7 @@ pub fn resolve_approved_bench_binary(
         let from_discovered = if from_active.is_some() {
             from_active
         } else {
-            let settings = load_settings(paths).unwrap_or_default();
+            let (settings, _) = load_settings_or_quarantine(paths);
             discover_engines(paths, &settings)
                 .into_iter()
                 .filter(|e| e.accepted)

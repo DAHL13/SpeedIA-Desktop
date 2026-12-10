@@ -9,7 +9,7 @@ use speedia_core::engine_config::{SupportedFlags, parse_llama_help, parse_llama_
 use speedia_core::hardware::{EngineDeviceInfo, parse_llama_list_devices};
 
 use crate::EngineError;
-use crate::discovery::{ApprovedEngineBinary, discover_engines, load_settings};
+use crate::discovery::{ApprovedEngineBinary, discover_engines, load_settings_or_quarantine};
 use crate::paths::SpeediaPaths;
 
 /// Windows creation flag to prevent console window flashes in GUI apps.
@@ -71,7 +71,7 @@ pub fn discover_llama_binary_for_paths(
         return None;
     }
 
-    let settings = load_settings(paths).unwrap_or_default();
+    let (settings, _) = load_settings_or_quarantine(paths);
     if let Some(found) = discover_engines(paths, &settings)
         .into_iter()
         .find(|e| e.accepted && e.binary_path.is_file())

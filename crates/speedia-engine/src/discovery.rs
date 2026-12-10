@@ -4,9 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
-use speedia_core::engine_config::ENGINE_CONFIG_SCHEMA_V1;
 use speedia_core::restore::ProcessPriority;
-use speedia_core::validate_schema;
+use speedia_core::{quarantine_corrupt_file, read_bounded_utf8_file, validate_schema};
 
 use crate::EngineError;
 use crate::download::load_installed_manifest;
@@ -15,6 +14,12 @@ use crate::traits::{DEFAULT_HOST, DEFAULT_PORT};
 
 /// Versioned schema identifier for [`EngineSettings`].
 pub const ENGINE_SETTINGS_SCHEMA_V1: &str = "speedia.engine_settings.v1";
+
+/// Maximum size permitted when loading `engine.json` (256 KiB).
+pub const MAX_ENGINE_SETTINGS_BYTES: u64 = 256 * 1024;
+
+/// Maximum auto-restart attempts permitted in `engine.json` and IPC options.
+pub const MAX_RESTART_ATTEMPTS: u32 = 20;
 
 /// Origin of a discovered `llama-server` executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,13 +121,45 @@ impl Default for EngineSettings {
     }
 }
 
-/// Loads persisted [`EngineSettings`], returning defaults if not yet saved.
+impl EngineSettings {
+    /// Validates schema version, `127.0.0.1` host, non-zero port, bounded restart count, and local paths.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        validate_schema(&self.schema, ENGINE_SETTINGS_SCHEMA_V1)
+            .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+        if self.host != DEFAULT_HOST {
+            return Err(EngineError::InvalidConfig(format!(
+                "engine settings host must be 127.0.0.1, got '{}'",
+                self.host
+            )));
+        }
+        if self.port == 0 {
+            return Err(EngineError::InvalidConfig(
+                "engine settings port must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_restart_attempts > MAX_RESTART_ATTEMPTS {
+            return Err(EngineError::InvalidConfig(format!(
+                "max_restart_attempts must be <= {MAX_RESTART_ATTEMPTS}, got {}",
+                self.max_restart_attempts
+            )));
+        }
+        if let Some(custom) = &self.custom_binary_path {
+            validate_local_path(custom)?;
+        }
+        if let Some(model) = &self.last_model_path {
+            validate_local_path(model)?;
+        }
+        Ok(())
+    }
+}
+
+/// Loads and validates persisted [`EngineSettings`], returning defaults if not yet saved.
 pub fn load_settings(paths: &SpeediaPaths) -> Result<EngineSettings, EngineError> {
     let path = paths.engine_settings_path();
     if !path.is_file() {
         return Ok(EngineSettings::default());
     }
-    let content = std::fs::read_to_string(&path).map_err(|err| {
+    let content = read_bounded_utf8_file(&path, MAX_ENGINE_SETTINGS_BYTES).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to read engine settings '{}': {err}",
             path.display()
@@ -134,14 +171,35 @@ pub fn load_settings(paths: &SpeediaPaths) -> Result<EngineSettings, EngineError
             path.display()
         ))
     })?;
-    validate_schema(&settings.schema, ENGINE_SETTINGS_SCHEMA_V1)
-        .or_else(|_| validate_schema(&settings.schema, ENGINE_CONFIG_SCHEMA_V1))
-        .map_err(|err| EngineError::Runtime(err.to_string()))?;
+    settings.validate()?;
     Ok(settings)
 }
 
-/// Saves [`EngineSettings`] to `<config_dir>/engine.json`.
+/// Loads [`EngineSettings`], or quarantines a corrupt `engine.json` to `engine.json.corrupt.*.bak`
+/// with a visible warning message instead of silently discarding user preferences.
+pub fn load_settings_or_quarantine(paths: &SpeediaPaths) -> (EngineSettings, Option<String>) {
+    match load_settings(paths) {
+        Ok(settings) => (settings, None),
+        Err(err) => {
+            let path = paths.engine_settings_path();
+            let warning = match quarantine_corrupt_file(&path) {
+                Some(bak) => format!(
+                    "engine.json was unreadable or invalid ({err}); backed up to '{}' and restored defaults.",
+                    bak.display()
+                ),
+                None => format!(
+                    "engine.json was unreadable or invalid ({err}); using default engine settings."
+                ),
+            };
+            tracing::warn!("{warning}");
+            (EngineSettings::default(), Some(warning))
+        }
+    }
+}
+
+/// Validates and saves [`EngineSettings`] to `<config_dir>/engine.json`.
 pub fn save_settings(paths: &SpeediaPaths, settings: &EngineSettings) -> Result<(), EngineError> {
+    settings.validate()?;
     paths.ensure_dirs()?;
     let path = paths.engine_settings_path();
     let json = serde_json::to_string_pretty(settings)
@@ -334,7 +392,7 @@ pub fn resolve_active_server_binary(
         return Ok(resolved);
     }
 
-    let settings = load_settings(paths).unwrap_or_default();
+    let (settings, _) = load_settings_or_quarantine(paths);
     let engines = discover_engines(paths, &settings);
 
     if let Some(selected_id) = &settings.selected_engine_id
@@ -616,6 +674,53 @@ mod tests {
             manager.probe_cached(&bin),
             Err(EngineError::NotAccepted { .. })
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_settings_validates_schema_host_port_and_size() {
+        let root = std::env::temp_dir().join(format!("speedia_h3_08_set_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // Non-127.0.0.1 host must be rejected.
+        let bad_host = r#"{
+            "schema": "speedia.engine_settings.v1",
+            "custom_binary_path": null,
+            "selected_engine_id": null,
+            "host": "0.0.0.0",
+            "port": 8080,
+            "idle_timeout_secs": null,
+            "auto_restart": false,
+            "max_restart_attempts": 2
+        }"#;
+        std::fs::write(paths.engine_settings_path(), bad_host).expect("write bad host");
+        assert!(
+            load_settings(&paths).is_err(),
+            "engine.json with host 0.0.0.0 must be rejected"
+        );
+
+        // Port 0 must be rejected.
+        let bad_port = bad_host
+            .replace("0.0.0.0", "127.0.0.1")
+            .replace("8080", "0");
+        std::fs::write(paths.engine_settings_path(), bad_port).expect("write bad port");
+        assert!(
+            load_settings(&paths).is_err(),
+            "engine.json with port 0 must be rejected"
+        );
+
+        // Wrong schema `speedia.engine_config.v1` must be rejected.
+        let bad_schema = bad_host
+            .replace("0.0.0.0", "127.0.0.1")
+            .replace("speedia.engine_settings.v1", "speedia.engine_config.v1");
+        std::fs::write(paths.engine_settings_path(), bad_schema).expect("write bad schema");
+        assert!(
+            load_settings(&paths).is_err(),
+            "engine.json with engine_config schema must be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,8 +1,9 @@
 //! Versioned user and built-in tuning profiles (`speedia.profile.v1`, `speedia.profile_store.v1`).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,15 @@ use crate::hardware::{HardwareFingerprint, PowerState};
 use crate::heuristics::{HeuristicNote, suggest_config};
 use crate::planner::MemoryPlan;
 use crate::restore::now_unix_ms;
-use crate::{CoreError, OptimizationGoal, validate_schema};
+use crate::{
+    CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
+};
+
+/// Maximum size permitted when importing a standalone profile JSON file (256 KiB).
+pub const MAX_IMPORT_PROFILE_BYTES: u64 = 256 * 1024;
+
+/// Maximum size permitted when loading `profiles.json` (2 MiB).
+pub const MAX_PROFILE_STORE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Versioned schema identifier for a single exported or stored [`Profile`].
 pub const PROFILE_SCHEMA_V1: &str = "speedia.profile.v1";
@@ -106,9 +115,9 @@ impl Profile {
         write_atomic(path, payload.as_bytes())
     }
 
-    /// Imports and validates a profile JSON file from `path`.
+    /// Imports and validates a bounded profile JSON file from `path`.
     pub fn import_from_path(path: &Path) -> Result<Self, CoreError> {
-        let raw = fs::read_to_string(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_IMPORT_PROFILE_BYTES)?;
         Self::from_json_str(&raw)
     }
 
@@ -153,7 +162,7 @@ impl ProfileStore {
         }
     }
 
-    /// Validates store schema and all stored custom profiles.
+    /// Validates store schema, unique IDs, and all stored custom profiles.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, PROFILE_STORE_SCHEMA_V1)?;
         if self.active_profile_id.trim().is_empty() {
@@ -161,10 +170,17 @@ impl ProfileStore {
                 "active_profile_id must not be empty".to_owned(),
             ));
         }
+        let mut seen_ids = HashSet::new();
         for profile in &self.custom_profiles {
             if is_builtin_profile_id(&profile.id) || profile.builtin {
                 return Err(CoreError::Validation(format!(
                     "custom profile '{}' cannot reuse a built-in profile id",
+                    profile.id
+                )));
+            }
+            if !seen_ids.insert(profile.id.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "duplicate custom profile id '{}' in profiles store",
                     profile.id
                 )));
             }
@@ -173,15 +189,39 @@ impl ProfileStore {
         Ok(())
     }
 
-    /// Loads `profiles.json` from `path`, returning defaults when absent.
+    /// Loads `profiles.json` from `path` with size bounds, returning defaults when absent.
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
         if !path.exists() {
             return Ok(Self::new());
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_PROFILE_STORE_BYTES)?;
         let store: Self = serde_json::from_str(&raw)?;
         store.validate()?;
         Ok(store)
+    }
+
+    /// Loads `profiles.json`, or quarantines a corrupt file to `<path>.corrupt.*.bak`
+    /// and returns a fresh store + warning so built-in profiles remain usable.
+    pub fn load_or_quarantine(path: &Path) -> (Self, Option<(PathBuf, String)>) {
+        match Self::load_from_path(path) {
+            Ok(store) => (store, None),
+            Err(err) => {
+                let backup = quarantine_corrupt_file(path);
+                let msg = match &backup {
+                    Some(bak) => format!(
+                        "profiles.json was unreadable or invalid ({err}); backed up to '{}' and reset to built-in profiles.",
+                        bak.display()
+                    ),
+                    None => format!(
+                        "profiles.json was unreadable or invalid ({err}); continuing with built-in profiles."
+                    ),
+                };
+                (
+                    Self::new(),
+                    Some((backup.unwrap_or_else(|| path.to_path_buf()), msg)),
+                )
+            }
+        }
     }
 
     /// Atomically persists `profiles.json` to `path`.
@@ -560,5 +600,39 @@ mod tests {
                 "profile with host '{host}' must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn profile_import_and_store_enforce_size_limits_and_unique_ids() {
+        let dir = std::env::temp_dir().join(format!("speedia_h3_08_prof_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // Oversized import file (> 256 KiB) must be rejected before full read.
+        let huge = dir.join("huge.json");
+        let padding = " ".repeat(300 * 1024);
+        let p = custom_profile("custom:ok", "Valid");
+        let payload = format!("{padding}{}", p.to_export_json().expect("json"));
+        fs::write(&huge, payload).expect("write huge");
+        assert!(
+            Profile::import_from_path(&huge).is_err(),
+            "oversized profile JSON must be rejected"
+        );
+
+        // Duplicate custom IDs in ProfileStore must be rejected.
+        let dup_store = ProfileStore {
+            schema: PROFILE_STORE_SCHEMA_V1.to_owned(),
+            active_profile_id: BUILTIN_PROFILE_FAST_ID.to_owned(),
+            custom_profiles: vec![
+                custom_profile("custom:dup", "First"),
+                custom_profile("custom:dup", "Second"),
+            ],
+        };
+        assert!(
+            dup_store.validate().is_err(),
+            "duplicate custom profile IDs must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,7 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use speedia_core::{APP_NAME, APP_VERSION, validate_schema};
+use speedia_core::{APP_NAME, APP_VERSION, read_bounded_utf8_file, validate_schema};
 use tar::Archive;
 use zip::ZipArchive;
 
@@ -855,7 +855,10 @@ pub fn fetch_llama_release_catalog(
     list_compatible_assets(&releases, os, arch)
 }
 
-/// Loads the SpeedIA-managed installed-engines manifest, returning empty if not created yet.
+/// Maximum size permitted when loading `installed_engines.json` (1 MiB).
+pub const MAX_INSTALLED_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Loads the SpeedIA-managed installed-engines manifest with size bounds, returning empty if absent.
 pub fn load_installed_manifest(
     paths: &SpeediaPaths,
 ) -> Result<InstalledEngineManifest, EngineError> {
@@ -863,7 +866,7 @@ pub fn load_installed_manifest(
     if !path.is_file() {
         return Ok(InstalledEngineManifest::default());
     }
-    let content = std::fs::read_to_string(&path).map_err(|err| {
+    let content = read_bounded_utf8_file(&path, MAX_INSTALLED_MANIFEST_BYTES).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to read installed engines manifest '{}': {err}",
             path.display()
