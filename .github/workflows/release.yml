@@ -7,21 +7,61 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Existing release tag to build and publish (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   package-windows:
-    name: Package Windows Release
+    name: Build & Package Windows Release
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $rawTag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
+          $tagName = if ($null -ne $rawTag) { $rawTag.Trim() } else { "" }
+          if ($tagName -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: '$tagName'. Expected semantic version tag like v0.1.0."
+          }
+          $ver = $tagName.Substring(1)
+          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify tag version matches repository metadata
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tauriConf = Get-Content -Raw -Encoding UTF8 "src-tauri/tauri.conf.json" | ConvertFrom-Json
+          if ([string]$tauriConf.version -ne $env:RELEASE_VERSION) {
+            throw "Tag version '$($env:RELEASE_VERSION)' does not match src-tauri/tauri.conf.json version '$($tauriConf.version)'."
+          }
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
@@ -29,46 +69,56 @@ jobs:
 
       - name: Install UI dependencies, typecheck, test, and build
         working-directory: ui
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           npm ci
           npm run typecheck
           npm run test
           npm run build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace
 
       - name: Build Windows installer, portable archive, and SHA256SUMS
         shell: pwsh
-        run: |
-          $tagName = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $ver = $tagName.TrimStart("v")
-          & .\scripts\package-windows.ps1 -Version $ver -SkipUiBuild
-
-      - name: Extract release notes and publish GitHub Release
-        shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tagName = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $ver = $tagName.TrimStart("v")
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\scripts\package-windows.ps1 -Version $env:RELEASE_VERSION -SkipUiBuild
+
+      - name: Extract release notes
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ steps.resolve_tag.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $notesDir = "dist\release-notes"
+          New-Item -ItemType Directory -Force -Path $notesDir | Out-Null
+          $notesFile = Join-Path $notesDir "release-notes.md"
 
           $changelog = Get-Content -Raw -Encoding UTF8 "CHANGELOG.md"
-          $escapedVer = [regex]::Escape($ver)
+          $escapedVer = [regex]::Escape($env:RELEASE_VERSION)
           $pattern = "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
           $match = [regex]::Match($changelog, $pattern)
           $body = if ($match.Success) {
             $match.Groups[1].Value.Trim()
           } else {
-            "SpeedIA $tagName release."
+            "SpeedIA $($env:TAG_NAME) release."
           }
 
           $smartScreenLines = @(
@@ -77,20 +127,68 @@ jobs:
             'Initial releases are not code-signed with a commercial certificate. Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run. Verify downloaded files against `SHA256SUMS.txt` before executing.'
           )
           $smartScreenNote = $smartScreenLines -join "`n"
-          [System.IO.File]::WriteAllText($notesFile, ($body + "`n" + $smartScreenNote), (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText(
+            $notesFile,
+            ($body + "`n" + $smartScreenNote),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
 
-          $files = Get-ChildItem "dist\release" -File | Select-Object -ExpandProperty FullName
-          $exists = $false
-          try {
-            gh release view $tagName *> $null
-            if ($LASTEXITCODE -eq 0) { $exists = $true }
-          } catch {
-            $exists = $false
-          }
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release-artifacts
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 5
 
-          if ($exists) {
-            gh release edit $tagName --notes-file $notesFile
-            gh release upload $tagName @files --clobber
-          } else {
-            gh release create $tagName @files --title "SpeedIA $tagName" --notes-file $notesFile
-          }
+      - name: Upload release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-release-notes
+          path: dist/release-notes/release-notes.md
+          if-no-files-found: error
+          retention-days: 5
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [package-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-release-artifacts
+          path: release-staging/artifacts
+
+      - name: Download release notes
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-release-notes
+          path: release-staging/notes
+
+      - name: Publish immutable GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.package-windows.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME" >&2
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists; refusing to overwrite existing release assets." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(release-staging/artifacts/*)
+          if (( ${#files[@]} == 0 )); then
+            echo "No release artifacts found to upload." >&2
+            exit 1
+          fi
+          gh release create "$TAG_NAME" "${files[@]}" \
+            --title "SpeedIA $TAG_NAME" \
+            --notes-file release-staging/notes/release-notes.md

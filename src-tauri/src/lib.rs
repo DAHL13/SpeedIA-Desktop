@@ -3186,4 +3186,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn release_workflow_avoids_shell_injection_global_write_and_clobber() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let release_yml = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+            .expect("read release.yml");
+
+        // 1. No untrusted GitHub expression interpolated inside run: blocks.
+        let mut in_run_block = false;
+        let mut run_indent = 0_usize;
+        for (idx, line) in release_yml.lines().enumerate() {
+            let trimmed = line.trim();
+            let indent = line.len() - line.trim_start().len();
+            if in_run_block && !trimmed.is_empty() && indent <= run_indent {
+                in_run_block = false;
+            }
+            if in_run_block {
+                assert!(
+                    !trimmed.contains("${{ inputs.") && !trimmed.contains("${{ github.ref_name"),
+                    "release.yml line {} interpolates untrusted expression inside run block: {trimmed}",
+                    idx + 1
+                );
+            }
+            if trimmed.starts_with("run:") {
+                if trimmed.contains("${{ inputs.") || trimmed.contains("${{ github.ref_name") {
+                    panic!(
+                        "release.yml line {} interpolates untrusted expression in run: {trimmed}",
+                        idx + 1
+                    );
+                }
+                if trimmed.ends_with('|') || trimmed.ends_with('>') {
+                    in_run_block = true;
+                    run_indent = indent;
+                }
+            }
+        }
+
+        // 2. Top-level permissions must not grant contents: write globally.
+        let before_jobs = release_yml.split("\njobs:").next().unwrap_or(&release_yml);
+        assert!(
+            !before_jobs.contains("contents: write"),
+            "release.yml must not grant global contents: write at workflow root"
+        );
+
+        // 3. No --clobber overwriting existing releases; checkout uses persist-credentials: false and tag ref.
+        assert!(
+            !release_yml.contains("--clobber"),
+            "release.yml must not overwrite existing releases with --clobber"
+        );
+        assert!(
+            release_yml.contains("persist-credentials: false"),
+            "release.yml checkout must disable persist-credentials"
+        );
+        assert!(
+            release_yml.contains("refs/tags/"),
+            "release.yml must check out the resolved release tag ref"
+        );
+    }
 }

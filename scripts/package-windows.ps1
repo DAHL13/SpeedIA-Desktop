@@ -27,6 +27,10 @@ $TauriConf = Get-Content -Raw -Encoding UTF8 $TauriConfPath | ConvertFrom-Json
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = [string]$TauriConf.version
 }
+$Version = $Version.Trim()
+if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+    throw "Invalid version format '$Version'. Expected semantic version such as 0.1.0."
+}
 
 $UiDir = Join-Path $RepoRoot "ui"
 $TargetReleaseDir = Join-Path $RepoRoot "target\release"
