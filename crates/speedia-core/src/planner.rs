@@ -12,6 +12,8 @@ pub const PLAN_SCHEMA_V1: &str = "speedia.plan.v1";
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const MIN_OS_RESERVE_BYTES: u64 = 2 * GIB;
+const MIN_FREE_RAM_CUSHION_BYTES: u64 = 512 * MIB;
+const MIN_HOST_PROCESS_RAM_BYTES: u64 = 256 * MIB;
 const MIN_RAM_COMPUTE_BUFFER_BYTES: u64 = 512 * MIB;
 const MAX_RAM_COMPUTE_BUFFER_BYTES: u64 = 1024 * MIB;
 const MIN_VRAM_COMPUTE_BUFFER_BYTES: u64 = 256 * MIB;
@@ -139,6 +141,7 @@ pub enum PlanWarningCode {
     SlidingWindowReducesActualKv,
     IntegratedGpuSharedMemory,
     AvailableRamUnknownFallback,
+    SplitModelIncomplete,
     TightMemoryHeadroom,
     DoesNotFit,
 }
@@ -238,7 +241,15 @@ pub fn plan_memory(
     };
 
     let os_reserve = estimate_os_reserve_bytes(total_ram);
-    let ram_budget = ((available_ram as f64) * 0.90).floor() as u64;
+    let available_cap = ((available_ram as f64) * 0.90).floor() as u64;
+    let available_with_floor = available_ram.saturating_sub(MIN_FREE_RAM_CUSHION_BYTES);
+    let ram_budget = if total_ram > 0 {
+        available_cap
+            .min(available_with_floor)
+            .min(total_ram.saturating_sub(os_reserve))
+    } else {
+        available_cap.min(available_with_floor)
+    };
 
     let dedicated_gpu = select_dedicated_gpu(hardware);
     let eval = evaluate_configuration(
@@ -325,6 +336,17 @@ pub fn plan_memory(
             message:
                 "Available RAM was unknown; conservatively assumed 50% of total RAM is available."
                     .to_owned(),
+        });
+    }
+    if let Some(expected_splits) = model.metadata.split_count.filter(|&c| c > 1)
+        && model.split_files_missing.is_some_and(|m| m > 0)
+    {
+        let found = model.split_files_found.unwrap_or(1);
+        warnings.push(PlanWarning {
+            code: PlanWarningCode::SplitModelIncomplete,
+            message: format!(
+                "Split GGUF model declares {expected_splits} shards, but only {found} could be summed on disk; memory estimate may undercount weights."
+            ),
         });
     }
     if status == FitStatus::FitsTight {
@@ -480,11 +502,18 @@ fn evaluate_configuration(
         (model_size_bytes, total_kv, None)
     };
 
-    let ram_compute = estimate_compute_buffer_bytes(ram_weights, ram_kv);
+    let ram_compute = if ram_weights == 0 && ram_kv == 0 {
+        if model_size_bytes > 0 {
+            MIN_HOST_PROCESS_RAM_BYTES
+        } else {
+            0
+        }
+    } else {
+        estimate_compute_buffer_bytes(ram_weights, ram_kv)
+    };
     let ram_required = ram_weights
         .saturating_add(ram_kv)
-        .saturating_add(ram_compute)
-        .saturating_add(os_reserve);
+        .saturating_add(ram_compute);
     let ram_fits = ram_required <= ram_budget;
 
     let ram = RamBreakdown {
@@ -1043,7 +1072,11 @@ mod tests {
                 sliding_window: None,
                 expert_count,
                 expert_used_count: expert_count.map(|_| 2),
+                split_count: None,
+                split_no: None,
             },
+            split_files_found: None,
+            split_files_missing: None,
         }
     }
 
@@ -1190,9 +1223,10 @@ mod tests {
 
     #[test]
     fn lower_context_and_quantized_kv_recover_tight_ram_budget() {
-        let hw = laptop_32gb_igpu(11);
-        // 3.5 GiB weights + ~4.8 GiB OS reserve + 0.5 GiB compute = ~8.8 GiB before KV, budget = 9.9 GiB
-        // F16 at 16384 ctx = 2.0 GiB (does not fit); Q8_0 = 1.0625 GiB (fits); Q4_0 = 0.5625 GiB (fits).
+        let hw = laptop_32gb_igpu(6);
+        // 3.5 GiB weights + ~0.55 GiB compute = ~4.05 GiB before KV; safe budget = 5.4 GiB (90% of 6 GiB).
+        // F16 at 16384 ctx = 2.0 GiB (6.05 GiB > 5.4 GiB -> does not fit);
+        // Q8_0 = 1.0625 GiB (5.07 GiB -> fits); Q4_0 = 0.5625 GiB (fits).
         let model = make_model(
             "Model-8B-Q4_K_M",
             3_500 * MIB,
@@ -1260,5 +1294,42 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
         let w_next = split_layer_bytes(26 * GIB, fitted_32 + 1, 32);
         let kv_next = split_layer_kv_bytes(512 * MIB, fitted_32 + 1, 32);
         assert!(w_next + kv_next + estimate_vram_compute_buffer_bytes(w_next, kv_next) > 7 * GIB);
+    }
+
+    #[test]
+    fn full_gpu_offload_fits_when_available_ram_is_below_total_ram_os_reserve() {
+        let mut hw = workstation_64gb_rtx_24gb();
+        hw.ram.available_bytes = Detected::known(10 * GIB);
+        let model = make_model(
+            "Llama-3.1-8B-Q4_K_M",
+            5 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan = plan_memory(&hw, &model, &PlanRequest::default());
+        assert!(
+            plan.fits,
+            "8B model fully offloaded to 24 GiB VRAM with 10 GiB free RAM must fit"
+        );
+        assert_eq!(plan.status, FitStatus::Fits);
+        assert!(plan.max_context_tokens >= 4096);
+
+        // Missing split shards emit an explicit SplitModelIncomplete warning.
+        let mut split_model = model;
+        split_model.metadata.split_count = Some(8);
+        split_model.split_files_found = Some(1);
+        split_model.split_files_missing = Some(7);
+        let split_plan = plan_memory(&hw, &split_model, &PlanRequest::default());
+        assert!(
+            split_plan
+                .warnings
+                .iter()
+                .any(|w| w.code == PlanWarningCode::SplitModelIncomplete)
+        );
     }
 }

@@ -110,6 +110,7 @@
       "sliding_window_reduces_actual_kv": "El modelo usa ventana deslizante; el uso real de KV puede ser menor.",
       "integrated_gpu_shared_memory": "La GPU integrada comparte la RAM del sistema; la memoria unificada determina el límite.",
       "available_ram_unknown_fallback": "No se pudo leer la RAM disponible; se asumió el 50 % de la RAM total.",
+      "split_model_incomplete": "El modelo GGUF multiparte tiene fragmentos ausentes en disco; el uso real de memoria puede ser mayor al estimado.",
       "tight_memory_headroom": "El uso supera el 80 % del presupuesto seguro; evita aplicaciones pesadas en segundo plano.",
       "does_not_fit": "La memoria estimada supera el 90 % de la disponible. Revisa las alternativas ordenadas."
     },

@@ -389,7 +389,11 @@ mod tests {
                 sliding_window: None,
                 expert_count: moe_experts,
                 expert_used_count: moe_experts.map(|_| 2),
+                split_count: None,
+                split_no: None,
             },
+            split_files_found: None,
+            split_files_missing: None,
         }
     }
 
@@ -432,9 +436,9 @@ mod tests {
             Some(FitStatus::Fits)
         );
 
-        // Tighter RAM: still fits, but exceeds 70% headroom so no_mmap/mlock stay off.
+        // Tighter RAM: still fits (<= 90% budget), but exceeds 70% of available RAM so no_mmap/mlock stay off.
         let tight_hw = sample_hardware(10, PowerState::Ac, None);
-        let med_model = sample_model(3, 131072, None);
+        let med_model = sample_model(6, 131072, None);
         let tight_res = suggest_config(
             &tight_hw,
             Some(&med_model),

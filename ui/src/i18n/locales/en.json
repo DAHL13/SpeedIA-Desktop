@@ -110,6 +110,7 @@
       "sliding_window_reduces_actual_kv": "Model uses sliding window attention; actual KV memory can be lower.",
       "integrated_gpu_shared_memory": "Integrated GPU shares system RAM; total fit is governed by unified memory.",
       "available_ram_unknown_fallback": "Available RAM could not be read; conservatively assumed 50% of total RAM.",
+      "split_model_incomplete": "Split GGUF model has missing shard files on disk; total memory usage may be higher than estimated.",
       "tight_memory_headroom": "Memory usage exceeds 80% of the safe budget; avoid heavy background apps.",
       "does_not_fit": "Estimated footprint exceeds 90% of available memory. Consider one of the alternatives below."
     },

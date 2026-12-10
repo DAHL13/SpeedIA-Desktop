@@ -2817,7 +2817,11 @@ usage: llama-bench.exe [options]
                 sliding_window: None,
                 expert_count: None,
                 expert_used_count: None,
+                split_count: None,
+                split_no: None,
             },
+            split_files_found: None,
+            split_files_missing: None,
         }
     }
 

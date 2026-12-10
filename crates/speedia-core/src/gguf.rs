@@ -34,6 +34,7 @@ const MAX_N_HEAD: u32 = 4096;
 const MAX_HEAD_DIM: u32 = 65_536;
 const MAX_CONTEXT_LENGTH: u32 = 16_777_216;
 const MAX_EXPERT_COUNT: u32 = 4096;
+const MAX_SPLIT_COUNT: u32 = 256;
 const FAST_HASH_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Standard `llama.cpp` GGUF `general.file_type` quantization categories.
@@ -305,6 +306,10 @@ pub struct GgufMetadata {
     pub sliding_window: Option<u32>,
     pub expert_count: Option<u32>,
     pub expert_used_count: Option<u32>,
+    #[serde(default)]
+    pub split_count: Option<u32>,
+    #[serde(default)]
+    pub split_no: Option<u32>,
 }
 
 impl GgufMetadata {
@@ -347,6 +352,10 @@ pub struct ModelInfo {
     pub file_size_bytes: u64,
     pub fast_hash: String,
     pub metadata: GgufMetadata,
+    #[serde(default)]
+    pub split_files_found: Option<u32>,
+    #[serde(default)]
+    pub split_files_missing: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +466,8 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
     let mut name: Option<String> = None;
     let mut file_type: Option<u32> = None;
     let mut quantization_version: Option<u32> = None;
+    let mut split_count: Option<u32> = None;
+    let mut split_no: Option<u32> = None;
     let mut raw_entries: HashMap<String, ExtractedValue> = HashMap::new();
 
     for _ in 0..metadata_kv_count {
@@ -489,6 +500,16 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
                 "general.quantization_version" => {
                     if let ExtractedValue::UInt(v) = value {
                         quantization_version = u32::try_from(v).ok();
+                    }
+                }
+                "split.count" => {
+                    if let ExtractedValue::UInt(v) = value {
+                        split_count = u32::try_from(v).ok();
+                    }
+                }
+                "split.no" => {
+                    if let ExtractedValue::UInt(v) = value {
+                        split_no = u32::try_from(v).ok();
                     }
                 }
                 _ => {
@@ -637,6 +658,13 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
             "GGUF metadata key '{k_expert_used_count}' ({euc}) exceeds safety limit {MAX_EXPERT_COUNT}"
         )));
     }
+    if let Some(sc) = split_count
+        && sc > MAX_SPLIT_COUNT
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key 'split.count' ({sc}) exceeds safety limit {MAX_SPLIT_COUNT}"
+        )));
+    }
 
     let quantization = file_type
         .map(QuantizationType::from_file_type)
@@ -661,6 +689,8 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
         sliding_window,
         expert_count,
         expert_used_count,
+        split_count,
+        split_no,
     })
 }
 
@@ -681,12 +711,13 @@ pub fn read_gguf_metadata_from_path(path: &Path) -> Result<GgufMetadata, CoreErr
     Ok(metadata)
 }
 
-/// Reads GGUF metadata, file size, and a fast SHA-256 fingerprint for a local model file.
+/// Reads GGUF metadata, file size (aggregating multipart split shards when present),
+/// and a fast SHA-256 fingerprint for a local model file.
 pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
     let fs_meta = std::fs::metadata(path).map_err(|err| {
         CoreError::Io(format!("cannot inspect model '{}': {err}", path.display()))
     })?;
-    let file_size_bytes = fs_meta.len();
+    let single_file_size = fs_meta.len();
     let modified_secs = fs_meta
         .modified()
         .ok()
@@ -694,8 +725,29 @@ pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let mut metadata = read_gguf_metadata_from_path(path)?;
+
+    let declared_splits = metadata.split_count.filter(|&c| c > 1).or_else(|| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(parse_split_gguf_filename)
+            .map(|parts| parts.total)
+            .filter(|&total| total > 1 && total <= MAX_SPLIT_COUNT)
+    });
+
+    let (file_size_bytes, split_files_found, split_files_missing) =
+        if let Some(total_splits) = declared_splits {
+            if metadata.split_count.is_none() {
+                metadata.split_count = Some(total_splits);
+            }
+            let (agg_size, found, missing) =
+                aggregate_split_gguf_sizes(path, single_file_size, total_splits);
+            (agg_size, Some(found), Some(missing))
+        } else {
+            (single_file_size, None, None)
+        };
+
     let fast_hash = compute_fast_hash(path, file_size_bytes, modified_secs)?;
-    let metadata = read_gguf_metadata_from_path(path)?;
 
     Ok(ModelInfo {
         schema: MODEL_SCHEMA_V1.to_owned(),
@@ -703,7 +755,106 @@ pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
         file_size_bytes,
         fast_hash,
         metadata,
+        split_files_found,
+        split_files_missing,
     })
+}
+
+struct SplitFilenameParts<'a> {
+    prefix: &'a str,
+    width: usize,
+    total_str: &'a str,
+    total: u32,
+    ext: &'a str,
+}
+
+fn parse_split_gguf_filename(file_name: &str) -> Option<SplitFilenameParts<'_>> {
+    // Match `<prefix>-<NNNNN>-of-<MMMMM>.gguf` (case-insensitive `-of-` and `.gguf`).
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let ext_start = file_name.len().checked_sub(5)?;
+    let (stem, ext) = file_name.split_at(ext_start);
+    let stem_lower = &lower[..ext_start];
+    let of_pos = stem_lower.rfind("-of-")?;
+    let total_str = &stem[of_pos + 4..];
+    if total_str.is_empty() || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total: u32 = total_str.parse().ok()?;
+    if total == 0 {
+        return None;
+    }
+    let before_of = &stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let index_str = &before_of[dash_pos + 1..];
+    if index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u32 = index_str.parse().ok()?;
+    if idx == 0 || idx > total {
+        return None;
+    }
+    let prefix = &before_of[..dash_pos];
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(SplitFilenameParts {
+        prefix,
+        width: index_str.len(),
+        total_str,
+        total,
+        ext,
+    })
+}
+
+fn aggregate_split_gguf_sizes(
+    path: &Path,
+    single_file_size: u64,
+    expected_count: u32,
+) -> (u64, u32, u32) {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return (single_file_size, 1, expected_count.saturating_sub(1));
+    };
+    let Some(parts) = parse_split_gguf_filename(file_name) else {
+        return (single_file_size, 1, expected_count.saturating_sub(1));
+    };
+    if parts.total != expected_count {
+        return (single_file_size, 1, expected_count.saturating_sub(1));
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut total_bytes = 0_u64;
+    let mut found = 0_u32;
+    let mut missing = 0_u32;
+
+    for shard_idx in 1..=expected_count {
+        let candidate_name = format!(
+            "{}-{:0width$}-of-{}{}",
+            parts.prefix,
+            shard_idx,
+            parts.total_str,
+            parts.ext,
+            width = parts.width
+        );
+        let candidate_path = parent.join(candidate_name);
+        match std::fs::metadata(&candidate_path) {
+            Ok(meta) if meta.is_file() => {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                found = found.saturating_add(1);
+            }
+            _ => {
+                missing = missing.saturating_add(1);
+            }
+        }
+    }
+
+    if found == 0 {
+        (single_file_size, 1, expected_count.saturating_sub(1))
+    } else {
+        (total_bytes, found, missing)
+    }
 }
 
 fn compute_fast_hash(
@@ -750,7 +901,9 @@ fn retain_kind_for_key(key: &str, architecture: Option<&str>) -> RetainKind {
             max_len: MAX_NAME_LEN,
             label: "name string",
         },
-        "general.file_type" | "general.quantization_version" => RetainKind::Numeric,
+        "general.file_type" | "general.quantization_version" | "split.count" | "split.no" => {
+            RetainKind::Numeric
+        }
         _ => {
             let is_arch_numeric = key.ends_with(".block_count")
                 || key.ends_with(".embedding_length")
@@ -1453,5 +1606,50 @@ mod tests {
                 "expected limit error for {label}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn read_model_info_aggregates_multipart_split_gguf_shards() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_split_gguf_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let shard1 = dir.join("Demo-70B-Q4_K_M-00001-of-00003.gguf");
+        let shard2 = dir.join("Demo-70B-Q4_K_M-00002-of-00003.gguf");
+        let shard3 = dir.join("Demo-70B-Q4_K_M-00003-of-00003.gguf");
+
+        let mut blob1 = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama")
+            .u32("general.file_type", 15)
+            .u32("llama.block_count", 80)
+            .u32("llama.embedding_length", 8192)
+            .u32("llama.attention.head_count", 64)
+            .u32("llama.attention.head_count_kv", 8)
+            .u32("llama.context_length", 32768)
+            .u32("split.count", 3)
+            .u32("split.no", 0)
+            .build();
+        blob1.extend_from_slice(&vec![0xAA; 1000]);
+        std::fs::write(&shard1, &blob1).expect("write shard1");
+        std::fs::write(&shard2, vec![0xBB; 4096]).expect("write shard2");
+        std::fs::write(&shard3, vec![0xCC; 8192]).expect("write shard3");
+
+        let expected_total = blob1.len() as u64 + 4096 + 8192;
+        let info = read_model_info(&shard1).expect("read split model info");
+        assert_eq!(info.file_size_bytes, expected_total);
+        assert_eq!(info.metadata.split_count, Some(3));
+        assert_eq!(info.metadata.split_no, Some(0));
+        assert_eq!(info.split_files_found, Some(3));
+        assert_eq!(info.split_files_missing, Some(0));
+
+        // Remove shard 3 and verify missing-shard reporting.
+        std::fs::remove_file(&shard3).expect("remove shard3");
+        let partial = read_model_info(&shard1).expect("read partial split model info");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(partial.file_size_bytes, blob1.len() as u64 + 4096);
+        assert_eq!(partial.split_files_found, Some(2));
+        assert_eq!(partial.split_files_missing, Some(1));
     }
 }

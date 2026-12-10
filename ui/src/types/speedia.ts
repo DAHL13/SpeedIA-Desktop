@@ -20,6 +20,7 @@ export type PlanWarningCode =
   | "sliding_window_reduces_actual_kv"
   | "integrated_gpu_shared_memory"
   | "available_ram_unknown_fallback"
+  | "split_model_incomplete"
   | "tight_memory_headroom"
   | "does_not_fit";
 
@@ -98,6 +99,8 @@ export interface GgufMetadata {
   sliding_window: number | null;
   expert_count: number | null;
   expert_used_count: number | null;
+  split_count?: number | null;
+  split_no?: number | null;
 }
 
 export interface ModelInfo {
@@ -106,6 +109,8 @@ export interface ModelInfo {
   file_size_bytes: number;
   fast_hash: string;
   metadata: GgufMetadata;
+  split_files_found?: number | null;
+  split_files_missing?: number | null;
 }
 
 export interface RamBreakdown {
