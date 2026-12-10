@@ -127,7 +127,11 @@ pub struct BenchRunParams {
     pub cache_type_v: Option<KvCacheType>,
     pub no_mmap: bool,
     pub mlock: bool,
+    #[serde(default)]
+    pub cpu_moe: bool,
     pub n_cpu_moe: Option<u32>,
+    #[serde(default)]
+    pub fallback_cpu_moe_layers: Option<u32>,
     pub override_tensors: Vec<String>,
     pub n_prompt: u32,
     pub n_gen: u32,
@@ -138,6 +142,16 @@ pub struct BenchRunParams {
 impl BenchRunParams {
     /// Builds [`BenchRunParams`] from an [`EngineConfig`] and workload parameters.
     pub fn from_config(config: &EngineConfig, workload: &BenchWorkload) -> Self {
+        Self::from_config_with_layers(config, workload, None)
+    }
+
+    /// Builds [`BenchRunParams`] from an [`EngineConfig`], workload, and optional model layer count
+    /// (used to fall back to `-ncmoe <n_layer>` when `llama-bench` lacks `--cpu-moe`).
+    pub fn from_config_with_layers(
+        config: &EngineConfig,
+        workload: &BenchWorkload,
+        model_n_layers: Option<u32>,
+    ) -> Self {
         Self {
             model_path: config.model_path.clone(),
             threads: config.threads,
@@ -149,7 +163,9 @@ impl BenchRunParams {
             cache_type_v: config.cache_type_v,
             no_mmap: config.no_mmap,
             mlock: config.mlock,
+            cpu_moe: config.cpu_moe,
             n_cpu_moe: config.n_cpu_moe,
+            fallback_cpu_moe_layers: model_n_layers,
             override_tensors: config.override_tensors.clone(),
             n_prompt: workload.n_prompt.max(1),
             n_gen: workload.n_gen.max(1),
@@ -292,11 +308,34 @@ pub fn build_llama_bench_args(
         }
     }
 
-    if let Some(ncmoe) = params.n_cpu_moe
-        && let Some(flag) = supports("-ncmoe", "--n-cpu-moe")
-    {
-        args.push(flag);
-        args.push(ncmoe.to_string());
+    if let Some(ncmoe) = params.n_cpu_moe {
+        if let Some(flag) = supports("-ncmoe", "--n-cpu-moe") {
+            args.push(flag);
+            args.push(ncmoe.to_string());
+        }
+    } else if params.cpu_moe {
+        let has_cpu_moe = match caps {
+            None => Some("--cpu-moe".to_owned()),
+            Some(c) => {
+                if c.supported_flags.supports("--cpu-moe") {
+                    Some("--cpu-moe".to_owned())
+                } else if c.supported_flags.supports("-cmoe") {
+                    Some("-cmoe".to_owned())
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(flag) = has_cpu_moe {
+            args.push(flag);
+        } else if let Some(flag) = supports("-ncmoe", "--n-cpu-moe") {
+            let layers = params
+                .fallback_cpu_moe_layers
+                .filter(|&n| n > 0)
+                .unwrap_or(999);
+            args.push(flag);
+            args.push(layers.to_string());
+        }
     }
 
     for rule in &params.override_tensors {
@@ -323,7 +362,9 @@ pub fn compute_median(samples: &[f64]) -> Option<f64> {
     if clean.len() % 2 == 1 {
         Some(clean[mid])
     } else {
-        Some((clean[mid - 1] + clean[mid]) / 2.0)
+        let a = clean[mid - 1];
+        let b = clean[mid];
+        Some(a / 2.0 + b / 2.0)
     }
 }
 
@@ -417,28 +458,7 @@ pub fn parse_llama_bench_json(stdout: &str) -> Result<BenchMeasurement, BenchFai
         });
     }
 
-    let rows: Vec<RawBenchRow> = if let Some(array_slice) = extract_json_array_slice(trimmed) {
-        serde_json::from_str(array_slice).map_err(|err| BenchFailureKind::InvalidOutput {
-            detail: format!("failed to parse JSON array: {err}"),
-        })?
-    } else {
-        let mut parsed_lines = Vec::new();
-        for line in trimmed.lines() {
-            let l = line.trim();
-            if l.starts_with('{')
-                && l.ends_with('}')
-                && let Ok(row) = serde_json::from_str::<RawBenchRow>(l)
-            {
-                parsed_lines.push(row);
-            }
-        }
-        if parsed_lines.is_empty() {
-            return Err(BenchFailureKind::InvalidOutput {
-                detail: "no JSON rows found in llama-bench stdout".to_owned(),
-            });
-        }
-        parsed_lines
-    };
+    let rows = extract_bench_rows(trimmed)?;
 
     let pp_row = rows
         .iter()
@@ -468,14 +488,14 @@ pub fn parse_llama_bench_json(stdout: &str) -> Result<BenchMeasurement, BenchFai
         .collect();
 
     let pp_tokens_per_sec = compute_median(&pp_samples)
-        .filter(|v| *v > 0.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| (pp_row.avg_ts.is_finite() && pp_row.avg_ts > 0.0).then_some(pp_row.avg_ts))
         .ok_or_else(|| BenchFailureKind::InvalidOutput {
             detail: "pp measurement had no positive finite tok/s value".to_owned(),
         })?;
 
     let tg_tokens_per_sec = compute_median(&tg_samples)
-        .filter(|v| *v > 0.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .or_else(|| (tg_row.avg_ts.is_finite() && tg_row.avg_ts > 0.0).then_some(tg_row.avg_ts))
         .ok_or_else(|| BenchFailureKind::InvalidOutput {
             detail: "tg measurement had no positive finite tok/s value".to_owned(),
@@ -511,10 +531,43 @@ pub fn parse_llama_bench_json(stdout: &str) -> Result<BenchMeasurement, BenchFai
     })
 }
 
-fn extract_json_array_slice(text: &str) -> Option<&str> {
-    let start = text.find('[')?;
-    let end = text.rfind(']')?;
-    (end > start).then(|| &text[start..=end])
+fn extract_bench_rows(trimmed: &str) -> Result<Vec<RawBenchRow>, BenchFailureKind> {
+    // 1. Scan every `[` candidate for a complete JSON array of RawBenchRow using streaming
+    //    deserialization so bracketed log lines before/after the array or `samples_ts: [...]`
+    //    inside JSONL lines never corrupt parsing.
+    for (idx, _) in trimmed.match_indices('[') {
+        let mut stream =
+            serde_json::Deserializer::from_str(&trimmed[idx..]).into_iter::<Vec<RawBenchRow>>();
+        if let Some(Ok(rows)) = stream.next()
+            && !rows.is_empty()
+            && rows.iter().any(|r| r.n_prompt > 0 || r.n_gen > 0)
+        {
+            return Ok(rows);
+        }
+    }
+
+    // 2. Fall back to JSONL (one or more JSON objects per line).
+    let mut parsed_lines = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let stream = serde_json::Deserializer::from_str(l).into_iter::<RawBenchRow>();
+        for item in stream {
+            match item {
+                Ok(row) if row.n_prompt > 0 || row.n_gen > 0 => parsed_lines.push(row),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    if parsed_lines.is_empty() {
+        return Err(BenchFailureKind::InvalidOutput {
+            detail: "no valid JSON or JSONL rows found in llama-bench stdout".to_owned(),
+        });
+    }
+    Ok(parsed_lines)
 }
 
 /// Workload sizing for `llama-bench` runs (longer runs on battery/laptops to expose throttling).
@@ -1547,7 +1600,11 @@ where
             );
 
             let sig = config_bench_signature(&candidate);
-            let params = BenchRunParams::from_config(&candidate, &workload);
+            let params = BenchRunParams::from_config_with_layers(
+                &candidate,
+                &workload,
+                Some(input.model.metadata.n_layer),
+            );
             let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
             match runner.run_bench(&params, trial_budget) {
                 Ok(meas) => {
@@ -1675,6 +1732,7 @@ where
         candidate: EngineConfig,
         accept_pred: fn(&BenchMeasurement, &BenchMeasurement) -> bool,
         workload: &BenchWorkload,
+        model_n_layers: u32,
         runner: &dyn BenchRunner,
         cp: &mut TunerCheckpoint,
         best_config: &mut EngineConfig,
@@ -1701,7 +1759,8 @@ where
         };
 
         emit_progress(step, label.clone(), cp, None, on_progress);
-        let params = BenchRunParams::from_config(&candidate, workload);
+        let params =
+            BenchRunParams::from_config_with_layers(&candidate, workload, Some(model_n_layers));
         let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
         match runner.run_bench(&params, trial_budget) {
             Ok(meas) => {
@@ -1827,6 +1886,8 @@ where
             && cand.pp_tokens_per_sec >= best.pp_tokens_per_sec * 0.85
     }
 
+    let model_n_layers = input.model.metadata.n_layer;
+
     // Step 1: Threads
     if cp.current_step_index <= 1 && !budget_exhausted {
         for t in thread_cands {
@@ -1838,6 +1899,7 @@ where
                 cand,
                 accept_tg,
                 &workload,
+                model_n_layers,
                 runner,
                 &mut cp,
                 &mut best_config,
@@ -1882,6 +1944,7 @@ where
                 cand,
                 accept_tg,
                 &workload,
+                model_n_layers,
                 runner,
                 &mut cp,
                 &mut best_config,
@@ -1910,6 +1973,7 @@ where
                                 backoff,
                                 accept_tg,
                                 &workload,
+                                model_n_layers,
                                 runner,
                                 &mut cp,
                                 &mut best_config,
@@ -1970,6 +2034,7 @@ where
                 cand,
                 accept_pp,
                 &workload,
+                model_n_layers,
                 runner,
                 &mut cp,
                 &mut best_config,
@@ -2006,6 +2071,7 @@ where
                     cand,
                     accept_pp,
                     &workload,
+                    model_n_layers,
                     runner,
                     &mut cp,
                     &mut best_config,
@@ -2056,6 +2122,7 @@ where
             cand,
             fa_pred,
             &workload,
+            model_n_layers,
             runner,
             &mut cp,
             &mut best_config,
@@ -2101,6 +2168,7 @@ where
             cand,
             accept_kv,
             &workload,
+            model_n_layers,
             runner,
             &mut cp,
             &mut best_config,
@@ -2659,7 +2727,7 @@ fn config_summary(cfg: &EngineConfig) -> String {
 
 fn config_bench_signature(cfg: &EngineConfig) -> String {
     format!(
-        "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|ncmoe={:?}",
+        "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|cmoe={}|ncmoe={:?}|ot={:?}",
         cfg.threads,
         cfg.gpu_layers,
         cfg.batch_size,
@@ -2669,7 +2737,9 @@ fn config_bench_signature(cfg: &EngineConfig) -> String {
         cfg.cache_type_v,
         cfg.no_mmap,
         cfg.mlock,
-        cfg.n_cpu_moe
+        cfg.cpu_moe,
+        cfg.n_cpu_moe,
+        cfg.override_tensors
     )
 }
 
@@ -3017,7 +3087,9 @@ usage: llama-bench.exe [options]
             cache_type_v: Some(KvCacheType::Q8_0),
             no_mmap: true,
             mlock: true,
+            cpu_moe: false,
             n_cpu_moe: None,
+            fallback_cpu_moe_layers: None,
             override_tensors: Vec::new(),
             n_prompt: 512,
             n_gen: 128,
@@ -3451,5 +3523,117 @@ usage: llama-bench.exe [options]
 
         let outcome = run_autotune(&input, &runner, |_| {}).expect("autotune must not panic");
         assert!(matches!(outcome, TunerOutcome::Completed(_)));
+    }
+
+    #[test]
+    fn parses_llama_bench_jsonl_bracketed_logs_and_extreme_median() {
+        let jsonl = "\
+[Vulkan] device 0 selected\n\
+{\"build_number\":13091,\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":210.0,\"samples_ts\":[208.0,210.0,212.0]}\n\
+{\"build_number\":13091,\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":55.0,\"samples_ts\":[54.0,55.0,56.0]}\n";
+        let m_jsonl = parse_llama_bench_json(jsonl).expect("JSONL with samples_ts must parse");
+        assert!((m_jsonl.pp_tokens_per_sec - 210.0).abs() < 1e-6);
+        assert!((m_jsonl.tg_tokens_per_sec - 55.0).abs() < 1e-6);
+
+        let bracketed_json = "\
+[Vulkan] init device 0\n\
+[\n\
+  {\"n_prompt\":512,\"n_gen\":0,\"avg_ts\":300.0,\"samples_ts\":[299.0,301.0]},\n\
+  {\"n_prompt\":0,\"n_gen\":128,\"avg_ts\":62.0,\"samples_ts\":[61.0,63.0]}\n\
+]\n\
+[Vulkan] cleanup complete\n";
+        let m_json = parse_llama_bench_json(bracketed_json)
+            .expect("JSON array surrounded by bracketed logs must parse");
+        assert!((m_json.pp_tokens_per_sec - 300.0).abs() < 1e-6);
+        assert!((m_json.tg_tokens_per_sec - 62.0).abs() < 1e-6);
+
+        let extreme = compute_median(&[f64::MAX, f64::MAX]).expect("median of f64::MAX");
+        assert!(
+            extreme.is_finite(),
+            "compute_median must not overflow to infinity, got {extreme}"
+        );
+
+        let mut cfg_a = EngineConfig::new("m.gguf");
+        let mut cfg_b = EngineConfig::new("m.gguf");
+        cfg_b.cpu_moe = true;
+        assert_ne!(
+            config_bench_signature(&cfg_a),
+            config_bench_signature(&cfg_b),
+            "config_bench_signature must distinguish cpu_moe"
+        );
+        cfg_a.override_tensors = vec![".ffn_up=CPU".to_owned()];
+        assert_ne!(
+            config_bench_signature(&cfg_a),
+            config_bench_signature(&EngineConfig::new("m.gguf")),
+            "config_bench_signature must distinguish override_tensors"
+        );
+
+        // Verify cpu_moe translates to -ncmoe <n_layer> on b13091 (lacks --cpu-moe)
+        // and --cpu-moe on builds that advertise it.
+        let caps_b13091 = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        let workload = BenchWorkload {
+            n_prompt: 512,
+            n_gen: 128,
+            repetitions: 3,
+            extended_for_throttling: false,
+        };
+        let params_moe = BenchRunParams::from_config_with_layers(&cfg_b, &workload, Some(32));
+        assert!(params_moe.cpu_moe);
+        let args_b13091 = build_llama_bench_args(&params_moe, Some(&caps_b13091), false);
+        assert!(
+            args_b13091.windows(2).any(|w| w == ["-ncmoe", "32"]),
+            "b13091 llama-bench should fall back to -ncmoe 32 for cpu_moe, got {args_b13091:?}"
+        );
+
+        let caps_with_cmoe = BenchCapabilities::from_help(
+            "-m, --model FNAME\n-cmoe, --cpu-moe\n-ncmoe, --n-cpu-moe N\n",
+            Some("14000".to_owned()),
+            vec!["cuda".to_owned()],
+        );
+        let args_cmoe = build_llama_bench_args(&params_moe, Some(&caps_with_cmoe), false);
+        assert!(
+            args_cmoe.contains(&"--cpu-moe".to_owned()),
+            "should emit --cpu-moe when advertised, got {args_cmoe:?}"
+        );
+
+        // Verify run_autotune passes cpu_moe=true into BenchRunParams for MoE models on 8 GiB GPU.
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let mut moe_model = sample_model();
+        moe_model.file_size_bytes = 26 * 1024 * 1024 * 1024;
+        moe_model.metadata.n_layer = 32;
+        moe_model.metadata.expert_count = Some(8);
+        moe_model.metadata.expert_used_count = Some(2);
+        let runner = MockBenchRunner {
+            caps: caps_b13091,
+            cancelled: AtomicBool::new(false),
+            calls: RefCell::new(Vec::new()),
+            oom_above_ngl: None,
+            cancel_after_calls: None,
+            heuristic_best: true,
+            throttling: false,
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &moe_model,
+            supported_server_flags: None,
+            engine_version: Some("13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let _ = run_autotune(&input, &runner, |_| {}).expect("MoE autotune");
+        let calls = runner.calls.borrow();
+        assert!(!calls.is_empty());
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.cpu_moe && c.fallback_cpu_moe_layers == Some(32)),
+            "all MoE trials should preserve cpu_moe=true and fallback_cpu_moe_layers=Some(32)"
+        );
     }
 }
