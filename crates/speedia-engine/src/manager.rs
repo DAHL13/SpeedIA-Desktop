@@ -667,8 +667,8 @@ fn supervisor_loop(
     };
     let http_client = Client::builder().no_proxy().build().ok();
 
-    let mut last_health_check = Instant::now() - Duration::from_secs(10);
-    let mut last_slots_check = Instant::now() - Duration::from_secs(10);
+    let mut last_health_check: Option<Instant> = None;
+    let mut last_slots_check: Option<Instant> = None;
     let mut phase_started = Instant::now();
     let mut consecutive_slots_unavailable: u32 = 0;
     let mut idle_unload_suspended = false;
@@ -822,7 +822,8 @@ fn supervisor_loop(
                                 guard.safety_warnings.push(mlock_warning);
                                 guard.safety_warnings.append(&mut prio_warnings);
                                 phase_started = Instant::now();
-                                last_health_check = Instant::now() - Duration::from_secs(10);
+                                last_health_check = None;
+                                last_slots_check = None;
                                 consecutive_slots_unavailable = 0;
                                 idle_unload_suspended = false;
                                 build_snapshot_from_state(&guard, logs.log_file_path())
@@ -945,7 +946,8 @@ fn supervisor_loop(
                         guard.last_activity = Instant::now();
                         guard.safety_warnings.append(&mut prio_warnings);
                         phase_started = Instant::now();
-                        last_health_check = Instant::now() - Duration::from_secs(10);
+                        last_health_check = None;
+                        last_slots_check = None;
                         build_snapshot_from_state(&guard, logs.log_file_path())
                     };
                     emit_status_snapshot(&status_listener, &respawn_snap);
@@ -1000,8 +1002,8 @@ fn supervisor_loop(
                     return;
                 }
 
-                if last_health_check.elapsed() >= Duration::from_millis(150) {
-                    last_health_check = Instant::now();
+                if is_poll_due(last_health_check, Duration::from_millis(150)) {
+                    last_health_check = Some(Instant::now());
                     let health = match http_client.as_ref() {
                         Some(client) => check_llama_health_with_client(
                             client,
@@ -1036,8 +1038,8 @@ fn supervisor_loop(
                 if let Some(idle_secs) = idle_timeout_secs
                     && !idle_unload_suspended
                 {
-                    if last_slots_check.elapsed() >= Duration::from_millis(500) {
-                        last_slots_check = Instant::now();
+                    if is_poll_due(last_slots_check, Duration::from_millis(500)) {
+                        last_slots_check = Some(Instant::now());
                         let slots_poll = match http_client.as_ref() {
                             Some(client) => poll_llama_slots_with_client(client, &host, port),
                             None => poll_llama_slots(&host, port),
@@ -1121,8 +1123,8 @@ fn supervisor_loop(
                     }
                 }
 
-                if last_health_check.elapsed() >= Duration::from_secs(2) {
-                    last_health_check = Instant::now();
+                if is_poll_due(last_health_check, Duration::from_secs(2)) {
+                    last_health_check = Some(Instant::now());
                     let health = match http_client.as_ref() {
                         Some(client) => check_llama_health_with_client(
                             client,
@@ -1448,6 +1450,10 @@ pub fn check_llama_slots_busy(host: &str, port: u16) -> Option<bool> {
     }
 }
 
+fn is_poll_due(last: Option<Instant>, interval: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= interval)
+}
+
 fn parse_health_message(body: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     val.get("error")
@@ -1455,4 +1461,16 @@ fn parse_health_message(body: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .or_else(|| val.get("status").and_then(serde_json::Value::as_str))
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_due_handles_none_immediately_without_instant_underflow() {
+        assert!(is_poll_due(None, Duration::from_secs(3600)));
+        assert!(!is_poll_due(Some(Instant::now()), Duration::from_secs(60)));
+        assert!(is_poll_due(Some(Instant::now()), Duration::ZERO));
+    }
 }
