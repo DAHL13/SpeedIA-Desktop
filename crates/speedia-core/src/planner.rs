@@ -530,17 +530,31 @@ fn max_fitting_gpu_layers(
     n_layers: u32,
     vram_budget: u64,
 ) -> u32 {
-    let mut best = 0_u32;
-    for layers in (1..=n_layers).rev() {
+    let fits_layers = |layers: u32| -> bool {
         let w = split_layer_bytes(gpu_weight_pool, layers, n_layers);
         let kv = split_layer_kv_bytes(total_kv, layers, n_layers);
         let buf = estimate_vram_compute_buffer_bytes(w, kv);
-        if w.saturating_add(kv).saturating_add(buf) <= vram_budget {
-            best = layers;
-            break;
+        w.saturating_add(kv).saturating_add(buf) <= vram_budget
+    };
+
+    if n_layers == 0 || !fits_layers(1) {
+        return 0;
+    }
+    if fits_layers(n_layers) {
+        return n_layers;
+    }
+
+    let mut lo = 1_u32;
+    let mut hi = n_layers;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits_layers(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    best
+    lo
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,5 +1238,27 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
         let fit = parse_llama_fit_params_output("-ngl 24 -c 8192").expect("parse fit");
         assert_eq!(fit.gpu_layers, Some(24));
         assert_eq!(fit.context_size, Some(8192));
+    }
+
+    #[test]
+    fn max_fitting_gpu_layers_uses_binary_search_for_huge_layer_counts() {
+        let start = std::time::Instant::now();
+        let n_layers = u32::MAX;
+        let fitted = max_fitting_gpu_layers(20 * GIB, 2 * GIB, n_layers, 8 * GIB);
+        let elapsed = start.elapsed();
+        assert!(fitted > 0 && fitted < n_layers);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "max_fitting_gpu_layers took too long ({elapsed:?}), expected O(log n_layers)"
+        );
+
+        // Verify exact match against boundary conditions on realistic layer counts.
+        let fitted_32 = max_fitting_gpu_layers(26 * GIB, 512 * MIB, 32, 7 * GIB);
+        let w_fit = split_layer_bytes(26 * GIB, fitted_32, 32);
+        let kv_fit = split_layer_kv_bytes(512 * MIB, fitted_32, 32);
+        assert!(w_fit + kv_fit + estimate_vram_compute_buffer_bytes(w_fit, kv_fit) <= 7 * GIB);
+        let w_next = split_layer_bytes(26 * GIB, fitted_32 + 1, 32);
+        let kv_next = split_layer_kv_bytes(512 * MIB, fitted_32 + 1, 32);
+        assert!(w_next + kv_next + estimate_vram_compute_buffer_bytes(w_next, kv_next) > 7 * GIB);
     }
 }

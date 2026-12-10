@@ -28,6 +28,12 @@ const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_METADATA_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_ARRAY_ELEMENTS: u64 = 8_000_000;
 const MAX_RETAINED_ENTRIES: usize = 64;
+const MAX_N_LAYER: u32 = 4096;
+const MAX_N_EMBD: u32 = 1_048_576;
+const MAX_N_HEAD: u32 = 4096;
+const MAX_HEAD_DIM: u32 = 65_536;
+const MAX_CONTEXT_LENGTH: u32 = 16_777_216;
+const MAX_EXPERT_COUNT: u32 = 4096;
 const FAST_HASH_PREFIX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Standard `llama.cpp` GGUF `general.file_type` quantization categories.
@@ -559,18 +565,78 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
             "missing or zero GGUF metadata key '{k_block_count}'"
         ))
     })?;
+    if n_layer > MAX_N_LAYER {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_block_count}' ({n_layer}) exceeds safety limit {MAX_N_LAYER}"
+        )));
+    }
     let n_embd = n_embd.filter(|&v| v > 0).ok_or_else(|| {
         CoreError::Gguf(format!(
             "missing or zero GGUF metadata key '{k_embedding_length}'"
         ))
     })?;
+    if n_embd > MAX_N_EMBD {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_embedding_length}' ({n_embd}) exceeds safety limit {MAX_N_EMBD}"
+        )));
+    }
     let n_head = n_head.filter(|&v| v > 0).ok_or_else(|| {
         CoreError::Gguf(format!(
             "missing or zero GGUF metadata key '{k_head_count}'"
         ))
     })?;
+    if n_head > MAX_N_HEAD {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_head_count}' ({n_head}) exceeds safety limit {MAX_N_HEAD}"
+        )));
+    }
     let n_head_kv = n_head_kv.filter(|&v| v > 0).unwrap_or(n_head);
+    if n_head_kv > MAX_N_HEAD {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_head_count_kv}' ({n_head_kv}) exceeds safety limit {MAX_N_HEAD}"
+        )));
+    }
+    if let Some(kl) = key_length
+        && kl > MAX_HEAD_DIM
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_key_length}' ({kl}) exceeds safety limit {MAX_HEAD_DIM}"
+        )));
+    }
+    if let Some(vl) = value_length
+        && vl > MAX_HEAD_DIM
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_value_length}' ({vl}) exceeds safety limit {MAX_HEAD_DIM}"
+        )));
+    }
     let context_length = context_length.filter(|&v| v > 0).unwrap_or(2048);
+    if context_length > MAX_CONTEXT_LENGTH {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_context_length}' ({context_length}) exceeds safety limit {MAX_CONTEXT_LENGTH}"
+        )));
+    }
+    if let Some(sw) = sliding_window
+        && sw > MAX_CONTEXT_LENGTH
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_sliding_window}' ({sw}) exceeds safety limit {MAX_CONTEXT_LENGTH}"
+        )));
+    }
+    if let Some(ec) = expert_count
+        && ec > MAX_EXPERT_COUNT
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_expert_count}' ({ec}) exceeds safety limit {MAX_EXPERT_COUNT}"
+        )));
+    }
+    if let Some(euc) = expert_used_count
+        && euc > MAX_EXPERT_COUNT
+    {
+        return Err(CoreError::Gguf(format!(
+            "GGUF metadata key '{k_expert_used_count}' ({euc}) exceeds safety limit {MAX_EXPERT_COUNT}"
+        )));
+    }
 
     let quantization = file_type
         .map(QuantizationType::from_file_type)
@@ -1361,5 +1427,31 @@ mod tests {
             parse_gguf_metadata(Cursor::new(trunc)),
             Err(CoreError::Gguf(_))
         ));
+    }
+
+    #[test]
+    fn rejects_absurd_hyperparameter_bounds() {
+        let cases = [
+            ("llama.block_count", u32::MAX, 4096, 32, 32768),
+            ("llama.embedding_length", 32, u32::MAX, 32, 32768),
+            ("llama.attention.head_count", 32, 4096, u32::MAX, 32768),
+            ("llama.context_length", 32, 4096, 32, u32::MAX),
+        ];
+        for (label, layers, embd, heads, ctx) in cases {
+            let blob = GgufFixtureBuilder::new()
+                .string("general.architecture", "llama")
+                .u32("llama.block_count", layers)
+                .u32("llama.embedding_length", embd)
+                .u32("llama.attention.head_count", heads)
+                .u32("llama.context_length", ctx)
+                .build();
+            let err = parse_gguf_metadata(Cursor::new(blob))
+                .expect_err(&format!("{label} = u32::MAX must be rejected"));
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("limit")
+                    || err.to_string().to_ascii_lowercase().contains("exceeds"),
+                "expected limit error for {label}, got: {err}"
+            );
+        }
     }
 }
