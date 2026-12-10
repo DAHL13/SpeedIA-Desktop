@@ -106,6 +106,12 @@ fn temp_paths(tag: &str) -> (PathBuf, SpeediaPaths) {
     (root, paths)
 }
 
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    ENV_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 struct EnvReset(&'static [&'static str]);
 
 impl Drop for EnvReset {
@@ -119,7 +125,7 @@ impl Drop for EnvReset {
 
 #[test]
 fn probes_fake_bench_improves_over_heuristic_and_uses_cache() {
-    let _lock = ENV_MUTEX.lock().expect("lock env");
+    let _lock = lock_env();
     let _reset = EnvReset(&[
         "SPEEDIA_FAKE_BENCH_OOM_NGL",
         "SPEEDIA_FAKE_BENCH_DELAY_MS",
@@ -168,8 +174,29 @@ fn probes_fake_bench_improves_over_heuristic_and_uses_cache() {
     assert!(paths.bench_cache_path().is_file());
     assert!(!paths.tuner_checkpoint_path().exists());
 
-    // Second invocation must hit bench_cache.json cleanly.
+    // Second invocation with the same goal must hit bench_cache.json cleanly.
     let cached = run_autotune_with_engine(
+        &paths,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions {
+            goal: OptimizationGoal::Fast,
+            ..TunerOptions::default()
+        },
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .expect("cached autotune");
+    let TunerOutcome::Completed(cached_report) = cached else {
+        panic!("expected cached completion");
+    };
+    assert!(cached_report.from_cache);
+    assert_eq!(cached_report.selected_goal, OptimizationGoal::Fast);
+
+    // Different optimization goal (LongContext optimizes pp, not tg) must not collide in cache (H3-07).
+    let long_ctx = run_autotune_with_engine(
         &paths,
         Some(bench_bin),
         &hw,
@@ -182,19 +209,19 @@ fn probes_fake_bench_improves_over_heuristic_and_uses_cache() {
         cancel,
         |_| {},
     )
-    .expect("cached autotune");
-    let TunerOutcome::Completed(cached_report) = cached else {
-        panic!("expected cached completion");
+    .expect("long_context autotune");
+    let TunerOutcome::Completed(long_ctx_report) = long_ctx else {
+        panic!("expected long_context completion");
     };
-    assert!(cached_report.from_cache);
-    assert_eq!(cached_report.selected_goal, OptimizationGoal::LongContext);
+    assert!(!long_ctx_report.from_cache);
+    assert_eq!(long_ctx_report.selected_goal, OptimizationGoal::LongContext);
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn exit_zero_with_oom_phrase_in_stderr_does_not_trigger_false_oom() {
-    let _lock = ENV_MUTEX.lock().expect("lock env");
+    let _lock = lock_env();
     let _reset = EnvReset(&["SPEEDIA_FAKE_BENCH_STDERR_LINE"]);
 
     let bench_bin = fake_bench_binary();
@@ -230,7 +257,7 @@ fn exit_zero_with_oom_phrase_in_stderr_does_not_trigger_false_oom() {
 
 #[test]
 fn handles_oom_backoff_heuristic_best_throttling_and_cancel_resume() {
-    let _lock = ENV_MUTEX.lock().expect("lock env");
+    let _lock = lock_env();
     let _reset = EnvReset(&[
         "SPEEDIA_FAKE_BENCH_OOM_NGL",
         "SPEEDIA_FAKE_BENCH_DELAY_MS",

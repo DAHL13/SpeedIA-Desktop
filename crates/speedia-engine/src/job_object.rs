@@ -74,6 +74,18 @@ mod win32 {
 
     use super::*;
 
+    const THREAD_ENTRY_SIZE: u32 = {
+        let size = std::mem::size_of::<THREADENTRY32>();
+        assert!(size <= u32::MAX as usize);
+        size as u32
+    };
+
+    const JOB_LIMIT_INFO_SIZE: u32 = {
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+        assert!(size <= u32::MAX as usize);
+        size as u32
+    };
+
     #[derive(Debug)]
     pub(super) struct SendHandle(HANDLE);
 
@@ -129,7 +141,7 @@ mod win32 {
         let snapshot = SendHandle(snapshot);
 
         let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            dwSize: THREAD_ENTRY_SIZE,
             ..Default::default()
         };
 
@@ -158,7 +170,7 @@ mod win32 {
                     }
                     resumed += 1;
                 }
-                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                entry.dwSize = THREAD_ENTRY_SIZE;
                 // SAFETY: Continuing thread snapshot enumeration.
                 if unsafe { Thread32Next(snapshot.0, &mut entry) }.is_err() {
                     break;
@@ -190,7 +202,7 @@ mod win32 {
                 guard.0,
                 JobObjectExtendedLimitInformation,
                 (&raw const limits).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                JOB_LIMIT_INFO_SIZE,
             )
         }
         .map_err(|err| EngineError::Runtime(format!("SetInformationJobObject failed: {err}")))?;

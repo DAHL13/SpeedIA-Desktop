@@ -304,8 +304,8 @@ mod win32_impl {
         GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1,
-        IDXGIFactory1,
+        CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+        IDXGIAdapter1, IDXGIFactory1,
     };
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -834,6 +834,8 @@ mod win32_impl {
         cached.clone().map_err(PlatformError::CommandFailed)
     }
 
+    const MAX_DXGI_ADAPTERS: u32 = 64;
+
     pub fn query_system_gpus() -> Result<Vec<SystemGpuInfo>, PlatformError> {
         // SAFETY: `CreateDXGIFactory1` returns a valid `IDXGIFactory1` or an error.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(|err| {
@@ -842,15 +844,17 @@ mod win32_impl {
 
         let mut gpus = Vec::new();
         let mut seen = HashSet::new();
-        let mut index = 0_u32;
 
-        loop {
-            // SAFETY: `index` is incremented sequentially until DXGI_ERROR_NOT_FOUND.
+        for index in 0..MAX_DXGI_ADAPTERS {
+            // SAFETY: `index` is bounded and incremented sequentially until `DXGI_ERROR_NOT_FOUND`.
             let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(index) } {
                 Ok(adapter) => adapter,
-                Err(_) => break,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(err) => {
+                    tracing::warn!("DXGI EnumAdapters1({index}) failed unexpectedly: {err}");
+                    break;
+                }
             };
-            index += 1;
 
             // SAFETY: `GetDesc1` populates a valid `DXGI_ADAPTER_DESC1` on the adapter interface.
             let desc: DXGI_ADAPTER_DESC1 = match unsafe { adapter.GetDesc1() } {
