@@ -266,7 +266,7 @@ pub fn plan_memory(
         false,
     );
 
-    let max_context_tokens = find_max_context(
+    let base_max_context_tokens = find_max_context(
         model.file_size_bytes,
         &model.metadata,
         request.kv_cache_type,
@@ -275,23 +275,64 @@ pub fn plan_memory(
         os_reserve,
         ram_budget,
         dedicated_gpu.as_ref(),
+        false,
     );
 
     let fits = eval.ram.fits && eval.vram.as_ref().is_none_or(|v| v.fits);
     let status = classify_fit_status(fits, &eval.ram, eval.vram.as_ref());
 
+    let suggested_cpu_moe = model.metadata.is_moe()
+        && dedicated_gpu.is_some()
+        && eval
+            .vram
+            .as_ref()
+            .is_some_and(|v| v.layers_offloaded < v.total_layers);
+
+    let (suggested_gpu_layers, max_context_tokens, effective_ram_required) = if suggested_cpu_moe {
+        let moe_eval = evaluate_configuration(
+            model.file_size_bytes,
+            &model.metadata,
+            target_ctx,
+            request.kv_cache_type,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu.as_ref(),
+            None,
+            true,
+        );
+        let moe_max_ctx = find_max_context(
+            model.file_size_bytes,
+            &model.metadata,
+            request.kv_cache_type,
+            total_ram,
+            available_ram,
+            os_reserve,
+            ram_budget,
+            dedicated_gpu.as_ref(),
+            true,
+        );
+        (
+            moe_eval.recommended_ngl,
+            base_max_context_tokens.max(moe_max_ctx),
+            moe_eval.ram.required_bytes,
+        )
+    } else {
+        (
+            eval.recommended_ngl,
+            base_max_context_tokens,
+            eval.ram.required_bytes,
+        )
+    };
+
     let recommendations = PlanRecommendations {
         suggested_mmap: true,
         suggested_mlock: fits
             && status == FitStatus::Fits
-            && eval.ram.required_bytes <= ((available_ram as f64) * 0.70).floor() as u64,
-        suggested_gpu_layers: eval.vram.as_ref().map(|v| v.layers_offloaded),
-        suggested_cpu_moe: model.metadata.is_moe()
-            && (dedicated_gpu.is_none()
-                || eval
-                    .vram
-                    .as_ref()
-                    .is_some_and(|v| v.layers_offloaded < v.total_layers)),
+            && effective_ram_required <= ((available_ram as f64) * 0.70).floor() as u64,
+        suggested_gpu_layers,
+        suggested_cpu_moe,
     };
 
     let alternatives = build_alternatives(
@@ -428,6 +469,15 @@ fn select_dedicated_gpu(hardware: &HardwareFingerprint) -> Option<DedicatedGpuPo
 struct EvalOutput {
     ram: RamBreakdown,
     vram: Option<VramBreakdown>,
+    recommended_ngl: Option<u32>,
+}
+
+/// Estimates the fraction of MoE model weights that remain non-expert (attention,
+/// norms, embeddings, output head, and shared layers) and therefore stay on GPU
+/// under `--cpu-moe`.
+fn moe_non_expert_weight_fraction(meta: &GgufMetadata) -> f64 {
+    let experts = meta.expert_count.unwrap_or(8).max(2) as f64;
+    (1.0 / (1.0 + 0.65 * experts)).clamp(0.04, 0.35)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,11 +496,12 @@ fn evaluate_configuration(
 ) -> EvalOutput {
     let total_kv = estimate_kv_cache_bytes(meta, n_ctx, kv_type);
     let n_layers = meta.n_layer.max(1);
+    let max_ngl = n_layers.saturating_add(1);
 
-    let (ram_weights, ram_kv, vram) = if let Some(pool) = dedicated_gpu {
+    let (ram_weights, ram_kv, vram, recommended_ngl) = if let Some(pool) = dedicated_gpu {
         let effective_gpu_weights_pool = if cpu_moe_offload && meta.is_moe() {
-            // Attention + shared layers stay on GPU (~25% of MoE model weights), routed experts in RAM.
-            ((model_size_bytes as f64) * 0.25).round() as u64
+            let non_expert_fraction = moe_non_expert_weight_fraction(meta);
+            ((model_size_bytes as f64) * non_expert_fraction).round() as u64
         } else {
             model_size_bytes
         };
@@ -460,8 +511,8 @@ fn evaluate_configuration(
             0
         };
 
-        let layers_offloaded = match forced_gpu_layers {
-            Some(l) => l.min(n_layers),
+        let ngl = match forced_gpu_layers {
+            Some(l) => l.min(max_ngl),
             None => max_fitting_gpu_layers(
                 effective_gpu_weights_pool,
                 total_kv,
@@ -469,9 +520,10 @@ fn evaluate_configuration(
                 pool.vram_budget_bytes,
             ),
         };
+        let layers_offloaded = ngl.min(n_layers);
 
-        let gpu_weights = split_layer_bytes(effective_gpu_weights_pool, layers_offloaded, n_layers);
-        let gpu_kv = split_layer_kv_bytes(total_kv, layers_offloaded, n_layers);
+        let gpu_weights = split_layer_bytes(effective_gpu_weights_pool, ngl, n_layers);
+        let gpu_kv = split_layer_kv_bytes(total_kv, ngl, n_layers);
         let vram_compute = estimate_vram_compute_buffer_bytes(gpu_weights, gpu_kv);
         let vram_required = gpu_weights
             .saturating_add(gpu_kv)
@@ -497,9 +549,14 @@ fn evaluate_configuration(
             fits: vram_fits,
         };
 
-        (rem_weights, rem_kv, Some(vram_breakdown))
+        (
+            rem_weights,
+            rem_kv,
+            Some(vram_breakdown),
+            Some(ngl.min(999)),
+        )
     } else {
-        (model_size_bytes, total_kv, None)
+        (model_size_bytes, total_kv, None, None)
     };
 
     let ram_compute = if ram_weights == 0 && ram_kv == 0 {
@@ -528,28 +585,33 @@ fn evaluate_configuration(
         fits: ram_fits,
     };
 
-    EvalOutput { ram, vram }
-}
-
-fn split_layer_bytes(total_bytes: u64, layers_offloaded: u32, n_layers: u32) -> u64 {
-    if layers_offloaded == 0 {
-        0
-    } else if layers_offloaded >= n_layers {
-        total_bytes
-    } else {
-        // Account for output/embed tensors staying in RAM (~1 extra virtual layer).
-        let denom = u64::from(n_layers) + 1;
-        ((total_bytes as u128 * u128::from(layers_offloaded)) / u128::from(denom)) as u64
+    EvalOutput {
+        ram,
+        vram,
+        recommended_ngl,
     }
 }
 
-fn split_layer_kv_bytes(total_kv: u64, layers_offloaded: u32, n_layers: u32) -> u64 {
-    if layers_offloaded == 0 {
+fn split_layer_bytes(total_bytes: u64, ngl: u32, n_layers: u32) -> u64 {
+    // In llama.cpp, `n_layers` offloads all transformer blocks while leaving the output/lm_head
+    // layer in RAM; `n_layers + 1` (or higher) offloads 100% of weights including output tensors.
+    let total_units = u64::from(n_layers).saturating_add(1);
+    if ngl == 0 {
         0
-    } else if layers_offloaded >= n_layers {
+    } else if u64::from(ngl) >= total_units {
+        total_bytes
+    } else {
+        ((total_bytes as u128 * u128::from(ngl)) / u128::from(total_units)) as u64
+    }
+}
+
+fn split_layer_kv_bytes(total_kv: u64, ngl: u32, n_layers: u32) -> u64 {
+    if ngl == 0 {
+        0
+    } else if ngl >= n_layers {
         total_kv
     } else {
-        ((total_kv as u128 * u128::from(layers_offloaded)) / u128::from(n_layers)) as u64
+        ((total_kv as u128 * u128::from(ngl)) / u128::from(n_layers)) as u64
     }
 }
 
@@ -559,9 +621,10 @@ fn max_fitting_gpu_layers(
     n_layers: u32,
     vram_budget: u64,
 ) -> u32 {
-    let fits_layers = |layers: u32| -> bool {
-        let w = split_layer_bytes(gpu_weight_pool, layers, n_layers);
-        let kv = split_layer_kv_bytes(total_kv, layers, n_layers);
+    let max_ngl = n_layers.saturating_add(1);
+    let fits_layers = |ngl: u32| -> bool {
+        let w = split_layer_bytes(gpu_weight_pool, ngl, n_layers);
+        let kv = split_layer_kv_bytes(total_kv, ngl, n_layers);
         let buf = estimate_vram_compute_buffer_bytes(w, kv);
         w.saturating_add(kv).saturating_add(buf) <= vram_budget
     };
@@ -569,12 +632,12 @@ fn max_fitting_gpu_layers(
     if n_layers == 0 || !fits_layers(1) {
         return 0;
     }
-    if fits_layers(n_layers) {
-        return n_layers;
+    if fits_layers(max_ngl) {
+        return max_ngl;
     }
 
     let mut lo = 1_u32;
-    let mut hi = n_layers;
+    let mut hi = max_ngl;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits_layers(mid) {
@@ -596,6 +659,7 @@ fn find_max_context(
     os_reserve: u64,
     ram_budget: u64,
     dedicated_gpu: Option<&DedicatedGpuPool<'_>>,
+    cpu_moe_offload: bool,
 ) -> u32 {
     let max_possible = meta.context_length.max(1);
     let check = |ctx: u32| -> bool {
@@ -610,7 +674,7 @@ fn find_max_context(
             ram_budget,
             dedicated_gpu,
             None,
-            false,
+            cpu_moe_offload,
         );
         out.ram.fits && out.vram.as_ref().is_none_or(|v| v.fits)
     };
@@ -694,7 +758,7 @@ fn build_alternatives(
             fits: alt_fits,
             target_ctx: alt_ctx,
             kv_cache_type: kv_type,
-            gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+            gpu_layers: out.recommended_ngl,
             cpu_moe: false,
             quantization: current_quant.clone(),
             estimated_ram_required_bytes: out.ram.required_bytes,
@@ -730,7 +794,7 @@ fn build_alternatives(
                 fits: alt_fits,
                 target_ctx,
                 kv_cache_type: cand_kv,
-                gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+                gpu_layers: out.recommended_ngl,
                 cpu_moe: false,
                 quantization: current_quant.clone(),
                 estimated_ram_required_bytes: out.ram.required_bytes,
@@ -752,7 +816,7 @@ fn build_alternatives(
             fits: current_fits,
             target_ctx,
             kv_cache_type: kv_type,
-            gpu_layers: Some(vram.layers_offloaded),
+            gpu_layers: current_eval.recommended_ngl,
             cpu_moe: false,
             quantization: current_quant.clone(),
             estimated_ram_required_bytes: current_eval.ram.required_bytes,
@@ -761,7 +825,7 @@ fn build_alternatives(
     }
 
     // 4. MoE expert offload alternative (--cpu-moe / --n-cpu-moe)
-    if model.metadata.is_moe() {
+    if model.metadata.is_moe() && dedicated_gpu.is_some() {
         let out = evaluate_configuration(
             model.file_size_bytes,
             &model.metadata,
@@ -785,7 +849,7 @@ fn build_alternatives(
             fits: alt_fits,
             target_ctx,
             kv_cache_type: kv_type,
-            gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+            gpu_layers: out.recommended_ngl,
             cpu_moe: true,
             quantization: current_quant.clone(),
             estimated_ram_required_bytes: out.ram.required_bytes,
@@ -793,8 +857,13 @@ fn build_alternatives(
         });
     }
 
-    // 5. Lower quantization alternatives
-    if let Some(current_bpw) = model.metadata.quantization.approx_bits_per_weight() {
+    // 5. Lower quantization alternatives (falls back to 16.0 bpw when quantization is Unknown)
+    let current_bpw = model
+        .metadata
+        .quantization
+        .approx_bits_per_weight()
+        .unwrap_or(16.0);
+    {
         let lower_quants = model.metadata.quantization.next_lower_candidates();
         let mut best_fitting: Option<PlanAlternative> = None;
         let mut smallest_cand: Option<PlanAlternative> = None;
@@ -825,7 +894,7 @@ fn build_alternatives(
                 fits: alt_fits,
                 target_ctx,
                 kv_cache_type: kv_type,
-                gpu_layers: out.vram.as_ref().map(|v| v.layers_offloaded),
+                gpu_layers: out.recommended_ngl,
                 cpu_moe: false,
                 quantization: cand_quant.display_name(),
                 estimated_ram_required_bytes: out.ram.required_bytes,
@@ -889,15 +958,21 @@ fn extract_mib_or_gib_after_equals(line: &str) -> Option<u64> {
         let Ok(val) = pair[0].parse::<f64>() else {
             continue;
         };
+        if !val.is_finite() || val < 0.0 {
+            continue;
+        }
         let unit = pair[1].trim_matches(|c: char| !c.is_ascii_alphabetic());
-        if unit.eq_ignore_ascii_case("mib") {
-            return Some((val * (MIB as f64)).round() as u64);
-        }
-        if unit.eq_ignore_ascii_case("gib") {
-            return Some((val * (GIB as f64)).round() as u64);
-        }
-        if unit.eq_ignore_ascii_case("kib") {
-            return Some((val * 1024.0).round() as u64);
+        let scaled = if unit.eq_ignore_ascii_case("mib") {
+            val * (MIB as f64)
+        } else if unit.eq_ignore_ascii_case("gib") {
+            val * (GIB as f64)
+        } else if unit.eq_ignore_ascii_case("kib") {
+            val * 1024.0
+        } else {
+            continue;
+        };
+        if scaled.is_finite() && scaled >= 0.0 && scaled <= (u64::MAX as f64) {
+            return Some(scaled.round() as u64);
         }
     }
     None
@@ -1331,5 +1406,110 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
                 .iter()
                 .any(|w| w.code == PlanWarningCode::SplitModelIncomplete)
         );
+    }
+
+    #[test]
+    fn moe_planning_recomputes_ngl_and_disables_cpu_moe_on_cpu_only() {
+        // CPU-only / iGPU machine must not recommend --cpu-moe.
+        let cpu_hw = laptop_32gb_igpu(28);
+        let mixtral = make_model(
+            "Mixtral-8x7B-Q4_K_M",
+            26 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            Some(8),
+        );
+        let cpu_plan = plan_memory(&cpu_hw, &mixtral, &PlanRequest::default());
+        assert!(
+            !cpu_plan.recommendations.suggested_cpu_moe,
+            "CPU-only hardware should not recommend --cpu-moe"
+        );
+
+        // Dedicated 8 GiB GPU with Mixtral 8x7B should recommend --cpu-moe AND recompute
+        // suggested_gpu_layers so attention layers actually fit on GPU (not ~8).
+        let gpu_hw = workstation_64gb_rtx_8gb();
+        let gpu_plan = plan_memory(&gpu_hw, &mixtral, &PlanRequest::default());
+        assert!(gpu_plan.recommendations.suggested_cpu_moe);
+        assert!(
+            gpu_plan.recommendations.suggested_gpu_layers.unwrap_or(0) >= 32,
+            "with --cpu-moe, Mixtral attention layers should offload to 8 GiB GPU, got {:?}",
+            gpu_plan.recommendations.suggested_gpu_layers
+        );
+
+        // 64-expert MoE (40 GiB) on 8 GiB VRAM: non-expert weights are ~5% (~2 GiB), not 25% (10 GiB).
+        let deep_moe = make_model(
+            "Qwen3-MoE-64E-Q4_K_M",
+            40 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            Some(64),
+        );
+        let deep_plan = plan_memory(&gpu_hw, &deep_moe, &PlanRequest::default());
+        assert!(deep_plan.recommendations.suggested_cpu_moe);
+        assert!(
+            deep_plan.recommendations.suggested_gpu_layers.unwrap_or(0) >= 32,
+            "64-expert MoE non-expert fraction should allow full attention offload, got {:?}",
+            deep_plan.recommendations.suggested_gpu_layers
+        );
+    }
+
+    #[test]
+    fn split_layer_bytes_is_continuous_and_handles_unknown_quant_and_non_finite_kv_log() {
+        // -ngl n_layers leaves output/embed in RAM; -ngl (n_layers + 1) offloads 100%.
+        let total = 33 * GIB;
+        assert_eq!(split_layer_bytes(total, 32, 32), 32 * GIB);
+        assert_eq!(split_layer_bytes(total, 33, 32), 33 * GIB);
+
+        // Full offload recommends n_layers + 1 for llama.cpp output tensor offload.
+        let hw24 = workstation_64gb_rtx_24gb();
+        let model8b = make_model(
+            "Llama-3.1-8B-Q4_K_M",
+            5 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            131072,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan24 = plan_memory(&hw24, &model8b, &PlanRequest::default());
+        assert_eq!(plan24.recommendations.suggested_gpu_layers, Some(33));
+
+        // Unknown quantization still produces LowerQuantization alternatives when oversized.
+        let laptop = laptop_32gb_igpu(16);
+        let unknown_big = make_model(
+            "Huge-Unknown",
+            42 * GIB,
+            80,
+            8192,
+            64,
+            8,
+            32768,
+            QuantizationType::Unknown {
+                file_type: Some(999),
+            },
+            None,
+        );
+        let unknown_plan = plan_memory(&laptop, &unknown_big, &PlanRequest::default());
+        assert!(
+            unknown_plan
+                .alternatives
+                .iter()
+                .any(|a| a.kind == AlternativeKind::LowerQuantization)
+        );
+
+        // Non-finite or negative KV log tokens must be rejected.
+        assert_eq!(parse_llama_kv_cache_log("KV self size = inf MiB"), None);
+        assert_eq!(parse_llama_kv_cache_log("KV self size = NaN GiB"), None);
+        assert_eq!(parse_llama_kv_cache_log("KV self size = -10.0 MiB"), None);
     }
 }

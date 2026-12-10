@@ -175,6 +175,8 @@ impl QuantizationType {
             ("IQ2_XXS", Self::IQ2Xxs),
             ("IQ1_M", Self::IQ1M),
             ("IQ1_S", Self::IQ1S),
+            ("TQ2_0", Self::TQ2_0),
+            ("TQ1_0", Self::TQ1_0),
             ("BF16", Self::BF16),
             ("F16", Self::F16),
             ("F32", Self::F32),
@@ -246,12 +248,13 @@ impl QuantizationType {
             Self::Q4_0 | Self::IQ4Nl => Some(4.5),
             Self::IQ4Xs | Self::Mxfp4Moe => Some(4.25),
             Self::Q3KL => Some(3.9),
-            Self::Q3KM => Some(3.45),
-            Self::Q3KS | Self::IQ3M => Some(3.2),
-            Self::IQ3S => Some(3.4),
-            Self::IQ3Xs => Some(3.15),
+            Self::Q3KM => Some(3.75),
+            Self::IQ3M => Some(3.66),
+            Self::Q3KS => Some(3.5),
+            Self::IQ3S => Some(3.44),
+            Self::IQ3Xs => Some(3.31),
+            Self::Q2K => Some(3.15),
             Self::IQ3Xxs => Some(3.06),
-            Self::Q2K => Some(3.35),
             Self::Q2KS => Some(2.9),
             Self::IQ2M => Some(2.7),
             Self::IQ2S => Some(2.5),
@@ -700,10 +703,8 @@ pub fn read_gguf_metadata_from_path(path: &Path) -> Result<GgufMetadata, CoreErr
         .map_err(|err| CoreError::Io(format!("cannot open model '{}': {err}", path.display())))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut metadata = parse_gguf_metadata(&mut reader)?;
-    if matches!(
-        metadata.quantization,
-        QuantizationType::Unknown { file_type: None }
-    ) && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+    if matches!(metadata.quantization, QuantizationType::Unknown { .. })
+        && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
         && let Some(inferred) = QuantizationType::from_filename_hint(file_name)
     {
         metadata.quantization = inferred;
@@ -1651,5 +1652,42 @@ mod tests {
         assert_eq!(partial.file_size_bytes, blob1.len() as u64 + 4096);
         assert_eq!(partial.split_files_found, Some(2));
         assert_eq!(partial.split_files_missing, Some(1));
+    }
+
+    #[test]
+    fn quantization_filename_fallback_tq_and_bpw_ordering() {
+        assert_eq!(
+            QuantizationType::from_filename_hint("BitNet-TQ1_0.gguf"),
+            Some(QuantizationType::TQ1_0)
+        );
+        assert_eq!(
+            QuantizationType::from_filename_hint("BitNet-TQ2_0.gguf"),
+            Some(QuantizationType::TQ2_0)
+        );
+
+        let iq3m = QuantizationType::IQ3M.approx_bits_per_weight().unwrap();
+        let iq3s = QuantizationType::IQ3S.approx_bits_per_weight().unwrap();
+        let q2k = QuantizationType::Q2K.approx_bits_per_weight().unwrap();
+        assert!(
+            iq3m > iq3s && iq3s > q2k,
+            "expected IQ3_M ({iq3m}) > IQ3_S ({iq3s}) > Q2_K ({q2k})"
+        );
+
+        // Unknown numeric file_type should still fall back to filename hint.
+        let path = std::env::temp_dir().join(format!(
+            "speedia_unknown_ft_{}-Q4_K_M.gguf",
+            std::process::id()
+        ));
+        let blob = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama")
+            .u32("general.file_type", 999)
+            .u32("llama.block_count", 16)
+            .u32("llama.embedding_length", 2048)
+            .u32("llama.attention.head_count", 16)
+            .build();
+        std::fs::write(&path, &blob).expect("write temp gguf");
+        let meta = read_gguf_metadata_from_path(&path).expect("read gguf");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(meta.quantization, QuantizationType::Q4KM);
     }
 }

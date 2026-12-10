@@ -3047,7 +3047,8 @@ usage: llama-bench.exe [options]
         let model = sample_model();
         let plan = plan_memory(&hw, &model, &PlanRequest::default());
         let gpus = gpu_layers_candidates(&hw, &model, &plan, &["cuda".to_owned()]);
-        assert_eq!(gpus, vec![0, 14, 28]);
+        // n_layer = 28 -> full offload recommends -ngl 29 (blocks + output layer).
+        assert_eq!(gpus, vec![0, 14, 29]);
 
         let cpu_only = gpu_layers_candidates(&hw, &model, &plan, &["cpu".to_owned()]);
         assert!(cpu_only.is_empty() || !hw.gpus.is_empty());
