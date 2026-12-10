@@ -29,10 +29,11 @@ use speedia_engine::{
     AutoRestartConfig, DiscoveredEngine, EngineError, EngineManager, EngineProbeResult,
     EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry, LifecycleOptions,
     LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
-    accept_installed_engine, discover_engines, discover_llama_binary, download_and_install_asset,
-    fetch_llama_release_catalog, load_settings, probe_engine_devices, resolve_active_server_binary,
-    resolve_server_binary, run_autotune_with_engine, save_settings, server_exe_name,
-    validate_asset_name, validate_local_path, validate_release_tag,
+    accept_installed_engine, discover_engines, discover_llama_binary,
+    discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
+    load_settings, probe_engine_devices, probe_engine_devices_for_paths,
+    resolve_active_server_binary, resolve_server_binary, run_autotune_with_engine, save_settings,
+    server_exe_name, validate_asset_name, validate_local_path, validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -383,21 +384,14 @@ fn preview_command_with_manager(
     binary_path: Option<&Path>,
     config: &EngineConfig,
 ) -> Result<CommandBuildResult, String> {
-    let resolved = match binary_path {
-        Some(p) => resolve_server_binary(p),
-        None => resolve_active_server_binary(paths, None).ok(),
-    };
+    let resolved = resolve_active_server_binary(paths, binary_path).ok();
 
     if let Some(bin) = resolved {
         manager
             .preview_command(&bin, config)
             .map_err(|err| err.to_string())
     } else {
-        let fallback_bin = if cfg!(target_os = "windows") {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
+        let fallback_bin = server_exe_name();
         build_command(fallback_bin, config, None).map_err(|err| err.to_string())
     }
 }
@@ -407,11 +401,13 @@ fn collect_hardware_for_platform(
     paths: &SpeediaPaths,
     binary_path: Option<&Path>,
 ) -> HardwareFingerprint {
-    let bin = binary_path
-        .and_then(resolve_server_binary)
-        .or_else(|| resolve_active_server_binary(paths, None).ok())
-        .or_else(|| discover_llama_binary(None));
-    let engine_devices = bin.and_then(|p| probe_engine_devices(&p).ok());
+    let bin = resolve_active_server_binary(paths, binary_path)
+        .ok()
+        .or_else(|| {
+            discover_llama_binary_for_paths(paths, None)
+                .map(speedia_engine::ApprovedEngineBinary::into_path_buf)
+        });
+    let engine_devices = bin.and_then(|p| probe_engine_devices_for_paths(paths, &p).ok());
     platform_detect_hardware(platform, engine_devices.as_deref())
 }
 
@@ -475,10 +471,7 @@ pub fn build_profile_catalog_for_state(
         _ => None,
     };
 
-    let resolved_bin = match binary_path {
-        Some(p) => resolve_server_binary(p),
-        None => resolve_active_server_binary(&state.paths, None).ok(),
-    };
+    let resolved_bin = resolve_active_server_binary(&state.paths, binary_path).ok();
     let probed = resolved_bin
         .as_deref()
         .and_then(|bin| state.manager.probe_cached(bin).ok());
@@ -1530,9 +1523,7 @@ fn build_tuner_status_snapshot(
         return snap;
     }
 
-    let resolved_bin = binary_path
-        .and_then(resolve_server_binary)
-        .or_else(|| resolve_active_server_binary(&state.paths, None).ok());
+    let resolved_bin = resolve_active_server_binary(&state.paths, binary_path).ok();
     let engine_ver = resolved_bin
         .as_deref()
         .and_then(|bin| state.manager.probe_cached(bin).ok())
@@ -2408,6 +2399,69 @@ mod tests {
         // External .json destination accepted
         let external = std::env::temp_dir().join("speedia_exported_profile_test.json");
         assert!(validate_profile_export_path(&paths, &external).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unaccepted_selected_managed_binary_is_never_probed_by_catalog_or_preview() {
+        let root = std::env::temp_dir().join(format!("speedia_h02_tauri_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let install_dir = paths.engines_dir.join("llama.cpp").join("b13090-cpu");
+        std::fs::create_dir_all(&install_dir).expect("create install dir");
+        let bin = install_dir.join(server_exe_name());
+        std::fs::write(&bin, b"not-even-executable").expect("write dummy");
+
+        let manifest = speedia_engine::InstalledEngineManifest {
+            schema: speedia_engine::INSTALLED_ENGINES_SCHEMA_V1.to_owned(),
+            entries: vec![InstalledEngineEntry {
+                id: "managed:b13090-cpu".to_owned(),
+                tag: "b13090".to_owned(),
+                backend: speedia_engine::EngineBackend::Cpu,
+                backend_detail: "cpu".to_owned(),
+                asset_name: "llama-b13090-bin-win-cpu-x64.zip".to_owned(),
+                install_dir,
+                binary_path: bin.clone(),
+                sha256: "a".repeat(64),
+                size_bytes: 19,
+                accepted_by_user: false,
+                installed_at_unix: 1,
+            }],
+        };
+        speedia_engine::save_installed_manifest(&paths, &manifest).expect("save manifest");
+
+        let settings = EngineSettings {
+            selected_engine_id: Some("managed:b13090-cpu".to_owned()),
+            ..EngineSettings::default()
+        };
+        save_settings(&paths, &settings).expect("save settings");
+
+        let state = AppEngineState::with_platform(
+            paths,
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        // Preview, profile catalog, and tuner status must succeed via fallback WITHOUT probing `bin`.
+        let cfg = EngineConfig::new("models/demo.gguf");
+        let preview =
+            preview_command_for_state(&state, Some(&bin), &cfg).expect("preview falls back safely");
+        assert_eq!(preview.args[0], server_exe_name());
+
+        let catalog =
+            build_profile_catalog_for_state(&state, None, Some(&bin)).expect("catalog succeeds");
+        assert!(catalog.supported_flags.is_none());
+
+        let tuner_snap = build_tuner_status_snapshot(&state, None, Some(&bin));
+        assert_eq!(tuner_snap.state, TunerStateKind::Idle);
+
+        // Direct probe_cached on the unaccepted binary must fail with NotAccepted.
+        assert!(matches!(
+            state.manager.probe_cached(&bin),
+            Err(EngineError::NotAccepted { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

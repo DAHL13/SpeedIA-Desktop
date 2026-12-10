@@ -21,8 +21,9 @@ use speedia_core::tuner::{
 };
 
 use crate::EngineError;
-use crate::discovery::{discover_engines, load_settings, resolve_active_server_binary};
-use crate::download::load_installed_manifest;
+use crate::discovery::{
+    ApprovedEngineBinary, discover_engines, load_settings, resolve_active_server_binary,
+};
 use crate::job_object::ProcessJobGuard;
 use crate::paths::SpeediaPaths;
 use crate::probe::configure_background_command;
@@ -42,14 +43,11 @@ fn bench_exe_name() -> &'static str {
     }
 }
 
-/// Resolves a `llama-bench` executable from an explicit path (file or directory),
-/// sibling of the active/discovered `llama-server`, or system `PATH`.
-///
-/// Enforces user acceptance if the resolved binary lives inside a SpeedIA-managed install dir.
-pub fn resolve_bench_binary(
+/// Resolves and verifies an [`ApprovedEngineBinary`] for `llama-bench`.
+pub fn resolve_approved_bench_binary(
     paths: &SpeediaPaths,
     explicit: Option<&Path>,
-) -> Result<PathBuf, EngineError> {
+) -> Result<ApprovedEngineBinary, EngineError> {
     let bench_name = bench_exe_name();
 
     let resolved = if let Some(path) = explicit {
@@ -78,8 +76,18 @@ pub fn resolve_bench_binary(
             })?
     };
 
-    verify_bench_execution_allowed(paths, &resolved)?;
-    Ok(resolved)
+    ApprovedEngineBinary::verify(paths, &resolved)
+}
+
+/// Resolves a `llama-bench` executable from an explicit path (file or directory),
+/// sibling of the active/discovered `llama-server`, or system `PATH`.
+///
+/// Enforces fail-closed user acceptance if the resolved binary lives inside a managed install dir.
+pub fn resolve_bench_binary(
+    paths: &SpeediaPaths,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, EngineError> {
+    resolve_approved_bench_binary(paths, explicit).map(ApprovedEngineBinary::into_path_buf)
 }
 
 fn find_bench_near(path: &Path, bench_name: &str) -> Option<PathBuf> {
@@ -123,39 +131,11 @@ fn find_bench_in_path(bench_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn verify_bench_execution_allowed(
-    paths: &SpeediaPaths,
-    binary_path: &Path,
-) -> Result<(), EngineError> {
-    if !binary_path.is_file() {
-        return Err(EngineError::NotFound {
-            engine: binary_path.display().to_string(),
-        });
-    }
-    let Ok(manifest) = load_installed_manifest(paths) else {
-        return Ok(());
-    };
-    let target_canon =
-        std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
-    for entry in &manifest.entries {
-        let dir_canon =
-            std::fs::canonicalize(&entry.install_dir).unwrap_or_else(|_| entry.install_dir.clone());
-        if target_canon.starts_with(&dir_canon) && !entry.accepted_by_user {
-            return Err(EngineError::NotAccepted {
-                path: binary_path.display().to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Probes `llama-bench` for `--version`, `--help`, and `--list-devices`.
-pub fn probe_llama_bench(binary_path: &Path) -> Result<BenchBinaryProbe, EngineError> {
-    if !binary_path.is_file() {
-        return Err(EngineError::NotFound {
-            engine: binary_path.display().to_string(),
-        });
-    }
+/// Probes an already-approved `llama-bench` binary for `--version`, `--help`, and `--list-devices`.
+pub fn probe_llama_bench_approved(
+    binary: &ApprovedEngineBinary,
+) -> Result<BenchBinaryProbe, EngineError> {
+    let binary_path = binary.as_path();
 
     let version = run_simple_capture(binary_path, &["--version"], true)
         .ok()
@@ -185,6 +165,13 @@ pub fn probe_llama_bench(binary_path: &Path) -> Result<BenchBinaryProbe, EngineE
         binary_path: binary_path.to_path_buf(),
         capabilities,
     })
+}
+
+/// Probes `llama-bench` for `--version`, `--help`, and `--list-devices` after verifying approval.
+pub fn probe_llama_bench(binary_path: &Path) -> Result<BenchBinaryProbe, EngineError> {
+    let paths = SpeediaPaths::resolve();
+    let approved = ApprovedEngineBinary::verify(&paths, binary_path)?;
+    probe_llama_bench_approved(&approved)
 }
 
 fn run_simple_capture(
@@ -231,24 +218,24 @@ fn run_simple_capture(
     }
 }
 
-/// Subprocess driver executing `llama-bench` with Job Object containment,
+/// Subprocess driver executing an approved `llama-bench` binary with Job Object containment,
 /// cancellation, timeout enforcement, warmup handling, and OOM detection.
 #[derive(Debug, Clone)]
 pub struct LlamaBenchDriver {
-    pub binary_path: PathBuf,
+    pub binary: ApprovedEngineBinary,
     pub capabilities: BenchCapabilities,
     pub cancel_flag: Arc<AtomicBool>,
 }
 
 impl LlamaBenchDriver {
-    /// Creates a new driver around a probed `llama-bench` binary and shared cancellation flag.
+    /// Creates a new driver around an approved, probed `llama-bench` binary and shared cancellation flag.
     pub fn new(
-        binary_path: PathBuf,
+        binary: ApprovedEngineBinary,
         capabilities: BenchCapabilities,
         cancel_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            binary_path,
+            binary,
             capabilities,
             cancel_flag,
         }
@@ -267,7 +254,7 @@ impl LlamaBenchDriver {
         }
 
         let started = Instant::now();
-        let mut cmd = Command::new(&self.binary_path);
+        let mut cmd = Command::new(self.binary.as_path());
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -275,7 +262,10 @@ impl LlamaBenchDriver {
         configure_background_command(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|err| BenchFailureKind::ProcessError {
-            detail: format!("failed to spawn '{}': {err}", self.binary_path.display()),
+            detail: format!(
+                "failed to spawn '{}': {err}",
+                self.binary.as_path().display()
+            ),
         })?;
         let job_guard = ProcessJobGuard::attach(&child).ok();
 
@@ -424,13 +414,9 @@ where
     F: FnMut(TunerProgressEvent),
 {
     paths.ensure_dirs()?;
-    let bench_bin = resolve_bench_binary(paths, explicit_bench_or_server_bin)?;
-    let probe = probe_llama_bench(&bench_bin)?;
-    let driver = LlamaBenchDriver::new(
-        probe.binary_path.clone(),
-        probe.capabilities.clone(),
-        cancel_flag,
-    );
+    let bench_bin = resolve_approved_bench_binary(paths, explicit_bench_or_server_bin)?;
+    let probe = probe_llama_bench_approved(&bench_bin)?;
+    let driver = LlamaBenchDriver::new(bench_bin, probe.capabilities.clone(), cancel_flag);
     let input = TunerInput {
         hardware,
         model,

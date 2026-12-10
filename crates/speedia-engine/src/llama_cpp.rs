@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use speedia_core::engine_config::EngineConfig;
 
 use crate::EngineError;
-use crate::discovery::resolve_active_server_binary;
+use crate::discovery::{ApprovedEngineBinary, resolve_active_server_binary};
 use crate::manager::{EngineManager, LifecycleOptions};
 use crate::paths::SpeediaPaths;
-use crate::probe::probe_llama_server;
+use crate::probe::probe_llama_server_approved;
 use crate::traits::{Engine, EngineCapabilities, EngineKind, EngineLaunchRequest, EngineStatus};
 
 /// Object-safe `Engine` implementation controlling `llama-server`.
@@ -55,7 +55,8 @@ impl Engine for LlamaCppEngine {
 
     fn probe(&self) -> Result<EngineCapabilities, EngineError> {
         let binary = self.resolve_binary()?;
-        let probed = probe_llama_server(&binary)?;
+        let approved = ApprovedEngineBinary::verify(self.manager.paths(), &binary)?;
+        let probed = probe_llama_server_approved(&approved)?;
         Ok(EngineCapabilities {
             version: probed.version,
             supported_flags: probed.supported_flags.flags.into_iter().collect(),

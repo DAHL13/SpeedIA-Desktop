@@ -27,10 +27,10 @@ use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
     LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
-    discover_engines, discover_llama_binary, download_and_install_asset,
-    fetch_llama_release_catalog, load_settings, probe_engine_devices, probe_fit_capability,
-    probe_llama_server, resolve_active_server_binary, run_autotune_with_engine,
-    select_asset_for_backend,
+    discover_engines, discover_llama_binary_for_paths, download_and_install_asset,
+    fetch_llama_release_catalog, load_settings, probe_engine_devices_approved,
+    probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
+    run_autotune_with_engine, select_asset_for_backend,
 };
 use speedia_platform::{RecoveryReport, SystemGuard, current_platform, detect_hardware};
 
@@ -419,25 +419,27 @@ struct PlanJsonOutput {
 
 fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {
     let platform = current_platform();
-    let discovered = discover_llama_binary(engine_bin);
-    let engine_devices = discovered
-        .as_deref()
-        .and_then(|bin| match probe_engine_devices(bin) {
-            Ok(devices) => Some(devices),
-            Err(err) => {
-                eprintln!(
-                    "Note: engine device probe failed for '{}': {err}",
-                    bin.display()
-                );
-                None
-            }
-        });
+    let paths = SpeediaPaths::resolve();
+    let discovered = discover_llama_binary_for_paths(&paths, engine_bin);
+    let engine_devices =
+        discovered
+            .as_ref()
+            .and_then(|bin| match probe_engine_devices_approved(bin) {
+                Ok(devices) => Some(devices),
+                Err(err) => {
+                    eprintln!(
+                        "Note: engine device probe failed for '{}': {err}",
+                        bin.as_path().display()
+                    );
+                    None
+                }
+            });
 
     if let Some(explicit) = engine_bin
         && discovered.is_none()
     {
         eprintln!(
-            "Note: specified engine binary '{}' was not found; falling back to OS GPU detection.",
+            "Note: specified engine binary '{}' was not found or is not accepted for execution; falling back to OS GPU detection.",
             explicit.display()
         );
     }
@@ -470,8 +472,9 @@ fn run_command(cli: Cli) -> ExitCode {
                 }
             } else {
                 print_hardware(&hardware);
-                if let Some(bin) = discover_llama_binary(engine_bin.as_deref()) {
-                    let fit = probe_fit_capability(&bin);
+                let paths = SpeediaPaths::resolve();
+                if let Some(bin) = discover_llama_binary_for_paths(&paths, engine_bin.as_deref()) {
+                    let fit = probe_fit_capability_approved(&bin);
                     println!(
                         "Engine fit support: --fit={} | llama-fit-params={}",
                         fit.has_fit_flag,
@@ -573,7 +576,9 @@ fn resolve_supported_flags(
     engine_bin: Option<&Path>,
 ) -> Option<SupportedFlags> {
     let bin = resolve_active_server_binary(paths, engine_bin).ok()?;
-    probe_llama_server(&bin).ok().map(|r| r.supported_flags)
+    probe_llama_server_for_paths(paths, &bin)
+        .ok()
+        .map(|r| r.supported_flags)
 }
 
 fn resolve_profile_config_by_id(
@@ -1089,7 +1094,7 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match probe_llama_server(&binary) {
+            match probe_llama_server_for_paths(&paths, &binary) {
                 Ok(result) => {
                     if json {
                         match serde_json::to_string_pretty(&result) {
@@ -1171,7 +1176,9 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         };
         let settings = load_settings(&paths).unwrap_or_default();
         let hardware = gather_hardware(args.engine_bin.as_deref());
-        let supported = probe_llama_server(&binary).ok().map(|r| r.supported_flags);
+        let supported = probe_llama_server_for_paths(&paths, &binary)
+            .ok()
+            .map(|r| r.supported_flags);
         let profile = match resolve_profile_config_by_id(
             &store,
             profile_id,

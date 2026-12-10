@@ -13,13 +13,14 @@ pub mod probe;
 pub mod traits;
 
 pub use bench::{
-    BenchBinaryProbe, LlamaBenchDriver, probe_llama_bench, resolve_bench_binary,
-    run_autotune_with_engine,
+    BenchBinaryProbe, LlamaBenchDriver, probe_llama_bench, probe_llama_bench_approved,
+    resolve_approved_bench_binary, resolve_bench_binary, run_autotune_with_engine,
 };
 pub use discovery::{
-    DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings, EngineSource, discover_engines,
-    load_settings, resolve_active_server_binary, resolve_server_binary, save_settings,
-    server_exe_name, validate_local_path, verify_engine_execution_allowed,
+    ApprovedEngineBinary, DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings,
+    EngineSource, discover_engines, load_settings, resolve_active_server_binary,
+    resolve_server_binary, save_settings, server_exe_name, validate_local_path,
+    verify_engine_execution_allowed,
 };
 pub use download::{
     ALLOWED_GITHUB_HOSTS, CompanionAsset, EngineBackend, GithubAsset, GithubRelease,
@@ -41,8 +42,10 @@ pub use manager::{
 };
 pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
 pub use probe::{
-    EngineFitCapability, EngineProbeResult, discover_llama_binary, probe_engine_devices,
-    probe_fit_capability, probe_llama_server,
+    EngineFitCapability, EngineProbeResult, discover_llama_binary, discover_llama_binary_for_paths,
+    probe_engine_devices, probe_engine_devices_approved, probe_engine_devices_for_paths,
+    probe_fit_capability, probe_fit_capability_approved, probe_llama_server,
+    probe_llama_server_approved, probe_llama_server_for_paths,
 };
 pub use traits::{
     DEFAULT_HOST, DEFAULT_PORT, Engine, EngineCapabilities, EngineKind, EngineLaunchRequest,

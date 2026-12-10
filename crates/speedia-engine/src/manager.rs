@@ -15,11 +15,11 @@ use speedia_core::restore::{SafetyWarning, SafetyWarningCode, SystemTuningOption
 use speedia_platform::{SystemGuard, SystemTuningOutcome, current_platform};
 
 use crate::EngineError;
-use crate::discovery::verify_engine_execution_allowed;
+use crate::discovery::ApprovedEngineBinary;
 use crate::job_object::ProcessJobGuard;
 use crate::logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream, spawn_pipe_readers};
 use crate::paths::SpeediaPaths;
-use crate::probe::{EngineProbeResult, configure_background_command, probe_llama_server};
+use crate::probe::{EngineProbeResult, configure_background_command, probe_llama_server_approved};
 use crate::traits::EngineStatus;
 
 /// Result of polling `llama-server`'s `/health` endpoint.
@@ -216,9 +216,10 @@ impl EngineManager {
         self.logs.clear_buffer();
     }
 
-    /// Probes `binary_path` (using a metadata-keyed cache) to inspect version and supported flags.
+    /// Probes `binary_path` (using a metadata-keyed cache) after verifying fail-closed approval.
     pub fn probe_cached(&self, binary_path: &Path) -> Result<EngineProbeResult, EngineError> {
-        let meta = std::fs::metadata(binary_path).map_err(|_| EngineError::NotFound {
+        let approved = ApprovedEngineBinary::verify(&self.paths, binary_path)?;
+        let meta = std::fs::metadata(approved.as_path()).map_err(|_| EngineError::NotFound {
             engine: binary_path.display().to_string(),
         })?;
         let file_len = meta.len();
@@ -233,7 +234,7 @@ impl EngineManager {
             return Ok(cached.result.clone());
         }
 
-        let probed = probe_llama_server(binary_path)?;
+        let probed = probe_llama_server_approved(&approved)?;
         if let Ok(mut guard) = self.probe_cache.lock() {
             *guard = Some(CachedProbe {
                 path: binary_path.to_path_buf(),
@@ -264,7 +265,7 @@ impl EngineManager {
         config: EngineConfig,
         options: LifecycleOptions,
     ) -> Result<EngineRuntimeSnapshot, EngineError> {
-        verify_engine_execution_allowed(&self.paths, binary_path)?;
+        let approved = ApprovedEngineBinary::verify(&self.paths, binary_path)?;
         config
             .validate()
             .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
@@ -272,8 +273,8 @@ impl EngineManager {
         // Enforce single active model at a time.
         let _ = self.stop();
 
-        let probe = self.probe_cached(binary_path)?;
-        let bin_str = binary_path.to_string_lossy().into_owned();
+        let probe = self.probe_cached(approved.as_path())?;
+        let bin_str = approved.as_path().to_string_lossy().into_owned();
         let built = build_command(&bin_str, &config, Some(&probe.supported_flags))
             .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
 
@@ -287,7 +288,7 @@ impl EngineManager {
             );
         }
 
-        let (child, job_guard) = spawn_server_process(binary_path, &built.args[1..], &self.logs)?;
+        let (child, job_guard) = spawn_server_process(&approved, &built.args[1..], &self.logs)?;
         let pid = child.id();
 
         self.logs.append(
@@ -445,6 +446,7 @@ impl EngineManager {
     }
 
     fn spawn_supervisor(&self) {
+        let paths = self.paths.clone();
         let state = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake);
         let logs = self.logs.clone();
@@ -452,7 +454,7 @@ impl EngineManager {
         let status_listener = Arc::clone(&self.status_listener);
 
         let handle = std::thread::spawn(move || {
-            supervisor_loop(state, wake, logs, system_guard, status_listener);
+            supervisor_loop(paths, state, wake, logs, system_guard, status_listener);
         });
 
         if let Ok(mut sup_guard) = self.supervisor.lock() {
@@ -468,6 +470,7 @@ impl Drop for EngineManager {
 }
 
 fn supervisor_loop(
+    paths: SpeediaPaths,
     state: Arc<Mutex<ManagerState>>,
     wake: Arc<Condvar>,
     logs: EngineLogStore,
@@ -563,10 +566,12 @@ fn supervisor_loop(
                 if recent_logs_indicate_mlock_failure(&logs) {
                     fallback_cfg.mlock = false;
                     let bin_str = bin.to_string_lossy().into_owned();
-                    if let Ok(built) =
-                        build_command(&bin_str, &fallback_cfg, supported_flags.as_ref())
+                    if let Ok(approved_bin) = ApprovedEngineBinary::verify(&paths, &bin)
+                        && let Ok(built) =
+                            build_command(&bin_str, &fallback_cfg, supported_flags.as_ref())
                         && let Some((_, args)) = built.args.split_first()
-                        && let Ok((new_child, new_job)) = spawn_server_process(&bin, args, &logs)
+                        && let Ok((new_child, new_job)) =
+                            spawn_server_process(&approved_bin, args, &logs)
                     {
                         let new_pid = new_child.id();
                         let mut prio_warnings =
@@ -661,7 +666,8 @@ fn supervisor_loop(
                     return;
                 };
                 match (&guard.active_binary, guard.command_args.split_first()) {
-                    (Some(bin), Some((_, args))) => spawn_server_process(bin, args, &logs),
+                    (Some(bin), Some((_, args))) => ApprovedEngineBinary::verify(&paths, bin)
+                        .and_then(|approved| spawn_server_process(&approved, args, &logs)),
                     _ => Err(EngineError::Runtime(
                         "missing launch config for auto-restart".to_owned(),
                     )),
@@ -827,10 +833,11 @@ fn supervisor_loop(
 }
 
 fn spawn_server_process(
-    binary_path: &Path,
+    binary: &ApprovedEngineBinary,
     args: &[String],
     logs: &EngineLogStore,
 ) -> Result<(Child, ProcessJobGuard), EngineError> {
+    let binary_path = binary.as_path();
     let mut cmd = Command::new(binary_path);
     cmd.args(args)
         .stdin(Stdio::null())

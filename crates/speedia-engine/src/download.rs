@@ -790,7 +790,7 @@ pub fn load_installed_manifest(
     Ok(manifest)
 }
 
-/// Saves the SpeedIA-managed installed-engines manifest atomically-ish via write+rename.
+/// Saves the SpeedIA-managed installed-engines manifest atomically via unique temp file, `sync_all`, and `rename`.
 pub fn save_installed_manifest(
     paths: &SpeediaPaths,
     manifest: &InstalledEngineManifest,
@@ -799,12 +799,42 @@ pub fn save_installed_manifest(
     let path = paths.installed_manifest_path();
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|err| EngineError::Runtime(format!("failed to serialize manifest: {err}")))?;
-    std::fs::write(&path, json).map_err(|err| {
+
+    let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), nonce));
+    let tmp_path = PathBuf::from(tmp_os);
+    let mut tmp_guard = FileCleanupGuard::new(tmp_path.clone());
+
+    {
+        let mut file = File::create(&tmp_path).map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to create temp manifest '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(json.as_bytes()).map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to write temp manifest '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|err| {
+            EngineError::Runtime(format!(
+                "failed to flush temp manifest '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+    }
+
+    std::fs::rename(&tmp_path, &path).map_err(|err| {
         EngineError::Runtime(format!(
-            "failed to write installed engines manifest '{}': {err}",
+            "failed to replace installed engines manifest '{}': {err}",
             path.display()
         ))
-    })
+    })?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 /// Marks a previously downloaded managed engine entry as accepted by the user.

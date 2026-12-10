@@ -25,6 +25,29 @@ pub enum EngineSource {
     SystemPath,
 }
 
+/// Wrapper proving that a `llama.cpp` executable has passed local-path validation
+/// and fail-closed managed-engine acceptance checks before any subprocess spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedEngineBinary(PathBuf);
+
+impl ApprovedEngineBinary {
+    /// Verifies `path` against `paths` (fail-closed for binaries inside `paths.engines_dir`).
+    pub fn verify(paths: &SpeediaPaths, path: &Path) -> Result<Self, EngineError> {
+        verify_engine_execution_allowed(paths, path)?;
+        Ok(Self(path.to_path_buf()))
+    }
+
+    /// Returns the verified executable path.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner [`PathBuf`].
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
 /// Discovered `llama-server` installation candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredEngine {
@@ -218,6 +241,7 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
     {
         let canonical = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
         if seen_paths.insert(canonical) {
+            let accepted = verify_engine_execution_allowed(paths, &resolved).is_ok();
             engines.push(DiscoveredEngine {
                 id: "custom:user".to_owned(),
                 label: format!("Custom ({})", resolved.display()),
@@ -227,7 +251,7 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                 backend: None,
                 asset_name: None,
                 sha256: None,
-                accepted: true,
+                accepted,
             });
         }
     }
@@ -267,6 +291,7 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                 let canonical =
                     std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                 if seen_paths.insert(canonical) {
+                    let accepted = verify_engine_execution_allowed(paths, &candidate).is_ok();
                     engines.push(DiscoveredEngine {
                         id: format!("path:{}", candidate.display()),
                         label: format!("System PATH ({})", candidate.display()),
@@ -276,7 +301,7 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
                         backend: None,
                         asset_name: None,
                         sha256: None,
-                        accepted: true,
+                        accepted,
                     });
                 }
             }
@@ -310,10 +335,12 @@ pub fn resolve_active_server_binary(
                 path: found.binary_path.display().to_string(),
             });
         }
+        verify_engine_execution_allowed(paths, &found.binary_path)?;
         return Ok(found.binary_path.clone());
     }
 
     if let Some(accepted) = engines.iter().find(|e| e.accepted) {
+        verify_engine_execution_allowed(paths, &accepted.binary_path)?;
         return Ok(accepted.binary_path.clone());
     }
 
@@ -329,30 +356,77 @@ pub fn resolve_active_server_binary(
 }
 
 /// Ensures no downloaded binary is executed unless `accepted_by_user == true` in the manifest.
+///
+/// Strictly **fail-closed**: any binary residing under `paths.engines_dir` is denied if
+/// `installed_engines.json` is missing, unreadable, corrupt, or has no accepted entry
+/// whose `install_dir` (or `binary_path`) covers the target executable.
 pub fn verify_engine_execution_allowed(
     paths: &SpeediaPaths,
     binary_path: &Path,
 ) -> Result<(), EngineError> {
+    validate_local_path(binary_path)?;
     if !binary_path.is_file() {
         return Err(EngineError::NotFound {
             engine: binary_path.display().to_string(),
         });
     }
 
-    let Ok(manifest) = load_installed_manifest(paths) else {
-        return Ok(());
-    };
-
     let target_canon =
-        std::fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        std::fs::canonicalize(binary_path).map_err(|_| EngineError::NotAccepted {
+            path: binary_path.display().to_string(),
+        })?;
 
-    for entry in &manifest.entries {
-        let entry_canon =
-            std::fs::canonicalize(&entry.binary_path).unwrap_or_else(|_| entry.binary_path.clone());
-        if entry_canon == target_canon && !entry.accepted_by_user {
+    let engines_dir_canon = std::fs::canonicalize(&paths.engines_dir).ok();
+    let is_under_engines_dir = engines_dir_canon
+        .as_ref()
+        .is_some_and(|dir| target_canon.starts_with(dir))
+        || binary_path.starts_with(&paths.engines_dir);
+
+    let manifest_res = load_installed_manifest(paths);
+
+    if is_under_engines_dir {
+        let manifest = manifest_res.map_err(|_| EngineError::NotAccepted {
+            path: binary_path.display().to_string(),
+        })?;
+
+        let approved = manifest.entries.iter().any(|entry| {
+            if !entry.accepted_by_user {
+                return false;
+            }
+            let dir_matches = std::fs::canonicalize(&entry.install_dir)
+                .ok()
+                .is_some_and(|dir| target_canon.starts_with(&dir));
+            let bin_matches = std::fs::canonicalize(&entry.binary_path)
+                .ok()
+                .is_some_and(|bin| bin == target_canon);
+            dir_matches || bin_matches
+        });
+
+        if !approved {
             return Err(EngineError::NotAccepted {
                 path: binary_path.display().to_string(),
             });
+        }
+        return Ok(());
+    }
+
+    // Outside `engines_dir`, still reject if the manifest explicitly lists this path as unaccepted.
+    if let Ok(manifest) = manifest_res {
+        for entry in &manifest.entries {
+            if entry.accepted_by_user {
+                continue;
+            }
+            let dir_matches = std::fs::canonicalize(&entry.install_dir)
+                .ok()
+                .is_some_and(|dir| target_canon.starts_with(&dir));
+            let bin_matches = std::fs::canonicalize(&entry.binary_path)
+                .ok()
+                .is_some_and(|bin| bin == target_canon);
+            if dir_matches || bin_matches {
+                return Err(EngineError::NotAccepted {
+                    path: binary_path.display().to_string(),
+                });
+            }
         }
     }
 
@@ -453,6 +527,79 @@ mod tests {
         assert!(validate_local_path(Path::new(r"\\.\PhysicalDrive0")).is_err());
         assert!(validate_local_path(Path::new(r"\\?\UNC\attacker\share\file.gguf")).is_err());
         assert!(validate_local_path(&valid).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_binary_verification_is_fail_closed_and_blocks_custom_path_bypass() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_h02_failclosed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let install_dir = paths.engines_dir.join("llama.cpp").join("b13090-cpu");
+        std::fs::create_dir_all(&install_dir).expect("create install dir");
+        let bin = install_dir.join(server_exe_name());
+        std::fs::write(&bin, b"dummy").expect("write dummy server");
+
+        // 1. Binary inside engines_dir with NO manifest on disk -> MUST be blocked (fail-closed).
+        assert!(
+            matches!(
+                verify_engine_execution_allowed(&paths, &bin),
+                Err(EngineError::NotAccepted { .. })
+            ),
+            "unregistered binary inside engines_dir must be denied"
+        );
+
+        // 2. Corrupt installed_engines.json -> MUST be blocked (fail-closed, never fail-open).
+        std::fs::write(paths.installed_manifest_path(), b"{corrupt json").expect("write corrupt");
+        assert!(
+            matches!(
+                verify_engine_execution_allowed(&paths, &bin),
+                Err(EngineError::NotAccepted { .. })
+            ),
+            "corrupt manifest must fail closed for binaries inside engines_dir"
+        );
+
+        // 3. Valid manifest with accepted_by_user = false -> custom_binary_path pointing at it
+        // must NOT be marked accepted: true in discover_engines.
+        let manifest = InstalledEngineManifest {
+            schema: crate::download::INSTALLED_ENGINES_SCHEMA_V1.to_owned(),
+            entries: vec![InstalledEngineEntry {
+                id: "managed:b13090-cpu".to_owned(),
+                tag: "b13090".to_owned(),
+                backend: EngineBackend::Cpu,
+                backend_detail: "cpu".to_owned(),
+                asset_name: "test.zip".to_owned(),
+                install_dir: install_dir.clone(),
+                binary_path: bin.clone(),
+                sha256: "0".repeat(64),
+                size_bytes: 5,
+                accepted_by_user: false,
+                installed_at_unix: 1,
+            }],
+        };
+        save_installed_manifest(&paths, &manifest).expect("save manifest");
+
+        let settings = EngineSettings {
+            custom_binary_path: Some(bin.clone()),
+            selected_engine_id: Some("custom:user".to_owned()),
+            ..EngineSettings::default()
+        };
+        let discovered = discover_engines(&paths, &settings);
+        assert!(
+            discovered.iter().all(|e| !e.accepted),
+            "custom_binary_path pointing to unaccepted managed binary must not be marked accepted"
+        );
+
+        // 4. EngineManager::probe_cached must also reject unaccepted binary.
+        let manager = crate::manager::EngineManager::new(paths.clone());
+        assert!(matches!(
+            manager.probe_cached(&bin),
+            Err(EngineError::NotAccepted { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
