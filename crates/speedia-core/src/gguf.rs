@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+#[cfg(any(test, feature = "test-fixtures"))]
+use std::io::Write;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -1235,6 +1237,7 @@ fn read_i64<R: Read>(reader: &mut MetadataReader<R>) -> Result<i64, CoreError> {
 }
 
 /// Value variants supported by [`GgufFixtureBuilder`] for deterministic tests and fixtures.
+#[cfg(any(test, feature = "test-fixtures"))]
 #[derive(Debug, Clone)]
 pub enum GgufFixtureValue {
     U32(u32),
@@ -1244,6 +1247,7 @@ pub enum GgufFixtureValue {
 }
 
 /// Builder for generating valid binary GGUF v3 header+metadata blobs in tests and fixtures.
+#[cfg(any(test, feature = "test-fixtures"))]
 #[derive(Debug, Clone)]
 pub struct GgufFixtureBuilder {
     version: u32,
@@ -1251,12 +1255,14 @@ pub struct GgufFixtureBuilder {
     entries: Vec<(String, GgufFixtureValue)>,
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 impl Default for GgufFixtureBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 impl GgufFixtureBuilder {
     /// Creates an empty GGUF v3 fixture builder.
     pub fn new() -> Self {
@@ -1348,6 +1354,7 @@ impl GgufFixtureBuilder {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 fn write_gguf_str<W: Write>(writer: &mut W, value: &str) -> std::io::Result<()> {
     let bytes = value.as_bytes();
     writer.write_all(&(bytes.len() as u64).to_le_bytes())?;

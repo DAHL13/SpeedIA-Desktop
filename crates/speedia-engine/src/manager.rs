@@ -396,8 +396,9 @@ impl EngineManager {
         }
 
         let run_start_seq = self.logs.next_seq();
+        let spawn_args = built.args.get(1..).unwrap_or(&[]);
         let (child, job_guard, pipe_readers) =
-            spawn_server_process(&approved, &built.args[1..], &self.logs)?;
+            spawn_server_process(&approved, spawn_args, &self.logs)?;
         let pid = child.id();
 
         self.logs.append(

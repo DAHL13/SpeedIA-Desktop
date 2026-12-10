@@ -15,9 +15,10 @@ use speedia_core::engine_config::{SupportedFlags, parse_llama_version};
 use speedia_core::gguf::ModelInfo;
 use speedia_core::hardware::{HardwareFingerprint, parse_llama_list_devices};
 use speedia_core::tuner::{
-    BenchCapabilities, BenchFailureKind, BenchMeasurement, BenchRunParams, BenchRunner, TunerInput,
-    TunerOptions, TunerOutcome, TunerProgressEvent, build_llama_bench_args, is_oom_output,
-    parse_llama_bench_json, run_autotune,
+    BenchCapabilities, BenchFailureKind, BenchMeasurement, BenchRunParams, BenchRunner,
+    DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TIME_BUDGET_SECS, TunerInput, TunerOptions, TunerOutcome,
+    TunerProgressEvent, build_llama_bench_args, is_oom_output, parse_llama_bench_json,
+    run_autotune,
 };
 
 use speedia_platform::InstanceLock;
@@ -350,6 +351,13 @@ impl LlamaBenchDriver {
     }
 }
 
+fn compute_bench_deadline(now: Instant, remaining_budget: Duration) -> Instant {
+    let capped = remaining_budget.min(Duration::from_secs(MAX_TIME_BUDGET_SECS));
+    now.checked_add(capped)
+        .or_else(|| now.checked_add(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS)))
+        .unwrap_or(now)
+}
+
 impl BenchRunner for LlamaBenchDriver {
     fn capabilities(&self) -> &BenchCapabilities {
         &self.capabilities
@@ -360,7 +368,7 @@ impl BenchRunner for LlamaBenchDriver {
         params: &BenchRunParams,
         remaining_budget: Duration,
     ) -> Result<BenchMeasurement, BenchFailureKind> {
-        let deadline = Instant::now() + remaining_budget;
+        let deadline = compute_bench_deadline(Instant::now(), remaining_budget);
 
         // If `llama-bench` lacks built-in warmup (no `--no-warmup` flag), run 1 discarded warmup first.
         if !self.capabilities.has_no_warmup {
@@ -600,5 +608,45 @@ mod tests {
             huge.len(),
             "bounded reader must still drain pipe to EOF"
         );
+    }
+
+    #[test]
+    fn run_bench_does_not_panic_on_huge_remaining_budget() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_bench_budget_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let custom_bench = root.join(bench_exe_name());
+        std::fs::write(&custom_bench, b"dummy").expect("write dummy bench");
+        let approved = ApprovedEngineBinary::verify(&paths, &custom_bench).expect("approve");
+        let driver = LlamaBenchDriver::new(
+            approved,
+            BenchCapabilities::default(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let params = BenchRunParams {
+            model_path: "model.gguf".to_owned(),
+            threads: Some(4),
+            gpu_layers: Some(0),
+            batch_size: Some(512),
+            ubatch_size: Some(512),
+            flash_attn: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            no_mmap: false,
+            mlock: false,
+            n_cpu_moe: None,
+            override_tensors: Vec::new(),
+            n_prompt: 128,
+            n_gen: 32,
+            n_depth: 0,
+            repetitions: 1,
+        };
+
+        let result = driver.run_bench(&params, Duration::MAX);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(matches!(result, Err(BenchFailureKind::Cancelled)));
     }
 }

@@ -1900,7 +1900,7 @@ where
                         cp.warnings.push(format!(
                             "Discarded -ngl {ngl} after out-of-memory error; backing off."
                         ));
-                        let mid = (last_ok_ngl + ngl) / 2;
+                        let mid = last_ok_ngl.midpoint(ngl);
                         if mid > last_ok_ngl && mid < ngl {
                             let mut backoff = best_config.clone();
                             backoff.gpu_layers = Some(mid);
@@ -2168,17 +2168,15 @@ where
     let selected_profile = profiles
         .iter()
         .find(|p| p.profile.goal == input.options.goal)
-        .unwrap_or(&profiles[0]);
-    let chosen_config = selected_profile.profile.config.clone();
+        .or_else(|| profiles.first());
+    let chosen_config = selected_profile
+        .map(|p| p.profile.config.clone())
+        .unwrap_or_else(|| best_config.clone());
     let chosen_pp_tps = selected_profile
-        .profile
-        .bench_result
-        .as_ref()
+        .and_then(|p| p.profile.bench_result.as_ref())
         .map_or(best_meas.pp_tokens_per_sec, |b| b.pp_tokens_per_sec);
     let chosen_tg_tps = selected_profile
-        .profile
-        .bench_result
-        .as_ref()
+        .and_then(|p| p.profile.bench_result.as_ref())
         .map_or(best_meas.tg_tokens_per_sec, |b| b.tg_tokens_per_sec);
 
     let tg_improvement_percent =
@@ -3400,5 +3398,58 @@ usage: llama-bench.exe [options]
             }
             TunerOutcome::Cancelled { .. } => panic!("unexpected cancel"),
         }
+    }
+
+    #[test]
+    fn gpu_layers_oom_backoff_midpoint_does_not_overflow() {
+        let mut hw = sample_hw(PowerState::Ac, None);
+        hw.gpus.push(GpuInfo {
+            name: "Integrated GPU".to_owned(),
+            vendor: Some("AMD".to_owned()),
+            kind: GpuKind::Integrated,
+            vram_total_bytes: Detected::known(2 * 1024 * 1024 * 1024),
+            vram_free_bytes: Detected::unknown("shared"),
+            shared_memory_bytes: Detected::known(16 * 1024 * 1024 * 1024),
+            backend: Detected::known("vulkan".to_owned()),
+            engine_device_id: Some("Vulkan0".to_owned()),
+            source: GpuSource::Merged,
+        });
+        let mut model = sample_model();
+        // Force huge n_layer (> u32::MAX / 2) on an iGPU where suggested_gpu_layers is None
+        // so last_ok_ngl + ngl would overflow u32 during OOM backoff.
+        model.metadata.n_layer = 3_000_000_000;
+        model.metadata.n_head_kv = 1;
+        model.metadata.key_length = Some(1);
+        model.metadata.value_length = Some(1);
+        model.metadata.context_length = 1;
+        model.file_size_bytes = 64 * 1024 * 1024;
+
+        let runner = MockBenchRunner {
+            caps: BenchCapabilities {
+                version: Some("b13091".to_owned()),
+                backends: vec!["vulkan".to_owned()],
+                has_no_warmup: true,
+                ..BenchCapabilities::default()
+            },
+            cancelled: AtomicBool::new(false),
+            calls: RefCell::new(Vec::new()),
+            oom_above_ngl: Some(2_000_000_000),
+            cancel_after_calls: None,
+            heuristic_best: false,
+            throttling: false,
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+
+        let outcome = run_autotune(&input, &runner, |_| {}).expect("autotune must not panic");
+        assert!(matches!(outcome, TunerOutcome::Completed(_)));
     }
 }
