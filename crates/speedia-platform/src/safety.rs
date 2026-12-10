@@ -11,7 +11,7 @@ use speedia_core::restore::{
 };
 use tracing::{info, warn};
 
-use crate::{Platform, PlatformError, PowerPlan};
+use crate::{Platform, PlatformError, PowerPlan, PowerSource};
 
 /// Summary of an individual restored action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +67,7 @@ pub struct SystemSafetySnapshot {
     pub available_power_plans: Vec<PowerPlan>,
     pub high_performance_plan_id: Option<String>,
     pub switch_power_plan: bool,
+    pub switch_power_plan_on_battery: bool,
     pub process_priority: ProcessPriority,
     pub dry_run: bool,
     pub journal_path: PathBuf,
@@ -81,6 +82,7 @@ pub struct SystemSafetySnapshot {
 #[derive(Debug)]
 struct GuardState {
     switch_power_plan: bool,
+    switch_power_plan_on_battery: bool,
     process_priority: ProcessPriority,
     dry_run: bool,
     next_seq: u64,
@@ -118,6 +120,7 @@ impl SystemGuard {
             platform,
             state: Mutex::new(GuardState {
                 switch_power_plan: true,
+                switch_power_plan_on_battery: false,
                 process_priority: ProcessPriority::AboveNormal,
                 dry_run,
                 next_seq: 1,
@@ -158,11 +161,13 @@ impl SystemGuard {
     pub fn set_preferences(
         &self,
         switch_power_plan: bool,
+        switch_power_plan_on_battery: bool,
         process_priority: ProcessPriority,
         dry_run: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             guard.switch_power_plan = switch_power_plan;
+            guard.switch_power_plan_on_battery = switch_power_plan_on_battery;
             guard.process_priority = process_priority;
             guard.dry_run = dry_run;
         }
@@ -234,119 +239,129 @@ impl SystemGuard {
             }
         };
 
-        // 1. Power plan switching (reversible).
+        // 1. Power plan switching (reversible; disabled on battery by default per D2).
         if options.switch_power_plan {
-            match self.platform.active_power_plan() {
-                Ok(original_plan) => {
-                    outcome.original_power_plan = Some(original_plan.clone());
-                    match self.platform.high_performance_plan_id() {
-                        Ok(Some(target_id)) => {
-                            if target_id.eq_ignore_ascii_case(&original_plan.id) {
-                                outcome.applied_power_plan = Some(original_plan);
-                                outcome.warnings.push(SafetyWarning {
-                                    code: SafetyWarningCode::PowerPlanAlreadyOptimal,
-                                    message:
-                                        "System is already using the high-performance power plan."
-                                            .to_owned(),
-                                });
-                            } else {
-                                let target_plan_name =
-                                    self.platform.list_power_plans().ok().and_then(|plans| {
-                                        plans
-                                            .into_iter()
-                                            .find(|p| p.id.eq_ignore_ascii_case(&target_id))
-                                            .map(|p| p.name)
-                                    });
-                                let entry_id = self.next_entry_id("power");
-                                journal.push(RestoreEntry {
-                                    id: entry_id.clone(),
-                                    created_at_unix_ms: now_unix_ms(),
-                                    owner_pid: std::process::id(),
-                                    engine_pid: Some(engine_pid),
-                                    action: RestoreAction::PowerPlan {
-                                        original_plan_id: original_plan.id.clone(),
-                                        original_plan_name: original_plan.name.clone(),
-                                        target_plan_id: target_id.clone(),
-                                        target_plan_name: target_plan_name.clone(),
-                                    },
-                                });
-
-                                // Step 6.4.1: persist restore action BEFORE mutating OS.
-                                if let Err(err) = journal.save_to_path(&self.journal_path) {
-                                    journal.remove_by_id(&entry_id);
+            let on_battery = matches!(self.platform.power_source(), Ok(PowerSource::Battery));
+            if on_battery && !options.switch_power_plan_on_battery {
+                info!("Running on battery power; skipping automatic power plan switch");
+                outcome.warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::PowerPlanSkippedOnBattery,
+                    message: "Running on battery power; skipped switching to High Performance (enable in safety settings to override).".to_owned(),
+                });
+            } else {
+                match self.platform.active_power_plan() {
+                    Ok(original_plan) => {
+                        outcome.original_power_plan = Some(original_plan.clone());
+                        match self.platform.high_performance_plan_id() {
+                            Ok(Some(target_id)) => {
+                                if target_id.eq_ignore_ascii_case(&original_plan.id) {
+                                    outcome.applied_power_plan = Some(original_plan);
                                     outcome.warnings.push(SafetyWarning {
-                                        code: SafetyWarningCode::PowerPlanSwitchFailed,
-                                        message: format!(
-                                            "Skipped power plan change because restore journal could not be written: {err}"
-                                        ),
+                                        code: SafetyWarningCode::PowerPlanAlreadyOptimal,
+                                        message:
+                                            "System is already using the high-performance power plan."
+                                                .to_owned(),
                                     });
                                 } else {
-                                    // Step 6.4.2: apply change.
-                                    match self.platform.set_power_plan(&target_id) {
-                                        Ok(()) => {
-                                            let applied_name = target_plan_name
-                                                .unwrap_or_else(|| target_id.clone());
-                                            info!(
-                                                "Switched power plan from '{}' ({}) to '{}' ({})",
-                                                original_plan.name,
-                                                original_plan.id,
-                                                applied_name,
-                                                target_id
-                                            );
-                                            outcome.applied_power_plan = Some(PowerPlan {
-                                                id: target_id,
-                                                name: applied_name,
-                                            });
-                                        }
-                                        Err(err) => {
-                                            journal.remove_by_id(&entry_id);
-                                            let _ = journal.save_to_path(&self.journal_path);
-                                            outcome.warnings.push(SafetyWarning {
-                                                code: SafetyWarningCode::PowerPlanSwitchFailed,
-                                                message: format!(
-                                                    "Could not switch power plan: {err}"
-                                                ),
-                                            });
+                                    let target_plan_name =
+                                        self.platform.list_power_plans().ok().and_then(|plans| {
+                                            plans
+                                                .into_iter()
+                                                .find(|p| p.id.eq_ignore_ascii_case(&target_id))
+                                                .map(|p| p.name)
+                                        });
+                                    let entry_id = self.next_entry_id("power");
+                                    journal.push(RestoreEntry {
+                                        id: entry_id.clone(),
+                                        created_at_unix_ms: now_unix_ms(),
+                                        owner_pid: std::process::id(),
+                                        engine_pid: Some(engine_pid),
+                                        action: RestoreAction::PowerPlan {
+                                            original_plan_id: original_plan.id.clone(),
+                                            original_plan_name: original_plan.name.clone(),
+                                            target_plan_id: target_id.clone(),
+                                            target_plan_name: target_plan_name.clone(),
+                                        },
+                                    });
+
+                                    // Step 6.4.1: persist restore action BEFORE mutating OS.
+                                    if let Err(err) = journal.save_to_path(&self.journal_path) {
+                                        journal.remove_by_id(&entry_id);
+                                        outcome.warnings.push(SafetyWarning {
+                                            code: SafetyWarningCode::PowerPlanSwitchFailed,
+                                            message: format!(
+                                                "Skipped power plan change because restore journal could not be written: {err}"
+                                            ),
+                                        });
+                                    } else {
+                                        // Step 6.4.2: apply change.
+                                        match self.platform.set_power_plan(&target_id) {
+                                            Ok(()) => {
+                                                let applied_name = target_plan_name
+                                                    .unwrap_or_else(|| target_id.clone());
+                                                info!(
+                                                    "Switched power plan from '{}' ({}) to '{}' ({})",
+                                                    original_plan.name,
+                                                    original_plan.id,
+                                                    applied_name,
+                                                    target_id
+                                                );
+                                                outcome.applied_power_plan = Some(PowerPlan {
+                                                    id: target_id,
+                                                    name: applied_name,
+                                                });
+                                            }
+                                            Err(err) => {
+                                                journal.remove_by_id(&entry_id);
+                                                let _ = journal.save_to_path(&self.journal_path);
+                                                outcome.warnings.push(SafetyWarning {
+                                                    code: SafetyWarningCode::PowerPlanSwitchFailed,
+                                                    message: format!(
+                                                        "Could not switch power plan: {err}"
+                                                    ),
+                                                });
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(None) => {
-                            outcome.warnings.push(SafetyWarning {
-                                code: SafetyWarningCode::PowerPlanMissing,
-                                message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
-                            });
-                        }
-                        Err(PlatformError::Unsupported { .. }) => {
-                            outcome.warnings.push(SafetyWarning {
-                                code: SafetyWarningCode::PowerPlanUnsupported,
-                                message: "Power plan switching is not supported on this platform."
-                                    .to_owned(),
-                            });
-                        }
-                        Err(err) => {
-                            outcome.warnings.push(SafetyWarning {
-                                code: SafetyWarningCode::PowerPlanSwitchFailed,
-                                message: format!(
-                                    "Could not query high-performance power plan: {err}"
-                                ),
-                            });
+                            Ok(None) => {
+                                outcome.warnings.push(SafetyWarning {
+                                    code: SafetyWarningCode::PowerPlanMissing,
+                                    message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
+                                });
+                            }
+                            Err(PlatformError::Unsupported { .. }) => {
+                                outcome.warnings.push(SafetyWarning {
+                                    code: SafetyWarningCode::PowerPlanUnsupported,
+                                    message:
+                                        "Power plan switching is not supported on this platform."
+                                            .to_owned(),
+                                });
+                            }
+                            Err(err) => {
+                                outcome.warnings.push(SafetyWarning {
+                                    code: SafetyWarningCode::PowerPlanSwitchFailed,
+                                    message: format!(
+                                        "Could not query high-performance power plan: {err}"
+                                    ),
+                                });
+                            }
                         }
                     }
-                }
-                Err(PlatformError::Unsupported { .. }) => {
-                    outcome.warnings.push(SafetyWarning {
-                        code: SafetyWarningCode::PowerPlanUnsupported,
-                        message: "Power plan switching is not supported on this platform."
-                            .to_owned(),
-                    });
-                }
-                Err(err) => {
-                    outcome.warnings.push(SafetyWarning {
-                        code: SafetyWarningCode::PowerPlanSwitchFailed,
-                        message: format!("Could not read active power plan: {err}"),
-                    });
+                    Err(PlatformError::Unsupported { .. }) => {
+                        outcome.warnings.push(SafetyWarning {
+                            code: SafetyWarningCode::PowerPlanUnsupported,
+                            message: "Power plan switching is not supported on this platform."
+                                .to_owned(),
+                        });
+                    }
+                    Err(err) => {
+                        outcome.warnings.push(SafetyWarning {
+                            code: SafetyWarningCode::PowerPlanSwitchFailed,
+                            message: format!("Could not read active power plan: {err}"),
+                        });
+                    }
                 }
             }
         }
@@ -378,87 +393,103 @@ impl SystemGuard {
         let mut applied_plan = None;
 
         if options.switch_power_plan {
-            match (
-                self.platform.active_power_plan(),
-                self.platform.high_performance_plan_id(),
-            ) {
-                (Ok(active), Ok(Some(target_id))) => {
-                    original_plan = Some(active.clone());
-                    if target_id.eq_ignore_ascii_case(&active.id) {
-                        applied_plan = Some(active.clone());
+            let on_battery = matches!(self.platform.power_source(), Ok(PowerSource::Battery));
+            if on_battery && !options.switch_power_plan_on_battery {
+                warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::PowerPlanSkippedOnBattery,
+                    message: "Running on battery power; skipped switching to High Performance (enable in safety settings to override).".to_owned(),
+                });
+                records.push(DryRunRecord {
+                    timestamp_unix_ms: now_unix_ms(),
+                    phase: DryRunPhase::Apply,
+                    description:
+                        "[dry-run] Running on battery power; would skip switching power plan."
+                            .to_owned(),
+                });
+            } else {
+                match (
+                    self.platform.active_power_plan(),
+                    self.platform.high_performance_plan_id(),
+                ) {
+                    (Ok(active), Ok(Some(target_id))) => {
+                        original_plan = Some(active.clone());
+                        if target_id.eq_ignore_ascii_case(&active.id) {
+                            applied_plan = Some(active.clone());
+                            records.push(DryRunRecord {
+                                timestamp_unix_ms: now_unix_ms(),
+                                phase: DryRunPhase::Apply,
+                                description: format!(
+                                    "[dry-run] Power plan is already '{}' ({}); no change needed.",
+                                    active.name, active.id
+                                ),
+                            });
+                        } else {
+                            let target_name = self
+                                .platform
+                                .list_power_plans()
+                                .ok()
+                                .and_then(|plans| {
+                                    plans
+                                        .into_iter()
+                                        .find(|p| p.id.eq_ignore_ascii_case(&target_id))
+                                        .map(|p| p.name)
+                                })
+                                .unwrap_or_else(|| "High performance".to_owned());
+                            applied_plan = Some(PowerPlan {
+                                id: target_id.clone(),
+                                name: target_name.clone(),
+                            });
+                            records.push(DryRunRecord {
+                                timestamp_unix_ms: now_unix_ms(),
+                                phase: DryRunPhase::Apply,
+                                description: format!(
+                                    "[dry-run] Would journal original plan '{}' ({}) and run powercfg /setactive {} ({})",
+                                    active.name, active.id, target_id, target_name
+                                ),
+                            });
+                            simulated_pending.push(format!(
+                                "Would restore power plan '{}' ({})",
+                                active.name, active.id
+                            ));
+                        }
+                    }
+                    (Ok(active), Ok(None)) => {
+                        original_plan = Some(active.clone());
+                        warnings.push(SafetyWarning {
+                            code: SafetyWarningCode::PowerPlanMissing,
+                            message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
+                        });
                         records.push(DryRunRecord {
                             timestamp_unix_ms: now_unix_ms(),
                             phase: DryRunPhase::Apply,
                             description: format!(
-                                "[dry-run] Power plan is already '{}' ({}); no change needed.",
+                                "[dry-run] High Performance power plan absent; would keep '{}' ({}).",
                                 active.name, active.id
                             ),
                         });
-                    } else {
-                        let target_name = self
-                            .platform
-                            .list_power_plans()
-                            .ok()
-                            .and_then(|plans| {
-                                plans
-                                    .into_iter()
-                                    .find(|p| p.id.eq_ignore_ascii_case(&target_id))
-                                    .map(|p| p.name)
-                            })
-                            .unwrap_or_else(|| "High performance".to_owned());
-                        applied_plan = Some(PowerPlan {
-                            id: target_id.clone(),
-                            name: target_name.clone(),
+                    }
+                    (Err(PlatformError::Unsupported { .. }), _)
+                    | (_, Err(PlatformError::Unsupported { .. })) => {
+                        warnings.push(SafetyWarning {
+                            code: SafetyWarningCode::PowerPlanUnsupported,
+                            message: "Power plan switching is not supported on this platform."
+                                .to_owned(),
                         });
                         records.push(DryRunRecord {
                             timestamp_unix_ms: now_unix_ms(),
                             phase: DryRunPhase::Apply,
-                            description: format!(
-                                "[dry-run] Would journal original plan '{}' ({}) and run powercfg /setactive {} ({})",
-                                active.name, active.id, target_id, target_name
-                            ),
+                            description:
+                                "[dry-run] Power plan switching unsupported on this platform."
+                                    .to_owned(),
                         });
-                        simulated_pending.push(format!(
-                            "Would restore power plan '{}' ({})",
-                            active.name, active.id
-                        ));
                     }
-                }
-                (Ok(active), Ok(None)) => {
-                    original_plan = Some(active.clone());
-                    warnings.push(SafetyWarning {
-                        code: SafetyWarningCode::PowerPlanMissing,
-                        message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
-                    });
-                    records.push(DryRunRecord {
-                        timestamp_unix_ms: now_unix_ms(),
-                        phase: DryRunPhase::Apply,
-                        description: format!(
-                            "[dry-run] High Performance power plan absent; would keep '{}' ({}).",
-                            active.name, active.id
-                        ),
-                    });
-                }
-                (Err(PlatformError::Unsupported { .. }), _)
-                | (_, Err(PlatformError::Unsupported { .. })) => {
-                    warnings.push(SafetyWarning {
-                        code: SafetyWarningCode::PowerPlanUnsupported,
-                        message: "Power plan switching is not supported on this platform."
-                            .to_owned(),
-                    });
-                    records.push(DryRunRecord {
-                        timestamp_unix_ms: now_unix_ms(),
-                        phase: DryRunPhase::Apply,
-                        description: "[dry-run] Power plan switching unsupported on this platform."
-                            .to_owned(),
-                    });
-                }
-                (Err(err), _) | (_, Err(err)) => {
-                    records.push(DryRunRecord {
-                        timestamp_unix_ms: now_unix_ms(),
-                        phase: DryRunPhase::Apply,
-                        description: format!("[dry-run] Could not inspect power plan: {err}"),
-                    });
+                    (Err(err), _) | (_, Err(err)) => {
+                        records.push(DryRunRecord {
+                            timestamp_unix_ms: now_unix_ms(),
+                            phase: DryRunPhase::Apply,
+                            description: format!("[dry-run] Could not inspect power plan: {err}"),
+                        });
+                    }
                 }
             }
         }
@@ -979,6 +1010,7 @@ impl SystemGuard {
         let guard = self.state.lock().ok();
         let (
             switch_power_plan,
+            switch_power_plan_on_battery,
             process_priority,
             dry_run,
             last_applied,
@@ -989,6 +1021,7 @@ impl SystemGuard {
         ) = match guard {
             Some(g) => (
                 g.switch_power_plan,
+                g.switch_power_plan_on_battery,
                 g.process_priority,
                 g.dry_run,
                 g.last_applied.clone(),
@@ -999,6 +1032,7 @@ impl SystemGuard {
             ),
             None => (
                 true,
+                false,
                 ProcessPriority::AboveNormal,
                 false,
                 None,
@@ -1017,6 +1051,7 @@ impl SystemGuard {
             available_power_plans,
             high_performance_plan_id,
             switch_power_plan,
+            switch_power_plan_on_battery,
             process_priority,
             dry_run,
             journal_path: self.journal_path.clone(),
@@ -1112,6 +1147,7 @@ mod tests {
             9001,
             &SystemTuningOptions {
                 switch_power_plan: true,
+                switch_power_plan_on_battery: false,
                 process_priority: ProcessPriority::High,
                 dry_run: false,
             },
@@ -1275,6 +1311,7 @@ mod tests {
             808,
             &SystemTuningOptions {
                 switch_power_plan: true,
+                switch_power_plan_on_battery: false,
                 process_priority: ProcessPriority::Normal,
                 dry_run: false,
             },
@@ -1293,6 +1330,7 @@ mod tests {
             808,
             &SystemTuningOptions {
                 switch_power_plan: true,
+                switch_power_plan_on_battery: false,
                 process_priority: ProcessPriority::Normal,
                 dry_run: false,
             },
@@ -1330,6 +1368,7 @@ mod tests {
             123,
             &SystemTuningOptions {
                 switch_power_plan: true,
+                switch_power_plan_on_battery: false,
                 process_priority: ProcessPriority::Normal,
                 dry_run: false,
             },
@@ -1344,6 +1383,61 @@ mod tests {
         assert!(platform.calls().is_empty());
         assert!(!journal_path.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn battery_power_skips_power_plan_switch_by_default() {
+        let (dir, journal_path) = temp_journal("battery_default");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        platform.set_power_source(crate::PowerSource::Battery);
+        platform.add_running_pid(4040, ProcessPriority::Normal);
+
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+        let outcome = guard.apply_for_engine(4040, &SystemTuningOptions::default());
+
+        assert!(
+            !platform
+                .calls()
+                .iter()
+                .any(|c| matches!(c, MockPlatformCall::SetPowerPlan(_))),
+            "must not switch power plan on battery by default"
+        );
+        assert_eq!(
+            platform.active_plan().map(|p| p.id),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e".to_owned())
+        );
+        assert!(outcome.applied_power_plan.is_none());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == SafetyWarningCode::PowerPlanSkippedOnBattery)
+        );
+
+        let _ = guard.restore_all();
+
+        // Explicit opt-in switches power plan even on battery and restores on stop.
+        let opt_in = guard.apply_for_engine(
+            4040,
+            &SystemTuningOptions {
+                switch_power_plan: true,
+                switch_power_plan_on_battery: true,
+                process_priority: ProcessPriority::AboveNormal,
+                dry_run: false,
+            },
+        );
+        assert!(opt_in.warnings.is_empty());
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+        );
+
+        let _ = guard.restore_all();
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

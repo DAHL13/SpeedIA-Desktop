@@ -348,6 +348,9 @@ struct RunArgs {
     /// Do not switch the Windows power plan while the engine runs.
     #[arg(long)]
     no_power_plan: bool,
+    /// Allow switching to High Performance power plan while running on battery (disabled by default).
+    #[arg(long)]
+    allow_power_plan_on_battery: bool,
     /// Scheduling priority applied to the running llama-server process (never realtime).
     #[arg(long, value_enum, default_value = "above-normal")]
     priority: CliPriority,
@@ -1274,6 +1277,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
 
     let tuning = SystemTuningOptions {
         switch_power_plan: !args.no_power_plan,
+        switch_power_plan_on_battery: args.allow_power_plan_on_battery,
         process_priority: args.priority.into(),
         dry_run: args.dry_run || args.system_dry_run,
     };

@@ -224,6 +224,7 @@
     },
     "priorityRealtimeNote": "La prioridad en tiempo real está deshabilitada por seguridad para proteger la estabilidad del sistema.",
     "switchPlanLabel": "Cambiar al plan de Alto rendimiento mientras el motor está activo",
+    "switchPlanOnBatteryLabel": "Permitir también el cambio de plan de energía con batería",
     "dryRunLabel": "Modo dry-run (registrar cambios sin modificar Windows)",
     "pendingEntriesHeading": "Entradas pendientes de restauración",
     "journalEntryPower": "Plan de energía: restaurar '{{originalName}}' ({{originalId}}) desde {{targetId}}",
@@ -233,6 +234,7 @@
     "clearDryRunLog": "Limpiar registro",
     "warningCodes": {
       "power_plan_missing": "Este equipo Modern Standby no tiene plan de Alto rendimiento; se conserva el plan actual.",
+      "power_plan_skipped_on_battery": "El equipo está funcionando con batería; se conserva el plan de energía actual (actívalo en ajustes si deseas cambiarlo).",
       "power_plan_unsupported": "El cambio de plan de energía no está soportado en este sistema operativo.",
       "power_plan_already_optimal": "El sistema ya está usando el plan de Alto rendimiento.",
       "power_plan_switch_failed": "No se pudo cambiar el plan de energía de Windows; se mantiene el plan original.",

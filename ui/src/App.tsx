@@ -706,6 +706,7 @@ function App() {
         ? {
             system_tuning: {
               switch_power_plan: safety.switch_power_plan,
+              switch_power_plan_on_battery: safety.switch_power_plan_on_battery,
               process_priority: safety.process_priority,
               dry_run: safety.dry_run,
             },

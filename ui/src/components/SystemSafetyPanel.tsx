@@ -46,6 +46,7 @@ export function SystemSafetyPanel({
 
   const updateSettings = async (
     switchPowerPlan: boolean,
+    switchPowerPlanOnBattery: boolean,
     processPriority: ProcessPriority,
     dryRun: boolean,
   ) => {
@@ -56,6 +57,7 @@ export function SystemSafetyPanel({
         "update_system_safety_settings",
         {
           switchPowerPlan,
+          switchPowerPlanOnBattery,
           processPriority,
           dryRun,
         },
@@ -173,6 +175,7 @@ export function SystemSafetyPanel({
                 onChange={(e) =>
                   void updateSettings(
                     safety.switch_power_plan,
+                    safety.switch_power_plan_on_battery,
                     e.target.value as ProcessPriority,
                     safety.dry_run,
                   )
@@ -195,6 +198,7 @@ export function SystemSafetyPanel({
                   onChange={(e) =>
                     void updateSettings(
                       e.target.checked,
+                      safety.switch_power_plan_on_battery,
                       safety.process_priority,
                       safety.dry_run,
                     )
@@ -206,11 +210,29 @@ export function SystemSafetyPanel({
               <label className="checkbox-row">
                 <input
                   type="checkbox"
+                  disabled={saving || !safety.switch_power_plan}
+                  checked={safety.switch_power_plan_on_battery}
+                  onChange={(e) =>
+                    void updateSettings(
+                      safety.switch_power_plan,
+                      e.target.checked,
+                      safety.process_priority,
+                      safety.dry_run,
+                    )
+                  }
+                />
+                <span>{t("safety.switchPlanOnBatteryLabel")}</span>
+              </label>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
                   disabled={saving}
                   checked={safety.dry_run}
                   onChange={(e) =>
                     void updateSettings(
                       safety.switch_power_plan,
+                      safety.switch_power_plan_on_battery,
                       safety.process_priority,
                       e.target.checked,
                     )

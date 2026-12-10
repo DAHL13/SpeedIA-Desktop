@@ -213,6 +213,7 @@ fn remove_if_exists(path: &Path) -> Result<(), CoreError> {
 #[serde(rename_all = "snake_case")]
 pub enum SafetyWarningCode {
     PowerPlanMissing,
+    PowerPlanSkippedOnBattery,
     PowerPlanUnsupported,
     PowerPlanAlreadyOptimal,
     PowerPlanSwitchFailed,
@@ -261,6 +262,8 @@ const fn default_above_normal() -> ProcessPriority {
 pub struct SystemTuningOptions {
     #[serde(default = "default_true")]
     pub switch_power_plan: bool,
+    #[serde(default)]
+    pub switch_power_plan_on_battery: bool,
     #[serde(default = "default_above_normal")]
     pub process_priority: ProcessPriority,
     #[serde(default)]
@@ -271,6 +274,7 @@ impl Default for SystemTuningOptions {
     fn default() -> Self {
         Self {
             switch_power_plan: true,
+            switch_power_plan_on_battery: false,
             process_priority: ProcessPriority::AboveNormal,
             dry_run: false,
         }

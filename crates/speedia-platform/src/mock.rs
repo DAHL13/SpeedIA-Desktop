@@ -128,6 +128,12 @@ impl MockPlatform {
             .cloned()
     }
 
+    pub fn set_power_source(&self, source: PowerSource) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.power_source = source;
+        }
+    }
+
     pub fn set_active_plan_direct(&self, plan_id: &str) {
         if let Ok(mut guard) = self.state.lock() {
             guard.active_plan_id = plan_id.to_owned();

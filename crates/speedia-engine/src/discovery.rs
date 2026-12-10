@@ -99,6 +99,8 @@ pub struct EngineSettings {
     pub max_restart_attempts: u32,
     #[serde(default = "default_switch_power_plan")]
     pub switch_power_plan: bool,
+    #[serde(default)]
+    pub switch_power_plan_on_battery: bool,
     #[serde(default = "default_process_priority")]
     pub process_priority: ProcessPriority,
     #[serde(default)]
@@ -119,6 +121,7 @@ impl Default for EngineSettings {
             auto_restart: false,
             max_restart_attempts: 2,
             switch_power_plan: true,
+            switch_power_plan_on_battery: false,
             process_priority: ProcessPriority::AboveNormal,
             system_dry_run: false,
             last_model_path: None,

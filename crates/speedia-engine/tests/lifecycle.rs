@@ -314,6 +314,7 @@ fn engine_start_and_stop_switches_and_restores_power_plan_and_priority() {
             LifecycleOptions {
                 system_tuning: SystemTuningOptions {
                     switch_power_plan: true,
+                    switch_power_plan_on_battery: false,
                     process_priority: ProcessPriority::High,
                     dry_run: false,
                 },
@@ -414,6 +415,7 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
         startup_timeout_secs: 10,
         system_tuning: SystemTuningOptions {
             switch_power_plan: true,
+            switch_power_plan_on_battery: false,
             process_priority: ProcessPriority::AboveNormal,
             dry_run: false,
         },

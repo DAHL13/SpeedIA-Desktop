@@ -283,19 +283,28 @@ impl Platform for WindowsPlatform {
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::io::Read;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
 
     use serde::Deserialize;
     use speedia_core::hardware::{
         WmiMemoryModule, classify_gpu_kind, interpret_wmi_physical_memory,
     };
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE};
+    use windows::Win32::Globalization::{
+        GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1,
         IDXGIFactory1,
     };
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
         ABOVE_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass, HIGH_PRIORITY_CLASS,
         NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
@@ -306,6 +315,8 @@ mod win32_impl {
     use super::*;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const POWERCFG_TIMEOUT: Duration = Duration::from_secs(10);
+    const POWERCFG_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
     struct OwnedHandle(HANDLE);
 
@@ -320,19 +331,180 @@ mod win32_impl {
         }
     }
 
-    fn run_powercfg(args: &[&str]) -> Result<String, PlatformError> {
-        let output = Command::new("powercfg")
+    /// Resolves `%SystemRoot%\System32\powercfg.exe` via `GetSystemDirectoryW` to prevent binary planting.
+    pub(super) fn resolve_powercfg_path() -> Result<PathBuf, PlatformError> {
+        let dir = resolve_system32_dir()?;
+        let candidate = dir.join("powercfg.exe");
+        if !candidate.is_absolute() || !candidate.is_file() {
+            return Err(PlatformError::CommandFailed(format!(
+                "system powercfg executable not found at '{}'",
+                candidate.display()
+            )));
+        }
+        Ok(candidate)
+    }
+
+    pub(super) fn resolve_system32_dir() -> Result<PathBuf, PlatformError> {
+        // SAFETY: Passing `None` queries the required buffer size (in UTF-16 code units, including NUL).
+        let required = unsafe { GetSystemDirectoryW(None) };
+        if required == 0 {
+            return Err(PlatformError::CommandFailed(
+                "GetSystemDirectoryW failed while resolving System32".to_owned(),
+            ));
+        }
+
+        let mut buf = vec![0_u16; required as usize];
+        // SAFETY: `buf` has space for `required` UTF-16 code units.
+        let written = unsafe { GetSystemDirectoryW(Some(&mut buf)) };
+        if written == 0 || written >= required {
+            return Err(PlatformError::CommandFailed(
+                "GetSystemDirectoryW returned an invalid directory length".to_owned(),
+            ));
+        }
+
+        let dir = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+        if !dir.is_absolute() {
+            return Err(PlatformError::CommandFailed(format!(
+                "GetSystemDirectoryW returned a non-absolute path: '{}'",
+                dir.display()
+            )));
+        }
+        Ok(dir)
+    }
+
+    /// Decodes raw bytes emitted by a `CREATE_NO_WINDOW` console utility using the given Windows code page.
+    pub(super) fn decode_windows_oem_bytes(bytes: &[u8], code_page: u32) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        if i32::try_from(bytes.len()).is_err() {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+
+        // SAFETY: Querying required UTF-16 buffer length for valid `bytes` slice.
+        let required = unsafe {
+            MultiByteToWideChar(code_page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None)
+        };
+        if required <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+
+        let mut wide = vec![0_u16; required as usize];
+        // SAFETY: `wide` is allocated with `required` UTF-16 code units.
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                bytes,
+                Some(&mut wide),
+            )
+        };
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+
+    fn read_bounded_pipe<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < max_bytes {
+                        let remaining = max_bytes - out.len();
+                        out.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    pub(super) fn run_command_with_timeout(
+        program: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), PlatformError> {
+        let mut child = Command::new(program)
             .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .spawn()
             .map_err(|err| {
-                PlatformError::CommandFailed(format!("failed to run powercfg: {err}"))
+                PlatformError::CommandFailed(format!(
+                    "failed to spawn '{}': {err}",
+                    program.display()
+                ))
             })?;
 
-        let stdout = String::from_utf8(output.stdout)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || {
+            stdout_pipe
+                .map(|r| read_bounded_pipe(r, POWERCFG_MAX_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            stderr_pipe
+                .map(|r| read_bounded_pipe(r, POWERCFG_MAX_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(PlatformError::CommandFailed(format!(
+                            "'{}' {} timed out after {} ms",
+                            program.display(),
+                            args.join(" "),
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(PlatformError::CommandFailed(format!(
+                        "failed while waiting for '{}': {err}",
+                        program.display()
+                    )));
+                }
+            }
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok((status, stdout, stderr))
+    }
+
+    pub(super) fn run_powercfg(args: &[&str]) -> Result<String, PlatformError> {
+        let powercfg_path = resolve_powercfg_path()?;
+        let (status, stdout_bytes, stderr_bytes) =
+            run_command_with_timeout(&powercfg_path, args, POWERCFG_TIMEOUT)?;
+
+        // SAFETY: `GetOEMCP` takes no pointers and returns the system OEM code page used by
+        // `CREATE_NO_WINDOW` console utilities such as `powercfg.exe`.
+        let oem_cp = unsafe { GetOEMCP() };
+        let stdout = decode_windows_oem_bytes(&stdout_bytes, oem_cp);
+        if !status.success() {
+            let stderr = decode_windows_oem_bytes(&stderr_bytes, oem_cp);
             let detail = if stderr.trim().is_empty() {
                 stdout.trim()
             } else {
@@ -341,7 +513,7 @@ mod win32_impl {
             return Err(PlatformError::CommandFailed(format!(
                 "powercfg {} failed ({}): {}",
                 args.join(" "),
-                output.status,
+                status,
                 detail
             )));
         }
@@ -674,6 +846,81 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
         assert_eq!(
             select_high_performance_plan_id(&custom_ultimate).as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn powercfg_raw_output_decodes_without_replacement_characters() {
+        let out = win32_impl::run_powercfg(&["/list"]).expect("run powercfg /list");
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "powercfg OEM output was corrupted into U+FFFD replacement chars: {out:?}"
+        );
+        assert!(
+            !parse_powercfg_list(&out).is_empty(),
+            "expected at least one power plan in powercfg /list output"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resolve_powercfg_path_uses_absolute_system32_binary() {
+        let path = win32_impl::resolve_powercfg_path().expect("resolve System32 powercfg.exe");
+        assert!(path.is_absolute());
+        assert!(path.is_file());
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            lower.ends_with("\\system32\\powercfg.exe"),
+            "unexpected powercfg path: {lower}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn decodes_cp850_oem_accented_power_plan_names() {
+        // CP850: 0xA1 = 'í', 0xA0 = 'á'
+        let raw_cp850 = b"GUID de plan de energ\xA1a: 11111111-2222-3333-4444-555555555555  (M\xA0ximo rendimiento)\r\n";
+        let decoded = win32_impl::decode_windows_oem_bytes(raw_cp850, 850);
+        assert!(decoded.contains("energía"), "decoded={decoded:?}");
+        assert!(
+            decoded.contains("Máximo rendimiento"),
+            "decoded={decoded:?}"
+        );
+
+        let plans = parse_powercfg_list(&decoded);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].name, "Máximo rendimiento");
+        assert_eq!(
+            select_high_performance_plan_id(&plans).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn command_timeout_kills_stalled_subprocess() {
+        use std::time::{Duration, Instant};
+
+        let ping = win32_impl::resolve_system32_dir()
+            .expect("resolve System32")
+            .join("ping.exe");
+        let started = Instant::now();
+        let err = win32_impl::run_command_with_timeout(
+            &ping,
+            &["-n", "10", "127.0.0.1"],
+            Duration::from_millis(250),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout took too long: {elapsed:?}"
         );
     }
 }

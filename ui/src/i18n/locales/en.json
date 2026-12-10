@@ -224,6 +224,7 @@
     },
     "priorityRealtimeNote": "Realtime priority is intentionally disabled to protect OS stability.",
     "switchPlanLabel": "Switch to High Performance power plan while running",
+    "switchPlanOnBatteryLabel": "Also allow switching power plan while on battery",
     "dryRunLabel": "Dry-run mode (log changes without modifying Windows)",
     "pendingEntriesHeading": "Pending Restore Entries",
     "journalEntryPower": "Power plan: restore '{{originalName}}' ({{originalId}}) from {{targetId}}",
@@ -233,6 +234,7 @@
     "clearDryRunLog": "Clear Log",
     "warningCodes": {
       "power_plan_missing": "No High Performance power plan exists on this Modern Standby system; keeping the current power plan.",
+      "power_plan_skipped_on_battery": "Running on battery power; kept the current power plan (enable battery switching in settings to override).",
       "power_plan_unsupported": "Power plan switching is not supported on this operating system.",
       "power_plan_already_optimal": "System is already running on the High Performance power plan.",
       "power_plan_switch_failed": "Could not switch the Windows power plan; keeping the original plan.",

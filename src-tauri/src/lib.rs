@@ -107,6 +107,7 @@ impl AppEngineState {
         ));
         system_guard.set_preferences(
             settings.switch_power_plan,
+            settings.switch_power_plan_on_battery,
             settings.process_priority,
             settings.system_dry_run,
         );
@@ -675,6 +676,7 @@ fn lifecycle_options_from_settings(
         startup_timeout_secs: 120,
         system_tuning: SystemTuningOptions {
             switch_power_plan: settings.switch_power_plan,
+            switch_power_plan_on_battery: settings.switch_power_plan_on_battery,
             process_priority: settings.process_priority,
             dry_run: settings.system_dry_run || guard.is_dry_run(),
         },
@@ -1073,6 +1075,7 @@ fn start_engine_blocking(
         settings.auto_restart = options.auto_restart.enabled;
         settings.max_restart_attempts = options.auto_restart.max_attempts;
         settings.switch_power_plan = options.system_tuning.switch_power_plan;
+        settings.switch_power_plan_on_battery = options.system_tuning.switch_power_plan_on_battery;
         settings.process_priority = options.system_tuning.process_priority;
         settings.system_dry_run = options.system_tuning.dry_run || guard.is_dry_run();
         if !config.model_path.trim().is_empty() {
@@ -1086,11 +1089,13 @@ fn start_engine_blocking(
 
     guard.set_preferences(
         settings.switch_power_plan,
+        settings.switch_power_plan_on_battery,
         settings.process_priority,
         settings.system_dry_run,
     );
     options.system_tuning = SystemTuningOptions {
         switch_power_plan: settings.switch_power_plan,
+        switch_power_plan_on_battery: settings.switch_power_plan_on_battery,
         process_priority: settings.process_priority,
         dry_run: options.system_tuning.dry_run || settings.system_dry_run,
     };
@@ -1176,6 +1181,7 @@ async fn update_system_safety_settings(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
     switch_power_plan: bool,
+    switch_power_plan_on_battery: Option<bool>,
     process_priority: ProcessPriority,
     dry_run: bool,
 ) -> Result<SystemSafetySnapshot, String> {
@@ -1183,15 +1189,24 @@ async fn update_system_safety_settings(
     let guard = Arc::clone(&state.system_guard);
     let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        {
+        let allow_on_battery = {
             let _guard = lock_unpoisoned(&settings_lock);
             let mut settings = load_settings_checked(&paths);
+            let allow_on_battery =
+                switch_power_plan_on_battery.unwrap_or(settings.switch_power_plan_on_battery);
             settings.switch_power_plan = switch_power_plan;
+            settings.switch_power_plan_on_battery = allow_on_battery;
             settings.process_priority = process_priority;
             settings.system_dry_run = dry_run;
             save_settings(&paths, &settings).map_err(|err| err.to_string())?;
-        }
-        guard.set_preferences(switch_power_plan, process_priority, dry_run);
+            allow_on_battery
+        };
+        guard.set_preferences(
+            switch_power_plan,
+            allow_on_battery,
+            process_priority,
+            dry_run,
+        );
         let snap = guard.snapshot();
         let _ = app_handle.emit("system://safety-updated", &snap);
         Ok(snap)

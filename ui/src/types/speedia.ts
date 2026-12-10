@@ -209,6 +209,7 @@ export type ProcessPriority = "normal" | "above_normal" | "high";
 
 export type SafetyWarningCode =
   | "power_plan_missing"
+  | "power_plan_skipped_on_battery"
   | "power_plan_unsupported"
   | "power_plan_already_optimal"
   | "power_plan_switch_failed"
@@ -262,6 +263,7 @@ export interface RestoreEntry {
 
 export interface SystemTuningOptions {
   switch_power_plan: boolean;
+  switch_power_plan_on_battery: boolean;
   process_priority: ProcessPriority;
   dry_run: boolean;
 }
@@ -302,6 +304,7 @@ export interface SystemSafetySnapshot {
   available_power_plans: PowerPlan[];
   high_performance_plan_id: string | null;
   switch_power_plan: boolean;
+  switch_power_plan_on_battery: boolean;
   process_priority: ProcessPriority;
   dry_run: boolean;
   journal_path: string;
@@ -323,6 +326,7 @@ export interface EngineSettings {
   auto_restart: boolean;
   max_restart_attempts: number;
   switch_power_plan?: boolean;
+  switch_power_plan_on_battery?: boolean;
   process_priority?: ProcessPriority;
   system_dry_run?: boolean;
   last_model_path?: string | null;
