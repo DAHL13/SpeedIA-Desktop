@@ -34,6 +34,7 @@ struct MockPlatformState {
     next_creation_tick: u64,
     fail_active_plan: bool,
     fail_set_power_plan: bool,
+    set_power_plan_delay_ms: u64,
     fail_set_priority: bool,
     auto_register_pids: bool,
     calls: Vec<MockPlatformCall>,
@@ -69,6 +70,7 @@ impl MockPlatform {
                 next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
+                set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
@@ -95,6 +97,7 @@ impl MockPlatform {
                 next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
+                set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
@@ -117,6 +120,7 @@ impl MockPlatform {
                 next_creation_tick: 1_000,
                 fail_active_plan: false,
                 fail_set_power_plan: false,
+                set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
@@ -201,6 +205,12 @@ impl MockPlatform {
     pub fn set_fail_power_plan(&self, fail: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_set_power_plan = fail;
+        }
+    }
+
+    pub fn set_power_plan_delay_ms(&self, delay_ms: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.set_power_plan_delay_ms = delay_ms;
         }
     }
 
@@ -290,6 +300,14 @@ impl Platform for MockPlatform {
     }
 
     fn set_power_plan(&self, plan_id: &str) -> Result<(), PlatformError> {
+        let delay_ms = self
+            .state
+            .lock()
+            .map(|g| g.set_power_plan_delay_ms)
+            .unwrap_or(0);
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
         let mut guard = self
             .state
             .lock()

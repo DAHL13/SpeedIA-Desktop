@@ -440,6 +440,8 @@ pub fn setup_tray(
                         );
                         if is_active {
                             let _ = state.manager.stop();
+                        } else if state.tuner.is_running() {
+                            show_main_window(&handle);
                         } else if state.manager.restart().is_err()
                             && !crate::launch_active_profile_from_tray(&handle)
                         {

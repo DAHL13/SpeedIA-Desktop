@@ -216,6 +216,13 @@ impl TunerController {
         self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    pub fn is_running(&self) -> bool {
+        self.snapshot
+            .lock()
+            .map(|g| g.state == TunerStateKind::Running)
+            .unwrap_or(false)
+    }
+
     pub fn cancel(&self) {
         if let Ok(guard) = self.cancel_flag.lock()
             && let Some(flag) = guard.as_ref()
@@ -711,6 +718,7 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
     );
     let mut restarted = false;
     if is_active
+        && !state.tuner.is_running()
         && let (Some(bin), Some(model)) =
             (snap.binary_path.as_deref(), snap.active_model.as_deref())
         && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
@@ -744,6 +752,10 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
 /// Launches the engine from the system tray using the last used model and active profile.
 pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>) -> bool {
     let state = app_handle.state::<AppEngineState>();
+    if state.tuner.is_running() {
+        tracing::warn!("Skipped tray engine launch while autotuner is running");
+        return false;
+    }
     let settings = load_settings_checked(&state.paths);
     let Some(model_path) = settings.last_model_path.as_ref().filter(|p| p.is_file()) else {
         return false;
@@ -1053,14 +1065,27 @@ async fn preview_engine_command(
     .map_err(|err| format!("Command preview task failed: {err}"))?
 }
 
+fn ensure_tuner_not_running(tuner: &TunerController) -> Result<(), String> {
+    if tuner.is_running() {
+        return Err(
+            "Cannot start or restart the inference server while optimization (llama-bench) is running. Wait for it to finish or cancel optimization first."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_engine_blocking(
     paths: &SpeediaPaths,
     manager: &EngineManager,
     guard: &SystemGuard,
+    tuner: &TunerController,
     settings_lock: &Mutex<()>,
     config: EngineConfig,
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
+    ensure_tuner_not_running(tuner)?;
     config.validate().map_err(|err| err.to_string())?;
     options.validate().map_err(|err| err.to_string())?;
     validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
@@ -1115,10 +1140,18 @@ async fn start_engine(
     let paths = state.paths.clone();
     let manager = Arc::clone(&state.manager);
     let guard = Arc::clone(&state.system_guard);
+    let tuner = Arc::clone(&state.tuner);
     let settings_lock = Arc::clone(&state.settings_io_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let snap =
-            start_engine_blocking(&paths, &manager, &guard, &settings_lock, config, options)?;
+        let snap = start_engine_blocking(
+            &paths,
+            &manager,
+            &guard,
+            &tuner,
+            &settings_lock,
+            config,
+            options,
+        )?;
         let _ = app_handle.emit("system://safety-updated", guard.snapshot());
         Ok(snap)
     })
@@ -1141,9 +1174,13 @@ async fn restart_engine(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineRuntimeSnapshot, String> {
     let manager = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || manager.restart().map_err(|err| err.to_string()))
-        .await
-        .map_err(|err| format!("Engine restart task failed: {err}"))?
+    let tuner = Arc::clone(&state.tuner);
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_tuner_not_running(&tuner)?;
+        manager.restart().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("Engine restart task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -1327,6 +1364,7 @@ async fn set_active_profile(
             && let (Some(bin), Some(model)) =
                 (snap.binary_path.as_deref(), snap.active_model.as_deref())
         {
+            ensure_tuner_not_running(&temp_state.tuner)?;
             let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
             let settings = load_settings_checked(&temp_state.paths);
             let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
@@ -1604,6 +1642,7 @@ async fn launch_with_profile(
             &temp_state.paths,
             &temp_state.manager,
             &temp_state.system_guard,
+            &temp_state.tuner,
             &temp_state.settings_io_lock,
             config,
             options,
@@ -1786,8 +1825,29 @@ async fn start_autotune(
         if matches!(
             current_engine_status,
             EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
-        ) && temp_state.manager.stop().is_ok()
-        {
+        ) {
+            if let Err(err) = temp_state.manager.stop() {
+                if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
+                    *cf_guard = None;
+                }
+                let failed = TunerRuntimeSnapshot {
+                    state: TunerStateKind::Failed,
+                    model_path: Some(trimmed_model.clone()),
+                    goal: Some(goal),
+                    progress: None,
+                    report: None,
+                    cached_report_available: false,
+                    checkpoint: None,
+                    error: Some(format!(
+                        "Could not stop the active inference server before benchmarking: {err}"
+                    )),
+                };
+                if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
+                    *guard = failed.clone();
+                }
+                let _ = app_for_thread.emit("tuner://progress", &failed);
+                return;
+            }
             stopped_active_engine = true;
             let _ = app_for_thread.emit("engine://status", temp_state.manager.snapshot());
             let _ = app_for_thread.emit(
@@ -2505,6 +2565,7 @@ mod tests {
             &state.paths,
             &state.manager,
             &state.system_guard,
+            &state.tuner,
             &state.settings_io_lock,
             bad_cfg,
             LifecycleOptions::default(),
@@ -2718,6 +2779,7 @@ mod tests {
                     &state.paths,
                     &state.manager,
                     &state.system_guard,
+                    &state.tuner,
                     &state.settings_io_lock,
                     valid_cfg.clone(),
                     bad_opts
@@ -2791,5 +2853,41 @@ mod tests {
                 "CSP missing required directive '{required_directive}': {csp}"
             );
         }
+    }
+
+    #[test]
+    fn start_engine_is_blocked_while_autotuner_is_running() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_h04_tuner_block_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let state = AppEngineState::with_platform(
+            paths,
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+        {
+            let mut snap = state.tuner.snapshot.lock().expect("lock tuner");
+            snap.state = TunerStateKind::Running;
+        }
+        assert!(state.tuner.is_running());
+
+        let err = start_engine_blocking(
+            &state.paths,
+            &state.manager,
+            &state.system_guard,
+            &state.tuner,
+            &state.settings_io_lock,
+            EngineConfig::new("model.gguf"),
+            LifecycleOptions::default(),
+        )
+        .expect_err("server launch must be blocked while tuner is running");
+        assert!(
+            err.contains("llama-bench") || err.contains("optimization"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

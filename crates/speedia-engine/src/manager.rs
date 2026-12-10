@@ -177,6 +177,7 @@ pub struct EngineManager {
     system_guard: Arc<SystemGuard>,
     state: Arc<Mutex<ManagerState>>,
     wake: Arc<Condvar>,
+    lifecycle_lock: Mutex<()>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
     probe_cache: Mutex<Option<CachedProbe>>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
@@ -229,6 +230,7 @@ impl EngineManager {
                 safety_warnings: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
+            lifecycle_lock: Mutex::new(()),
             supervisor: Mutex::new(None),
             probe_cache: Mutex::new(None),
             status_listener: Arc::new(Mutex::new(None)),
@@ -325,6 +327,19 @@ impl EngineManager {
         config: EngineConfig,
         options: LifecycleOptions,
     ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.start_locked(binary_path, config, options)
+    }
+
+    fn start_locked(
+        &self,
+        binary_path: &Path,
+        config: EngineConfig,
+        options: LifecycleOptions,
+    ) -> Result<EngineRuntimeSnapshot, EngineError> {
         options.validate()?;
         let approved = ApprovedEngineBinary::verify(&self.paths, binary_path)?;
         config
@@ -332,7 +347,7 @@ impl EngineManager {
             .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
 
         // Enforce single active model at a time.
-        let _ = self.stop();
+        let _ = self.stop_locked();
 
         let has_session_lock = self
             .session_lock
@@ -416,6 +431,14 @@ impl EngineManager {
     /// Cleanly stops any running engine process, waits for the supervisor thread to exit,
     /// and restores all reversible system changes via [`SystemGuard`].
     pub fn stop(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.stop_locked()
+    }
+
+    fn stop_locked(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
         {
             let Ok(mut guard) = self.state.lock() else {
                 return Err(EngineError::Runtime(
@@ -427,9 +450,8 @@ impl EngineManager {
         }
         self.wake.notify_all();
 
-        if let Ok(mut sup_guard) = self.supervisor.lock()
-            && let Some(handle) = sup_guard.take()
-        {
+        let previous_supervisor = self.supervisor.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = previous_supervisor {
             let _ = handle.join();
         }
 
@@ -454,6 +476,10 @@ impl EngineManager {
 
     /// Restarts the engine using the last active binary, configuration, and lifecycle options.
     pub fn restart(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (binary, config, options) = {
             let guard = self
                 .state
@@ -477,7 +503,7 @@ impl EngineManager {
 
         self.logs
             .append(LogStream::System, "Restarting llama-server...");
-        self.start(&binary, config, options)
+        self.start_locked(&binary, config, options)
     }
 
     /// Resets the inactivity timer (for example when inference activity is detected).
@@ -523,6 +549,12 @@ impl EngineManager {
     }
 
     fn spawn_supervisor(&self) {
+        // Defensively join any previously stored supervisor handle so two supervisors can never overlap.
+        let previous = self.supervisor.lock().ok().and_then(|mut g| g.take());
+        if let Some(prev) = previous {
+            let _ = prev.join();
+        }
+
         let paths = self.paths.clone();
         let state = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake);
@@ -655,6 +687,10 @@ fn supervisor_loop(
             if let Some((bin, mut fallback_cfg, supported_flags)) = mlock_candidate {
                 // Give pipe reader threads a brief moment to flush stderr before scanning for mlock errors.
                 std::thread::sleep(Duration::from_millis(50));
+                let stopped_during_wait = state.lock().map(|g| g.stop_requested).unwrap_or(true);
+                if stopped_during_wait {
+                    return;
+                }
                 if recent_logs_indicate_mlock_failure(&logs) {
                     fallback_cfg.mlock = false;
                     let bin_str = bin.to_string_lossy().into_owned();
@@ -662,10 +698,24 @@ fn supervisor_loop(
                         && let Ok(built) =
                             build_command(&bin_str, &fallback_cfg, supported_flags.as_ref())
                         && let Some((_, args)) = built.args.split_first()
-                        && let Ok((new_child, new_job)) =
+                        && let Ok((mut new_child, new_job)) =
                             spawn_server_process(&approved_bin, args, &logs)
                     {
                         let new_pid = new_child.id();
+                        let Ok(guard) = state.lock() else {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            drop(new_job);
+                            return;
+                        };
+                        if guard.stop_requested {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            drop(new_job);
+                            return;
+                        }
+                        drop(guard);
+
                         let mut prio_warnings =
                             system_guard.update_engine_process(pid, new_pid, &system_tuning);
                         let mlock_warning = SafetyWarning {
@@ -679,9 +729,14 @@ fn supervisor_loop(
                         );
 
                         let Ok(mut guard) = state.lock() else {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
+                            drop(new_job);
                             return;
                         };
                         if guard.stop_requested {
+                            let _ = new_child.kill();
+                            let _ = new_child.wait();
                             drop(new_job);
                             return;
                         }
@@ -753,22 +808,35 @@ fn supervisor_loop(
                 }
             }
 
-            let respawn_result = {
+            let respawn_inputs = {
                 let Ok(guard) = state.lock() else {
                     return;
                 };
+                if guard.stop_requested {
+                    return;
+                }
                 match (&guard.active_binary, guard.command_args.split_first()) {
-                    (Some(bin), Some((_, args))) => ApprovedEngineBinary::verify(&paths, bin)
-                        .and_then(|approved| spawn_server_process(&approved, args, &logs)),
+                    (Some(bin), Some((_, args))) => Ok((bin.clone(), args.to_vec())),
                     _ => Err(EngineError::Runtime(
                         "missing launch config for auto-restart".to_owned(),
                     )),
                 }
             };
 
+            let respawn_result = respawn_inputs.and_then(|(bin, args)| {
+                ApprovedEngineBinary::verify(&paths, &bin)
+                    .and_then(|approved| spawn_server_process(&approved, &args, &logs))
+            });
+
             match respawn_result {
-                Ok((new_child, new_job)) => {
+                Ok((mut new_child, new_job)) => {
                     let new_pid = new_child.id();
+                    if state.lock().map(|g| g.stop_requested).unwrap_or(true) {
+                        let _ = new_child.kill();
+                        let _ = new_child.wait();
+                        drop(new_job);
+                        return;
+                    }
                     logs.append(
                         LogStream::System,
                         format!("Respawned llama-server (PID {new_pid})"),
@@ -776,9 +844,14 @@ fn supervisor_loop(
                     let mut prio_warnings =
                         system_guard.update_engine_process(pid, new_pid, &system_tuning);
                     let Ok(mut guard) = state.lock() else {
+                        let _ = new_child.kill();
+                        let _ = new_child.wait();
+                        drop(new_job);
                         return;
                     };
                     if guard.stop_requested {
+                        let _ = new_child.kill();
+                        let _ = new_child.wait();
                         drop(new_job);
                         return;
                     }
@@ -795,11 +868,13 @@ fn supervisor_loop(
                     let Ok(mut guard) = state.lock() else {
                         return;
                     };
-                    guard.status = EngineStatus::Failed {
-                        reason: format!("auto-restart failed: {err}"),
-                    };
-                    guard.safety_warnings.extend(restore_warnings);
-                    emit(&guard);
+                    if !guard.stop_requested {
+                        guard.status = EngineStatus::Failed {
+                            reason: format!("auto-restart failed: {err}"),
+                        };
+                        guard.safety_warnings.extend(restore_warnings);
+                        emit(&guard);
+                    }
                     return;
                 }
             }
@@ -817,7 +892,9 @@ fn supervisor_loop(
                         terminate_process_locked(&mut guard);
                     }
                     let restore_warnings = restore_and_log(&system_guard, &logs);
-                    if let Ok(mut guard) = state.lock() {
+                    if let Ok(mut guard) = state.lock()
+                        && !guard.stop_requested
+                    {
                         guard.status = EngineStatus::Failed { reason };
                         guard.safety_warnings.extend(restore_warnings);
                         emit(&guard);
@@ -873,7 +950,9 @@ fn supervisor_loop(
                             terminate_process_locked(&mut guard);
                         }
                         let restore_warnings = restore_and_log(&system_guard, &logs);
-                        if let Ok(mut guard) = state.lock() {
+                        if let Ok(mut guard) = state.lock()
+                            && !guard.stop_requested
+                        {
                             guard.status = EngineStatus::Stopped;
                             guard.last_note = Some("Unloaded due to inactivity".to_owned());
                             guard.safety_warnings.extend(restore_warnings);

@@ -607,3 +607,96 @@ fn second_engine_instance_on_same_data_dir_is_blocked_until_first_stops() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn concurrent_stop_during_slow_start_does_not_leave_power_plan_unrestored() {
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("start_stop_race");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    platform.set_power_plan_delay_ms(250);
+
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        false,
+    ));
+    let manager = Arc::new(EngineManager::with_system_guard(paths.clone(), guard));
+
+    let mut cfg = EngineConfig::new("race.gguf");
+    cfg.port = free_loopback_port();
+
+    let mgr_for_start = Arc::clone(&manager);
+    let bin_owned = bin.to_path_buf();
+    let start_thread = std::thread::spawn(move || {
+        mgr_for_start.start(&bin_owned, cfg, LifecycleOptions::default())
+    });
+
+    // Wait until start() has updated state to Starting (and is now blocked inside apply_for_engine).
+    assert!(wait_until(Duration::from_secs(5), || {
+        manager.snapshot().status == EngineStatus::Starting
+    }));
+
+    // Call stop() concurrently while start() is still applying OS tuning.
+    manager.stop().expect("concurrent stop");
+    let _ = start_thread.join().expect("start thread did not panic");
+
+    // Because start() and stop() must be serialized, once stop() returns after start() entered
+    // Starting, the engine MUST be Stopped, Balanced restored, and restore.json deleted.
+    assert_eq!(
+        manager.snapshot().status,
+        EngineStatus::Stopped,
+        "engine must be Stopped after serialized start+stop"
+    );
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e"),
+        "Windows power plan must be restored to Balanced, not left on High Performance"
+    );
+    assert!(
+        !paths.restore_journal_path().exists(),
+        "restore.json must be cleaned up after stop()"
+    );
+
+    // Now test two overlapping start() calls on the same EngineManager (e.g. rapid profile switch):
+    // without lifecycle_lock they collide on InstanceLock or overwrite each other's supervisor.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let m1 = Arc::clone(&manager);
+    let m2 = Arc::clone(&manager);
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let bin1 = bin.to_path_buf();
+    let bin2 = bin.to_path_buf();
+    let mut cfg1 = EngineConfig::new("race_1.gguf");
+    cfg1.port = free_loopback_port();
+    let mut cfg2 = EngineConfig::new("race_2.gguf");
+    cfg2.port = free_loopback_port();
+
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        m1.start(&bin1, cfg1, LifecycleOptions::default())
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        m2.start(&bin2, cfg2, LifecycleOptions::default())
+    });
+
+    let r1 = t1.join().expect("start thread 1 did not panic");
+    let r2 = t2.join().expect("start thread 2 did not panic");
+    assert!(
+        r1.is_ok() && r2.is_ok(),
+        "serialized start() calls on the same manager must both succeed cleanly: r1={r1:?}, r2={r2:?}"
+    );
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+    manager.stop().expect("final stop");
+    assert_eq!(
+        platform.active_plan().map(|p| p.id).as_deref(),
+        Some("381b4222-f694-41f0-9685-ff5bb260df2e")
+    );
+    assert!(!paths.restore_journal_path().exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
