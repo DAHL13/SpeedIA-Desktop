@@ -204,6 +204,12 @@
       "unsupported_by_build": "el binario llama.cpp instalado no soporta este flag",
       "boolean_flash_attn_only": "esta compilación solo admite -fa booleano sin 'auto'"
     },
+    "notes": {
+      "retryingWithoutMlock": "Reintentando sin --mlock",
+      "autoRestarting": "Reiniciando automáticamente (intento {{attempt}}/{{max}})",
+      "idleUnloadSuspendedSlotsHttp": "Descarga automática por inactividad suspendida: el endpoint /slots devolvió HTTP {{code}} (no se puede verificar si hay inferencia activa).",
+      "unloadedDueToInactivity": "Descargado por inactividad"
+    },
     "logsHeading": "Logs del motor",
     "autoScroll": "Desplazar al final",
     "refreshLogs": "Actualizar",

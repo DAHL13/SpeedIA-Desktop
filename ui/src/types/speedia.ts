@@ -597,6 +597,12 @@ export type EngineStatus =
   | { state: "unhealthy"; reason: string }
   | { state: "failed"; reason: string };
 
+export type EngineNoteCode =
+  | { kind: "retrying_without_mlock" }
+  | { kind: "auto_restarting"; attempt: number; max_attempts: number }
+  | { kind: "idle_unload_suspended_slots_http"; status_code: number }
+  | { kind: "unloaded_due_to_inactivity" };
+
 export interface EngineRuntimeSnapshot {
   status: EngineStatus;
   binary_path: string | null;
@@ -612,6 +618,7 @@ export interface EngineRuntimeSnapshot {
   idle_timeout_secs: number | null;
   idle_remaining_secs: number | null;
   last_note: string | null;
+  last_note_code?: EngineNoteCode | null;
   log_file_path: string;
   safety_warnings?: SafetyWarning[];
 }

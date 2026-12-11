@@ -204,6 +204,12 @@
       "unsupported_by_build": "flag is not supported by the installed llama.cpp build",
       "boolean_flash_attn_only": "this build only supports boolean -fa without 'auto'"
     },
+    "notes": {
+      "retryingWithoutMlock": "Retrying without --mlock",
+      "autoRestarting": "Restarting automatically (attempt {{attempt}}/{{max}})",
+      "idleUnloadSuspendedSlotsHttp": "Automatic idle unload suspended: /slots endpoint returned HTTP {{code}} (cannot verify active inference).",
+      "unloadedDueToInactivity": "Unloaded due to inactivity"
+    },
     "logsHeading": "Engine Logs",
     "autoScroll": "Auto-scroll",
     "refreshLogs": "Refresh",

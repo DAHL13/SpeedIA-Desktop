@@ -11,6 +11,7 @@ import type {
   ReleaseCatalog,
 } from "../types/speedia";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
+import { formatEngineNote } from "../utils/localize";
 
 interface EnginePanelProps {
   engines: DiscoveredEngine[];
@@ -132,6 +133,12 @@ export function EnginePanel({
     releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
 
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
+
+  const formattedLastNote = formatEngineNote(
+    snapshot?.last_note,
+    snapshot?.last_note_code,
+    t,
+  );
 
   return (
     <section className="card" aria-labelledby="engine-heading">
@@ -434,10 +441,8 @@ export function EnginePanel({
               {sanitizeDisplayText(currentStatus.reason)}
             </p>
           )}
-          {snapshot?.last_note && currentStatus.state === "stopped" && (
-            <p className="note-muted">
-              {sanitizeDisplayText(snapshot.last_note)}
-            </p>
+          {formattedLastNote && (
+            <p className="note-muted">{formattedLastNote}</p>
           )}
 
           {snapshot?.safety_warnings && snapshot.safety_warnings.length > 0 && (

@@ -4,6 +4,7 @@ import i18n from "../i18n";
 import { formatQuantization } from "./format";
 import {
   formatDryRunRecord,
+  formatEngineNote,
   formatGpuDetectionNote,
   formatOmittedFlagReason,
   formatPlanAlternativeLabel,
@@ -134,5 +135,34 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
         t,
       ),
     ).toContain("Por encima de lo normal");
+
+    expect(
+      formatEngineNote(
+        "Automatic idle unload suspended: /slots endpoint returned HTTP 501 (cannot verify active inference).",
+        { kind: "idle_unload_suspended_slots_http", status_code: 501 },
+        t,
+      ),
+    ).toContain("Descarga automática por inactividad suspendida");
+    expect(
+      formatEngineNote(
+        "Retrying without --mlock",
+        { kind: "retrying_without_mlock" },
+        t,
+      ),
+    ).toBe("Reintentando sin --mlock");
+    expect(
+      formatEngineNote(
+        "Restarting automatically (attempt 1/2)",
+        { kind: "auto_restarting", attempt: 1, max_attempts: 2 },
+        t,
+      ),
+    ).toContain("intento 1/2");
+    expect(
+      formatEngineNote(
+        "Unloaded due to inactivity",
+        { kind: "unloaded_due_to_inactivity" },
+        t,
+      ),
+    ).toBe("Descargado por inactividad");
   });
 });

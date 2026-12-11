@@ -39,8 +39,8 @@ pub use job_object::ProcessJobGuard;
 pub use llama_cpp::LlamaCppEngine;
 pub use logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream};
 pub use manager::{
-    AutoRestartConfig, EngineManager, EngineRuntimeSnapshot, HealthCheckResult, LifecycleOptions,
-    MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS, MIN_RESTART_BACKOFF_MS,
+    AutoRestartConfig, EngineManager, EngineNoteCode, EngineRuntimeSnapshot, HealthCheckResult,
+    LifecycleOptions, MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS, MIN_RESTART_BACKOFF_MS,
     MIN_STARTUP_TIMEOUT_SECS, check_llama_health, check_llama_slots_busy,
 };
 pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};

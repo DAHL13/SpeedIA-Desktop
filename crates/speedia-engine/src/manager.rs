@@ -120,6 +120,16 @@ impl Default for LifecycleOptions {
     }
 }
 
+/// Structured reason code for [`EngineRuntimeSnapshot::last_note_code`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngineNoteCode {
+    RetryingWithoutMlock,
+    AutoRestarting { attempt: u32, max_attempts: u32 },
+    IdleUnloadSuspendedSlotsHttp { status_code: u16 },
+    UnloadedDueToInactivity,
+}
+
 /// Serializable runtime snapshot exposed to the UI and CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineRuntimeSnapshot {
@@ -137,6 +147,8 @@ pub struct EngineRuntimeSnapshot {
     pub idle_timeout_secs: Option<u64>,
     pub idle_remaining_secs: Option<u64>,
     pub last_note: Option<String>,
+    #[serde(default)]
+    pub last_note_code: Option<EngineNoteCode>,
     pub log_file_path: PathBuf,
     #[serde(default)]
     pub safety_warnings: Vec<SafetyWarning>,
@@ -171,7 +183,18 @@ struct ManagerState {
     idle_unload_suspended: bool,
     last_activity: Instant,
     last_note: Option<String>,
+    last_note_code: Option<EngineNoteCode>,
     safety_warnings: Vec<SafetyWarning>,
+}
+
+fn set_note(guard: &mut ManagerState, code: EngineNoteCode, note: impl Into<String>) {
+    guard.last_note = Some(note.into());
+    guard.last_note_code = Some(code);
+}
+
+fn clear_note(guard: &mut ManagerState) {
+    guard.last_note = None;
+    guard.last_note_code = None;
 }
 
 /// Thread-safe manager enforcing single-active-model lifecycle, Windows Job Object containment,
@@ -235,6 +258,7 @@ impl EngineManager {
                 idle_unload_suspended: false,
                 last_activity: Instant::now(),
                 last_note: None,
+                last_note_code: None,
                 safety_warnings: Vec::new(),
             })),
             wake: Arc::new(Condvar::new()),
@@ -432,7 +456,7 @@ impl EngineManager {
             guard.mlock_fallback_used = false;
             guard.idle_unload_suspended = false;
             guard.last_activity = Instant::now();
-            guard.last_note = None;
+            clear_note(&mut guard);
             guard.safety_warnings.clear();
         }
 
@@ -490,7 +514,7 @@ impl EngineManager {
             guard.status = EngineStatus::Stopped;
             guard.instance_lock = None;
             guard.idle_unload_suspended = false;
-            guard.last_note = None;
+            clear_note(&mut guard);
             guard.safety_warnings = restore_warnings;
         }
 
@@ -594,6 +618,7 @@ impl EngineManager {
                 idle_timeout_secs: None,
                 idle_remaining_secs: None,
                 last_note: None,
+                last_note_code: None,
                 log_file_path: self.logs.log_file_path(),
                 safety_warnings: Vec::new(),
             };
@@ -843,7 +868,11 @@ fn supervisor_loop(
                                 guard.idle_unload_suspended = false;
                                 guard.status = EngineStatus::Starting;
                                 guard.last_activity = Instant::now();
-                                guard.last_note = Some("Retrying without --mlock".to_owned());
+                                set_note(
+                                    &mut guard,
+                                    EngineNoteCode::RetryingWithoutMlock,
+                                    "Retrying without --mlock",
+                                );
                                 guard.safety_warnings.push(mlock_warning);
                                 guard.safety_warnings.append(&mut prio_warnings);
                                 phase_started = Instant::now();
@@ -872,10 +901,16 @@ fn supervisor_loop(
                 {
                     guard.restart_attempts += 1;
                     guard.status = EngineStatus::Starting;
-                    guard.last_note = Some(format!(
-                        "Restarting automatically (attempt {}/{})",
-                        guard.restart_attempts, auto_restart.max_attempts
-                    ));
+                    let attempt = guard.restart_attempts;
+                    let max_attempts = auto_restart.max_attempts;
+                    set_note(
+                        &mut guard,
+                        EngineNoteCode::AutoRestarting {
+                            attempt,
+                            max_attempts,
+                        },
+                        format!("Restarting automatically (attempt {attempt}/{max_attempts})"),
+                    );
                     (
                         true,
                         Some(build_snapshot_from_state(&guard, logs.log_file_path())),
@@ -1052,7 +1087,7 @@ fn supervisor_loop(
                             let endpoint = format_endpoint(&host, port);
                             guard.status = EngineStatus::Running { pid, endpoint };
                             guard.last_activity = Instant::now();
-                            guard.last_note = None;
+                            clear_note(&mut guard);
                             Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                         });
                         if let Some(snap) = ready_snap {
@@ -1099,7 +1134,13 @@ fn supervisor_loop(
                                             return None;
                                         }
                                         guard.idle_unload_suspended = true;
-                                        guard.last_note = Some(note);
+                                        set_note(
+                                            &mut guard,
+                                            EngineNoteCode::IdleUnloadSuspendedSlotsHttp {
+                                                status_code: code,
+                                            },
+                                            note,
+                                        );
                                         Some(build_snapshot_from_state(
                                             &guard,
                                             logs.log_file_path(),
@@ -1142,7 +1183,11 @@ fn supervisor_loop(
                                     return None;
                                 }
                                 guard.status = EngineStatus::Stopped;
-                                guard.last_note = Some("Unloaded due to inactivity".to_owned());
+                                set_note(
+                                    &mut guard,
+                                    EngineNoteCode::UnloadedDueToInactivity,
+                                    "Unloaded due to inactivity",
+                                );
                                 guard.safety_warnings.extend(restore_warnings);
                                 Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                             });
@@ -1330,6 +1375,7 @@ fn build_snapshot_from_state(
         idle_timeout_secs,
         idle_remaining_secs,
         last_note: guard.last_note.clone(),
+        last_note_code: guard.last_note_code.clone(),
         log_file_path,
         safety_warnings: guard.safety_warnings.clone(),
     }

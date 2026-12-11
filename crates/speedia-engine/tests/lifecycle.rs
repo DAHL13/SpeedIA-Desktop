@@ -763,6 +763,10 @@ fn start_fails_fast_when_port_is_occupied_and_idle_timeout_suspends_when_slots_5
         "expected visible warning note when /slots is unavailable, got: {:?}",
         snap.last_note
     );
+    assert_eq!(
+        snap.last_note_code,
+        Some(speedia_engine::EngineNoteCode::IdleUnloadSuspendedSlotsHttp { status_code: 501 })
+    );
     assert_eq!(snap.idle_remaining_secs, None);
 
     manager.stop().expect("stop");

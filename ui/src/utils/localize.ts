@@ -2,6 +2,7 @@ import type { TFunction } from "i18next";
 
 import type {
   DryRunRecord,
+  EngineNoteCode,
   EstimatedAlternative,
   GpuDetectionNoteCode,
   OmittedFlagWarning,
@@ -387,4 +388,32 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
   }
 
   return clean;
+}
+
+export function formatEngineNote(
+  note: string | null | undefined,
+  code: EngineNoteCode | null | undefined,
+  t: TFunction,
+): string | null {
+  if (code) {
+    switch (code.kind) {
+      case "retrying_without_mlock":
+        return t("engine.notes.retryingWithoutMlock");
+      case "auto_restarting":
+        return t("engine.notes.autoRestarting", {
+          attempt: code.attempt,
+          max: code.max_attempts,
+        });
+      case "idle_unload_suspended_slots_http":
+        return t("engine.notes.idleUnloadSuspendedSlotsHttp", {
+          code: code.status_code,
+        });
+      case "unloaded_due_to_inactivity":
+        return t("engine.notes.unloadedDueToInactivity");
+    }
+  }
+  if (note && note.trim().length > 0) {
+    return sanitizeDisplayText(note);
+  }
+  return null;
 }

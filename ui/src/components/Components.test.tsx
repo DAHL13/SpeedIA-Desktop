@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import type {
   EngineConfig,
+  EngineRuntimeSnapshot,
   HardwareFingerprint,
   ParamCatalog,
   ProfileCatalogResponse,
@@ -14,6 +15,7 @@ import type {
   TunerRuntimeSnapshot,
 } from "../types/speedia";
 import { AdvancedParamsPanel } from "./AdvancedParamsPanel";
+import { EnginePanel } from "./EnginePanel";
 import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
 import { TunerPanel } from "./TunerPanel";
@@ -596,5 +598,68 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     const checkboxes = screen.getAllByRole("checkbox");
     const dryRunCheckbox = checkboxes[checkboxes.length - 1];
     expect(dryRunCheckbox).toBeDisabled();
+  });
+
+  it("EnginePanel displays localized last_note even while the engine is running", async () => {
+    await i18n.changeLanguage("es");
+
+    const snapshot: EngineRuntimeSnapshot = {
+      status: { state: "running", pid: 4321, endpoint: "http://127.0.0.1:8080" },
+      binary_path: "C:\\engines\\llama-server.exe",
+      active_model: "C:\\models\\demo.gguf",
+      endpoint: "http://127.0.0.1:8080",
+      pid: 4321,
+      command_args: ["llama-server.exe", "-m", "demo.gguf"],
+      command_line: "llama-server.exe -m demo.gguf",
+      omitted_flags: [],
+      restart_attempts: 0,
+      max_restart_attempts: 2,
+      auto_restart_enabled: false,
+      idle_timeout_secs: 600,
+      idle_remaining_secs: null,
+      last_note:
+        "Automatic idle unload suspended: /slots endpoint returned HTTP 501 (cannot verify active inference).",
+      last_note_code: {
+        kind: "idle_unload_suspended_slots_http",
+        status_code: 501,
+      },
+      log_file_path: "C:\\logs\\llama-server.log",
+      safety_warnings: [],
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <EnginePanel
+          engines={[]}
+          selectedEngine={null}
+          customPathInput=""
+          onSelectEngine={vi.fn().mockResolvedValue(undefined)}
+          onClearCustomPath={vi.fn().mockResolvedValue(undefined)}
+          onBrowseBinary={vi.fn().mockResolvedValue(undefined)}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          probe={null}
+          probing={false}
+          onProbe={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          idleMinutes="10"
+          onIdleMinutesChange={vi.fn()}
+          autoRestart={false}
+          onAutoRestartChange={vi.fn()}
+          maxRestarts="2"
+          onMaxRestartsChange={vi.fn()}
+          snapshot={snapshot}
+          logs={[]}
+          logFilePath="C:\\logs\\llama-server.log"
+          onRefreshLogs={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          errorMsg={null}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(
+      screen.getByText(/Descarga automática por inactividad suspendida.*501/i),
+    ).toBeInTheDocument();
   });
 });
