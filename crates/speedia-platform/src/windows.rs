@@ -298,7 +298,7 @@ mod win32_impl {
         WmiMemoryModule, classify_gpu_kind, interpret_wmi_physical_memory,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, WAIT_EVENT, WAIT_TIMEOUT,
     };
     use windows::Win32::Globalization::{
         GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
@@ -640,6 +640,25 @@ mod win32_impl {
         map_win32_priority_class(raw_class)
     }
 
+    /// Pure liveness decision from `OpenProcess(PROCESS_SYNCHRONIZE, ...)` and
+    /// `WaitForSingleObject(handle, 0)`.
+    ///
+    /// - `pid == 0` (System Idle Process) is never our engine (`false`).
+    /// - `Err(_)` — including `ERROR_ACCESS_DENIED` (inaccessible SYSTEM/PPL PIDs) and
+    ///   `ERROR_INVALID_PARAMETER` (non-existent PIDs) — is treated as `false` ("not our process").
+    /// - `Ok(wait_event)` is `true` only when `wait_event == WAIT_TIMEOUT` (process still running);
+    ///   `WAIT_OBJECT_0` (exited, regardless of exit code such as `STILL_ACTIVE == 259`),
+    ///   `WAIT_FAILED`, `WAIT_ABANDONED`, or any other wait value returns `false`.
+    pub(super) fn decide_process_running(
+        pid: u32,
+        probe: Result<WAIT_EVENT, windows::core::HRESULT>,
+    ) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        matches!(probe, Ok(event) if event == WAIT_TIMEOUT)
+    }
+
     pub fn check_process_running(pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -648,14 +667,16 @@ mod win32_impl {
         // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` allows `WaitForSingleObject(handle, 0)`
         // to check liveness accurately without the `STILL_ACTIVE == 259` exit-code collision.
         // `ERROR_ACCESS_DENIED` (e.g. SYSTEM/PPL PIDs) is treated as `false` ("not our process").
-        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        let probe = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
             Ok(handle) => {
                 let handle = OwnedHandle(handle);
                 // SAFETY: `handle.0` is a valid process handle opened with `PROCESS_SYNCHRONIZE`.
-                unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
+                Ok(unsafe { WaitForSingleObject(handle.0, 0) })
             }
-            Err(_) => false,
-        }
+            Err(err) => Err(err.code()),
+        };
+
+        decide_process_running(pid, probe)
     }
 
     pub fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
@@ -676,7 +697,8 @@ mod win32_impl {
         let handle = OwnedHandle(handle);
 
         // SAFETY: `handle.0` has `PROCESS_SYNCHRONIZE`.
-        if unsafe { WaitForSingleObject(handle.0, 0) != WAIT_TIMEOUT } {
+        let wait_event = unsafe { WaitForSingleObject(handle.0, 0) };
+        if !decide_process_running(pid, Ok(wait_event)) {
             return None;
         }
 
@@ -1099,7 +1121,53 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn check_process_running_rejects_exit_code_259_and_inaccessible_system_pid() {
+    fn decide_process_running_handles_open_errors_and_wait_results() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE, WAIT_ABANDONED, WAIT_EVENT,
+            WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+
+        assert!(
+            !win32_impl::decide_process_running(0, Ok(WAIT_TIMEOUT)),
+            "PID 0 must never be reported as running"
+        );
+        assert!(
+            !win32_impl::decide_process_running(4, Err(ERROR_ACCESS_DENIED.to_hresult())),
+            "ERROR_ACCESS_DENIED on an inaccessible system/PPL PID must be treated as not our engine"
+        );
+        assert!(
+            !win32_impl::decide_process_running(1234, Err(ERROR_INVALID_PARAMETER.to_hresult())),
+            "non-existent PID (ERROR_INVALID_PARAMETER) must return false"
+        );
+        assert!(
+            win32_impl::decide_process_running(1234, Ok(WAIT_TIMEOUT)),
+            "accessible process whose handle is not signaled (WAIT_TIMEOUT) is running"
+        );
+        assert!(
+            !win32_impl::decide_process_running(1234, Ok(WAIT_OBJECT_0)),
+            "signaled process handle (WAIT_OBJECT_0) is exited, regardless of exit code"
+        );
+        assert!(
+            !win32_impl::decide_process_running(1234, Ok(WAIT_EVENT(STILL_ACTIVE.0 as u32))),
+            "numeric STILL_ACTIVE (259) is not WAIT_TIMEOUT (258) and must return false"
+        );
+        assert!(
+            !win32_impl::decide_process_running(1234, Ok(WAIT_FAILED)),
+            "WAIT_FAILED must fail closed as false"
+        );
+        assert!(
+            !win32_impl::decide_process_running(1234, Ok(WAIT_ABANDONED)),
+            "WAIT_ABANDONED must fail closed as false"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn check_process_running_rejects_exited_child_with_exit_code_259_and_verifies_identity() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
         let cmd = win32_impl::resolve_system32_dir()
             .expect("resolve System32")
             .join("cmd.exe");
@@ -1109,24 +1177,34 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
             .expect("spawn cmd exiting with 259");
         let pid = child.id();
 
-        // Wait until process has actually exited while keeping Child handle un-reaped
-        // so OpenProcess still sees the exited process object.
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        // Wait deterministically for the child to exit while keeping `child` un-reaped
+        // so `OpenProcess` still sees the exited process object with exit code 259.
+        let child_handle = HANDLE(child.as_raw_handle());
+        // SAFETY: `child_handle` is a valid process handle owned by `child`.
+        let wait_status = unsafe { WaitForSingleObject(child_handle, 5_000) };
+        assert_eq!(
+            wait_status, WAIT_OBJECT_0,
+            "cmd.exe /C exit 259 did not exit within timeout"
+        );
+        let mut exit_code = 0_u32;
+        // SAFETY: `child_handle` is valid and `exit_code` is stack-allocated.
+        unsafe { GetExitCodeProcess(child_handle, &mut exit_code) }.expect("read child exit code");
+        assert_eq!(exit_code, STILL_ACTIVE.0 as u32);
+
         assert!(
             !win32_impl::check_process_running(pid),
             "exited process with exit code 259 (STILL_ACTIVE) must not be reported as running"
         );
+        assert!(
+            win32_impl::query_process_identity(pid).is_none(),
+            "exited process with exit code 259 must not yield a live process identity"
+        );
         let _ = child.wait();
 
-        // PID 4 (Windows System) returns ERROR_ACCESS_DENIED for standard users and is never our engine.
-        assert!(
-            !win32_impl::check_process_running(4),
-            "inaccessible system PID 4 must not be treated as our running engine"
-        );
-
-        let identity = win32_impl::query_process_identity(std::process::id())
-            .expect("current process identity");
-        assert_eq!(identity.pid, std::process::id());
+        let self_pid = std::process::id();
+        let identity =
+            win32_impl::query_process_identity(self_pid).expect("current process identity");
+        assert_eq!(identity.pid, self_pid);
         assert!(identity.created_at_100ns > 0);
         assert!(
             identity
@@ -1135,6 +1213,39 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
                 .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe")),
             "expected .exe image name, got {:?}",
             identity.image_name
+        );
+
+        // Even when a process IS accessible (e.g. SpeedIA running as Administrator),
+        // journal identity (creation timestamp + executable image) decides liveness.
+        let platform = WindowsPlatform::new();
+        assert!(platform.is_matching_process_running(
+            self_pid,
+            Some(identity.created_at_100ns),
+            identity.image_name.as_deref(),
+        ));
+        assert!(
+            !platform.is_matching_process_running(
+                self_pid,
+                Some(identity.created_at_100ns.wrapping_sub(1)),
+                identity.image_name.as_deref(),
+            ),
+            "accessible process with mismatched creation timestamp must be rejected"
+        );
+        assert!(
+            !platform.is_matching_process_running(
+                self_pid,
+                Some(identity.created_at_100ns),
+                Some("C:\\SpeedIA\\engines\\llama-server.exe"),
+            ),
+            "accessible process with mismatched image path must be rejected"
+        );
+        assert!(
+            !platform.is_matching_process_running(
+                4,
+                Some(identity.created_at_100ns),
+                Some("C:\\SpeedIA\\engines\\llama-server.exe"),
+            ),
+            "PID 4 must never match a recorded engine identity, regardless of process privileges"
         );
     }
 
