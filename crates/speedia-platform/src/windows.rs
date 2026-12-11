@@ -763,8 +763,43 @@ mod win32_impl {
     }
 
     const WMI_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-    static RAM_DETAILS_CACHE: std::sync::OnceLock<Result<RamHardwareDetails, String>> =
-        std::sync::OnceLock::new();
+    static RAM_DETAILS_CACHE: RamDetailsCache = RamDetailsCache::new();
+
+    pub(super) struct RamDetailsCache {
+        value: std::sync::OnceLock<RamHardwareDetails>,
+        init_lock: std::sync::Mutex<()>,
+    }
+
+    impl RamDetailsCache {
+        pub(super) const fn new() -> Self {
+            Self {
+                value: std::sync::OnceLock::new(),
+                init_lock: std::sync::Mutex::new(()),
+            }
+        }
+
+        pub(super) fn get_or_try_init<F>(
+            &self,
+            loader: F,
+        ) -> Result<RamHardwareDetails, PlatformError>
+        where
+            F: FnOnce() -> Result<RamHardwareDetails, PlatformError>,
+        {
+            if let Some(cached) = self.value.get() {
+                return Ok(cached.clone());
+            }
+            let _guard = self
+                .init_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = self.value.get() {
+                return Ok(cached.clone());
+            }
+            let details = loader()?;
+            let _ = self.value.set(details.clone());
+            Ok(details)
+        }
+    }
 
     pub(super) fn run_with_timeout<T, F>(timeout: Duration, task: F) -> Result<T, PlatformError>
     where
@@ -796,7 +831,7 @@ mod win32_impl {
     }
 
     pub fn query_ram_hardware_details() -> Result<RamHardwareDetails, PlatformError> {
-        let cached = RAM_DETAILS_CACHE.get_or_init(|| {
+        RAM_DETAILS_CACHE.get_or_try_init(|| {
             // Run COM/WMI on a fresh thread with a bounded timeout so apartment threading matches
             // regardless of caller thread and a stalled Winmgmt service cannot freeze the UI.
             run_with_timeout(WMI_QUERY_TIMEOUT, || {
@@ -828,10 +863,7 @@ mod win32_impl {
 
                 Ok(interpret_wmi_physical_memory(&modules))
             })
-            .map_err(|err| err.to_string())
-        });
-
-        cached.clone().map_err(PlatformError::CommandFailed)
+        })
     }
 
     const MAX_DXGI_ADAPTERS: u32 = 64;
@@ -1157,5 +1189,52 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
         .expect_err("stalled WMI worker must time out");
         assert!(err.to_string().contains("timed out"));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ram_details_cache_does_not_cache_wmi_errors_or_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = win32_impl::RamDetailsCache::new();
+        let attempts = AtomicUsize::new(0);
+
+        // Attempt 1 fails (e.g., WMI timeout at startup): error must be returned, NOT cached.
+        let first_err = cache
+            .get_or_try_init(|| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(PlatformError::CommandFailed(
+                    "WMI hardware query timed out after 3000 ms".to_owned(),
+                ))
+            })
+            .expect_err("transient WMI error should propagate");
+        assert!(first_err.to_string().contains("timed out"));
+
+        let expected = RamHardwareDetails {
+            speed_mts: Some(4800),
+            channels: Some(2),
+            memory_type: Some("DDR5".to_owned()),
+            module_count: Some(2),
+        };
+
+        // Attempt 2 succeeds: loader MUST run again and the Ok result gets cached.
+        let second = cache
+            .get_or_try_init(|| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(expected.clone())
+            })
+            .expect("retry after transient WMI error must succeed");
+        assert_eq!(second, expected);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Attempt 3 hits the cached Ok result without invoking loader again.
+        let third = cache
+            .get_or_try_init(|| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(PlatformError::CommandFailed("should not run".to_owned()))
+            })
+            .expect("cached Ok details must be returned");
+        assert_eq!(third, expected);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
