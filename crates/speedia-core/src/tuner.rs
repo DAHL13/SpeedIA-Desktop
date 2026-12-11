@@ -1865,18 +1865,15 @@ where
         .unwrap_or_else(|| baseline_meas.clone());
 
     // Track global best tg/pp across steps so multi-step tolerances cannot accumulate drift.
-    let mut peak_tg = cp
+    let (mut peak_tg, mut peak_pp) = cp
         .completed_trials
         .iter()
+        .filter(|t| matches!(t.outcome, TrialOutcome::Baseline | TrialOutcome::Accepted))
         .filter_map(|t| t.measurement.as_ref())
-        .map(|m| m.tg_tokens_per_sec)
-        .fold(best_meas.tg_tokens_per_sec, f64::max);
-    let mut peak_pp = cp
-        .completed_trials
-        .iter()
-        .filter_map(|t| t.measurement.as_ref())
-        .map(|m| m.pp_tokens_per_sec)
-        .fold(best_meas.pp_tokens_per_sec, f64::max);
+        .fold(
+            (best_meas.tg_tokens_per_sec, best_meas.pp_tokens_per_sec),
+            |(tg, pp), m| (tg.max(m.tg_tokens_per_sec), pp.max(m.pp_tokens_per_sec)),
+        );
 
     enum RunTrialAction {
         Continue,
@@ -5058,6 +5055,182 @@ usage: llama-bench.exe [options]
             "stale cache entry cleared mid-run must not be reintroduced"
         );
         assert_eq!(final_store.entries.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_ignores_rejected_trials_when_rebuilding_peak_tg_and_peak_pp() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_tuner_peak_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            "  -t, --threads N\n  -fa, --flash-attn 0|1\n",
+            Some("b13091".to_owned()),
+            vec!["CPU".to_owned()],
+        );
+        let opts = TunerOptions {
+            resume: true,
+            time_budget_secs: 60,
+            ..TunerOptions::default()
+        };
+        let workload = BenchWorkload::for_hardware(&hw, &opts);
+        let cache_key = BenchCacheKey::build_full(
+            &model,
+            Some("b13091"),
+            &caps.backends,
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            Some(&workload),
+        );
+
+        let mut base_cfg = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        )
+        .config;
+        base_cfg.model_path = model.path.clone();
+
+        let make_meas = |tg: f64, pp: f64| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp],
+            tg_samples: vec![tg],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: false,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("CPU".to_owned()),
+        };
+
+        let base_meas = make_meas(10.0, 100.0);
+        let mut rejected_slower_cfg = base_cfg.clone();
+        rejected_slower_cfg.threads = Some(2);
+        let mut rejected_noise_cfg = base_cfg.clone();
+        rejected_noise_cfg.threads = Some(3);
+
+        let cp = TunerCheckpoint {
+            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            cache_key,
+            model_path: model.path.clone(),
+            binary_path: "llama-bench.exe".to_owned(),
+            options: opts.clone(),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 2,
+            elapsed_ms: 100,
+            baseline_config: Some(base_cfg.clone()),
+            baseline_measurement: Some(base_meas.clone()),
+            current_best_config: Some(base_cfg.clone()),
+            current_best_measurement: Some(base_meas.clone()),
+            current_step_index: 4,
+            completed_trials: vec![
+                BenchTrial {
+                    step: TunerStep::Baseline,
+                    candidate_label: "Baseline".to_owned(),
+                    config: base_cfg.clone(),
+                    measurement: Some(base_meas),
+                    outcome: TrialOutcome::Baseline,
+                    tg_delta_percent: Some(0.0),
+                    pp_delta_percent: Some(0.0),
+                    note: None,
+                },
+                BenchTrial {
+                    step: TunerStep::Threads,
+                    candidate_label: "Rejected slower spike".to_owned(),
+                    config: rejected_slower_cfg.clone(),
+                    measurement: Some(make_meas(5.0, 1_000.0)),
+                    outcome: TrialOutcome::RejectedSlower,
+                    tg_delta_percent: Some(-50.0),
+                    pp_delta_percent: Some(900.0),
+                    note: None,
+                },
+                BenchTrial {
+                    step: TunerStep::Threads,
+                    candidate_label: "Rejected noise spike".to_owned(),
+                    config: rejected_noise_cfg.clone(),
+                    measurement: Some(make_meas(10.1, 1_000.0)),
+                    outcome: TrialOutcome::RejectedNoise,
+                    tg_delta_percent: Some(1.0),
+                    pp_delta_percent: Some(900.0),
+                    note: None,
+                },
+            ],
+            tested_signatures: vec![
+                config_bench_signature(&base_cfg),
+                config_bench_signature(&rejected_slower_cfg),
+                config_bench_signature(&rejected_noise_cfg),
+            ],
+            oom_ngl_ceiling: None,
+            last_ok_ngl: None,
+            warnings: Vec::new(),
+        };
+        cp.save_to_path(&cp_path).expect("save checkpoint");
+
+        struct FaRunner {
+            caps: BenchCapabilities,
+            meas: BenchMeasurement,
+        }
+        impl BenchRunner for FaRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                _params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                Ok(self.meas.clone())
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let runner = FaRunner {
+            caps,
+            // +50% tg with identical pp=100.0: must be Accepted unless peak_pp was inflated to 1000.0.
+            meas: make_meas(15.0, 100.0),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: opts,
+            cache_path: None,
+            checkpoint_path: Some(cp_path),
+        };
+
+        let TunerOutcome::Completed(rep) =
+            run_autotune(&input, &runner, |_| {}).expect("resume succeeds")
+        else {
+            panic!("expected completion");
+        };
+        let fa_trial = rep
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::FlashAttn)
+            .expect("FlashAttn trial recorded");
+        assert_eq!(
+            fa_trial.outcome,
+            TrialOutcome::Accepted,
+            "FlashAttn (+50% tg, unchanged pp=100) must not be rejected due to RejectedSlower/RejectedNoise pp spike"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
