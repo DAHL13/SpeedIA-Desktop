@@ -4042,8 +4042,11 @@ usage: llama-bench.exe [options]
             "should emit --cpu-moe when advertised, got {args_cmoe:?}"
         );
 
-        // Verify run_autotune passes cpu_moe=true into BenchRunParams for MoE models on 8 GiB GPU.
-        let hw = sample_hw(PowerState::Ac, Some(8));
+        // Verify run_autotune passes cpu_moe=true into BenchRunParams for MoE models on 8 GiB GPU
+        // when system RAM fits the CPU-offloaded expert weights.
+        let mut hw = sample_hw(PowerState::Ac, Some(8));
+        hw.ram.total_bytes = Detected::known(64 * 1024 * 1024 * 1024);
+        hw.ram.available_bytes = Detected::known(48 * 1024 * 1024 * 1024);
         let mut moe_model = sample_model();
         moe_model.file_size_bytes = 26 * 1024 * 1024 * 1024;
         moe_model.metadata.n_layer = 32;

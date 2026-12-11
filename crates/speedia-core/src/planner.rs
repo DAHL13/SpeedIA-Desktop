@@ -293,52 +293,68 @@ pub fn plan_memory_with_overrides(
     let fits = eval.ram.fits && eval.vram.as_ref().is_none_or(|v| v.fits);
     let status = classify_fit_status(fits, &eval.ram, eval.vram.as_ref());
 
-    let suggested_cpu_moe = forced_cpu_moe.unwrap_or_else(|| {
-        model.metadata.is_moe()
-            && dedicated_gpu.is_some()
-            && eval
-                .vram
-                .as_ref()
-                .is_some_and(|v| v.layers_offloaded < v.total_layers)
-    });
+    let candidate_cpu_moe = model.metadata.is_moe()
+        && dedicated_gpu.is_some()
+        && eval
+            .vram
+            .as_ref()
+            .is_some_and(|v| v.layers_offloaded < v.total_layers);
 
-    let (suggested_gpu_layers, max_context_tokens, effective_ram_required) =
-        if suggested_cpu_moe && forced_cpu_moe != Some(true) {
-            let moe_eval = evaluate_configuration(
-                model.file_size_bytes,
-                &model.metadata,
-                target_ctx,
-                request.kv_cache_type,
-                total_ram,
-                available_ram,
-                os_reserve,
-                ram_budget,
-                dedicated_gpu.as_ref(),
-                forced_gpu_layers,
-                true,
-            );
-            let moe_max_ctx = find_max_context(
-                model.file_size_bytes,
-                &model.metadata,
-                request.kv_cache_type,
-                total_ram,
-                available_ram,
-                os_reserve,
-                ram_budget,
-                dedicated_gpu.as_ref(),
-                true,
-            );
-            (
-                moe_eval.recommended_ngl,
-                base_max_context_tokens.max(moe_max_ctx),
-                moe_eval.ram.required_bytes,
-            )
-        } else {
-            (
+    let (suggested_cpu_moe, suggested_gpu_layers, max_context_tokens, effective_ram_required) =
+        match forced_cpu_moe {
+            Some(forced) => (
+                forced,
                 eval.recommended_ngl,
                 base_max_context_tokens,
                 eval.ram.required_bytes,
-            )
+            ),
+            None if candidate_cpu_moe => {
+                let moe_eval = evaluate_configuration(
+                    model.file_size_bytes,
+                    &model.metadata,
+                    target_ctx,
+                    request.kv_cache_type,
+                    total_ram,
+                    available_ram,
+                    os_reserve,
+                    ram_budget,
+                    dedicated_gpu.as_ref(),
+                    forced_gpu_layers,
+                    true,
+                );
+                if moe_eval.ram.fits {
+                    let moe_max_ctx = find_max_context(
+                        model.file_size_bytes,
+                        &model.metadata,
+                        request.kv_cache_type,
+                        total_ram,
+                        available_ram,
+                        os_reserve,
+                        ram_budget,
+                        dedicated_gpu.as_ref(),
+                        true,
+                    );
+                    (
+                        true,
+                        moe_eval.recommended_ngl,
+                        base_max_context_tokens.max(moe_max_ctx),
+                        moe_eval.ram.required_bytes,
+                    )
+                } else {
+                    (
+                        false,
+                        eval.recommended_ngl,
+                        base_max_context_tokens,
+                        eval.ram.required_bytes,
+                    )
+                }
+            }
+            None => (
+                false,
+                eval.recommended_ngl,
+                base_max_context_tokens,
+                eval.ram.required_bytes,
+            ),
         };
 
     let recommendations = PlanRecommendations {
@@ -1477,6 +1493,57 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
             deep_plan.recommendations.suggested_gpu_layers.unwrap_or(0) >= 32,
             "64-expert MoE non-expert fraction should allow full attention offload, got {:?}",
             deep_plan.recommendations.suggested_gpu_layers
+        );
+    }
+
+    #[test]
+    fn moe_planning_disables_cpu_moe_when_moe_ram_does_not_fit() {
+        // 8 GiB dedicated GPU, but only 16 GiB RAM (12 GiB available):
+        // 26 GiB Mixtral expert weights cannot fit in RAM under --cpu-moe.
+        let mut tight_hw = workstation_64gb_rtx_8gb();
+        tight_hw.ram.total_bytes = Detected::known(16 * GIB);
+        tight_hw.ram.available_bytes = Detected::known(12 * GIB);
+
+        let mixtral = make_model(
+            "Mixtral-8x7B-Q4_K_M",
+            26 * GIB,
+            32,
+            4096,
+            32,
+            8,
+            32768,
+            QuantizationType::Q4KM,
+            Some(8),
+        );
+        let plan = plan_memory(&tight_hw, &mixtral, &PlanRequest::default());
+        assert!(
+            !plan.recommendations.suggested_cpu_moe,
+            "must NOT activate suggested_cpu_moe when moe_eval.ram.fits is false"
+        );
+        assert!(
+            plan.recommendations.suggested_gpu_layers.unwrap_or(0) < 32,
+            "must NOT overwrite suggested_gpu_layers with moe_eval ngl when --cpu-moe does not fit in RAM, got {:?}",
+            plan.recommendations.suggested_gpu_layers
+        );
+
+        // Even when base split fits (64 GiB total / 25 GiB available -> 22.5 GiB budget:
+        // ~6.5 GiB on 8 GiB GPU + ~19.5 GiB weights + compute/KV in RAM), pushing ~21.8 GiB
+        // of experts + compute under --cpu-moe exceeds 22.5 GiB and must stay disabled.
+        let mut borderline_hw = workstation_64gb_rtx_8gb();
+        borderline_hw.ram.total_bytes = Detected::known(64 * GIB);
+        borderline_hw.ram.available_bytes = Detected::known(25 * GIB);
+        let borderline_plan = plan_memory(&borderline_hw, &mixtral, &PlanRequest::default());
+        assert!(borderline_plan.ram.fits);
+        assert!(
+            !borderline_plan.recommendations.suggested_cpu_moe,
+            "must NOT enable --cpu-moe when moe_eval exceeds RAM budget even if base split fits"
+        );
+        assert!(
+            borderline_plan
+                .recommendations
+                .suggested_gpu_layers
+                .unwrap_or(0)
+                < 32
         );
     }
 
