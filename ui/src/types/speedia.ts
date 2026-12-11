@@ -783,6 +783,13 @@ export type TunerStateKind =
   | "cancelled"
   | "failed";
 
+export interface TunerCheckpointOptions {
+  goal: OptimizationGoal;
+  time_budget_secs: number;
+  allow_kv_quality_loss: boolean;
+  extended_thermal_test: boolean;
+}
+
 export interface TunerCheckpointSummary {
   model_path: string;
   completed_trials: number;
@@ -790,6 +797,7 @@ export interface TunerCheckpointSummary {
   best_tg_tps: number | null;
   best_pp_tps: number | null;
   compatible: boolean;
+  options: TunerCheckpointOptions;
 }
 
 export interface TunerRuntimeSnapshot {

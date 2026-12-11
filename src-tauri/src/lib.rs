@@ -270,6 +270,15 @@ pub struct TunerStartOptions {
     pub extended_thermal_test: Option<bool>,
 }
 
+/// Subset of saved checkpoint options exposed to the UI so Resume reflects and locks them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TunerCheckpointOptions {
+    pub goal: OptimizationGoal,
+    pub time_budget_secs: u64,
+    pub allow_kv_quality_loss: bool,
+    pub extended_thermal_test: bool,
+}
+
 /// Summary of an interrupted checkpoint on disk for UI resume prompts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TunerCheckpointSummary {
@@ -279,6 +288,46 @@ pub struct TunerCheckpointSummary {
     pub best_tg_tps: Option<f64>,
     pub best_pp_tps: Option<f64>,
     pub compatible: bool,
+    pub options: TunerCheckpointOptions,
+}
+
+fn summarize_tuner_checkpoint(cp: &TunerCheckpoint, compatible: bool) -> TunerCheckpointSummary {
+    TunerCheckpointSummary {
+        model_path: cp.model_path.clone(),
+        completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
+        elapsed_secs: cp.elapsed_ms / 1000,
+        best_tg_tps: cp
+            .current_best_measurement
+            .as_ref()
+            .map(|m| m.tg_tokens_per_sec),
+        best_pp_tps: cp
+            .current_best_measurement
+            .as_ref()
+            .map(|m| m.pp_tokens_per_sec),
+        compatible,
+        options: TunerCheckpointOptions {
+            goal: cp.options.goal,
+            time_budget_secs: cp.options.time_budget_secs,
+            allow_kv_quality_loss: cp.options.allow_kv_quality_loss,
+            extended_thermal_test: cp.options.extended_thermal_test,
+        },
+    }
+}
+
+fn checkpoint_matches_runtime_env(
+    cp: &TunerCheckpoint,
+    base_key: &BenchCacheKey,
+    bench_binary_path: Option<&Path>,
+) -> bool {
+    let Some(bench_bin) = bench_binary_path else {
+        return false;
+    };
+    if cp.binary_path != bench_bin.to_string_lossy().as_ref() {
+        return false;
+    }
+    let mut cp_key = base_key.clone();
+    cp_key.allow_kv_quality_loss = cp.options.allow_kv_quality_loss;
+    cp.cache_key.matches_environment(&cp_key)
 }
 
 /// Complete autotuner state snapshot returned by IPC commands and emitted on updates.
@@ -2034,30 +2083,23 @@ fn build_tuner_status_snapshot(
     }
     snap.cached_report_available = cached_report_available;
 
+    let resolved_bench_bin =
+        resolve_approved_bench_binary(&state.paths, resolved_bin.as_deref().or(binary_path)).ok();
     let loaded_cp = {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
         state.load_checkpoint_checked()
     };
     snap.checkpoint = loaded_cp.map(|cp| {
         let compatible = compatible_key.as_ref().is_some_and(|k| {
-            let mut cp_key = k.clone();
-            cp_key.allow_kv_quality_loss = cp.options.allow_kv_quality_loss;
-            cp.cache_key.matches_environment(&cp_key)
+            checkpoint_matches_runtime_env(
+                &cp,
+                k,
+                resolved_bench_bin
+                    .as_ref()
+                    .map(|approved| approved.as_path()),
+            )
         });
-        TunerCheckpointSummary {
-            model_path: cp.model_path,
-            completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
-            elapsed_secs: cp.elapsed_ms / 1000,
-            best_tg_tps: cp
-                .current_best_measurement
-                .as_ref()
-                .map(|m| m.tg_tokens_per_sec),
-            best_pp_tps: cp
-                .current_best_measurement
-                .as_ref()
-                .map(|m| m.pp_tokens_per_sec),
-            compatible,
-        }
+        summarize_tuner_checkpoint(&cp, compatible)
     });
 
     snap
@@ -2079,6 +2121,105 @@ async fn get_tuner_status(
     })
     .await
     .map_err(|err| format!("Failed to read tuner status: {err}"))?
+}
+
+fn resolve_tuner_options_for_start(
+    state: &AppEngineState,
+    model_path: &Path,
+    goal: OptimizationGoal,
+    start_opts: &TunerStartOptions,
+    settings: &EngineSettings,
+    time_budget_secs: u64,
+) -> TunerOptions {
+    let mut tuner_opts = TunerOptions {
+        goal,
+        time_budget_secs,
+        allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
+        force_rerun: start_opts.force_rerun.unwrap_or(false),
+        resume: start_opts.resume.unwrap_or(false),
+        extended_thermal_test: start_opts.extended_thermal_test.unwrap_or(false),
+        repetitions_override: None,
+        n_prompt_override: None,
+        n_gen_override: None,
+        host: settings.host.clone(),
+        port: settings.port,
+    };
+
+    if tuner_opts.resume {
+        let loaded_cp = {
+            let _guard = lock_unpoisoned(&state.bench_io_lock);
+            state.load_checkpoint_checked()
+        };
+        if let Some(cp) = loaded_cp
+            && let Ok(model) = read_model_info(model_path)
+        {
+            let server_bin = resolve_active_server_binary(&state.paths, None).ok();
+            let probed = server_bin
+                .as_deref()
+                .and_then(|bin| state.manager.probe_cached(bin).ok());
+            let (engine_ver, engine_backends) =
+                state.resolve_bench_cache_identity(server_bin.as_deref(), probed.as_ref());
+            let hardware = collect_hardware_for_platform(
+                state.platform.as_ref(),
+                &state.paths,
+                server_bin.as_deref(),
+            );
+            let base_key = BenchCacheKey::build_full(
+                &model,
+                engine_ver.as_deref(),
+                &engine_backends,
+                &hardware,
+                false,
+                None,
+                None,
+            );
+            let bench_bin = resolve_approved_bench_binary(&state.paths, server_bin.as_deref()).ok();
+            if checkpoint_matches_runtime_env(
+                &cp,
+                &base_key,
+                bench_bin.as_ref().map(|approved| approved.as_path()),
+            ) {
+                tuner_opts.goal = cp.options.goal;
+                tuner_opts.time_budget_secs = cp
+                    .options
+                    .time_budget_secs
+                    .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS);
+                tuner_opts.allow_kv_quality_loss = cp.options.allow_kv_quality_loss;
+                tuner_opts.extended_thermal_test = cp.options.extended_thermal_test;
+                tuner_opts.repetitions_override = cp.options.repetitions_override;
+                tuner_opts.n_prompt_override = cp.options.n_prompt_override;
+                tuner_opts.n_gen_override = cp.options.n_gen_override;
+            }
+        }
+    }
+
+    tuner_opts
+}
+
+fn run_autotune_from_start_options<F>(
+    state: &AppEngineState,
+    model_path: &Path,
+    goal: OptimizationGoal,
+    start_opts: &TunerStartOptions,
+    settings: &EngineSettings,
+    time_budget_secs: u64,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> (OptimizationGoal, Result<TunerOutcome, String>)
+where
+    F: FnMut(TunerProgressEvent),
+{
+    let tuner_opts = resolve_tuner_options_for_start(
+        state,
+        model_path,
+        goal,
+        start_opts,
+        settings,
+        time_budget_secs,
+    );
+    let effective_goal = tuner_opts.goal;
+    let res = run_autotune_worker_core(state, model_path, tuner_opts, cancel_flag, on_progress);
+    (effective_goal, res)
 }
 
 fn run_autotune_worker_core<F>(
@@ -2209,35 +2350,22 @@ async fn start_autotune(
 
         let settings = temp_state.load_settings_checked();
 
-        let run_result: Result<TunerOutcome, String> = {
-            let tuner_opts = TunerOptions {
-                goal,
-                time_budget_secs,
-                allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
-                force_rerun: start_opts.force_rerun.unwrap_or(false),
-                resume: start_opts.resume.unwrap_or(false),
-                extended_thermal_test: start_opts.extended_thermal_test.unwrap_or(false),
-                repetitions_override: None,
-                n_prompt_override: None,
-                n_gen_override: None,
-                host: settings.host.clone(),
-                port: settings.port,
-            };
-
-            run_autotune_worker_core(
-                &temp_state,
-                Path::new(&trimmed_model),
-                tuner_opts,
-                Arc::clone(&cancel_flag),
-                |ev| {
-                    if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
-                        guard.progress = Some(ev);
-                        let snapshot = guard.clone();
-                        let _ = app_for_thread.emit("tuner://progress", &snapshot);
-                    }
-                },
-            )
-        };
+        let (effective_goal, run_result) = run_autotune_from_start_options(
+            &temp_state,
+            Path::new(&trimmed_model),
+            goal,
+            &start_opts,
+            &settings,
+            time_budget_secs,
+            Arc::clone(&cancel_flag),
+            |ev| {
+                if let Ok(mut guard) = temp_state.tuner.snapshot.lock() {
+                    guard.progress = Some(ev);
+                    let snapshot = guard.clone();
+                    let _ = app_for_thread.emit("tuner://progress", &snapshot);
+                }
+            },
+        );
 
         if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
             *cf_guard = None;
@@ -2257,7 +2385,7 @@ async fn start_autotune(
                         let mut store = temp_state.load_profiles_checked();
                         let active = store.resolve_active_profile_id();
                         let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
-                            builtin_id_for_goal(goal).to_owned()
+                            builtin_id_for_goal(effective_goal).to_owned()
                         } else {
                             active
                         };
@@ -2284,27 +2412,14 @@ async fn start_autotune(
                         let _guard = lock_unpoisoned(&temp_state.bench_io_lock);
                         temp_state.load_checkpoint_checked()
                     };
-                    loaded_cp.map(|cp| TunerCheckpointSummary {
-                        model_path: cp.model_path,
-                        completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
-                        elapsed_secs: cp.elapsed_ms / 1000,
-                        best_tg_tps: cp
-                            .current_best_measurement
-                            .as_ref()
-                            .map(|m| m.tg_tokens_per_sec),
-                        best_pp_tps: cp
-                            .current_best_measurement
-                            .as_ref()
-                            .map(|m| m.pp_tokens_per_sec),
-                        compatible: true,
-                    })
+                    loaded_cp.map(|cp| summarize_tuner_checkpoint(&cp, true))
                 } else {
                     None
                 };
                 TunerRuntimeSnapshot {
                     state: TunerStateKind::Completed,
                     model_path: Some(trimmed_model.clone()),
-                    goal: Some(goal),
+                    goal: Some(effective_goal),
                     progress: temp_state.tuner.snapshot().progress,
                     report: Some(*report),
                     cached_report_available: is_cached,
@@ -2315,30 +2430,17 @@ async fn start_autotune(
             Ok(TunerOutcome::Cancelled { checkpoint }) => TunerRuntimeSnapshot {
                 state: TunerStateKind::Cancelled,
                 model_path: Some(trimmed_model.clone()),
-                goal: Some(goal),
+                goal: Some(effective_goal),
                 progress: temp_state.tuner.snapshot().progress,
                 report: None,
                 cached_report_available: false,
-                checkpoint: Some(TunerCheckpointSummary {
-                    model_path: checkpoint.model_path,
-                    completed_trials: u32::try_from(checkpoint.completed_trials.len()).unwrap_or(0),
-                    elapsed_secs: checkpoint.elapsed_ms / 1000,
-                    best_tg_tps: checkpoint
-                        .current_best_measurement
-                        .as_ref()
-                        .map(|m| m.tg_tokens_per_sec),
-                    best_pp_tps: checkpoint
-                        .current_best_measurement
-                        .as_ref()
-                        .map(|m| m.pp_tokens_per_sec),
-                    compatible: true,
-                }),
+                checkpoint: Some(summarize_tuner_checkpoint(&checkpoint, true)),
                 error: None,
             },
             Err(err_msg) => TunerRuntimeSnapshot {
                 state: TunerStateKind::Failed,
                 model_path: Some(trimmed_model.clone()),
-                goal: Some(goal),
+                goal: Some(effective_goal),
                 progress: temp_state.tuner.snapshot().progress,
                 report: None,
                 cached_report_available: false,
@@ -4366,6 +4468,181 @@ fn main() {
             body.contains(&bad_paths.config_dir.display().to_string()),
             "fatal error message must include failing directory path: {body}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resume_with_allow_kv_quality_loss_checkpoint_preserves_progress_when_ui_sends_false() {
+        let root = std::env::temp_dir().join(format!("speedia_w02_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+
+        let bench_name = if cfg!(target_os = "windows") {
+            "llama-bench.exe"
+        } else {
+            "llama-bench"
+        };
+        let bench_bin = bin_dir.join(bench_name);
+        let fake_bench_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests/fixtures/fake_llama_bench.rs");
+        let status_bench = std::process::Command::new(&rustc)
+            .arg(&fake_bench_src)
+            .arg("-o")
+            .arg(&bench_bin)
+            .status()
+            .expect("compile fake_llama_bench");
+        assert!(
+            status_bench.success(),
+            "rustc failed on fake_llama_bench.rs"
+        );
+
+        let server_src = root.join("minimal_server.rs");
+        std::fs::write(
+            &server_src,
+            r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("version: 13091 (fakebench)");
+    } else if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: llama-server [options]\n  -t, --threads N\n  -ngl, --gpu-layers N\n  -b, --batch-size N\n  -ub, --ubatch-size N\n  -fa, --flash-attn [on|off|auto]\n  -ctk, --cache-type-k T\n  -ctv, --cache-type-v T");
+    }
+}
+"#,
+        )
+        .expect("write minimal server");
+        let server_bin = bin_dir.join(server_exe_name());
+        let status_srv = std::process::Command::new(&rustc)
+            .arg(&server_src)
+            .arg("-o")
+            .arg(&server_bin)
+            .status()
+            .expect("compile minimal server");
+        assert!(status_srv.success(), "rustc failed on minimal_server.rs");
+
+        let settings = EngineSettings {
+            custom_binary_path: Some(server_bin),
+            selected_engine_id: Some("custom:user".to_owned()),
+            ..EngineSettings::default()
+        };
+        save_settings(&paths, &settings).expect("save settings");
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests/fixtures/small_3b_q4_k_m.gguf");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        // 1. Run autotune with allow_kv_quality_loss=true and extended_thermal_test=true,
+        //    then cancel after 2 trials so a real checkpoint is persisted on disk.
+        let cancel_first = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_first);
+        let first_opts = TunerStartOptions {
+            time_budget_secs: Some(900),
+            allow_kv_quality_loss: Some(true),
+            force_rerun: Some(false),
+            resume: Some(false),
+            extended_thermal_test: Some(true),
+        };
+        let (_, first_outcome) = run_autotune_from_start_options(
+            &state,
+            &fixture,
+            OptimizationGoal::LongContext,
+            &first_opts,
+            &settings,
+            900,
+            cancel_first,
+            move |ev| {
+                if ev.completed_trials >= 2 {
+                    cancel_trigger.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        let TunerOutcome::Cancelled { checkpoint } =
+            first_outcome.expect("first autotune cancels cleanly")
+        else {
+            panic!("expected cancelled outcome with saved checkpoint");
+        };
+        assert!(
+            checkpoint.completed_trials.len() >= 2,
+            "expected at least 2 saved trials in checkpoint"
+        );
+        assert!(checkpoint.options.allow_kv_quality_loss);
+        assert!(checkpoint.options.extended_thermal_test);
+
+        // 2. Reload tuner status (simulating app restart or Simple<->Advanced mode switch)
+        //    and verify checkpoint summary exposes cp.options cleanly.
+        let snap = build_tuner_status_snapshot(&state, Some(&fixture), None);
+        let summary = snap.checkpoint.expect("checkpoint summary present");
+        assert!(summary.compatible, "checkpoint must be compatible");
+        assert_eq!(summary.options.goal, OptimizationGoal::LongContext);
+        assert_eq!(summary.options.time_budget_secs, 900);
+        assert!(summary.options.allow_kv_quality_loss);
+        assert!(summary.options.extended_thermal_test);
+
+        // 3. Resume passing default UI options (allow_kv_quality_loss=false, extended_thermal=false,
+        //    goal=Fast). Backend must inherit cp.options and actually resume without discarding progress.
+        let resume_opts = TunerStartOptions {
+            time_budget_secs: Some(600),
+            allow_kv_quality_loss: Some(false),
+            force_rerun: Some(false),
+            resume: Some(true),
+            extended_thermal_test: Some(false),
+        };
+        let mut saw_resumed_event = false;
+        let (effective_goal, resumed_outcome) = run_autotune_from_start_options(
+            &state,
+            &fixture,
+            OptimizationGoal::Fast,
+            &resume_opts,
+            &settings,
+            600,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if ev.resumed_from_checkpoint {
+                    saw_resumed_event = true;
+                }
+            },
+        );
+        assert_eq!(effective_goal, OptimizationGoal::LongContext);
+        let TunerOutcome::Completed(report) = resumed_outcome.expect("resumed autotune completes")
+        else {
+            panic!("expected completed report on resume");
+        };
+        assert!(
+            saw_resumed_event,
+            "resuming must emit resumed_from_checkpoint=true instead of starting from scratch"
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Ignored incompatible tuner checkpoint")),
+            "checkpoint must not be discarded as incompatible: {:?}",
+            report.warnings
+        );
+        assert!(report.cache_key.allow_kv_quality_loss);
+        assert!(report.extended_thermal_test);
+        assert_eq!(report.selected_goal, OptimizationGoal::LongContext);
+        assert!(
+            report.trials.len() >= checkpoint.completed_trials.len(),
+            "report must retain saved checkpoint trials"
+        );
+        for (idx, saved_trial) in checkpoint.completed_trials.iter().enumerate() {
+            assert_eq!(
+                report.trials[idx].candidate_label, saved_trial.candidate_label,
+                "saved trial {idx} must be preserved without re-running from trial 0"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

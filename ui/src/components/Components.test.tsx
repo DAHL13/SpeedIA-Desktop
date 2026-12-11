@@ -689,4 +689,111 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Entendido/i }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it("TunerPanel reflects and locks checkpoint options on remount and requires confirmation to discard", async () => {
+    await i18n.changeLanguage("es");
+    const onStartOptimize = vi.fn().mockResolvedValue(undefined);
+    const onDiscardCheckpoint = vi.fn().mockResolvedValue(undefined);
+
+    const checkpointSnapshot: TunerRuntimeSnapshot = {
+      state: "cancelled",
+      model_path: "C:\\models\\demo.gguf",
+      goal: "long_context",
+      progress: null,
+      report: null,
+      cached_report_available: false,
+      checkpoint: {
+        model_path: "C:\\models\\demo.gguf",
+        completed_trials: 4,
+        elapsed_secs: 42,
+        best_tg_tps: 38.5,
+        best_pp_tps: 210.0,
+        compatible: true,
+        options: {
+          goal: "long_context",
+          time_budget_secs: 900,
+          allow_kv_quality_loss: true,
+          extended_thermal_test: true,
+        },
+      },
+      error: null,
+    };
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          compact={false}
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={checkpointSnapshot}
+          onStartOptimize={onStartOptimize}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={onDiscardCheckpoint}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    const budgetInput = screen.getByLabelText(/Presupuesto de tiempo/i);
+    const kvCheckbox = screen.getByLabelText(/Probar caché KV q8_0/i);
+    const thermalCheckbox = screen.getByLabelText(/Prueba térmica extendida/i);
+
+    expect(budgetInput).toHaveValue(15);
+    expect(budgetInput).toBeDisabled();
+    expect(kvCheckbox).toBeChecked();
+    expect(kvCheckbox).toBeDisabled();
+    expect(thermalCheckbox).toBeChecked();
+    expect(thermalCheckbox).toBeDisabled();
+    expect(
+      screen.getByText(/opciones están bloqueadas para coincidir/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reanudar \(4/i }));
+    expect(onStartOptimize).toHaveBeenCalledWith({
+      time_budget_secs: 900,
+      allow_kv_quality_loss: true,
+      extended_thermal_test: true,
+      force_rerun: false,
+      resume: true,
+    });
+
+    // Discard requires explicit confirmation before invoking onDiscardCheckpoint
+    fireEvent.click(
+      screen.getByRole("button", { name: /Descartar punto de control/i }),
+    );
+    expect(onDiscardCheckpoint).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/4 pruebas completadas/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /Conservar/i }));
+    expect(onDiscardCheckpoint).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Descartar punto de control/i }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Sí, descartar/i }));
+    expect(onDiscardCheckpoint).toHaveBeenCalledTimes(1);
+
+    // Once checkpoint is cleared, options become editable again
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          compact={false}
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={{ ...checkpointSnapshot, state: "idle", checkpoint: null }}
+          onStartOptimize={onStartOptimize}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={onDiscardCheckpoint}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByLabelText(/Presupuesto de tiempo/i)).toBeEnabled();
+    expect(screen.getByLabelText(/Probar caché KV q8_0/i)).toBeEnabled();
+    expect(screen.getByLabelText(/Prueba térmica extendida/i)).toBeEnabled();
+  });
 });

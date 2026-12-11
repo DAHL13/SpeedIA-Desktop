@@ -48,6 +48,7 @@ export function TunerPanel({
   const [budgetMinutes, setBudgetMinutes] = useState("10");
   const [allowKvQualityLoss, setAllowKvQualityLoss] = useState(false);
   const [extendedThermal, setExtendedThermal] = useState(false);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
 
   const isRunning = snapshot?.state === "running";
   const canStart =
@@ -55,18 +56,29 @@ export function TunerPanel({
   const progress = snapshot?.progress ?? null;
   const report = snapshot?.report ?? null;
   const checkpoint = snapshot?.checkpoint ?? null;
+  const hasResumableCheckpoint =
+    !isRunning && checkpoint !== null && checkpoint.compatible;
 
-  const parsedBudgetSecs = Math.max(
-    60,
-    (Number.parseInt(budgetMinutes, 10) || 10) * 60,
-  );
+  const effectiveBudgetMinutes = hasResumableCheckpoint
+    ? String(Math.max(1, Math.round(checkpoint.options.time_budget_secs / 60)))
+    : budgetMinutes;
+  const effectiveAllowKvQualityLoss = hasResumableCheckpoint
+    ? checkpoint.options.allow_kv_quality_loss
+    : allowKvQualityLoss;
+  const effectiveExtendedThermal = hasResumableCheckpoint
+    ? checkpoint.options.extended_thermal_test
+    : extendedThermal;
+
+  const parsedBudgetSecs = hasResumableCheckpoint
+    ? checkpoint.options.time_budget_secs
+    : Math.max(60, (Number.parseInt(budgetMinutes, 10) || 10) * 60);
 
   const buildOptions = (
     overrides?: Partial<TunerStartOptions>,
   ): TunerStartOptions => ({
     time_budget_secs: parsedBudgetSecs,
-    allow_kv_quality_loss: allowKvQualityLoss,
-    extended_thermal_test: extendedThermal,
+    allow_kv_quality_loss: effectiveAllowKvQualityLoss,
+    extended_thermal_test: effectiveExtendedThermal,
     force_rerun: false,
     resume: false,
     ...overrides,
@@ -128,15 +140,16 @@ export function TunerPanel({
           </button>
         )}
 
-        {!isRunning && checkpoint && checkpoint.compatible && (
+        {hasResumableCheckpoint && (
           <>
             <button
               type="button"
               className="btn btn-primary"
               disabled={!canStart}
-              onClick={() =>
-                void onStartOptimize(buildOptions({ resume: true }))
-              }
+              onClick={() => {
+                setConfirmingDiscard(false);
+                void onStartOptimize(buildOptions({ resume: true }));
+              }}
             >
               {t("tuner.resumeButton", {
                 trials: checkpoint.completed_trials,
@@ -145,7 +158,8 @@ export function TunerPanel({
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={() => void onDiscardCheckpoint()}
+              disabled={confirmingDiscard}
+              onClick={() => setConfirmingDiscard(true)}
             >
               {t("tuner.discardCheckpointButton")}
             </button>
@@ -184,8 +198,40 @@ export function TunerPanel({
         <p className="note-muted">{t("tuner.requiresModelHint")}</p>
       )}
 
+      {hasResumableCheckpoint && confirmingDiscard && (
+        <div className="warning-banner" role="alert">
+          <p className="recovery-banner-body">
+            {t("tuner.discardCheckpointConfirmMessage", {
+              trials: checkpoint.completed_trials,
+            })}
+          </p>
+          <div className="engine-actions-bar">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setConfirmingDiscard(false);
+                void onDiscardCheckpoint();
+              }}
+            >
+              {t("tuner.confirmDiscardCheckpointButton")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setConfirmingDiscard(false)}
+            >
+              {t("tuner.cancelDiscardCheckpointButton")}
+            </button>
+          </div>
+        </div>
+      )}
+
       {showOptions && (
         <div className="tuner-options-box">
+          {hasResumableCheckpoint && (
+            <p className="note-muted">{t("tuner.checkpointOptionsLockedNote")}</p>
+          )}
           <div className="controls-row">
             <div className="control-field">
               <label className="field-label" htmlFor="tuner-budget-minutes">
@@ -197,8 +243,8 @@ export function TunerPanel({
                 min={1}
                 max={60}
                 className="text-input"
-                value={budgetMinutes}
-                disabled={isRunning}
+                value={effectiveBudgetMinutes}
+                disabled={isRunning || hasResumableCheckpoint}
                 onChange={(e) => setBudgetMinutes(e.target.value)}
               />
             </div>
@@ -206,8 +252,8 @@ export function TunerPanel({
             <label className="checkbox-row">
               <input
                 type="checkbox"
-                checked={allowKvQualityLoss}
-                disabled={isRunning}
+                checked={effectiveAllowKvQualityLoss}
+                disabled={isRunning || hasResumableCheckpoint}
                 onChange={(e) => setAllowKvQualityLoss(e.target.checked)}
               />
               <span>{t("tuner.allowKvLossLabel")}</span>
@@ -216,8 +262,8 @@ export function TunerPanel({
             <label className="checkbox-row">
               <input
                 type="checkbox"
-                checked={extendedThermal}
-                disabled={isRunning}
+                checked={effectiveExtendedThermal}
+                disabled={isRunning || hasResumableCheckpoint}
                 onChange={(e) => setExtendedThermal(e.target.checked)}
               />
               <span>{t("tuner.extendedThermalLabel")}</span>

@@ -72,8 +72,8 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 
 | ID | Severidad | Origen | Estado | Commit | Nota |
 | --- | --- | --- | --- | --- | --- |
-| `W-01` | Media | `V-11` | Corregido | *(este commit)* | Aplicada D9: `verify_windows_dir_owner_with_query` devuelve `Ok(Some(warning))` con ruta y SID propietario sin abortar ni sobrescribir la DACL (manteniendo `SE_DACL_PROTECTED` cuando el propietario coincide); añadida verificación de escritura `verify_dir_writable`, diálogo nativo Win32 (`MessageBoxW` en `show_fatal_startup_error`) para eliminar toda salida silenciosa en errores fatales de arranque y banner visible en `App.tsx` (`DirectoryPermissionsBanner`) más detalle en `SystemSafetyPanel`. |
-| `W-02` | Media | `V-04` | Pendiente | — | Reanudar checkpoint con `allow_kv_quality_loss = true` y reflejar/bloquear opciones en `TunerPanel`. |
+| `W-01` | Media | `V-11` | Corregido | `239f04a` | Aplicada D9: `verify_windows_dir_owner_with_query` devuelve `Ok(Some(warning))` con ruta y SID propietario sin abortar ni sobrescribir la DACL (manteniendo `SE_DACL_PROTECTED` cuando el propietario coincide); añadida verificación de escritura `verify_dir_writable`, diálogo nativo Win32 (`MessageBoxW` en `show_fatal_startup_error`) para eliminar toda salida silenciosa en errores fatales de arranque y banner visible en `App.tsx` (`DirectoryPermissionsBanner`) más detalle en `SystemSafetyPanel`. |
+| `W-02` | Media | `V-04` | Corregido | *(este commit)* | Expuesto `options: TunerCheckpointOptions` (`goal`, `time_budget_secs`, `allow_kv_quality_loss`, `extended_thermal_test`) en `TunerCheckpointSummary` y validado `cp.binary_path` en `checkpoint_matches_runtime_env`; heredadas las opciones del checkpoint (`resolve_tuner_options_for_start`) cuando `resume == true` en `start_autotune`; `TunerPanel.tsx` refleja y bloquea las opciones mientras existe un checkpoint reanudable y exige confirmación explícita antes de descartarlo. |
 | `W-03` | Baja | `V-11` | Pendiente | — | Eliminar llamada duplicada a `ensure_dirs()` en `run()`. |
 
 ## Hallazgos de otras fases anotados durante el trabajo
