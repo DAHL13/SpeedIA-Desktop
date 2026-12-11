@@ -40,6 +40,9 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Allow internal workspace `path` dependencies without explicit registry versions,
+# while still denying wildcard (`*`) requirements on external crates.
+allow-wildcard-paths = true
 highlight = "all"
 deny = []
 

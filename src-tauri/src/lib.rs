@@ -3434,10 +3434,26 @@ mod tests {
             "ci.yml must enforce clippy::unwrap_used"
         );
 
+        let deny_toml =
+            std::fs::read_to_string(repo_root.join("deny.toml")).expect("read deny.toml");
         assert!(
-            repo_root.join("deny.toml").is_file(),
-            "deny.toml must exist for cargo deny"
+            deny_toml.contains("allow-wildcard-paths = true"),
+            "deny.toml must set allow-wildcard-paths = true for internal workspace path crates"
         );
+        for manifest_rel in [
+            "crates/speedia-core/Cargo.toml",
+            "crates/speedia-platform/Cargo.toml",
+            "crates/speedia-engine/Cargo.toml",
+            "crates/speedia-cli/Cargo.toml",
+            "src-tauri/Cargo.toml",
+        ] {
+            let raw = std::fs::read_to_string(repo_root.join(manifest_rel))
+                .expect("read workspace member Cargo.toml");
+            assert!(
+                raw.contains("publish = false"),
+                "{manifest_rel} must set publish = false so cargo deny allow-wildcard-paths applies"
+            );
+        }
         assert!(
             repo_root.join(".github/dependabot.yml").is_file(),
             ".github/dependabot.yml must exist"
