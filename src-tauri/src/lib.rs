@@ -3614,6 +3614,19 @@ mod tests {
             release_yml.contains("refs/tags/"),
             "release.yml must check out the resolved release tag ref"
         );
+        // 4. publish-release runs without actions/checkout, so gh commands must target the repo explicitly.
+        assert!(
+            release_yml.contains("GH_REPO: ${{ github.repository }}"),
+            "release.yml publish-release must set GH_REPO since it runs without a git checkout"
+        );
+        assert!(
+            release_yml.contains("--repo \"$GH_REPO\""),
+            "release.yml gh commands must pass --repo \"$GH_REPO\" explicitly"
+        );
+        assert!(
+            release_yml.contains("--verify-tag"),
+            "release.yml gh release create must pass --verify-tag to avoid creating a tag on main"
+        );
     }
 
     #[test]

@@ -191,6 +191,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ needs.package-windows.outputs.tag }}
         run: |
           set -euo pipefail
@@ -198,7 +199,7 @@ jobs:
             echo "Invalid release tag format: $TAG_NAME" >&2
             exit 1
           fi
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $TAG_NAME already exists; refusing to overwrite existing release assets." >&2
             exit 1
           fi
@@ -209,5 +210,7 @@ jobs:
             exit 1
           fi
           gh release create "$TAG_NAME" "${files[@]}" \
+            --repo "$GH_REPO" \
+            --verify-tag \
             --title "SpeedIA $TAG_NAME" \
             --notes-file release-staging/notes/release-notes.md
