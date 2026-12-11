@@ -1278,17 +1278,23 @@ async fn download_llama_release(
     .map_err(|err| format!("Download task failed: {err}"))?
 }
 
+fn accept_managed_engine_for_state(
+    state: &AppEngineState,
+    id: &str,
+) -> Result<InstalledEngineEntry, String> {
+    let _dl_guard = lock_unpoisoned(&state.download_lock);
+    accept_installed_engine(&state.paths, id).map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 async fn accept_managed_engine(
     state: tauri::State<'_, AppEngineState>,
     id: String,
 ) -> Result<InstalledEngineEntry, String> {
-    let paths = state.paths.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        accept_installed_engine(&paths, &id).map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|err| format!("Accept task failed: {err}"))?
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || accept_managed_engine_for_state(&temp_state, &id))
+        .await
+        .map_err(|err| format!("Accept task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -4115,6 +4121,77 @@ fn main() {
                 assert_eq!(mode, 0o700);
             }
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accept_managed_engine_serializes_with_download_lock() {
+        let root = std::env::temp_dir().join(format!("speedia_v12_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let make_entry = |id: &str, accepted: bool| InstalledEngineEntry {
+            id: id.to_owned(),
+            tag: id.to_owned(),
+            backend: speedia_engine::EngineBackend::Cpu,
+            backend_detail: "cpu".to_owned(),
+            asset_name: format!("{id}.zip"),
+            install_dir: paths.engines_dir.join(id),
+            binary_path: paths.engines_dir.join(id).join(server_exe_name()),
+            sha256: "a".repeat(64),
+            sha256_verified: true,
+            companion_asset_name: None,
+            companion_sha256: None,
+            size_bytes: 1024,
+            accepted_by_user: accepted,
+            installed_at_unix: 100,
+        };
+
+        let mut initial = speedia_engine::InstalledEngineManifest::default();
+        initial.entries.push(make_entry("managed:b5001:cpu", false));
+        speedia_engine::save_installed_manifest(&paths, &initial).expect("save manifest A");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let worker_state = state.clone();
+        let worker_released = Arc::clone(&released);
+        let worker_entry_b = make_entry("managed:b5002:cpu", false);
+
+        let handle = std::thread::spawn(move || {
+            let _dl_guard = lock_unpoisoned(&worker_state.download_lock);
+            locked_tx.send(()).expect("signal locked");
+            std::thread::sleep(Duration::from_millis(60));
+            let mut m = speedia_engine::load_installed_manifest(&worker_state.paths)
+                .expect("reload manifest");
+            m.entries.push(worker_entry_b);
+            speedia_engine::save_installed_manifest(&worker_state.paths, &m)
+                .expect("save manifest B");
+            worker_released.store(true, Ordering::SeqCst);
+        });
+
+        locked_rx.recv().expect("worker acquired download_lock");
+        let accepted = accept_managed_engine_for_state(&state, "managed:b5001:cpu")
+            .expect("accept managed engine");
+        assert!(
+            released.load(Ordering::SeqCst),
+            "accept_managed_engine must wait until download_lock is released"
+        );
+        handle.join().expect("join download worker");
+        assert!(accepted.accepted_by_user);
+
+        let final_manifest =
+            speedia_engine::load_installed_manifest(&paths).expect("load final manifest");
+        assert_eq!(
+            final_manifest.entries.len(),
+            2,
+            "manifest update from download thread must not be lost: {final_manifest:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
