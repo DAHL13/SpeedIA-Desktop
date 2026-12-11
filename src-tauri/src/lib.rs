@@ -85,7 +85,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl AppEngineState {
-    /// Creates an [`AppEngineState`] with a custom [`Platform`] (used for startup and tests).
+    /// Creates an [`AppEngineState`] with a custom [`Platform`] (used for tests and standalone callers).
     pub fn with_platform(paths: SpeediaPaths, platform: Arc<dyn Platform>) -> Self {
         let dir_warnings = match paths.ensure_dirs_with_warnings() {
             Ok(warnings) => warnings,
@@ -94,6 +94,15 @@ impl AppEngineState {
                 vec![err.to_string()]
             }
         };
+        Self::with_platform_and_dir_warnings(paths, platform, dir_warnings)
+    }
+
+    /// Creates an [`AppEngineState`] using directory warnings already collected once during startup.
+    pub fn with_platform_and_dir_warnings(
+        paths: SpeediaPaths,
+        platform: Arc<dyn Platform>,
+        dir_warnings: Vec<String>,
+    ) -> Self {
         let (settings, settings_warning) = load_settings_or_quarantine(&paths);
         let system_guard = Arc::new(SystemGuard::new(
             paths.restore_journal_path(),
@@ -2556,14 +2565,15 @@ fn show_fatal_startup_error(title: &str, message: &str) {
     }
 }
 
-fn prepare_startup_paths_with_hooks<FResolve, FEnsure, FNotify>(
+fn prepare_startup_state_with_hooks<FResolve, FEnsure, FNotify>(
     resolve_paths: FResolve,
-    ensure_dirs: FEnsure,
+    ensure_dirs_with_warnings: FEnsure,
+    platform: Arc<dyn Platform>,
     mut notify_fatal: FNotify,
-) -> Option<SpeediaPaths>
+) -> Option<AppEngineState>
 where
     FResolve: FnOnce() -> Result<SpeediaPaths, EngineError>,
-    FEnsure: FnOnce(&SpeediaPaths) -> Result<(), EngineError>,
+    FEnsure: FnOnce(&SpeediaPaths) -> Result<Vec<String>, EngineError>,
     FNotify: FnMut(&str, &str),
 {
     let paths = match resolve_paths() {
@@ -2575,13 +2585,20 @@ where
             return None;
         }
     };
-    if let Err(err) = ensure_dirs(&paths) {
-        let msg =
-            format!("SpeedIA could not create or write to its data directory.\n\nCause: {err}");
-        notify_fatal("SpeedIA — Startup Error", &msg);
-        return None;
-    }
-    Some(paths)
+    let dir_warnings = match ensure_dirs_with_warnings(&paths) {
+        Ok(warnings) => warnings,
+        Err(err) => {
+            let msg =
+                format!("SpeedIA could not create or write to its data directory.\n\nCause: {err}");
+            notify_fatal("SpeedIA — Startup Error", &msg);
+            return None;
+        }
+    };
+    Some(AppEngineState::with_platform_and_dir_warnings(
+        paths,
+        platform,
+        dir_warnings,
+    ))
 }
 
 /// Launches the SpeedIA Tauri desktop runtime.
@@ -2591,15 +2608,15 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let Some(paths) = prepare_startup_paths_with_hooks(
+    let platform: Arc<dyn Platform> = Arc::from(current_platform());
+    let Some(state) = prepare_startup_state_with_hooks(
         SpeediaPaths::resolve,
-        SpeediaPaths::ensure_dirs,
+        SpeediaPaths::ensure_dirs_with_warnings,
+        platform,
         show_fatal_startup_error,
     ) else {
         std::process::exit(1);
     };
-    let platform: Arc<dyn Platform> = Arc::from(current_platform());
-    let state = AppEngineState::with_platform(paths, platform);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -4371,55 +4388,40 @@ fn main() {
 
         let mut fatal_errors: Vec<(String, String)> = Vec::new();
         let foreign_sid = "S-1-5-21-555555-666666-777777-1002";
-        let mut collected_warnings: Vec<String> = Vec::new();
+        let ensure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ensure_calls_ref = Arc::clone(&ensure_calls);
 
-        let prepared = prepare_startup_paths_with_hooks(
+        let state = prepare_startup_state_with_hooks(
             || Ok(paths.clone()),
             |p| {
+                ensure_calls_ref.fetch_add(1, Ordering::SeqCst);
                 #[cfg(target_os = "windows")]
                 {
-                    collected_warnings = p.ensure_dirs_with_warnings_using_owner_query(|_| {
-                        Ok(foreign_sid.to_owned())
-                    })?;
+                    p.ensure_dirs_with_warnings_using_owner_query(|_| Ok(foreign_sid.to_owned()))
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
                     p.ensure_dirs()?;
-                    collected_warnings.push(format!(
+                    Ok(vec![format!(
                         "SpeedIA data directory '{}' is owned by unexpected SID '{foreign_sid}'",
                         p.config_dir.display()
-                    ));
+                    )])
                 }
-                Ok(())
             },
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
             |title, msg| fatal_errors.push((title.to_owned(), msg.to_owned())),
         );
 
-        assert!(
-            prepared.is_some(),
-            "Decision D9: unexpected owner must allow startup to continue"
+        let state = state.expect("Decision D9: unexpected owner must allow startup to continue");
+        assert_eq!(
+            ensure_calls.load(Ordering::SeqCst),
+            1,
+            "startup must prepare data directories exactly once"
         );
         assert!(
             fatal_errors.is_empty(),
             "unexpected owner must not trigger fatal startup error/exit: {fatal_errors:?}"
         );
-        assert!(
-            collected_warnings.iter().any(|w| {
-                w.contains(&paths.config_dir.display().to_string()) && w.contains(foreign_sid)
-            }),
-            "warning must include directory path and owner SID: {collected_warnings:?}"
-        );
-
-        let state = AppEngineState::with_platform(
-            paths.clone(),
-            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
-        );
-        for message in collected_warnings {
-            state.system_guard.record_runtime_warning(SafetyWarning {
-                code: SafetyWarningCode::DirectoryPermissionsFailed,
-                message,
-            });
-        }
         let safety_snap = state.system_guard.snapshot();
         assert!(
             safety_snap.runtime_warnings.iter().any(|w| {
@@ -4444,14 +4446,15 @@ fn main() {
         std::fs::write(&bad_paths.config_dir, b"blocking file").expect("write blocking file");
 
         let mut fatal_errors: Vec<(String, String)> = Vec::new();
-        let prepared = prepare_startup_paths_with_hooks(
+        let state = prepare_startup_state_with_hooks(
             || Ok(bad_paths.clone()),
-            SpeediaPaths::ensure_dirs,
+            SpeediaPaths::ensure_dirs_with_warnings,
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
             |title, msg| fatal_errors.push((title.to_owned(), msg.to_owned())),
         );
 
         assert!(
-            prepared.is_none(),
+            state.is_none(),
             "uncreatable/unwritable data directory must abort startup"
         );
         assert_eq!(
@@ -4467,6 +4470,43 @@ fn main() {
         assert!(
             body.contains(&bad_paths.config_dir.display().to_string()),
             "fatal error message must include failing directory path: {body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_invokes_ensure_dirs_only_once_and_does_not_duplicate_warnings() {
+        let root = std::env::temp_dir().join(format!("speedia_w03_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let state = prepare_startup_state_with_hooks(
+            || Ok(paths.clone()),
+            |p| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let mut warnings = p.ensure_dirs_with_warnings()?;
+                warnings.push("single-pass-dir-warning".to_owned());
+                Ok(warnings)
+            },
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+            |_, _| panic!("unexpected fatal error"),
+        )
+        .expect("startup succeeds");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let matching = state
+            .system_guard
+            .snapshot()
+            .runtime_warnings
+            .into_iter()
+            .filter(|w| w.message == "single-pass-dir-warning")
+            .count();
+        assert_eq!(
+            matching, 1,
+            "directory warning must be recorded once without redundant ensure_dirs pass"
         );
 
         let _ = std::fs::remove_dir_all(&root);
