@@ -61,6 +61,25 @@ jobs:
             throw "Tag version '$($env:RELEASE_VERSION)' does not match src-tauri/tauri.conf.json version '$($tauriConf.version)'."
           }
 
+          $cargoToml = Get-Content -Raw -Encoding UTF8 "Cargo.toml"
+          $workspacePkgMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\][^\r\n]*\r?\n(.*?)(?=^\[|\z)')
+          if (-not $workspacePkgMatch.Success) {
+            throw "Could not find [workspace.package] section in Cargo.toml."
+          }
+          $cargoVerMatch = [regex]::Match($workspacePkgMatch.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $cargoVerMatch.Success) {
+            throw "Could not find version in [workspace.package] in Cargo.toml."
+          }
+          $cargoVersion = $cargoVerMatch.Groups[1].Value
+          if ($cargoVersion -ne $env:RELEASE_VERSION) {
+            throw "Tag version '$($env:RELEASE_VERSION)' does not match Cargo.toml [workspace.package] version '$cargoVersion'."
+          }
+
+          $uiPkg = Get-Content -Raw -Encoding UTF8 "ui/package.json" | ConvertFrom-Json
+          if ([string]$uiPkg.version -ne $env:RELEASE_VERSION) {
+            throw "Tag version '$($env:RELEASE_VERSION)' does not match ui/package.json version '$($uiPkg.version)'."
+          }
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"

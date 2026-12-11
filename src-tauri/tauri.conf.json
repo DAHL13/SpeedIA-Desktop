@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "productName": "SpeedIA",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "io.github.dahl13.speedia",
   "build": {
     "beforeDevCommand": {
