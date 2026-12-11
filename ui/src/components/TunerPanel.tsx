@@ -73,6 +73,7 @@ export function TunerPanel({
   });
 
   const percent = progress ? Math.min(100, Math.max(0, progress.percent)) : 0;
+  const SubHeading = compact ? "h4" : "h3";
 
   return (
     <section
@@ -327,9 +328,9 @@ export function TunerPanel({
 
           {report.profiles.length > 0 && (
             <div className="subsection">
-              <h4 className="subsection-title">
+              <SubHeading className="subsection-title">
                 {t("tuner.generatedProfilesHeading")}
-              </h4>
+              </SubHeading>
               <div className="tuner-mini-profiles">
                 {report.profiles.map((entry) => (
                   <button
@@ -361,9 +362,9 @@ export function TunerPanel({
 
           {report.alternatives.length > 0 && (
             <div className="subsection">
-              <h4 className="subsection-title">
+              <SubHeading className="subsection-title">
                 {t("tuner.alternativesHeading")}
-              </h4>
+              </SubHeading>
               <ul className="alt-list">
                 {report.alternatives.map((alt, idx) => (
                   <li key={`${alt.kind}-${idx}`} className="alt-item">

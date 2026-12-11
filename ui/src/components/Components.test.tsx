@@ -248,9 +248,11 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     fireEvent.keyDown(radios[0], { key: "End" });
     expect(onSelectProfile).toHaveBeenCalledWith("builtin:lightweight");
 
-    // Command box is keyboard-focusable for scrolling
+    // Command box is keyboard-focusable for scrolling and exposed as a named region
     const cmdBox = container.querySelector(".command-box");
     expect(cmdBox).toHaveAttribute("tabIndex", "0");
+    expect(cmdBox).toHaveAttribute("role", "region");
+    expect(cmdBox).toHaveAttribute("aria-label");
 
     // Omitted flag reason is localized in Spanish
     expect(
@@ -269,7 +271,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
           catalog={SAMPLE_CATALOG}
           profilesResponse={SAMPLE_PROFILES}
           activeProfileId="builtin:fast"
-          draftConfig={SAMPLE_CONFIG}
+          draftConfig={{ ...SAMPLE_CONFIG, threads: 4 }}
           supportedFlags={null}
           preview={null}
           snapshot={null}
@@ -309,6 +311,18 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(onDraftChange).toHaveBeenCalledWith(
       expect.objectContaining({ mlock: true }),
     );
+
+    const diffWrap = container.querySelector(".diff-table-wrap");
+    expect(diffWrap).not.toBeNull();
+    expect(diffWrap).toHaveAttribute("tabIndex", "0");
+    expect(diffWrap).toHaveAttribute("role", "region");
+    expect(diffWrap).toHaveAttribute("aria-label");
+
+    const advCmdBox = container.querySelector(".command-box");
+    expect(advCmdBox).not.toBeNull();
+    expect(advCmdBox).toHaveAttribute("tabIndex", "0");
+    expect(advCmdBox).toHaveAttribute("role", "region");
+    expect(advCmdBox).toHaveAttribute("aria-label");
   });
 
   it("TunerPanel uses h2 when non-compact, h3 when compact, and renders Spanish report & .diff-table-wrap", async () => {
@@ -465,6 +479,16 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: /Optimización automática/i }),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 3, name: /Perfiles medidos/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        level: 3,
+        name: /Alternativas y estimaciones/i,
+      }),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll("h4")).toHaveLength(0);
     expect(screen.getByText(/presupuesto de tiempo \(120 s\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Solo CPU \(-ngl 0\)/i)).toBeInTheDocument();
     expect(screen.getByText(/40\.0 tok\/s · lectura 250/i)).toBeInTheDocument();
@@ -492,6 +516,15 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     );
     expect(
       screen.getByRole("heading", { level: 3, name: /Optimización automática/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 4, name: /Perfiles medidos/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        level: 4,
+        name: /Alternativas y estimaciones/i,
+      }),
     ).toBeInTheDocument();
   });
 

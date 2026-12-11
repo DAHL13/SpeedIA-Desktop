@@ -362,7 +362,12 @@ export function AdvancedParamsPanel({
       {diffs.length > 0 && (
         <div className="subsection">
           <h3 className="subsection-title">{t("profiles.comparisonHeading")}</h3>
-          <div className="diff-table-wrap">
+          <div
+            className="diff-table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label={t("profiles.comparisonHeading")}
+          >
             <table className="diff-table">
               <thead>
                 <tr>
@@ -585,6 +590,7 @@ export function AdvancedParamsPanel({
         <pre
           className="command-box"
           tabIndex={0}
+          role="region"
           aria-label={t("engine.commandHeading")}
         >
           {commandLine || t("engine.commandEmpty")}

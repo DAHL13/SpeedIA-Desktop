@@ -726,6 +726,7 @@ export function SimpleModePanel({
           <pre
             className="command-box"
             tabIndex={0}
+            role="region"
             aria-label={t("engine.commandHeading")}
           >
             {displayedCommand || t("engine.commandEmpty")}
