@@ -298,7 +298,8 @@
       "process_priority_failed": "No se pudo cambiar la prioridad del proceso del motor.",
       "mlock_fallback": "mlock falló por permisos o límite de memoria bloqueada; se reinició sin mlock.",
       "recovery_skipped_active_engine": "Se omitió la recuperación al iniciar porque el proceso del motor registrado sigue activo.",
-      "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar Windows ni escribir restore.json."
+      "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar Windows ni escribir restore.json.",
+      "directory_permissions_failed": "No se pudieron verificar o restringir los permisos de la carpeta de datos de SpeedIA. Revisa el propietario y los permisos locales."
     }
   },
   "mode": {

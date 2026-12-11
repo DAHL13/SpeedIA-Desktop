@@ -424,10 +424,22 @@ struct PlanJsonOutput {
 }
 
 fn resolve_cli_paths() -> Result<SpeediaPaths, ExitCode> {
-    SpeediaPaths::resolve().map_err(|err| {
+    let paths = SpeediaPaths::resolve().map_err(|err| {
         eprintln!("Error resolving SpeedIA data directory: {err}");
         ExitCode::FAILURE
-    })
+    })?;
+    match paths.ensure_dirs_with_warnings() {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("Warning: {warning}");
+            }
+            Ok(paths)
+        }
+        Err(err) => {
+            eprintln!("Error preparing SpeedIA data directory: {err}");
+            Err(ExitCode::FAILURE)
+        }
+    }
 }
 
 fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {

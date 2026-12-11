@@ -376,14 +376,34 @@ fn write_entry_to_file(inner: &mut Inner, entry: &LogEntry) {
 }
 
 fn open_log_writer(path: &Path) -> Option<BufWriter<File>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = crate::paths::ensure_dir_secure(parent)
+    {
+        tracing::warn!(
+            "Refusing insecure log directory '{}': {err}",
+            parent.display()
+        );
+        return None;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        tracing::warn!(
+            "Refusing non-regular or symlinked log file '{}'",
+            path.display()
+        );
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).ok()?;
+    crate::paths::restrict_file_permissions(path);
     Some(BufWriter::new(file))
 }
 
@@ -573,6 +593,44 @@ mod tests {
             final_len <= 128,
             "when rename fails, log file must truncate instead of growing unboundedly (len={final_len})"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_log_writer_secures_parent_dir_and_log_file_permissions() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_v11_log_perms_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs_dir = root.join("logs");
+        let log_path = logs_dir.join("llama-server.log");
+
+        let store = EngineLogStore::with_limits(log_path.clone(), 4096, 1, 16);
+        store.append(LogStream::Stdout, "secure log test line");
+        assert!(log_path.is_file());
+
+        #[cfg(target_os = "windows")]
+        assert!(
+            crate::paths::has_protected_windows_dacl(&logs_dir).expect("inspect logs dir DACL"),
+            "open_log_writer must apply SE_DACL_PROTECTED owner-only ACL to logs directory"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&logs_dir)
+                .expect("logs dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&log_path)
+                .expect("log file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

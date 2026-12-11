@@ -93,47 +93,23 @@ impl SpeediaPaths {
     /// Creates all SpeedIA directories if they do not exist yet, rejecting symlinks
     /// and applying restrictive owner-only permissions.
     pub fn ensure_dirs(&self) -> Result<(), EngineError> {
+        self.ensure_dirs_with_warnings().map(|_| ())
+    }
+
+    /// Creates all SpeedIA directories and collects non-fatal ACL hardening warnings.
+    pub fn ensure_dirs_with_warnings(&self) -> Result<Vec<String>, EngineError> {
+        let mut warnings = Vec::new();
         for dir in [
             &self.config_dir,
             &self.cache_dir,
             &self.logs_dir,
             &self.engines_dir,
         ] {
-            if let Ok(meta) = std::fs::symlink_metadata(dir) {
-                if meta.file_type().is_symlink() {
-                    return Err(EngineError::VerificationFailed(format!(
-                        "refusing symlinked SpeedIA data directory '{}'",
-                        dir.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(EngineError::Runtime(format!(
-                        "SpeedIA data path '{}' exists and is not a directory",
-                        dir.display()
-                    )));
-                }
+            if let Some(warning) = ensure_dir_secure(dir)? {
+                warnings.push(warning);
             }
-            std::fs::create_dir_all(dir).map_err(|err| {
-                EngineError::Runtime(format!(
-                    "failed to create directory '{}': {err}",
-                    dir.display()
-                ))
-            })?;
-            let meta = std::fs::symlink_metadata(dir).map_err(|err| {
-                EngineError::Runtime(format!(
-                    "failed to inspect directory '{}': {err}",
-                    dir.display()
-                ))
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(EngineError::VerificationFailed(format!(
-                    "refusing non-directory or symlinked SpeedIA data directory '{}'",
-                    dir.display()
-                )));
-            }
-            restrict_dir_permissions(dir)?;
         }
-        Ok(())
+        Ok(warnings)
     }
 
     /// Path to the persisted managed-engines manifest JSON.
@@ -172,8 +148,17 @@ impl SpeediaPaths {
     }
 }
 
+/// Creates `dir` safely (rejecting symlinks and applying owner-only permissions).
+pub(crate) fn ensure_dir_secure(dir: &Path) -> Result<Option<String>, EngineError> {
+    speedia_core::ensure_private_dir(dir).map_err(|err| match err {
+        speedia_core::CoreError::Validation(msg) => EngineError::VerificationFailed(msg),
+        other => EngineError::Runtime(other.to_string()),
+    })?;
+    restrict_dir_permissions(dir)
+}
+
 /// Applies restrictive owner-only permissions to a newly created SpeedIA data directory.
-pub(crate) fn restrict_dir_permissions(dir: &Path) -> Result<(), EngineError> {
+pub(crate) fn restrict_dir_permissions(dir: &Path) -> Result<Option<String>, EngineError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -183,19 +168,18 @@ pub(crate) fn restrict_dir_permissions(dir: &Path) -> Result<(), EngineError> {
                 dir.display()
             ))
         })?;
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(target_os = "windows")]
     {
-        apply_windows_owner_only_dacl(dir);
-        Ok(())
+        apply_windows_owner_only_dacl(dir)
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = dir;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -204,7 +188,12 @@ pub fn restrict_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                "Could not set restrictive permissions on '{}': {err}",
+                path.display()
+            );
+        }
     }
     #[cfg(not(unix))]
     {
@@ -219,15 +208,16 @@ mod win_acl {
     use std::path::Path;
     use std::sync::OnceLock;
 
+    use crate::EngineError;
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -299,29 +289,135 @@ mod win_acl {
         unsafe { sid_pwstr.to_string() }.ok()
     }
 
-    pub(super) fn apply_windows_owner_only_dacl(dir: &Path) {
-        let Some(sid) = current_user_sid_string() else {
-            return;
+    pub(super) fn is_trusted_windows_owner_sid(owner_sid: &str, current_user_sid: &str) -> bool {
+        owner_sid.eq_ignore_ascii_case(current_user_sid)
+            || owner_sid.eq_ignore_ascii_case("S-1-5-18")
+            || owner_sid.eq_ignore_ascii_case("S-1-5-32-544")
+    }
+
+    fn verify_windows_dir_owner(
+        path_wide: &[u16],
+        dir: &Path,
+        expected_user_sid: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let mut owner_psid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `path_wide` is NUL-terminated UTF-16; `sd` is released via `LocalMemGuard`.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_psid),
+                None,
+                None,
+                None,
+                &mut sd,
+            )
         };
-        let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
-        let sddl_wide: Vec<u16> = OsStr::new(&sddl)
+        let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+        if status != ERROR_SUCCESS {
+            let msg = format!(
+                "Could not verify Windows owner for '{}' ({status:?}); skipping owner-only ACL update.",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
+        }
+        if owner_psid.is_invalid() {
+            let msg = format!(
+                "Windows returned an invalid owner SID for '{}'; skipping owner-only ACL update.",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
+        }
+        let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `owner_psid` points inside `sd`, which stays valid while `_sd_guard` lives.
+        if let Err(err) = unsafe { ConvertSidToStringSidW(owner_psid, &mut sid_pwstr) } {
+            let msg = format!(
+                "Could not convert Windows owner SID for '{}': {err}",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
+        }
+        let _sid_guard = LocalMemGuard(HLOCAL(sid_pwstr.0.cast()));
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string on success.
+        let owner_sid = match unsafe { sid_pwstr.to_string() } {
+            Ok(sid) => sid,
+            Err(err) => {
+                let msg = format!(
+                    "Could not decode Windows owner SID for '{}': {err}",
+                    dir.display()
+                );
+                tracing::warn!("{msg}");
+                return Ok(Some(msg));
+            }
+        };
+        if !is_trusted_windows_owner_sid(&owner_sid, expected_user_sid) {
+            let msg = format!(
+                "refusing SpeedIA directory '{}' owned by unexpected Windows SID '{owner_sid}' (expected '{expected_user_sid}')",
+                dir.display()
+            );
+            tracing::error!("{msg}");
+            return Err(EngineError::VerificationFailed(msg));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn apply_windows_owner_only_dacl_with_sddl(
+        dir: &Path,
+        user_sid: Option<&str>,
+        custom_sddl: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(sid) = user_sid else {
+            let msg = format!(
+                "Could not resolve current Windows user SID for '{}'; restrictive ACL was not applied.",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
+        };
+
+        let path_wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if let Some(warning) = verify_windows_dir_owner(&path_wide, dir, sid)? {
+            return Ok(Some(warning));
+        }
+
+        let sddl_owned;
+        let sddl = match custom_sddl {
+            Some(override_sddl) => override_sddl,
+            None => {
+                sddl_owned = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                &sddl_owned
+            }
+        };
+        let sddl_wide: Vec<u16> = OsStr::new(sddl)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
 
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sd` is freed by `LocalMemGuard`.
-        if unsafe {
+        if let Err(err) = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(sddl_wide.as_ptr()),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
             )
-        }
-        .is_err()
-        {
-            return;
+        } {
+            let msg = format!(
+                "Could not build owner-only Windows security descriptor for '{}': {err}",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
         }
         let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
 
@@ -329,21 +425,25 @@ mod win_acl {
         let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
         let mut dacl_defaulted = BOOL(0);
         // SAFETY: `sd` is a valid security descriptor owned by `_sd_guard`.
-        if unsafe {
+        if let Err(err) = unsafe {
             GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+        } {
+            let msg = format!(
+                "Could not extract Windows DACL for '{}': {err}",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
         }
-        .is_err()
-            || !dacl_present.as_bool()
-            || dacl_ptr.is_null()
-        {
-            return;
+        if !dacl_present.as_bool() || dacl_ptr.is_null() {
+            let msg = format!(
+                "Built Windows security descriptor for '{}' did not contain a valid DACL.",
+                dir.display()
+            );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
         }
 
-        let path_wide: Vec<u16> = dir
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
         // SAFETY: `path_wide` is NUL-terminated UTF-16 and `dacl_ptr` remains valid while `_sd_guard` lives.
         let status = unsafe {
             SetNamedSecurityInfoW(
@@ -357,17 +457,59 @@ mod win_acl {
             )
         };
         if status != ERROR_SUCCESS {
-            tracing::warn!(
+            let msg = format!(
                 "Could not apply restrictive Windows ACL to '{}' (error {:?})",
                 dir.display(),
                 status
             );
+            tracing::warn!("{msg}");
+            return Ok(Some(msg));
         }
+        Ok(None)
+    }
+
+    pub(super) fn apply_windows_owner_only_dacl(dir: &Path) -> Result<Option<String>, EngineError> {
+        apply_windows_owner_only_dacl_with_sddl(dir, current_user_sid_string(), None)
+    }
+
+    pub fn has_protected_windows_dacl(dir: &Path) -> Result<bool, String> {
+        let path_wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `path_wide` is NUL-terminated UTF-16; `sd` is released via `LocalMemGuard`.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(path_wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+        if status != ERROR_SUCCESS {
+            return Err(format!("GetNamedSecurityInfoW failed: {status:?}"));
+        }
+        let mut control = 0_u16;
+        let mut revision = 0_u32;
+        // SAFETY: `sd` is valid while `_sd_guard` lives.
+        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) }
+            .map_err(|err| format!("GetSecurityDescriptorControl failed: {err}"))?;
+        Ok((control & SE_DACL_PROTECTED.0) != 0)
     }
 }
 
 #[cfg(target_os = "windows")]
 use win_acl::apply_windows_owner_only_dacl;
+
+#[cfg(target_os = "windows")]
+pub use win_acl::has_protected_windows_dacl;
 
 #[cfg(test)]
 mod tests {
@@ -442,6 +584,73 @@ mod tests {
                 "must resolve current Windows user SID for owner-only DACL"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dacl_verifies_prior_owner_and_never_silences_failures() {
+        let current_sid = win_acl::current_user_sid_string().expect("current user SID");
+        assert!(win_acl::is_trusted_windows_owner_sid(
+            current_sid,
+            current_sid
+        ));
+        assert!(win_acl::is_trusted_windows_owner_sid(
+            "S-1-5-18",
+            current_sid
+        ));
+        assert!(win_acl::is_trusted_windows_owner_sid(
+            "S-1-5-32-544",
+            current_sid
+        ));
+        assert!(!win_acl::is_trusted_windows_owner_sid(
+            "S-1-5-21-999-999-999-1002",
+            current_sid
+        ));
+        assert!(!win_acl::is_trusted_windows_owner_sid(
+            "S-1-1-0",
+            current_sid
+        ));
+
+        let root = std::env::temp_dir().join(format!("speedia_v11_dacl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let missing_dir = root.join("does_not_exist");
+        let missing_warning =
+            win_acl::apply_windows_owner_only_dacl_with_sddl(&missing_dir, Some(current_sid), None)
+                .expect("missing directory returns warning instead of panicking")
+                .expect("missing directory must report non-silent warning");
+        assert!(
+            missing_warning.contains("owner"),
+            "unexpected warning: {missing_warning}"
+        );
+
+        let warnings = paths.ensure_dirs_with_warnings().expect("ensure dirs");
+        assert!(
+            warnings.is_empty(),
+            "unexpected ACL warnings on local temp dir: {warnings:?}"
+        );
+        assert!(
+            has_protected_windows_dacl(&paths.config_dir).expect("inspect config_dir DACL"),
+            "config_dir must have SE_DACL_PROTECTED after ensure_dirs"
+        );
+
+        let no_sid_warning =
+            win_acl::apply_windows_owner_only_dacl_with_sddl(&paths.config_dir, None, None)
+                .expect("missing SID returns warning instead of failing silently")
+                .expect("missing SID must surface warning");
+        assert!(no_sid_warning.contains("SID"));
+
+        let bad_sddl_warning = win_acl::apply_windows_owner_only_dacl_with_sddl(
+            &paths.config_dir,
+            Some(current_sid),
+            Some("INVALID_SDDL"),
+        )
+        .expect("invalid SDDL returns warning instead of silencing")
+        .expect("invalid SDDL must surface warning");
+        assert!(bad_sddl_warning.contains("security descriptor"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

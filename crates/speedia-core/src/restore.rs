@@ -321,6 +321,7 @@ pub enum SafetyWarningCode {
     MlockFallback,
     RecoverySkippedActiveEngine,
     DryRunSimulated,
+    DirectoryPermissionsFailed,
 }
 
 /// Human-readable + i18n-keyed safety warning emitted during tuning or recovery.

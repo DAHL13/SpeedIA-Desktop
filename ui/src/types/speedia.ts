@@ -229,7 +229,8 @@ export type SafetyWarningCode =
   | "process_priority_failed"
   | "mlock_fallback"
   | "recovery_skipped_active_engine"
-  | "dry_run_simulated";
+  | "dry_run_simulated"
+  | "directory_permissions_failed";
 
 export interface SafetyWarning {
   code: SafetyWarningCode;

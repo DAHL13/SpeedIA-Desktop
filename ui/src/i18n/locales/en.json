@@ -298,7 +298,8 @@
       "process_priority_failed": "Could not change the engine process priority.",
       "mlock_fallback": "mlock failed due to permissions or working-set limits; restarted without mlock.",
       "recovery_skipped_active_engine": "Skipped startup recovery because the recorded engine process is still running.",
-      "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing Windows or writing restore.json."
+      "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing Windows or writing restore.json.",
+      "directory_permissions_failed": "Could not verify or restrict permissions on SpeedIA's data directory. Review folder ownership and access permissions."
     }
   },
   "mode": {

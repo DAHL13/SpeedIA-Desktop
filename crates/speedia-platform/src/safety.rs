@@ -127,6 +127,21 @@ impl SystemGuard {
     pub fn new(journal_path: PathBuf, platform: Arc<dyn Platform>, dry_run: bool) -> Self {
         let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("sess-{}-{}-{seq}", std::process::id(), now_unix_ms());
+        let mut initial_warnings = Vec::new();
+        if let Some(parent) = journal_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = speedia_core::ensure_private_dir(parent)
+        {
+            let message = format!(
+                "Could not prepare private journal directory '{}': {err}",
+                parent.display()
+            );
+            warn!("{message}");
+            initial_warnings.push(SafetyWarning {
+                code: SafetyWarningCode::DirectoryPermissionsFailed,
+                message,
+            });
+        }
         Self {
             journal_path,
             session_id,
@@ -142,7 +157,7 @@ impl SystemGuard {
                 last_recovery: None,
                 recovery_dismissed: false,
                 dry_run_log: Vec::new(),
-                runtime_warnings: Vec::new(),
+                runtime_warnings: initial_warnings,
             }),
             io_lock: Mutex::new(()),
         }
@@ -263,7 +278,9 @@ impl SystemGuard {
         let effective_dry_run = global_dry_run || options.dry_run;
 
         if let Ok(mut guard) = self.state.lock() {
-            guard.runtime_warnings.clear();
+            guard
+                .runtime_warnings
+                .retain(|w| w.code == SafetyWarningCode::DirectoryPermissionsFailed);
             if !effective_dry_run {
                 guard.simulated_pending.clear();
             }

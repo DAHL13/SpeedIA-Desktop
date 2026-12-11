@@ -74,13 +74,48 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
         .unwrap_or_else(|| std::io::Error::other(format!("failed to replace '{}'", dst.display()))))
 }
 
+/// Creates `dir` if missing while refusing symlinks or non-directory targets and setting `0o700` on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::Validation(format!(
+                "refusing symlinked SpeedIA data directory '{}'",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(CoreError::Io(format!(
+                "SpeedIA data path '{}' exists and is not a directory",
+                dir.display()
+            )));
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "refusing non-directory or symlinked SpeedIA data directory '{}'",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Atomically writes `bytes` to `path` using a process/counter-unique temporary file,
 /// `sync_all()`, RAII cleanup on error, and safe replacement retries on Windows.
 pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
 
     let pid = std::process::id();
@@ -302,5 +337,43 @@ mod tests {
         assert!(!target.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_private_dir_and_atomic_write_refuse_file_parents_and_apply_private_permissions() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_v11_private_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+
+        let blocker = root.join("not_a_dir");
+        fs::write(&blocker, b"file").expect("write blocker");
+        assert!(ensure_private_dir(&blocker).is_err());
+        assert!(write_atomic_unique(&blocker.join("state.json"), b"{}").is_err());
+
+        let private_dir = root.join("nested").join("config");
+        let target = private_dir.join("profiles.json");
+        write_atomic_unique(&target, b"{\"ok\":true}").expect("write in new private dir");
+        assert!(private_dir.is_dir());
+        assert!(target.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&private_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&target)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

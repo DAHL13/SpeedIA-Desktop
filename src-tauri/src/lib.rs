@@ -20,7 +20,9 @@ use speedia_core::profile::{
     BUILTIN_PROFILE_LIGHTWEIGHT_ID, PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile,
     builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id, resolve_builtin_profiles,
 };
-use speedia_core::restore::{ProcessPriority, SystemTuningOptions, now_unix_ms};
+use speedia_core::restore::{
+    ProcessPriority, SafetyWarning, SafetyWarningCode, SystemTuningOptions, now_unix_ms,
+};
 use speedia_core::tuner::{
     BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS,
     MIN_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions, TunerOutcome, TunerProgressEvent,
@@ -85,12 +87,26 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl AppEngineState {
     /// Creates an [`AppEngineState`] with a custom [`Platform`] (used for startup and tests).
     pub fn with_platform(paths: SpeediaPaths, platform: Arc<dyn Platform>) -> Self {
+        let dir_warnings = match paths.ensure_dirs_with_warnings() {
+            Ok(warnings) => warnings,
+            Err(err) => {
+                tracing::warn!("Failed to prepare SpeedIA data directories: {err}");
+                vec![err.to_string()]
+            }
+        };
         let (settings, settings_warning) = load_settings_or_quarantine(&paths);
         let system_guard = Arc::new(SystemGuard::new(
             paths.restore_journal_path(),
             Arc::clone(&platform),
             settings.system_dry_run,
         ));
+        for message in dir_warnings {
+            tracing::warn!("{message}");
+            system_guard.record_runtime_warning(SafetyWarning {
+                code: SafetyWarningCode::DirectoryPermissionsFailed,
+                message,
+            });
+        }
         system_guard.set_preferences(
             settings.switch_power_plan,
             settings.switch_power_plan_on_battery,
@@ -2414,6 +2430,11 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    if let Err(err) = paths.ensure_dirs() {
+        tracing::error!("SpeedIA data directory initialization failed: {err}");
+        eprintln!("SpeedIA startup error: {err}");
+        std::process::exit(1);
+    }
     let platform: Arc<dyn Platform> = Arc::from(current_platform());
     let state = AppEngineState::with_platform(paths, platform);
 
@@ -4047,6 +4068,51 @@ fn main() {
                     .expect("builtin profile config validates");
                 preview_command_for_state(&state, None, &resolved.profile.config)
                     .expect("preview_command_for_state succeeds");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_state_prepares_and_hardens_data_directories() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_v11_startup_dirs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let _state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        for dir in [
+            &paths.config_dir,
+            &paths.cache_dir,
+            &paths.logs_dir,
+            &paths.engines_dir,
+        ] {
+            assert!(
+                dir.is_dir(),
+                "startup must create SpeedIA dir '{}'",
+                dir.display()
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                speedia_engine::paths::has_protected_windows_dacl(dir)
+                    .expect("inspect Windows DACL"),
+                "startup dir '{}' must have SE_DACL_PROTECTED owner-only ACL",
+                dir.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir)
+                    .expect("dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700);
             }
         }
 
