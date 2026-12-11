@@ -1597,6 +1597,25 @@ fn promote_staged_install(
     server_name: &str,
     asset_name: &str,
 ) -> Result<PathBuf, EngineError> {
+    promote_staged_install_with_mover(
+        staging_dir,
+        install_dir,
+        server_name,
+        asset_name,
+        &mut move_dir_with_fallback,
+    )
+}
+
+fn promote_staged_install_with_mover<F>(
+    staging_dir: &Path,
+    install_dir: &Path,
+    server_name: &str,
+    asset_name: &str,
+    move_dir: &mut F,
+) -> Result<PathBuf, EngineError>
+where
+    F: FnMut(&Path, &Path) -> Result<(), EngineError>,
+{
     let staged_binary = find_file_recursive(staging_dir, server_name).ok_or_else(|| {
         EngineError::VerificationFailed(format!(
             "archive '{asset_name}' did not contain '{server_name}'"
@@ -1625,25 +1644,27 @@ fn promote_staged_install(
         let mut bak_os = install_dir.as_os_str().to_os_string();
         bak_os.push(format!(".{}.{}.old", std::process::id(), nonce));
         let bak_path = PathBuf::from(bak_os);
-        move_dir_with_fallback(install_dir, &bak_path)?;
+        move_dir(install_dir, &bak_path)?;
         Some(bak_path)
     } else {
         None
     };
 
-    if let Err(err) = move_dir_with_fallback(staging_dir, install_dir) {
+    let rollback = |move_dir: &mut F| {
+        let _ = std::fs::remove_dir_all(install_dir);
         if let Some(bak) = &backup_dir {
-            let _ = move_dir_with_fallback(bak, install_dir);
+            let _ = move_dir(bak, install_dir);
         }
+    };
+
+    if let Err(err) = move_dir(staging_dir, install_dir) {
+        rollback(move_dir);
         return Err(err);
     }
 
     let final_binary = install_dir.join(rel_binary);
     if !final_binary.is_file() {
-        let _ = std::fs::remove_dir_all(install_dir);
-        if let Some(bak) = &backup_dir {
-            let _ = move_dir_with_fallback(bak, install_dir);
-        }
+        rollback(move_dir);
         return Err(EngineError::VerificationFailed(format!(
             "promoted archive '{asset_name}' missing expected '{server_name}'"
         )));
@@ -2353,5 +2374,90 @@ mod tests {
                 .is_none_or(|a| a.backend == EngineBackend::Rocm),
             "hip-radeon must never be classified as Cpu"
         );
+    }
+
+    #[test]
+    fn promote_staged_install_rollback_clears_partial_install_dir_before_restoring_backup() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_v13_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install_dir = root.join("engines").join("llama");
+        let staging_dir = root.join("cache").join("staging");
+        std::fs::create_dir_all(&install_dir).expect("create old install_dir");
+        std::fs::create_dir_all(&staging_dir).expect("create staging_dir");
+
+        std::fs::write(install_dir.join("llama-server.exe"), b"old-good-binary")
+            .expect("write old binary");
+        std::fs::write(staging_dir.join("llama-server.exe"), b"new-staged-binary")
+            .expect("write new binary");
+
+        let mut fail_staging_move = |src: &Path, dst: &Path| -> Result<(), EngineError> {
+            if src == staging_dir {
+                std::fs::create_dir_all(dst).expect("partial install dir created");
+                std::fs::write(dst.join("partial_junk.tmp"), b"half-copied")
+                    .expect("write partial junk");
+                return Err(EngineError::Runtime(
+                    "simulated cross-device copy failure".to_owned(),
+                ));
+            }
+            move_dir_with_fallback(src, dst)
+        };
+
+        let err = promote_staged_install_with_mover(
+            &staging_dir,
+            &install_dir,
+            "llama-server.exe",
+            "llama-test.zip",
+            &mut fail_staging_move,
+        )
+        .expect_err("simulated staging failure must return Err");
+        assert!(err.to_string().contains("cross-device copy failure"));
+        assert!(
+            !install_dir.join("partial_junk.tmp").exists(),
+            "partial install_dir files must be removed before restoring backup"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("llama-server.exe")).expect("read restored binary"),
+            b"old-good-binary"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(root.join("engines"))
+            .expect("read engines dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["llama".to_owned()],
+            "restored backup dir must not leave .old directories behind: {entries:?}"
+        );
+
+        // Also check when there was no prior install_dir: partial dir must not remain behind.
+        let fresh_install_dir = root.join("engines").join("fresh_llama");
+        let mut fail_fresh_move = |src: &Path, dst: &Path| -> Result<(), EngineError> {
+            if src == staging_dir {
+                std::fs::create_dir_all(dst).expect("partial fresh dir");
+                std::fs::write(dst.join("partial_junk.tmp"), b"half-copied")
+                    .expect("write partial junk");
+                return Err(EngineError::Runtime(
+                    "simulated cross-device copy failure".to_owned(),
+                ));
+            }
+            move_dir_with_fallback(src, dst)
+        };
+        let _ = promote_staged_install_with_mover(
+            &staging_dir,
+            &fresh_install_dir,
+            "llama-server.exe",
+            "llama-test.zip",
+            &mut fail_fresh_move,
+        )
+        .expect_err("fresh install failure returns Err");
+        assert!(
+            !fresh_install_dir.exists(),
+            "partial fresh install_dir must be removed on failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
