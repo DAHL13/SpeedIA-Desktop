@@ -76,6 +76,12 @@ impl InstanceLock {
     ///
     /// Returns an error if another SpeedIA instance (GUI or CLI) already holds the lock.
     pub fn try_acquire(scope_dir: &Path) -> Result<Self, PlatformError> {
+        fs::create_dir_all(scope_dir).map_err(|err| {
+            PlatformError::CommandFailed(format!(
+                "failed to create instance lock directory '{}': {err}",
+                scope_dir.display()
+            ))
+        })?;
         #[cfg(target_os = "windows")]
         {
             let name = windows_mutex_name(scope_dir);
@@ -84,12 +90,6 @@ impl InstanceLock {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            fs::create_dir_all(scope_dir).map_err(|err| {
-                PlatformError::CommandFailed(format!(
-                    "failed to create instance lock directory '{}': {err}",
-                    scope_dir.display()
-                ))
-            })?;
             let lock_path = scope_dir.join("speedia-instance.lock");
             let file = OpenOptions::new()
                 .create(true)
@@ -207,13 +207,14 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("speedia_instance_lock_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
 
         let first = InstanceLock::try_acquire(&dir).expect("first instance lock succeeds");
+        // Simulate another component (such as JournalFileLock) creating `dir` after lock acquisition.
+        fs::create_dir_all(&dir).expect("ensure dir exists");
         let second = InstanceLock::try_acquire(&dir);
         assert!(
             second.is_err(),
-            "second instance lock for same data dir must fail while first is held"
+            "second instance lock for same data dir must fail even when dir did not exist initially"
         );
 
         drop(first);
