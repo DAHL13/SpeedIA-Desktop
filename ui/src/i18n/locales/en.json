@@ -228,6 +228,8 @@
     "pendingMessage": "SpeedIA detected pending restore journal entries from a previous session. Check the safety status below.",
     "dryRunMessage": "Dry-run mode is active: simulated startup recovery for pending entries from a previous session without modifying Windows.",
     "trayStartNotice": "Select or confirm a GGUF model below to start the inference server.",
+    "quarantineTitle": "Corrupted state file(s) backed up and reset",
+    "quarantineMessage": "SpeedIA quarantined unreadable state file(s) and restored safe defaults:",
     "restoredPowerPlan": "Restored power plan '{{name}}' ({{id}})",
     "restoredProcessPriority": "Cleared priority change for PID {{pid}}",
     "restoredProcessPriorityWithOriginal": "Cleared priority change for PID {{pid}} (original: {{original}})",

@@ -71,6 +71,8 @@ pub struct AppEngineState {
     pub settings_io_lock: Arc<Mutex<()>>,
     pub profiles_io_lock: Arc<Mutex<()>>,
     pub bench_io_lock: Arc<Mutex<()>>,
+    pub quarantine_notices: Arc<Mutex<Vec<String>>>,
+    pub app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     bench_probe_cache: Arc<Mutex<Option<CachedBenchProbe>>>,
 }
 
@@ -80,38 +82,10 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn load_settings_checked(paths: &SpeediaPaths) -> EngineSettings {
-    load_settings_or_quarantine(paths).0
-}
-
-fn load_profiles_checked(paths: &SpeediaPaths) -> ProfileStore {
-    let (store, warning) = ProfileStore::load_or_quarantine(&paths.profiles_path());
-    if let Some((_, msg)) = warning {
-        tracing::warn!("{msg}");
-    }
-    store
-}
-
-fn load_bench_cache_checked(paths: &SpeediaPaths) -> BenchCacheStore {
-    let (store, warning) = BenchCacheStore::load_or_quarantine(&paths.bench_cache_path());
-    if let Some(msg) = warning {
-        tracing::warn!("{msg}");
-    }
-    store
-}
-
-fn load_checkpoint_checked(paths: &SpeediaPaths) -> Option<TunerCheckpoint> {
-    let (cp, warning) = TunerCheckpoint::load_or_quarantine(&paths.tuner_checkpoint_path());
-    if let Some(msg) = warning {
-        tracing::warn!("{msg}");
-    }
-    cp
-}
-
 impl AppEngineState {
     /// Creates an [`AppEngineState`] with a custom [`Platform`] (used for startup and tests).
     pub fn with_platform(paths: SpeediaPaths, platform: Arc<dyn Platform>) -> Self {
-        let settings = load_settings_checked(&paths);
+        let (settings, settings_warning) = load_settings_or_quarantine(&paths);
         let system_guard = Arc::new(SystemGuard::new(
             paths.restore_journal_path(),
             Arc::clone(&platform),
@@ -141,8 +115,70 @@ impl AppEngineState {
             settings_io_lock: Arc::new(Mutex::new(())),
             profiles_io_lock: Arc::new(Mutex::new(())),
             bench_io_lock: Arc::new(Mutex::new(())),
+            quarantine_notices: Arc::new(Mutex::new(settings_warning.into_iter().collect())),
+            app_handle: Arc::new(Mutex::new(None)),
             bench_probe_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn record_quarantine_notice(&self, notice: String) {
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.quarantine_notices);
+            if !guard.contains(&notice) && guard.len() < 16 {
+                guard.push(notice);
+            }
+            guard.clone()
+        };
+        if let Some(handle) = lock_unpoisoned(&self.app_handle).as_ref() {
+            let _ = handle.emit("state://quarantined", updated);
+        }
+    }
+
+    fn quarantine_notices(&self) -> Vec<String> {
+        lock_unpoisoned(&self.quarantine_notices).clone()
+    }
+
+    fn dismiss_quarantine_notices(&self) {
+        lock_unpoisoned(&self.quarantine_notices).clear();
+        if let Some(handle) = lock_unpoisoned(&self.app_handle).as_ref() {
+            let _ = handle.emit("state://quarantined", Vec::<String>::new());
+        }
+    }
+
+    fn load_settings_checked(&self) -> EngineSettings {
+        let (settings, warning) = load_settings_or_quarantine(&self.paths);
+        if let Some(msg) = warning {
+            self.record_quarantine_notice(msg);
+        }
+        settings
+    }
+
+    fn load_profiles_checked(&self) -> ProfileStore {
+        let (store, warning) = ProfileStore::load_or_quarantine(&self.paths.profiles_path());
+        if let Some((_, msg)) = warning {
+            tracing::warn!("{msg}");
+            self.record_quarantine_notice(msg);
+        }
+        store
+    }
+
+    fn load_bench_cache_checked(&self) -> BenchCacheStore {
+        let (store, warning) = BenchCacheStore::load_or_quarantine(&self.paths.bench_cache_path());
+        if let Some(msg) = warning {
+            tracing::warn!("{msg}");
+            self.record_quarantine_notice(msg);
+        }
+        store
+    }
+
+    fn load_checkpoint_checked(&self) -> Option<TunerCheckpoint> {
+        let (cp, warning) =
+            TunerCheckpoint::load_or_quarantine(&self.paths.tuner_checkpoint_path());
+        if let Some(msg) = warning {
+            tracing::warn!("{msg}");
+            self.record_quarantine_notice(msg);
+        }
+        cp
     }
 
     /// Probes and caches `llama-bench` metadata keyed by path, file size, and modification time.
@@ -716,8 +752,8 @@ pub fn build_profile_catalog_for_state(
     model_path: Option<&Path>,
     binary_path: Option<&Path>,
 ) -> Result<ProfileCatalogResponse, String> {
-    let store = load_profiles_checked(&state.paths);
-    let settings = load_settings_checked(&state.paths);
+    let store = state.load_profiles_checked();
+    let settings = state.load_settings_checked();
 
     let model = match model_path {
         Some(p) if !p.as_os_str().is_empty() => {
@@ -809,8 +845,8 @@ fn resolve_profile_launch_config(
     model_path: &Path,
     binary_path: &Path,
 ) -> Result<EngineConfig, String> {
-    let store = load_profiles_checked(&state.paths);
-    let settings = load_settings_checked(&state.paths);
+    let store = state.load_profiles_checked();
+    let settings = state.load_settings_checked();
     let canonical_id = if let Some(goal) = builtin_goal_for_id(profile_id) {
         builtin_id_for_goal(goal).to_owned()
     } else {
@@ -892,7 +928,7 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
     let state = app_handle.state::<AppEngineState>();
     let (store, canonical) = {
         let _guard = lock_unpoisoned(&state.profiles_io_lock);
-        let mut store = load_profiles_checked(&state.paths);
+        let mut store = state.load_profiles_checked();
         let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
             builtin_id_for_goal(goal).to_owned()
         } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
@@ -920,7 +956,7 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
             (snap.binary_path.as_deref(), snap.active_model.as_deref())
         && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
     {
-        let settings = load_settings_checked(&state.paths);
+        let settings = state.load_settings_checked();
         let options = lifecycle_options_from_settings(&settings, &state.system_guard);
         if state.manager.start(bin, cfg, options).is_ok() {
             restarted = true;
@@ -955,14 +991,14 @@ pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>
         tracing::warn!("Skipped tray engine launch while autotuner is running");
         return false;
     }
-    let settings = load_settings_checked(&state.paths);
+    let settings = state.load_settings_checked();
     let Some(model_path) = settings.last_model_path.as_ref().filter(|p| p.is_file()) else {
         return false;
     };
     let Ok(bin) = resolve_active_server_binary(&state.paths, None) else {
         return false;
     };
-    let store = load_profiles_checked(&state.paths);
+    let store = state.load_profiles_checked();
     let active_id = store.resolve_active_profile_id();
     let Ok(cfg) = resolve_profile_launch_config(&state, &active_id, model_path, &bin) else {
         return false;
@@ -1001,10 +1037,10 @@ async fn plan_model(
 async fn list_engines(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineListResponse, String> {
-    let paths = state.paths.clone();
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let settings = load_settings_checked(&paths);
-        let engines = discover_engines(&paths, &settings);
+        let settings = temp_state.load_settings_checked();
+        let engines = discover_engines(&temp_state.paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
     .await
@@ -1045,25 +1081,24 @@ async fn select_engine(
     state: tauri::State<'_, AppEngineState>,
     selected_id: Option<String>,
 ) -> Result<EngineListResponse, String> {
-    let paths = state.paths.clone();
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = lock_unpoisoned(&settings_lock);
-        let mut settings = load_settings_checked(&paths);
+        let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+        let mut settings = temp_state.load_settings_checked();
         let trimmed_id = selected_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(id) = &trimmed_id {
-            let discovered = discover_engines(&paths, &settings);
+            let discovered = discover_engines(&temp_state.paths, &settings);
             if !discovered.iter().any(|e| &e.id == id) {
                 return Err(format!("Engine '{id}' was not found."));
             }
         }
         settings.selected_engine_id = trimmed_id;
-        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
-        let engines = discover_engines(&paths, &settings);
+        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        let engines = discover_engines(&temp_state.paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
     .await
@@ -1075,8 +1110,7 @@ async fn pick_custom_engine_binary(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<Option<EngineListResponse>, String> {
-    let paths = state.paths.clone();
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     let lang = *lock_unpoisoned(&state.ui_language);
     let filter_name = match lang {
         TrayLanguage::Es => "Ejecutable llama-server",
@@ -1101,12 +1135,12 @@ async fn pick_custom_engine_binary(
                 server_exe_name()
             )
         })?;
-        let _guard = lock_unpoisoned(&settings_lock);
-        let mut settings = load_settings_checked(&paths);
+        let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+        let mut settings = temp_state.load_settings_checked();
         settings.custom_binary_path = Some(resolved);
         settings.selected_engine_id = Some("custom:user".to_owned());
-        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
-        let engines = discover_engines(&paths, &settings);
+        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        let engines = discover_engines(&temp_state.paths, &settings);
         Ok(Some(EngineListResponse { engines, settings }))
     })
     .await
@@ -1117,17 +1151,16 @@ async fn pick_custom_engine_binary(
 async fn clear_custom_engine_path(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineListResponse, String> {
-    let paths = state.paths.clone();
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = lock_unpoisoned(&settings_lock);
-        let mut settings = load_settings_checked(&paths);
+        let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+        let mut settings = temp_state.load_settings_checked();
         settings.custom_binary_path = None;
         if settings.selected_engine_id.as_deref() == Some("custom:user") {
             settings.selected_engine_id = None;
         }
-        save_settings(&paths, &settings).map_err(|err| err.to_string())?;
-        let engines = discover_engines(&paths, &settings);
+        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        let engines = discover_engines(&temp_state.paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
     .await
@@ -1180,19 +1213,18 @@ async fn download_llama_release(
     tag: String,
     asset_name: String,
 ) -> Result<InstalledEngineEntry, String> {
-    let paths = state.paths.clone();
-    let cache = Arc::clone(&state.cached_release_catalog);
-    let download_lock = Arc::clone(&state.download_lock);
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         validate_release_tag(&tag).map_err(|err| err.to_string())?;
         validate_asset_name(&asset_name).map_err(|err| err.to_string())?;
 
-        let _dl_guard = download_lock
+        let _dl_guard = temp_state
+            .download_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let cached_match = cache
+        let cached_match = temp_state
+            .cached_release_catalog
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().cloned())
@@ -1204,7 +1236,7 @@ async fn download_llama_release(
                 let os = TargetOs::current().map_err(|err| err.to_string())?;
                 let arch = TargetArch::current().map_err(|err| err.to_string())?;
                 let fresh = fetch_llama_release_catalog(os, arch).map_err(|err| err.to_string())?;
-                if let Ok(mut guard) = cache.lock() {
+                if let Ok(mut guard) = temp_state.cached_release_catalog.lock() {
                     *guard = Some(fresh.clone());
                 }
                 resolve_release_asset_from_catalog(&fresh, &tag, &asset_name)
@@ -1212,12 +1244,13 @@ async fn download_llama_release(
             }
         };
 
-        let entry = download_and_install_asset(&paths, &option).map_err(|err| err.to_string())?;
+        let entry = download_and_install_asset(&temp_state.paths, &option)
+            .map_err(|err| err.to_string())?;
         {
-            let _guard = lock_unpoisoned(&settings_lock);
-            let mut settings = load_settings_checked(&paths);
+            let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+            let mut settings = temp_state.load_settings_checked();
             settings.selected_engine_id = Some(entry.id.clone());
-            if let Err(err) = save_settings(&paths, &settings) {
+            if let Err(err) = save_settings(&temp_state.paths, &settings) {
                 tracing::warn!(
                     "Failed to persist selected downloaded engine in engine.json: {err}"
                 );
@@ -1284,26 +1317,21 @@ fn ensure_tuner_not_running(tuner: &TunerController) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_engine_blocking(
-    paths: &SpeediaPaths,
-    manager: &EngineManager,
-    guard: &SystemGuard,
-    tuner: &TunerController,
-    settings_lock: &Mutex<()>,
+    state: &AppEngineState,
     config: EngineConfig,
     mut options: LifecycleOptions,
     priority_override: Option<ProcessPriority>,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    ensure_tuner_not_running(tuner)?;
+    ensure_tuner_not_running(&state.tuner)?;
     config.validate().map_err(|err| err.to_string())?;
     options.validate().map_err(|err| err.to_string())?;
     validate_ipc_local_path(Path::new(&config.model_path), "model_path")?;
-    let bin = resolve_active_server_binary(paths, None).map_err(|e| e.to_string())?;
+    let bin = resolve_active_server_binary(&state.paths, None).map_err(|e| e.to_string())?;
 
     let settings = {
-        let _guard = lock_unpoisoned(settings_lock);
-        let mut settings = load_settings_checked(paths);
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
         settings.host = config.host.clone();
         settings.port = config.port;
         settings.idle_timeout_secs = options.idle_timeout_secs;
@@ -1315,17 +1343,17 @@ fn start_engine_blocking(
         if priority_override.is_none() {
             settings.process_priority = options.system_tuning.process_priority;
         }
-        settings.system_dry_run = options.system_tuning.dry_run || guard.is_dry_run();
+        settings.system_dry_run = options.system_tuning.dry_run || state.system_guard.is_dry_run();
         if !config.model_path.trim().is_empty() {
             settings.last_model_path = Some(PathBuf::from(&config.model_path));
         }
-        if let Err(err) = save_settings(paths, &settings) {
+        if let Err(err) = save_settings(&state.paths, &settings) {
             tracing::warn!("Failed to persist engine settings before launch: {err}");
         }
         settings
     };
 
-    guard.set_preferences(
+    state.system_guard.set_preferences(
         settings.switch_power_plan,
         settings.switch_power_plan_on_battery,
         settings.process_priority,
@@ -1338,7 +1366,8 @@ fn start_engine_blocking(
         dry_run: options.system_tuning.dry_run || settings.system_dry_run,
     };
 
-    manager
+    state
+        .manager
         .start(&bin, config, options)
         .map_err(|err| err.to_string())
 }
@@ -1350,24 +1379,11 @@ async fn start_engine(
     config: EngineConfig,
     options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    let paths = state.paths.clone();
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let tuner = Arc::clone(&state.tuner);
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         // `manager.start` already emits `system://safety-updated` via the status listener.
         let _ = &app_handle;
-        start_engine_blocking(
-            &paths,
-            &manager,
-            &guard,
-            &tuner,
-            &settings_lock,
-            config,
-            options,
-            None,
-        )
+        start_engine_blocking(&temp_state, config, options, None)
     })
     .await
     .map_err(|err| format!("Engine start task failed: {err}"))?
@@ -1388,16 +1404,14 @@ async fn restart_engine(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    let paths = state.paths.clone();
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let tuner = Arc::clone(&state.tuner);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_tuner_not_running(&tuner)?;
-        let settings = load_settings_checked(&paths);
-        let options = lifecycle_options_from_settings(&settings, &guard);
+        ensure_tuner_not_running(&temp_state.tuner)?;
+        let settings = temp_state.load_settings_checked();
+        let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
         let _ = &app_handle;
-        manager
+        temp_state
+            .manager
             .restart_with_options(options)
             .map_err(|err| err.to_string())
     })
@@ -1444,39 +1458,36 @@ async fn update_system_safety_settings(
     process_priority: ProcessPriority,
     dry_run: bool,
 ) -> Result<SystemSafetySnapshot, String> {
-    let paths = state.paths.clone();
-    let manager = Arc::clone(&state.manager);
-    let guard = Arc::clone(&state.system_guard);
-    let settings_lock = Arc::clone(&state.settings_io_lock);
+    let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let engine_active = matches!(
-            manager.snapshot().status,
+            temp_state.manager.snapshot().status,
             EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
         );
-        if engine_active && dry_run != guard.is_dry_run() {
+        if engine_active && dry_run != temp_state.system_guard.is_dry_run() {
             return Err(
                 "Stop the running inference server before changing dry-run mode.".to_owned(),
             );
         }
         let allow_on_battery = {
-            let _guard = lock_unpoisoned(&settings_lock);
-            let mut settings = load_settings_checked(&paths);
+            let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+            let mut settings = temp_state.load_settings_checked();
             let allow_on_battery =
                 switch_power_plan_on_battery.unwrap_or(settings.switch_power_plan_on_battery);
             settings.switch_power_plan = switch_power_plan;
             settings.switch_power_plan_on_battery = allow_on_battery;
             settings.process_priority = process_priority;
             settings.system_dry_run = dry_run;
-            save_settings(&paths, &settings).map_err(|err| err.to_string())?;
+            save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
             allow_on_battery
         };
-        guard.set_preferences(
+        temp_state.system_guard.set_preferences(
             switch_power_plan,
             allow_on_battery,
             process_priority,
             dry_run,
         );
-        let snap = guard.snapshot();
+        let snap = temp_state.system_guard.snapshot();
         let _ = app_handle.emit("system://safety-updated", &snap);
         Ok(snap)
     })
@@ -1511,6 +1522,16 @@ fn dismiss_recovery_notice(
 }
 
 #[tauri::command]
+fn get_quarantine_notices(state: tauri::State<'_, AppEngineState>) -> Vec<String> {
+    state.quarantine_notices()
+}
+
+#[tauri::command]
+fn dismiss_quarantine_notices(state: tauri::State<'_, AppEngineState>) {
+    state.dismiss_quarantine_notices();
+}
+
+#[tauri::command]
 fn clear_dry_run_log(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppEngineState>,
@@ -1526,7 +1547,7 @@ fn set_ui_language(state: tauri::State<'_, AppEngineState>, lang: String) {
     let parsed = TrayLanguage::from_code(&lang);
     *lock_unpoisoned(&state.ui_language) = parsed;
     let status = state.manager.snapshot().status;
-    let store = load_profiles_checked(&state.paths);
+    let store = state.load_profiles_checked();
     let active_id = store.resolve_active_profile_id();
     let entries = tray_entries_from_store(&store);
     if let Ok(guard) = state.tray.lock()
@@ -1576,7 +1597,7 @@ async fn set_active_profile(
         validate_ipc_profile_id(&profile_id)?;
         let (store, canonical) = {
             let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = load_profiles_checked(&temp_state.paths);
+            let mut store = temp_state.load_profiles_checked();
             let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
                 builtin_id_for_goal(goal).to_owned()
             } else if store.custom_profiles.iter().any(|p| p.id == profile_id) {
@@ -1606,7 +1627,7 @@ async fn set_active_profile(
         {
             ensure_tuner_not_running(&temp_state.tuner)?;
             let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
-            let settings = load_settings_checked(&temp_state.paths);
+            let settings = temp_state.load_settings_checked();
             let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
             temp_state
                 .manager
@@ -1645,7 +1666,7 @@ async fn save_custom_profile(
     tauri::async_runtime::spawn_blocking(move || {
         let (store, saved_id) = {
             let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = load_profiles_checked(&temp_state.paths);
+            let mut store = temp_state.load_profiles_checked();
             let profile = Profile {
                 schema: PROFILE_SCHEMA_V1.to_owned(),
                 id: id.unwrap_or_default(),
@@ -1692,7 +1713,7 @@ async fn delete_custom_profile(
         validate_ipc_profile_id(&profile_id)?;
         let store = {
             let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = load_profiles_checked(&temp_state.paths);
+            let mut store = temp_state.load_profiles_checked();
             store
                 .delete_custom(&profile_id)
                 .map_err(|err| err.to_string())?;
@@ -1791,7 +1812,7 @@ async fn import_profile_json(
         let imported = Profile::import_from_path(&source_path).map_err(|err| err.to_string())?;
         let (store, assigned_id) = {
             let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = load_profiles_checked(&temp_state.paths);
+            let mut store = temp_state.load_profiles_checked();
             let assigned_id = store
                 .import_profile(imported)
                 .map_err(|err| err.to_string())?;
@@ -1838,7 +1859,7 @@ async fn launch_with_profile(
 
         let (store, canonical) = {
             let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = load_profiles_checked(&temp_state.paths);
+            let mut store = temp_state.load_profiles_checked();
             let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
                 builtin_id_for_goal(goal).to_owned()
             } else {
@@ -1889,16 +1910,7 @@ async fn launch_with_profile(
             }
         }
 
-        let snap = start_engine_blocking(
-            &temp_state.paths,
-            &temp_state.manager,
-            &temp_state.system_guard,
-            &temp_state.tuner,
-            &temp_state.settings_io_lock,
-            config,
-            options,
-            priority_override,
-        )?;
+        let snap = start_engine_blocking(&temp_state, config, options, priority_override)?;
 
         sync_tray_from_state(&temp_state, &store);
         let _ = app_handle.emit(
@@ -1923,7 +1935,7 @@ fn find_cached_tuner_report(
 ) -> Option<TunerReport> {
     let store = {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
-        load_bench_cache_checked(&state.paths)
+        state.load_bench_cache_checked()
     };
     let probe_key = BenchCacheKey::build_full(
         model,
@@ -2002,7 +2014,7 @@ fn build_tuner_status_snapshot(
 
     let loaded_cp = {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
-        load_checkpoint_checked(&state.paths)
+        state.load_checkpoint_checked()
     };
     snap.checkpoint = loaded_cp.map(|cp| {
         let compatible = compatible_key.as_ref().is_some_and(|k| {
@@ -2173,7 +2185,7 @@ async fn start_autotune(
             );
         }
 
-        let settings = load_settings_checked(&temp_state.paths);
+        let settings = temp_state.load_settings_checked();
 
         let run_result: Result<TunerOutcome, String> = {
             let tuner_opts = TunerOptions {
@@ -2220,7 +2232,7 @@ async fn start_autotune(
                 {
                     let (store, next_id) = {
                         let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-                        let mut store = load_profiles_checked(&temp_state.paths);
+                        let mut store = temp_state.load_profiles_checked();
                         let active = store.resolve_active_profile_id();
                         let next_id = if speedia_core::profile::is_builtin_profile_id(&active) {
                             builtin_id_for_goal(goal).to_owned()
@@ -2248,7 +2260,7 @@ async fn start_autotune(
                 let remaining_cp = if report.budget_exhausted {
                     let loaded_cp = {
                         let _guard = lock_unpoisoned(&temp_state.bench_io_lock);
-                        load_checkpoint_checked(&temp_state.paths)
+                        temp_state.load_checkpoint_checked()
                     };
                     loaded_cp.map(|cp| TunerCheckpointSummary {
                         model_path: cp.model_path,
@@ -2364,7 +2376,7 @@ fn clear_bench_cache_for_state(state: &AppEngineState) -> Result<TunerRuntimeSna
     {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
         let cache_path = state.paths.bench_cache_path();
-        let mut store = load_bench_cache_checked(&state.paths);
+        let mut store = state.load_bench_cache_checked();
         store.clear();
         store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
     }
@@ -2417,6 +2429,7 @@ pub fn run() {
         .manage(state)
         .setup(|app| {
             let state = app.state::<AppEngineState>();
+            *lock_unpoisoned(&state.app_handle) = Some(app.handle().clone());
 
             let startup_recovery = state.system_guard.recover_on_startup();
             if startup_recovery.found_pending_entries {
@@ -2434,7 +2447,7 @@ pub fn run() {
             }
 
             if state.platform.supports_tray() {
-                let initial_store = load_profiles_checked(&state.paths);
+                let initial_store = state.load_profiles_checked();
                 let initial_active = initial_store.resolve_active_profile_id();
                 let initial_entries = tray_entries_from_store(&initial_store);
                 match tray::setup_tray(
@@ -2537,6 +2550,8 @@ pub fn run() {
             update_system_safety_settings,
             run_startup_recovery,
             dismiss_recovery_notice,
+            get_quarantine_notices,
+            dismiss_quarantine_notices,
             clear_dry_run_log,
             set_ui_language,
             get_param_catalog,
@@ -2901,16 +2916,7 @@ mod tests {
         let mut bad_cfg = EngineConfig::new("model.gguf");
         bad_cfg.host = "0.0.0.0".to_owned();
 
-        let res = start_engine_blocking(
-            &state.paths,
-            &state.manager,
-            &state.system_guard,
-            &state.tuner,
-            &state.settings_io_lock,
-            bad_cfg,
-            LifecycleOptions::default(),
-            None,
-        );
+        let res = start_engine_blocking(&state, bad_cfg, LifecycleOptions::default(), None);
         assert!(res.is_err());
 
         let saved = speedia_engine::load_settings(&paths).expect("load settings");
@@ -3031,10 +3037,14 @@ mod tests {
         let paths = SpeediaPaths::from_base_dir(&root);
         paths.ensure_dirs().expect("ensure dirs");
 
-        // Write corrupt engine.json and corrupt profiles.json.
+        // Write corrupt engine.json, profiles.json, bench_cache.json, and tuner_checkpoint.json.
         std::fs::write(paths.engine_settings_path(), "{ invalid json").expect("corrupt settings");
         std::fs::write(paths.profiles_path(), "{ \"schema\": \"broken\" }")
             .expect("corrupt profiles");
+        std::fs::write(paths.bench_cache_path(), "{ \"schema\": \"broken\" }")
+            .expect("corrupt bench cache");
+        std::fs::write(paths.tuner_checkpoint_path(), "{ invalid checkpoint")
+            .expect("corrupt tuner checkpoint");
 
         let state = AppEngineState::with_platform(
             paths.clone(),
@@ -3050,9 +3060,38 @@ mod tests {
             speedia_core::profile::BUILTIN_PROFILE_FAST_ID
         );
 
+        // Trigger tuner checkpoint check via status snapshot and bench cache check via cache command.
+        let _tuner_snap = build_tuner_status_snapshot(&state, None, None);
+        let _ = clear_bench_cache_for_state(&state).expect("quarantine corrupt bench_cache.json");
+
+        let notices = state.quarantine_notices();
+        assert!(
+            notices.iter().any(|n| n.contains("engine.json")),
+            "expected quarantine notice for engine.json, got: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("profiles.json")),
+            "expected quarantine notice for profiles.json, got: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("bench_cache.json")),
+            "expected quarantine notice for bench_cache.json, got: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n.contains("tuner_checkpoint.json")),
+            "expected quarantine notice for tuner_checkpoint.json, got: {notices:?}"
+        );
+        state.dismiss_quarantine_notices();
+        assert!(state.quarantine_notices().is_empty());
+
         // Corrupt files were quarantined to *.corrupt.*.bak instead of silently discarded.
         let config_entries: Vec<String> = std::fs::read_dir(&paths.config_dir)
             .expect("read config dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let cache_entries: Vec<String> = std::fs::read_dir(&paths.cache_dir)
+            .expect("read cache dir")
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
@@ -3067,6 +3106,18 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("profiles.json.corrupt.") && n.ends_with(".bak")),
             "profiles.json backup missing: {config_entries:?}"
+        );
+        assert!(
+            cache_entries
+                .iter()
+                .any(|n| n.starts_with("bench_cache.json.corrupt.") && n.ends_with(".bak")),
+            "bench_cache.json backup missing: {cache_entries:?}"
+        );
+        assert!(
+            cache_entries
+                .iter()
+                .any(|n| n.starts_with("tuner_checkpoint.json.corrupt.") && n.ends_with(".bak")),
+            "tuner_checkpoint.json backup missing: {cache_entries:?}"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3116,17 +3167,7 @@ mod tests {
         ];
         for bad_opts in bad_cases {
             assert!(
-                start_engine_blocking(
-                    &state.paths,
-                    &state.manager,
-                    &state.system_guard,
-                    &state.tuner,
-                    &state.settings_io_lock,
-                    valid_cfg.clone(),
-                    bad_opts,
-                    None,
-                )
-                .is_err(),
+                start_engine_blocking(&state, valid_cfg.clone(), bad_opts, None).is_err(),
                 "unbounded LifecycleOptions must be rejected"
             );
         }
@@ -3216,11 +3257,7 @@ mod tests {
         assert!(state.tuner.is_running());
 
         let err = start_engine_blocking(
-            &state.paths,
-            &state.manager,
-            &state.system_guard,
-            &state.tuner,
-            &state.settings_io_lock,
+            &state,
             EngineConfig::new("model.gguf"),
             LifecycleOptions::default(),
             None,
@@ -3293,11 +3330,7 @@ mod tests {
         opts.system_tuning.process_priority = ProcessPriority::High;
 
         let _ = start_engine_blocking(
-            &state.paths,
-            &state.manager,
-            &state.system_guard,
-            &state.tuner,
-            &state.settings_io_lock,
+            &state,
             EngineConfig::new("light.gguf"),
             opts,
             Some(ProcessPriority::Normal),

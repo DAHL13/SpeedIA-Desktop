@@ -228,6 +228,8 @@
     "pendingMessage": "SpeedIA detectó entradas pendientes en el journal de restauración de una sesión anterior. Revisa el estado de seguridad abajo.",
     "dryRunMessage": "Modo dry-run activo: se simuló la recuperación de entradas pendientes sin modificar Windows.",
     "trayStartNotice": "Elige o confirma un modelo GGUF abajo para iniciar el servidor de inferencia.",
+    "quarantineTitle": "Se respaldaron y restablecieron archivos de estado dañados",
+    "quarantineMessage": "SpeedIA puso en cuarentena archivo(s) de estado ilegibles y restauró los valores seguros por defecto:",
     "restoredPowerPlan": "Plan de energía restaurado: '{{name}}' ({{id}})",
     "restoredProcessPriority": "Cambio de prioridad limpiado para PID {{pid}}",
     "restoredProcessPriorityWithOriginal": "Cambio de prioridad limpiado para PID {{pid}} (original: {{original}})",

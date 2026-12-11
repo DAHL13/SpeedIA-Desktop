@@ -128,6 +128,7 @@ function App() {
   const [planner, setPlanner] = useState<PlannerState>({ kind: "idle" });
   const [safety, setSafety] = useState<SystemSafetySnapshot | null>(null);
   const [trayStartNote, setTrayStartNote] = useState(false);
+  const [quarantineNotices, setQuarantineNotices] = useState<string[]>([]);
 
   const [engines, setEngines] = useState<DiscoveredEngine[]>([]);
   const [selectedEngineId, setSelectedEngineId] = useState("");
@@ -311,6 +312,13 @@ function App() {
             })
             .catch(() => {});
           void invoke("set_ui_language", { lang: currentLang }).catch(() => {});
+          void invoke<string[]>("get_quarantine_notices")
+            .then((notices) => {
+              if (!cancelled && notices.length > 0) {
+                setQuarantineNotices(notices);
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {
@@ -393,6 +401,7 @@ function App() {
     let unlistenProfile: (() => void) | undefined;
     let unlistenTunerProgress: (() => void) | undefined;
     let unlistenTunerFinished: (() => void) | undefined;
+    let unlistenQuarantine: (() => void) | undefined;
 
     void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
       setSafety(event.payload);
@@ -444,6 +453,12 @@ function App() {
       unlistenTunerFinished = fn;
     });
 
+    void listen<string[]>("state://quarantined", (event) => {
+      setQuarantineNotices(event.payload);
+    }).then((fn) => {
+      unlistenQuarantine = fn;
+    });
+
     return () => {
       if (unlistenSafety) unlistenSafety();
       if (unlistenTrayStart) unlistenTrayStart();
@@ -452,6 +467,7 @@ function App() {
       if (unlistenProfile) unlistenProfile();
       if (unlistenTunerProgress) unlistenTunerProgress();
       if (unlistenTunerFinished) unlistenTunerFinished();
+      if (unlistenQuarantine) unlistenQuarantine();
     };
   }, [loadProfiles]);
 
@@ -464,6 +480,15 @@ function App() {
     try {
       const next = await invoke<SystemSafetySnapshot>("dismiss_recovery_notice");
       setSafety(next);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  };
+
+  const handleDismissQuarantine = async () => {
+    setQuarantineNotices([]);
+    try {
+      await invoke("dismiss_quarantine_notices");
     } catch {
       // Ignore outside Tauri runtime.
     }
@@ -1033,6 +1058,29 @@ function App() {
               {t("recovery.dismiss")}
             </button>
           </div>
+        </section>
+      )}
+
+      {quarantineNotices.length > 0 && (
+        <section className="warning-banner" role="alert">
+          <div className="recovery-banner-header">
+            <strong>{t("recovery.quarantineTitle")}</strong>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleDismissQuarantine()}
+            >
+              {t("recovery.dismiss")}
+            </button>
+          </div>
+          <p className="recovery-banner-body">
+            {t("recovery.quarantineMessage")}
+          </p>
+          <ul className="warning-list">
+            {quarantineNotices.map((notice, idx) => (
+              <li key={`q-${idx}`}>{sanitizeDisplayText(notice)}</li>
+            ))}
+          </ul>
         </section>
       )}
 

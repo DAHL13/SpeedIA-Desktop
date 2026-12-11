@@ -57,6 +57,23 @@ impl Drop for AtomicTempGuard {
     }
 }
 
+fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..16_u64 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_windows_sharing_error(&err) && attempt < 15 => {
+                last_err = Some(err);
+                let delay_ms = ((attempt + 1) * 2).min(20);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other(format!("failed to replace '{}'", dst.display()))))
+}
+
 /// Atomically writes `bytes` to `path` using a process/counter-unique temporary file,
 /// `sync_all()`, RAII cleanup on error, and safe replacement retries on Windows.
 pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -108,26 +125,9 @@ pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     file.sync_all()?;
     drop(file);
 
-    let mut last_err = None;
-    for attempt in 0..16_u64 {
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => {
-                guard.disarm();
-                return Ok(());
-            }
-            Err(err) if is_transient_windows_sharing_error(&err) && attempt < 15 => {
-                last_err = Some(err);
-                let delay_ms = ((attempt + 1) * 2).min(20);
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    Err(CoreError::Io(match last_err {
-        Some(err) => err.to_string(),
-        None => format!("failed to replace '{}'", path.display()),
-    }))
+    rename_with_windows_retry(&tmp_path, path)?;
+    guard.disarm();
+    Ok(())
 }
 
 /// Reads a UTF-8 file from disk while enforcing a strict upper bound of `max_bytes`.
@@ -186,7 +186,7 @@ pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
     let mut os_name = path.as_os_str().to_os_string();
     os_name.push(format!(".corrupt.{ts}.{}.{seq}.bak", std::process::id()));
     let backup = PathBuf::from(os_name);
-    std::fs::rename(path, &backup).ok()?;
+    rename_with_windows_retry(path, &backup).ok()?;
     Some(backup)
 }
 
@@ -270,5 +270,37 @@ mod tests {
             serde_json::to_string(&OptimizationGoal::LongContext).expect("serialize"),
             "\"long_context\""
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_corrupt_file_retries_transient_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("speedia_quarantine_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let target = dir.join("engine.json");
+        fs::write(&target, b"{ corrupt").expect("write corrupt");
+
+        // Open with share_mode(0) (no FILE_SHARE_DELETE) so fs::rename hits ERROR_SHARING_VIOLATION (32).
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("open file with share_mode(0)");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+
+        let backup = quarantine_corrupt_file(&target);
+        releaser.join().expect("join releaser");
+        let backup = backup.expect("quarantine_corrupt_file must retry Windows sharing error 32");
+        assert!(backup.is_file());
+        assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
