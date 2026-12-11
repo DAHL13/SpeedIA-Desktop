@@ -2210,7 +2210,6 @@ fn run_autotune_from_start_options<F>(
     model_path: &Path,
     goal: OptimizationGoal,
     start_opts: &TunerStartOptions,
-    settings: &EngineSettings,
     time_budget_secs: u64,
     cancel_flag: Arc<AtomicBool>,
     on_progress: F,
@@ -2218,12 +2217,13 @@ fn run_autotune_from_start_options<F>(
 where
     F: FnMut(TunerProgressEvent),
 {
+    let settings = state.load_settings_checked();
     let tuner_opts = resolve_tuner_options_for_start(
         state,
         model_path,
         goal,
         start_opts,
-        settings,
+        &settings,
         time_budget_secs,
     );
     let effective_goal = tuner_opts.goal;
@@ -2357,14 +2357,11 @@ async fn start_autotune(
             );
         }
 
-        let settings = temp_state.load_settings_checked();
-
         let (effective_goal, run_result) = run_autotune_from_start_options(
             &temp_state,
             Path::new(&trimmed_model),
             goal,
             &start_opts,
-            &settings,
             time_budget_secs,
             Arc::clone(&cancel_flag),
             |ev| {
@@ -4598,7 +4595,6 @@ fn main() {
             &fixture,
             OptimizationGoal::LongContext,
             &first_opts,
-            &settings,
             900,
             cancel_first,
             move |ev| {
@@ -4644,7 +4640,6 @@ fn main() {
             &fixture,
             OptimizationGoal::Fast,
             &resume_opts,
-            &settings,
             600,
             Arc::new(AtomicBool::new(false)),
             |ev| {
