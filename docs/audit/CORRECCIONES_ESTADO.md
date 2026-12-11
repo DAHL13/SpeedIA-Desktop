@@ -68,6 +68,14 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | `V-14` | Baja | `H3-04` | Corregido | `5d6efdc` | Comprobado `moe_eval.ram.fits` antes de activar `suggested_cpu_moe` y sobrescribir `suggested_gpu_layers`/`max_context_tokens` en `planner.rs`; ajustada la RAM de la fixture en `tuner.rs:4046` (`20 -> 48 GiB` disponibles para que un MoE de 26 GiB quepa realmente en RAM) y añadido `moe_planning_disables_cpu_moe_when_moe_ram_does_not_fit`. |
 | `V-15` | Baja | `H3-10` | Corregido | `d3845af` | Sustituido `OnceLock<Result<RamHardwareDetails, String>>` por `RamDetailsCache` (`OnceLock<RamHardwareDetails>` + `Mutex` single-flight) en `crates/speedia-platform/src/windows.rs` (ubicación real de `RAM_DETAILS_CACHE` frente a `hardware.rs` citado en `CORRECCIONES_FASE_4_remanentes.md`) para memorizar solo `Ok(...)` y reintentar ante fallos o timeouts de WMI; añadido test `ram_details_cache_does_not_cache_wmi_errors_or_timeouts`. |
 
+## Fase 5 (residuales)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `W-01` | Media | `V-11` | Corregido | *(este commit)* | Aplicada D9: `verify_windows_dir_owner_with_query` devuelve `Ok(Some(warning))` con ruta y SID propietario sin abortar ni sobrescribir la DACL (manteniendo `SE_DACL_PROTECTED` cuando el propietario coincide); añadida verificación de escritura `verify_dir_writable`, diálogo nativo Win32 (`MessageBoxW` en `show_fatal_startup_error`) para eliminar toda salida silenciosa en errores fatales de arranque y banner visible en `App.tsx` (`DirectoryPermissionsBanner`) más detalle en `SystemSafetyPanel`. |
+| `W-02` | Media | `V-04` | Pendiente | — | Reanudar checkpoint con `allow_kv_quality_loss = true` y reflejar/bloquear opciones en `TunerPanel`. |
+| `W-03` | Baja | `V-11` | Pendiente | — | Eliminar llamada duplicada a `ensure_dirs()` en `run()`. |
+
 ## Hallazgos de otras fases anotados durante el trabajo
 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.

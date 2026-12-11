@@ -15,6 +15,7 @@ import type {
   TunerRuntimeSnapshot,
 } from "../types/speedia";
 import { AdvancedParamsPanel } from "./AdvancedParamsPanel";
+import { DirectoryPermissionsBanner } from "./DirectoryPermissionsBanner";
 import { EnginePanel } from "./EnginePanel";
 import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
@@ -661,5 +662,31 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(
       screen.getByText(/Descarga automática por inactividad suspendida.*501/i),
     ).toBeInTheDocument();
+  });
+
+  it("DirectoryPermissionsBanner displays directory path and owner SID warning and can be dismissed", async () => {
+    await i18n.changeLanguage("es");
+    const onDismiss = vi.fn();
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <DirectoryPermissionsBanner
+          warnings={[
+            {
+              code: "directory_permissions_failed",
+              message:
+                "SpeedIA data directory 'D:\\SpeedIA\\data\\config' is owned by unexpected Windows SID 'S-1-5-21-999-1002' (expected 'S-1-5-21-111-1001'); skipping owner-only ACL update.",
+            },
+          ]}
+          onDismiss={onDismiss}
+        />
+      </I18nextProvider>,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(/D:\\SpeedIA\\data\\config/);
+    expect(alert).toHaveTextContent(/S-1-5-21-999-1002/);
+    fireEvent.click(screen.getByRole("button", { name: /Entendido/i }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });

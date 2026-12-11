@@ -29,3 +29,6 @@ tracing-subscriber.workspace = true
 speedia-core.workspace = true
 speedia-engine.workspace = true
 speedia-platform.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }

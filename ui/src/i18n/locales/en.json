@@ -230,6 +230,8 @@
     "trayStartNotice": "Select or confirm a GGUF model below to start the inference server.",
     "quarantineTitle": "Corrupted state file(s) backed up and reset",
     "quarantineMessage": "SpeedIA quarantined unreadable state file(s) and restored safe defaults:",
+    "dirPermissionsTitle": "Data directory ownership or permissions warning",
+    "dirPermissionsMessage": "SpeedIA continued starting, but could not verify or apply owner-only permissions on one or more data directories:",
     "restoredPowerPlan": "Restored power plan '{{name}}' ({{id}})",
     "restoredProcessPriority": "Cleared priority change for PID {{pid}}",
     "restoredProcessPriorityWithOriginal": "Cleared priority change for PID {{pid}} (original: {{original}})",

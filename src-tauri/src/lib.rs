@@ -2421,6 +2421,67 @@ fn clear_bench_cache(
     clear_bench_cache_for_state(&state)
 }
 
+fn show_fatal_startup_error(title: &str, message: &str) {
+    tracing::error!("{title}: {message}");
+    eprintln!("{title}: {message}");
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        use windows::core::PCWSTR;
+
+        let title_wide: Vec<u16> = OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let body_wide: Vec<u16> = OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `title_wide` and `body_wide` are NUL-terminated UTF-16 buffers valid for the duration of the modal dialog.
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(body_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+}
+
+fn prepare_startup_paths_with_hooks<FResolve, FEnsure, FNotify>(
+    resolve_paths: FResolve,
+    ensure_dirs: FEnsure,
+    mut notify_fatal: FNotify,
+) -> Option<SpeediaPaths>
+where
+    FResolve: FnOnce() -> Result<SpeediaPaths, EngineError>,
+    FEnsure: FnOnce(&SpeediaPaths) -> Result<(), EngineError>,
+    FNotify: FnMut(&str, &str),
+{
+    let paths = match resolve_paths() {
+        Ok(paths) => paths,
+        Err(err) => {
+            let msg =
+                format!("SpeedIA could not locate a safe per-user data directory.\n\nCause: {err}");
+            notify_fatal("SpeedIA — Startup Error", &msg);
+            return None;
+        }
+    };
+    if let Err(err) = ensure_dirs(&paths) {
+        let msg =
+            format!("SpeedIA could not create or write to its data directory.\n\nCause: {err}");
+        notify_fatal("SpeedIA — Startup Error", &msg);
+        return None;
+    }
+    Some(paths)
+}
+
 /// Launches the SpeedIA Tauri desktop runtime.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -2428,19 +2489,13 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let paths = match SpeediaPaths::resolve() {
-        Ok(paths) => paths,
-        Err(err) => {
-            tracing::error!("SpeedIA startup failed: {err}");
-            eprintln!("SpeedIA startup error: {err}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(err) = paths.ensure_dirs() {
-        tracing::error!("SpeedIA data directory initialization failed: {err}");
-        eprintln!("SpeedIA startup error: {err}");
+    let Some(paths) = prepare_startup_paths_with_hooks(
+        SpeediaPaths::resolve,
+        SpeediaPaths::ensure_dirs,
+        show_fatal_startup_error,
+    ) else {
         std::process::exit(1);
-    }
+    };
     let platform: Arc<dyn Platform> = Arc::from(current_platform());
     let state = AppEngineState::with_platform(paths, platform);
 
@@ -2595,8 +2650,18 @@ pub fn run() {
             clear_tuner_checkpoint,
             clear_bench_cache
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building SpeedIA");
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(app) => app,
+        Err(err) => {
+            show_fatal_startup_error(
+                "SpeedIA — Startup Error",
+                &format!("SpeedIA failed to initialize its application window.\n\nCause: {err}"),
+            );
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
@@ -4191,6 +4256,115 @@ fn main() {
             final_manifest.entries.len(),
             2,
             "manifest update from download thread must not be lost: {final_manifest:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_continues_with_warning_on_unexpected_owner_and_never_exits() {
+        let root = std::env::temp_dir().join(format!("speedia_w01_startup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+
+        let mut fatal_errors: Vec<(String, String)> = Vec::new();
+        let foreign_sid = "S-1-5-21-555555-666666-777777-1002";
+        let mut collected_warnings: Vec<String> = Vec::new();
+
+        let prepared = prepare_startup_paths_with_hooks(
+            || Ok(paths.clone()),
+            |p| {
+                #[cfg(target_os = "windows")]
+                {
+                    collected_warnings = p.ensure_dirs_with_warnings_using_owner_query(|_| {
+                        Ok(foreign_sid.to_owned())
+                    })?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    p.ensure_dirs()?;
+                    collected_warnings.push(format!(
+                        "SpeedIA data directory '{}' is owned by unexpected SID '{foreign_sid}'",
+                        p.config_dir.display()
+                    ));
+                }
+                Ok(())
+            },
+            |title, msg| fatal_errors.push((title.to_owned(), msg.to_owned())),
+        );
+
+        assert!(
+            prepared.is_some(),
+            "Decision D9: unexpected owner must allow startup to continue"
+        );
+        assert!(
+            fatal_errors.is_empty(),
+            "unexpected owner must not trigger fatal startup error/exit: {fatal_errors:?}"
+        );
+        assert!(
+            collected_warnings.iter().any(|w| {
+                w.contains(&paths.config_dir.display().to_string()) && w.contains(foreign_sid)
+            }),
+            "warning must include directory path and owner SID: {collected_warnings:?}"
+        );
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+        for message in collected_warnings {
+            state.system_guard.record_runtime_warning(SafetyWarning {
+                code: SafetyWarningCode::DirectoryPermissionsFailed,
+                message,
+            });
+        }
+        let safety_snap = state.system_guard.snapshot();
+        assert!(
+            safety_snap.runtime_warnings.iter().any(|w| {
+                w.code == SafetyWarningCode::DirectoryPermissionsFailed
+                    && w.message.contains(&paths.config_dir.display().to_string())
+                    && w.message.contains(foreign_sid)
+            }),
+            "safety snapshot must expose DirectoryPermissionsFailed warning for UI banner"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_shows_visible_fatal_error_for_unwritable_data_directory() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_w01_unwritable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let bad_paths = SpeediaPaths::from_base_dir(&root);
+        // Occupy config_dir with a regular file so SpeedIA cannot create/write the directory.
+        std::fs::write(&bad_paths.config_dir, b"blocking file").expect("write blocking file");
+
+        let mut fatal_errors: Vec<(String, String)> = Vec::new();
+        let prepared = prepare_startup_paths_with_hooks(
+            || Ok(bad_paths.clone()),
+            SpeediaPaths::ensure_dirs,
+            |title, msg| fatal_errors.push((title.to_owned(), msg.to_owned())),
+        );
+
+        assert!(
+            prepared.is_none(),
+            "uncreatable/unwritable data directory must abort startup"
+        );
+        assert_eq!(
+            fatal_errors.len(),
+            1,
+            "fatal startup failure must invoke visible error handler instead of silent exit"
+        );
+        let (title, body) = &fatal_errors[0];
+        assert!(
+            title.contains("SpeedIA"),
+            "unexpected dialog title: {title}"
+        );
+        assert!(
+            body.contains(&bad_paths.config_dir.display().to_string()),
+            "fatal error message must include failing directory path: {body}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

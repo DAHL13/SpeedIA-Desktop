@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import "./App.css";
 import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
+import { DirectoryPermissionsBanner } from "./components/DirectoryPermissionsBanner";
 import { EnginePanel } from "./components/EnginePanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
@@ -129,6 +130,7 @@ function App() {
   const [safety, setSafety] = useState<SystemSafetySnapshot | null>(null);
   const [trayStartNote, setTrayStartNote] = useState(false);
   const [quarantineNotices, setQuarantineNotices] = useState<string[]>([]);
+  const [dirWarningsDismissed, setDirWarningsDismissed] = useState(false);
 
   const [engines, setEngines] = useState<DiscoveredEngine[]>([]);
   const [selectedEngineId, setSelectedEngineId] = useState("");
@@ -895,6 +897,13 @@ function App() {
     () => getActiveModifiedPowerPlan(safety),
     [safety],
   );
+  const directoryPermissionWarnings = useMemo(
+    () =>
+      (safety?.runtime_warnings ?? []).filter(
+        (w) => w.code === "directory_permissions_failed",
+      ),
+    [safety],
+  );
 
   return (
     <main className="app-shell">
@@ -1059,6 +1068,13 @@ function App() {
             </button>
           </div>
         </section>
+      )}
+
+      {!dirWarningsDismissed && (
+        <DirectoryPermissionsBanner
+          warnings={directoryPermissionWarnings}
+          onDismiss={() => setDirWarningsDismissed(true)}
+        />
       )}
 
       {quarantineNotices.length > 0 && (

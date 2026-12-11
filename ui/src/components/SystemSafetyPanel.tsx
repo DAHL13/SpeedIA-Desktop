@@ -283,9 +283,13 @@ export function SystemSafetyPanel({
             <ul className="warning-list">
               {combinedWarnings.map((w, idx) => (
                 <li key={`${w.code}-${idx}`}>
-                  {t(`safety.warningCodes.${w.code}`, {
-                    defaultValue: w.message,
-                  })}
+                  {w.code === "directory_permissions_failed"
+                    ? `${t(`safety.warningCodes.${w.code}`, {
+                        defaultValue: w.message,
+                      })} (${sanitizeDisplayText(w.message)})`
+                    : t(`safety.warningCodes.${w.code}`, {
+                        defaultValue: w.message,
+                      })}
                 </li>
               ))}
             </ul>

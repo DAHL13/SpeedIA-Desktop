@@ -112,6 +112,31 @@ impl SpeediaPaths {
         Ok(warnings)
     }
 
+    /// Creates all SpeedIA directories using a custom Windows owner-SID resolver (for tests).
+    #[cfg(target_os = "windows")]
+    pub fn ensure_dirs_with_warnings_using_owner_query<F>(
+        &self,
+        mut query_owner_sid: F,
+    ) -> Result<Vec<String>, EngineError>
+    where
+        F: FnMut(&Path) -> Result<String, String>,
+    {
+        let mut warnings = Vec::new();
+        for dir in [
+            &self.config_dir,
+            &self.cache_dir,
+            &self.logs_dir,
+            &self.engines_dir,
+        ] {
+            if let Some(warning) =
+                ensure_dir_secure_with_owner_query(dir, |path| query_owner_sid(path))?
+            {
+                warnings.push(warning);
+            }
+        }
+        Ok(warnings)
+    }
+
     /// Path to the persisted managed-engines manifest JSON.
     pub fn installed_manifest_path(&self) -> PathBuf {
         self.config_dir.join("installed_engines.json")
@@ -148,13 +173,69 @@ impl SpeediaPaths {
     }
 }
 
-/// Creates `dir` safely (rejecting symlinks and applying owner-only permissions).
+static WRITE_PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Verifies that the current process can create and remove files inside `dir`.
+fn verify_dir_writable(dir: &Path) -> Result<(), EngineError> {
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let seq = WRITE_PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe_path = dir.join(format!(".speedia-write-probe.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe_path);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(EngineError::Runtime(format!(
+                    "SpeedIA data directory '{}' is not writable: {err}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Err(EngineError::Runtime(format!(
+        "SpeedIA data directory '{}' could not be verified as writable (probe filename collision)",
+        dir.display()
+    )))
+}
+
+/// Creates `dir` safely (rejecting symlinks, verifying writability, and applying owner-only permissions).
 pub(crate) fn ensure_dir_secure(dir: &Path) -> Result<Option<String>, EngineError> {
     speedia_core::ensure_private_dir(dir).map_err(|err| match err {
         speedia_core::CoreError::Validation(msg) => EngineError::VerificationFailed(msg),
         other => EngineError::Runtime(other.to_string()),
     })?;
+    verify_dir_writable(dir)?;
     restrict_dir_permissions(dir)
+}
+
+/// Creates `dir` safely while using an injectable Windows owner-SID resolver (Decision D9 tests).
+#[cfg(target_os = "windows")]
+pub fn ensure_dir_secure_with_owner_query<F>(
+    dir: &Path,
+    query_owner_sid: F,
+) -> Result<Option<String>, EngineError>
+where
+    F: FnOnce(&Path) -> Result<String, String>,
+{
+    speedia_core::ensure_private_dir(dir).map_err(|err| match err {
+        speedia_core::CoreError::Validation(msg) => EngineError::VerificationFailed(msg),
+        other => EngineError::Runtime(other.to_string()),
+    })?;
+    verify_dir_writable(dir)?;
+    win_acl::apply_windows_owner_only_dacl_with_owner_query(
+        dir,
+        win_acl::current_user_sid_string(),
+        None,
+        query_owner_sid,
+    )
 }
 
 /// Applies restrictive owner-only permissions to a newly created SpeedIA data directory.
@@ -295,11 +376,7 @@ mod win_acl {
             || owner_sid.eq_ignore_ascii_case("S-1-5-32-544")
     }
 
-    fn verify_windows_dir_owner(
-        path_wide: &[u16],
-        dir: &Path,
-        expected_user_sid: &str,
-    ) -> Result<Option<String>, EngineError> {
+    fn query_windows_dir_owner_sid(path_wide: &[u16], dir: &Path) -> Result<String, String> {
         let mut owner_psid = PSID::default();
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `path_wide` is NUL-terminated UTF-16; `sd` is released via `LocalMemGuard`.
@@ -317,60 +394,73 @@ mod win_acl {
         };
         let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
         if status != ERROR_SUCCESS {
-            let msg = format!(
+            return Err(format!(
                 "Could not verify Windows owner for '{}' ({status:?}); skipping owner-only ACL update.",
                 dir.display()
-            );
-            tracing::warn!("{msg}");
-            return Ok(Some(msg));
+            ));
         }
         if owner_psid.is_invalid() {
-            let msg = format!(
+            return Err(format!(
                 "Windows returned an invalid owner SID for '{}'; skipping owner-only ACL update.",
                 dir.display()
-            );
-            tracing::warn!("{msg}");
-            return Ok(Some(msg));
+            ));
         }
         let mut sid_pwstr = PWSTR::null();
         // SAFETY: `owner_psid` points inside `sd`, which stays valid while `_sd_guard` lives.
         if let Err(err) = unsafe { ConvertSidToStringSidW(owner_psid, &mut sid_pwstr) } {
-            let msg = format!(
+            return Err(format!(
                 "Could not convert Windows owner SID for '{}': {err}",
                 dir.display()
-            );
-            tracing::warn!("{msg}");
-            return Ok(Some(msg));
+            ));
         }
         let _sid_guard = LocalMemGuard(HLOCAL(sid_pwstr.0.cast()));
         // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string on success.
-        let owner_sid = match unsafe { sid_pwstr.to_string() } {
+        unsafe { sid_pwstr.to_string() }.map_err(|err| {
+            format!(
+                "Could not decode Windows owner SID for '{}': {err}",
+                dir.display()
+            )
+        })
+    }
+
+    /// Checks whether the directory owner SID is trusted. Under Decision D9, an unexpected owner
+    /// is reported as a non-fatal warning (with directory path and owner SID) rather than aborting
+    /// startup, and the existing DACL is left untouched.
+    fn verify_windows_dir_owner_with_query<F>(
+        dir: &Path,
+        expected_user_sid: &str,
+        query_owner_sid: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(&Path) -> Result<String, String>,
+    {
+        let owner_sid = match query_owner_sid(dir) {
             Ok(sid) => sid,
-            Err(err) => {
-                let msg = format!(
-                    "Could not decode Windows owner SID for '{}': {err}",
-                    dir.display()
-                );
+            Err(msg) => {
                 tracing::warn!("{msg}");
-                return Ok(Some(msg));
+                return Some(msg);
             }
         };
         if !is_trusted_windows_owner_sid(&owner_sid, expected_user_sid) {
             let msg = format!(
-                "refusing SpeedIA directory '{}' owned by unexpected Windows SID '{owner_sid}' (expected '{expected_user_sid}')",
+                "SpeedIA data directory '{}' is owned by unexpected Windows SID '{owner_sid}' (expected '{expected_user_sid}'); skipping owner-only ACL update.",
                 dir.display()
             );
-            tracing::error!("{msg}");
-            return Err(EngineError::VerificationFailed(msg));
+            tracing::warn!("{msg}");
+            return Some(msg);
         }
-        Ok(None)
+        None
     }
 
-    pub(super) fn apply_windows_owner_only_dacl_with_sddl(
+    pub(super) fn apply_windows_owner_only_dacl_with_owner_query<F>(
         dir: &Path,
         user_sid: Option<&str>,
         custom_sddl: Option<&str>,
-    ) -> Result<Option<String>, EngineError> {
+        query_owner_sid: F,
+    ) -> Result<Option<String>, EngineError>
+    where
+        F: FnOnce(&Path) -> Result<String, String>,
+    {
         let Some(sid) = user_sid else {
             let msg = format!(
                 "Could not resolve current Windows user SID for '{}'; restrictive ACL was not applied.",
@@ -385,7 +475,7 @@ mod win_acl {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        if let Some(warning) = verify_windows_dir_owner(&path_wide, dir, sid)? {
+        if let Some(warning) = verify_windows_dir_owner_with_query(dir, sid, query_owner_sid) {
             return Ok(Some(warning));
         }
 
@@ -466,6 +556,21 @@ mod win_acl {
             return Ok(Some(msg));
         }
         Ok(None)
+    }
+
+    pub(super) fn apply_windows_owner_only_dacl_with_sddl(
+        dir: &Path,
+        user_sid: Option<&str>,
+        custom_sddl: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let path_wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        apply_windows_owner_only_dacl_with_owner_query(dir, user_sid, custom_sddl, |d| {
+            query_windows_dir_owner_sid(&path_wide, d)
+        })
     }
 
     pub(super) fn apply_windows_owner_only_dacl(dir: &Path) -> Result<Option<String>, EngineError> {
@@ -653,5 +758,83 @@ mod tests {
         assert!(bad_sddl_warning.contains("security descriptor"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unexpected_windows_owner_returns_warning_without_failing_or_modifying_dacl() {
+        let current_sid = win_acl::current_user_sid_string().expect("current user SID");
+        let root = std::env::temp_dir().join(format!("speedia_w01_owner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("portable_config");
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let foreign_sid = "S-1-5-21-1111111111-2222222222-3333333333-1002";
+        let warning = ensure_dir_secure_with_owner_query(&dir, |_| Ok(foreign_sid.to_owned()))
+            .expect("Decision D9: unexpected owner must return Ok(Some(warning)), not Err")
+            .expect("unexpected owner must produce a warning");
+        assert!(
+            warning.contains(&dir.display().to_string()),
+            "warning must include directory path: {warning}"
+        );
+        assert!(
+            warning.contains(foreign_sid),
+            "warning must include unexpected owner SID: {warning}"
+        );
+        assert!(
+            !has_protected_windows_dacl(&dir).expect("inspect DACL"),
+            "DACL must not be overwritten when directory owner does not match"
+        );
+
+        // When owner matches a trusted SID, restrictive DACL is still applied cleanly.
+        let ok_warning = ensure_dir_secure_with_owner_query(&dir, |_| Ok(current_sid.to_owned()))
+            .expect("trusted owner succeeds");
+        assert!(ok_warning.is_none(), "unexpected warning: {ok_warning:?}");
+        assert!(
+            has_protected_windows_dacl(&dir).expect("inspect DACL after trusted check"),
+            "trusted owner must still receive SE_DACL_PROTECTED owner-only ACL"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unwritable_windows_directory_returns_fatal_error_with_path() {
+        let current_sid = win_acl::current_user_sid_string().expect("current user SID");
+        let root =
+            std::env::temp_dir().join(format!("speedia_w01_unwritable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("readonly_config");
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        // Deny FILE_ADD_FILE (0x2) for current user while keeping WRITE_DAC/DELETE via FA allow
+        // so cleanup can restore full permissions reliably without elevation.
+        let deny_write_sddl = format!(
+            "D:P(D;;0x2;;;{current_sid})(A;OICI;FA;;;{current_sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        );
+        let apply_res = win_acl::apply_windows_owner_only_dacl_with_sddl(
+            &dir,
+            Some(current_sid),
+            Some(&deny_write_sddl),
+        )
+        .expect("apply test deny-write ACL");
+        assert!(
+            apply_res.is_none(),
+            "failed to apply test deny-write ACL: {apply_res:?}"
+        );
+
+        let err = ensure_dir_secure(&dir)
+            .expect_err("unwritable directory must fail fatally with a clear error");
+
+        // Restore full access before asserting/removing so cleanup always succeeds.
+        let _ = win_acl::apply_windows_owner_only_dacl_with_sddl(&dir, Some(current_sid), None);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&dir.display().to_string()) && msg.contains("not writable"),
+            "fatal error must include directory path and writability cause, got: {msg}"
+        );
     }
 }

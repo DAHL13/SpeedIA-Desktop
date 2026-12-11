@@ -230,6 +230,8 @@
     "trayStartNotice": "Elige o confirma un modelo GGUF abajo para iniciar el servidor de inferencia.",
     "quarantineTitle": "Se respaldaron y restablecieron archivos de estado dañados",
     "quarantineMessage": "SpeedIA puso en cuarentena archivo(s) de estado ilegibles y restauró los valores seguros por defecto:",
+    "dirPermissionsTitle": "Aviso de propietario o permisos en la carpeta de datos",
+    "dirPermissionsMessage": "SpeedIA continuó iniciando, pero no pudo verificar o aplicar permisos exclusivos del propietario en una o más carpetas de datos:",
     "restoredPowerPlan": "Plan de energía restaurado: '{{name}}' ({{id}})",
     "restoredProcessPriority": "Cambio de prioridad limpiado para PID {{pid}}",
     "restoredProcessPriorityWithOriginal": "Cambio de prioridad limpiado para PID {{pid}} (original: {{original}})",
