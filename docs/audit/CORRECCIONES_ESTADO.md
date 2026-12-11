@@ -53,8 +53,8 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | ID | Severidad | Origen | Estado | Commit | Nota |
 | --- | --- | --- | --- | --- | --- |
 | `V-01` | Alta | `H3-06` / `H3-07` | Corregido | `eae9342` | Persistido el `TunerCheckpoint` tras `commit_step_best` también cuando `budget_exhausted == true` en los pasos 1..5 y en la rama final de `run_autotune`, evitando perder el ganador del paso al reanudar. |
-| `V-02` | Media | `H-03` | Corregido | *(este commit)* | Creado `scope_dir` con `fs::create_dir_all` al inicio de `InstanceLock::try_acquire` también en Windows antes de calcular `windows_mutex_name` vía `fs::canonicalize`, asegurando exclusión mutua en arranques limpios; actualizado el test para partir de directorio inexistente. |
-| `V-03` | Media | `H3-09` | Pendiente |  |  |
+| `V-02` | Media | `H-03` | Corregido | `81466fc` | Creado `scope_dir` con `fs::create_dir_all` al inicio de `InstanceLock::try_acquire` también en Windows antes de calcular `windows_mutex_name` vía `fs::canonicalize`, asegurando exclusión mutua en arranques limpios; actualizado el test para partir de directorio inexistente. |
+| `V-03` | Media | `H3-09` | Corregido | *(este commit)* | Añadido `run_autotune_with_io_lock` y `run_autotune_with_engine_and_io_lock` para serializar cada lectura/escritura de `bench_cache.json` y `tuner_checkpoint.json` bajo `state.bench_io_lock` sin retener el lock durante `llama-bench`; protegidas también las lecturas de caché/checkpoint en `find_cached_tuner_report`, `build_tuner_status_snapshot` y finalización de `start_autotune`. |
 | `V-04` | Media | `H3-07` | Pendiente |  |  |
 | `V-05` | Media | `H3-06` | Pendiente |  |  |
 | `V-06` | Media | `H-01` | Pendiente |  |  |

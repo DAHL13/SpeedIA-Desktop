@@ -15,6 +15,7 @@ pub mod traits;
 pub use bench::{
     BenchBinaryProbe, LlamaBenchDriver, probe_llama_bench, probe_llama_bench_approved,
     resolve_approved_bench_binary, resolve_bench_binary, run_autotune_with_engine,
+    run_autotune_with_engine_and_io_lock,
 };
 pub use discovery::{
     ApprovedEngineBinary, DiscoveredEngine, ENGINE_SETTINGS_SCHEMA_V1, EngineSettings,

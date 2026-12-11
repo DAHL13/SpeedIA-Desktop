@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use speedia_core::tuner::{
     BenchCapabilities, BenchFailureKind, BenchMeasurement, BenchRunParams, BenchRunner,
     DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TIME_BUDGET_SECS, TunerInput, TunerOptions, TunerOutcome,
     TunerProgressEvent, build_llama_bench_args, is_oom_output, parse_llama_bench_json,
-    run_autotune,
+    run_autotune_with_io_lock,
 };
 
 use speedia_platform::InstanceLock;
@@ -500,6 +500,36 @@ pub fn run_autotune_with_engine<F>(
 where
     F: FnMut(TunerProgressEvent),
 {
+    run_autotune_with_engine_and_io_lock(
+        paths,
+        explicit_bench_or_server_bin,
+        hardware,
+        model,
+        supported_server_flags,
+        options,
+        cancel_flag,
+        None,
+        on_progress,
+    )
+}
+
+/// Orchestrates `llama-bench` probing and `run_autotune_with_io_lock` while synchronizing every
+/// cache/checkpoint disk operation against `bench_io_lock` (never held across `llama-bench` runs).
+#[allow(clippy::too_many_arguments)]
+pub fn run_autotune_with_engine_and_io_lock<F>(
+    paths: &SpeediaPaths,
+    explicit_bench_or_server_bin: Option<&Path>,
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    supported_server_flags: Option<&SupportedFlags>,
+    options: TunerOptions,
+    cancel_flag: Arc<AtomicBool>,
+    bench_io_lock: Option<&Mutex<()>>,
+    on_progress: F,
+) -> Result<TunerOutcome, EngineError>
+where
+    F: FnMut(TunerProgressEvent),
+{
     paths.ensure_dirs()?;
     let _instance_lock = InstanceLock::try_acquire(&paths.config_dir)
         .map_err(|err| EngineError::Runtime(err.to_string()))?;
@@ -517,10 +547,12 @@ where
         checkpoint_path: Some(paths.tuner_checkpoint_path()),
     };
 
-    run_autotune(&input, &driver, on_progress).map_err(|err| match err {
-        CoreError::Validation(msg) | CoreError::Gguf(msg) => EngineError::InvalidConfig(msg),
-        other => EngineError::Runtime(other.to_string()),
-    })
+    run_autotune_with_io_lock(&input, &driver, bench_io_lock, on_progress).map_err(
+        |err| match err {
+            CoreError::Validation(msg) | CoreError::Gguf(msg) => EngineError::InvalidConfig(msg),
+            other => EngineError::Runtime(other.to_string()),
+        },
+    )
 }
 
 #[cfg(test)]

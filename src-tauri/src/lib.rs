@@ -34,8 +34,8 @@ use speedia_engine::{
     accept_installed_engine, discover_engines, discover_llama_binary,
     discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
     load_settings_or_quarantine, probe_engine_devices, probe_engine_devices_for_paths,
-    resolve_active_server_binary, resolve_server_binary, run_autotune_with_engine, save_settings,
-    server_exe_name, validate_asset_name, validate_local_path, validate_release_tag,
+    resolve_active_server_binary, resolve_server_binary, run_autotune_with_engine_and_io_lock,
+    save_settings, server_exe_name, validate_asset_name, validate_local_path, validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -688,7 +688,7 @@ pub fn build_profile_catalog_for_state(
 
     if let Some(model_info) = model.as_ref()
         && let Some(cached_report) = find_cached_tuner_report(
-            &state.paths,
+            state,
             &hardware,
             model_info,
             engine_version,
@@ -763,16 +763,12 @@ fn resolve_profile_launch_config(
         let engine_backends: &[String] = probed.as_ref().map_or(&[], |p| p.backends.as_slice());
         let hardware =
             collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(binary_path));
-        if let Some(cached_report) = find_cached_tuner_report(
-            &state.paths,
-            &hardware,
-            &model,
-            engine_version,
-            engine_backends,
-        ) && let Some(tuned) = cached_report
-            .profiles
-            .iter()
-            .find(|p| p.profile.goal == goal)
+        if let Some(cached_report) =
+            find_cached_tuner_report(state, &hardware, &model, engine_version, engine_backends)
+            && let Some(tuned) = cached_report
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == goal)
         {
             let mut cfg = tuned.profile.config.clone();
             cfg.host = settings.host;
@@ -1811,16 +1807,12 @@ async fn launch_with_profile(
                 &temp_state.paths,
                 Some(&bin),
             );
-            if let Some(report) = find_cached_tuner_report(
-                &temp_state.paths,
-                &hw,
-                &model_info,
-                engine_ver,
-                engine_backends,
-            ) && let Some(light) = report
-                .profiles
-                .iter()
-                .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            if let Some(report) =
+                find_cached_tuner_report(&temp_state, &hw, &model_info, engine_ver, engine_backends)
+                && let Some(light) = report
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
                 && light.recommended_priority == ProcessPriority::Normal
             {
                 priority_override = Some(ProcessPriority::Normal);
@@ -1853,13 +1845,16 @@ async fn launch_with_profile(
 }
 
 fn find_cached_tuner_report(
-    paths: &SpeediaPaths,
+    state: &AppEngineState,
     hardware: &HardwareFingerprint,
     model: &ModelInfo,
     engine_version: Option<&str>,
     engine_backends: &[String],
 ) -> Option<TunerReport> {
-    let store = load_bench_cache_checked(paths);
+    let store = {
+        let _guard = lock_unpoisoned(&state.bench_io_lock);
+        load_bench_cache_checked(&state.paths)
+    };
     let probe_key = BenchCacheKey::build_full(
         model,
         engine_version,
@@ -1909,7 +1904,7 @@ fn build_tuner_status_snapshot(
         let key =
             BenchCacheKey::build_full(m, engine_ver, engine_backends, &hardware, false, None, None);
         if let Some(cached) =
-            find_cached_tuner_report(&state.paths, &hardware, m, engine_ver, engine_backends)
+            find_cached_tuner_report(state, &hardware, m, engine_ver, engine_backends)
         {
             cached_report_available = true;
             if snap.report.is_none() || snap.model_path.as_deref() != Some(m.path.as_str()) {
@@ -1928,7 +1923,11 @@ fn build_tuner_status_snapshot(
     }
     snap.cached_report_available = cached_report_available;
 
-    snap.checkpoint = load_checkpoint_checked(&state.paths).map(|cp| {
+    let loaded_cp = {
+        let _guard = lock_unpoisoned(&state.bench_io_lock);
+        load_checkpoint_checked(&state.paths)
+    };
+    snap.checkpoint = loaded_cp.map(|cp| {
         let compatible = compatible_key
             .as_ref()
             .is_some_and(|k| cp.cache_key.matches_environment(k));
@@ -1967,6 +1966,39 @@ async fn get_tuner_status(
     })
     .await
     .map_err(|err| format!("Failed to read tuner status: {err}"))?
+}
+
+fn run_autotune_worker_core<F>(
+    state: &AppEngineState,
+    model_path: &Path,
+    options: TunerOptions,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<TunerOutcome, String>
+where
+    F: FnMut(TunerProgressEvent),
+{
+    let model = read_model_info(model_path).map_err(|e| e.to_string())?;
+    let server_bin = resolve_active_server_binary(&state.paths, None).ok();
+    let supported_flags = server_bin
+        .as_deref()
+        .and_then(|b| state.manager.probe_cached(b).ok())
+        .map(|p| p.supported_flags);
+    let hardware =
+        collect_hardware_for_platform(state.platform.as_ref(), &state.paths, server_bin.as_deref());
+
+    run_autotune_with_engine_and_io_lock(
+        &state.paths,
+        server_bin.as_deref(),
+        &hardware,
+        &model,
+        supported_flags.as_ref(),
+        options,
+        cancel_flag,
+        Some(&state.bench_io_lock),
+        on_progress,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2064,19 +2096,7 @@ async fn start_autotune(
 
         let settings = load_settings_checked(&temp_state.paths);
 
-        let run_result: Result<TunerOutcome, String> = (|| {
-            let model = read_model_info(Path::new(&trimmed_model)).map_err(|e| e.to_string())?;
-            let server_bin = resolve_active_server_binary(&temp_state.paths, None).ok();
-            let supported_flags = server_bin
-                .as_deref()
-                .and_then(|b| temp_state.manager.probe_cached(b).ok())
-                .map(|p| p.supported_flags);
-            let hardware = collect_hardware_for_platform(
-                temp_state.platform.as_ref(),
-                &temp_state.paths,
-                server_bin.as_deref(),
-            );
-
+        let run_result: Result<TunerOutcome, String> = {
             let tuner_opts = TunerOptions {
                 goal,
                 time_budget_secs,
@@ -2091,12 +2111,9 @@ async fn start_autotune(
                 port: settings.port,
             };
 
-            run_autotune_with_engine(
-                &temp_state.paths,
-                server_bin.as_deref(),
-                &hardware,
-                &model,
-                supported_flags.as_ref(),
+            run_autotune_worker_core(
+                &temp_state,
+                Path::new(&trimmed_model),
                 tuner_opts,
                 Arc::clone(&cancel_flag),
                 |ev| {
@@ -2107,8 +2124,7 @@ async fn start_autotune(
                     }
                 },
             )
-            .map_err(|e| e.to_string())
-        })();
+        };
 
         if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
             *cf_guard = None;
@@ -2151,7 +2167,11 @@ async fn start_autotune(
                 }
                 let is_cached = !report.budget_exhausted;
                 let remaining_cp = if report.budget_exhausted {
-                    load_checkpoint_checked(&temp_state.paths).map(|cp| TunerCheckpointSummary {
+                    let loaded_cp = {
+                        let _guard = lock_unpoisoned(&temp_state.bench_io_lock);
+                        load_checkpoint_checked(&temp_state.paths)
+                    };
+                    loaded_cp.map(|cp| TunerCheckpointSummary {
                         model_path: cp.model_path,
                         completed_trials: u32::try_from(cp.completed_trials.len()).unwrap_or(0),
                         elapsed_secs: cp.elapsed_ms / 1000,
@@ -2236,9 +2256,8 @@ fn cancel_autotune(
     Ok(snap)
 }
 
-#[tauri::command]
-fn clear_tuner_checkpoint(
-    state: tauri::State<'_, AppEngineState>,
+fn clear_tuner_checkpoint_for_state(
+    state: &AppEngineState,
 ) -> Result<TunerRuntimeSnapshot, String> {
     {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
@@ -2256,9 +2275,13 @@ fn clear_tuner_checkpoint(
 }
 
 #[tauri::command]
-fn clear_bench_cache(
+fn clear_tuner_checkpoint(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<TunerRuntimeSnapshot, String> {
+    clear_tuner_checkpoint_for_state(&state)
+}
+
+fn clear_bench_cache_for_state(state: &AppEngineState) -> Result<TunerRuntimeSnapshot, String> {
     {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
         let cache_path = state.paths.bench_cache_path();
@@ -2276,6 +2299,13 @@ fn clear_bench_cache(
         }
     }
     Ok(state.tuner.snapshot())
+}
+
+#[tauri::command]
+fn clear_bench_cache(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<TunerRuntimeSnapshot, String> {
+    clear_bench_cache_for_state(&state)
 }
 
 /// Launches the SpeedIA Tauri desktop runtime.
@@ -3407,5 +3437,260 @@ mod tests {
             !download_rs.contains("append_dir_all"),
             "download.rs must not invoke tar::Builder::append_dir_all (CVE-2026-70622)"
         );
+    }
+
+    #[test]
+    fn autotune_worker_synchronizes_bench_io_lock_with_clear_bench_cache() {
+        let root = std::env::temp_dir().join(format!("speedia_v03_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let bench_name = if cfg!(target_os = "windows") {
+            "llama-bench.exe"
+        } else {
+            "llama-bench"
+        };
+        let bench_bin = bin_dir.join(bench_name);
+        let fake_bench_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests/fixtures/fake_llama_bench.rs");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        let compile = std::process::Command::new(rustc)
+            .arg(&fake_bench_src)
+            .arg("-o")
+            .arg(&bench_bin)
+            .status()
+            .expect("compile fake_llama_bench");
+        assert!(compile.success(), "rustc failed on fake_llama_bench.rs");
+
+        let server_bin = bin_dir.join(server_exe_name());
+        std::fs::write(&server_bin, b"dummy").expect("write dummy server");
+
+        let settings = EngineSettings {
+            custom_binary_path: Some(server_bin),
+            selected_engine_id: Some("custom:user".to_owned()),
+            ..EngineSettings::default()
+        };
+        save_settings(&paths, &settings).expect("save settings");
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests/fixtures/small_3b_q4_k_m.gguf");
+        let model = read_model_info(&fixture).expect("read fixture model");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let mut stale_model = model.clone();
+        stale_model.path = "stale_other_model.gguf".to_owned();
+        let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
+        let stale_key = BenchCacheKey::build_full(
+            &stale_model,
+            Some("13091 (fakebench)"),
+            &["Vulkan".to_owned()],
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let stale_cfg = EngineConfig::new(&stale_model.path);
+        let stale_meas = speedia_core::tuner::BenchMeasurement {
+            pp_tokens_per_sec: 100.0,
+            tg_tokens_per_sec: 20.0,
+            pp_samples: vec![100.0],
+            tg_samples: vec![20.0],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: false,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("Vulkan".to_owned()),
+        };
+        let stale_report = TunerReport {
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: stale_key.clone(),
+            cache_key_digest: stale_key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "stale".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("13091 (fakebench)".to_owned()),
+            power_state: hw.power.as_option().copied(),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 5,
+            baseline_config: stale_cfg.clone(),
+            baseline_pp_tps: 100.0,
+            baseline_tg_tps: 20.0,
+            chosen_config: stale_cfg.clone(),
+            chosen_pp_tps: 100.0,
+            chosen_tg_tps: 20.0,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            heuristic_was_already_best: true,
+            profiles: speedia_core::tuner::generate_three_profiles(
+                &hw,
+                &stale_model,
+                None,
+                Some("13091 (fakebench)"),
+                &stale_cfg,
+                &stale_meas,
+                &[],
+            ),
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        // 1. Seed a cache hit for `fixture` and hold `state.bench_io_lock`: the worker MUST wait
+        //    on `bench_io_lock` before reading `bench_cache.json` instead of bypassing it.
+        let hit_opts = TunerOptions {
+            time_budget_secs: 60,
+            ..TunerOptions::default()
+        };
+        let hit_workload = speedia_core::tuner::BenchWorkload::for_hardware(&hw, &hit_opts);
+        let hit_key = BenchCacheKey::build_full(
+            &model,
+            Some("13091 (fakebench)"),
+            &["Vulkan".to_owned()],
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            Some(&hit_workload),
+        );
+        let hit_cfg = EngineConfig::new(&model.path);
+        let hit_report = TunerReport {
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: hit_key.clone(),
+            cache_key_digest: hit_key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "small".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("13091 (fakebench)".to_owned()),
+            power_state: hw.power.as_option().copied(),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 5,
+            baseline_config: hit_cfg.clone(),
+            baseline_pp_tps: 100.0,
+            baseline_tg_tps: 20.0,
+            chosen_config: hit_cfg.clone(),
+            chosen_pp_tps: 100.0,
+            chosen_tg_tps: 20.0,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            heuristic_was_already_best: true,
+            profiles: speedia_core::tuner::generate_three_profiles(
+                &hw,
+                &model,
+                None,
+                Some("13091 (fakebench)"),
+                &hit_cfg,
+                &stale_meas,
+                &[],
+            ),
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut hit_store = BenchCacheStore::new();
+        hit_store.upsert(hit_key, hit_report);
+        hit_store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save hit cache");
+
+        let io_guard = lock_unpoisoned(&state.bench_io_lock);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state_hit = state.clone();
+        let fixture_hit = fixture.clone();
+        let hit_handle = std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = run_autotune_worker_core(&state_hit, &fixture_hit, hit_opts, cancel, |_| {});
+            let _ = tx.send(res);
+        });
+
+        assert!(
+            matches!(
+                rx.recv_timeout(std::time::Duration::from_millis(2500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "autotune worker must block on state.bench_io_lock instead of bypassing it"
+        );
+        drop(io_guard);
+        let hit_outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker completes once bench_io_lock is released")
+            .expect("hit ok");
+        hit_handle.join().expect("join hit worker");
+        assert!(matches!(
+            hit_outcome,
+            TunerOutcome::Completed(ref rep) if rep.from_cache
+        ));
+
+        // 2. Seed a stale cache entry, run autotune, and invoke `clear_bench_cache_for_state`
+        //    mid-run: `bench_io_lock` must NOT be held across `llama-bench` and stale entries
+        //    must NOT be reintroduced when the worker persists the new result.
+        let mut cache_store = BenchCacheStore::new();
+        cache_store.upsert(stale_key.clone(), stale_report);
+        cache_store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save stale cache");
+
+        let cleared_mid_run = Arc::new(AtomicBool::new(false));
+        let cleared_flag = Arc::clone(&cleared_mid_run);
+        let state_worker = state.clone();
+        let fixture_worker = fixture.clone();
+        let handle = std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            run_autotune_worker_core(
+                &state_worker,
+                &fixture_worker,
+                TunerOptions {
+                    time_budget_secs: 60,
+                    ..TunerOptions::default()
+                },
+                cancel,
+                |ev| {
+                    if ev.phase == speedia_core::tuner::TunerStep::Baseline
+                        && !cleared_flag.swap(true, Ordering::SeqCst)
+                    {
+                        assert!(
+                            state_worker.bench_io_lock.try_lock().is_ok(),
+                            "bench_io_lock must not be held during llama-bench progress callbacks"
+                        );
+                        clear_bench_cache_for_state(&state_worker)
+                            .expect("clear_bench_cache_for_state succeeds mid-run");
+                    }
+                },
+            )
+        });
+
+        let outcome = handle
+            .join()
+            .expect("join autotune worker")
+            .expect("autotune ok");
+        assert!(matches!(outcome, TunerOutcome::Completed(_)));
+        assert!(cleared_mid_run.load(Ordering::SeqCst));
+
+        let (final_store, warn) = BenchCacheStore::load_or_quarantine(&paths.bench_cache_path());
+        assert!(warn.is_none());
+        assert!(
+            final_store.find(&stale_key).is_none(),
+            "entries cleared via clear_bench_cache mid-run must not be reintroduced"
+        );
+        assert_eq!(final_store.entries.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

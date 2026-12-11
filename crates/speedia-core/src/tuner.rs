@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1430,10 +1431,31 @@ pub trait BenchRunner {
     fn is_cancelled(&self) -> bool;
 }
 
+fn with_optional_io_lock<R>(lock: Option<&Mutex<()>>, f: impl FnOnce() -> R) -> R {
+    let _guard = lock.map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    f()
+}
+
 /// Runs Section 6.5 coordinate-descent optimization using `runner`, cache, and checkpoints.
 pub fn run_autotune<F>(
     input: &TunerInput<'_>,
     runner: &dyn BenchRunner,
+    on_progress: F,
+) -> Result<TunerOutcome, CoreError>
+where
+    F: FnMut(TunerProgressEvent),
+{
+    run_autotune_with_io_lock(input, runner, None, on_progress)
+}
+
+/// Runs Section 6.5 coordinate-descent optimization while synchronizing every disk read/write
+/// of `bench_cache.json` and `tuner_checkpoint.json` on `bench_io_lock`.
+///
+/// The lock is acquired strictly around disk operations and never held across `runner.run_bench`.
+pub fn run_autotune_with_io_lock<F>(
+    input: &TunerInput<'_>,
+    runner: &dyn BenchRunner,
+    bench_io_lock: Option<&Mutex<()>>,
     mut on_progress: F,
 ) -> Result<TunerOutcome, CoreError>
 where
@@ -1458,7 +1480,9 @@ where
         && !input.options.resume
         && let Some(cache_path) = input.cache_path.as_deref()
     {
-        let (store, warn) = BenchCacheStore::load_or_quarantine(cache_path);
+        let (store, warn) = with_optional_io_lock(bench_io_lock, || {
+            BenchCacheStore::load_or_quarantine(cache_path)
+        });
         if let Some(msg) = warn {
             initial_warnings.push(msg);
         }
@@ -1555,7 +1579,9 @@ where
     let loaded_cp = if input.options.resume
         && let Some(cp_path) = input.checkpoint_path.as_deref()
     {
-        let (maybe_cp, warn) = TunerCheckpoint::load_or_quarantine(cp_path);
+        let (maybe_cp, warn) = with_optional_io_lock(bench_io_lock, || {
+            TunerCheckpoint::load_or_quarantine(cp_path)
+        });
         if let Some(msg) = warn {
             initial_warnings.push(msg);
         }
@@ -1632,7 +1658,7 @@ where
         cp.updated_at_unix_ms = now_unix_ms();
         cp.elapsed_ms = total_elapsed_ms();
         if let Some(path) = input.checkpoint_path.as_deref()
-            && let Err(err) = cp.save_to_path(path)
+            && let Err(err) = with_optional_io_lock(bench_io_lock, || cp.save_to_path(path))
         {
             let msg = format!(
                 "Failed to persist tuner checkpoint '{}': {err}",
@@ -2680,16 +2706,20 @@ where
 
     if !budget_exhausted {
         if let Some(cache_path) = input.cache_path.as_deref() {
-            let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
-            if let Some(warn) = quarantine_warn {
-                report.warnings.push(warn);
-            }
-            store.upsert(cache_key, report.clone());
-            store.save_to_path(cache_path)?;
+            with_optional_io_lock(bench_io_lock, || -> Result<(), CoreError> {
+                let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
+                if let Some(warn) = quarantine_warn {
+                    report.warnings.push(warn);
+                }
+                store.upsert(cache_key, report.clone());
+                store.save_to_path(cache_path)
+            })?;
         }
 
         if let Some(cp_path) = input.checkpoint_path.as_deref() {
-            let _ = TunerCheckpoint::remove_file(cp_path);
+            with_optional_io_lock(bench_io_lock, || {
+                let _ = TunerCheckpoint::remove_file(cp_path);
+            });
         }
     } else {
         save_cp(&mut cp);
@@ -4855,6 +4885,179 @@ usage: llama-bench.exe [options]
             "expected winning tg=15.0 to survive resume, got {}",
             rep2.chosen_tg_tps
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_autotune_with_io_lock_never_holds_lock_during_bench_and_avoids_reintroducing_cleared_cache()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_tuner_io_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("bench_cache.json");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let mut stale_model = sample_model();
+        stale_model.path = "stale_other_model.gguf".to_owned();
+        let stale_key = BenchCacheKey::build_full(
+            &stale_model,
+            Some("b13091"),
+            &["CPU".to_owned()],
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let stale_cfg = EngineConfig::new(&stale_model.path);
+        let stale_meas = BenchMeasurement {
+            pp_tokens_per_sec: 100.0,
+            tg_tokens_per_sec: 10.0,
+            pp_samples: vec![100.0],
+            tg_samples: vec![10.0],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: false,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("CPU".to_owned()),
+        };
+        let stale_report = TunerReport {
+            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: stale_key.clone(),
+            cache_key_digest: stale_key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "stale".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("b13091".to_owned()),
+            power_state: Some(PowerState::Ac),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 5,
+            baseline_config: stale_cfg.clone(),
+            baseline_pp_tps: 100.0,
+            baseline_tg_tps: 10.0,
+            chosen_config: stale_cfg.clone(),
+            chosen_pp_tps: 100.0,
+            chosen_tg_tps: 10.0,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            heuristic_was_already_best: true,
+            profiles: generate_three_profiles(
+                &hw,
+                &stale_model,
+                None,
+                Some("b13091"),
+                &stale_cfg,
+                &stale_meas,
+                &[],
+            ),
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut init_store = BenchCacheStore::new();
+        init_store.upsert(stale_key.clone(), stale_report);
+        init_store
+            .save_to_path(&cache_path)
+            .expect("save stale cache");
+
+        struct ClearDuringBenchRunner<'a> {
+            caps: BenchCapabilities,
+            io_lock: &'a Mutex<()>,
+            cache_path: &'a Path,
+            cleared: AtomicBool,
+        }
+        impl BenchRunner for ClearDuringBenchRunner<'_> {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                _params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                let guard = self
+                    .io_lock
+                    .try_lock()
+                    .expect("bench_io_lock must NOT be held while running llama-bench");
+                if !self.cleared.swap(true, Ordering::SeqCst) {
+                    let mut store = BenchCacheStore::load_or_quarantine(self.cache_path).0;
+                    store.clear();
+                    store
+                        .save_to_path(self.cache_path)
+                        .expect("clear cache mid-bench");
+                }
+                drop(guard);
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: 120.0,
+                    tg_tokens_per_sec: 15.0,
+                    pp_samples: vec![120.0],
+                    tg_samples: vec![15.0],
+                    repetitions: 1,
+                    n_prompt: 128,
+                    n_gen: 64,
+                    warmup_discarded: false,
+                    elapsed_ms: 5,
+                    throttling_detected: false,
+                    build_number: Some(13091),
+                    build_commit: None,
+                    backends: Some("CPU".to_owned()),
+                })
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let io_lock = Mutex::new(());
+        let caps = BenchCapabilities::from_help(
+            "  -t, --threads N\n",
+            Some("b13091".to_owned()),
+            vec!["CPU".to_owned()],
+        );
+        let runner = ClearDuringBenchRunner {
+            caps,
+            io_lock: &io_lock,
+            cache_path: &cache_path,
+            cleared: AtomicBool::new(false),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 30,
+                ..TunerOptions::default()
+            },
+            cache_path: Some(cache_path.clone()),
+            checkpoint_path: Some(cp_path),
+        };
+        let TunerOutcome::Completed(_) =
+            run_autotune_with_io_lock(&input, &runner, Some(&io_lock), |_| {})
+                .expect("run with io lock")
+        else {
+            panic!("expected completion");
+        };
+
+        let (final_store, warn) = BenchCacheStore::load_or_quarantine(&cache_path);
+        assert!(warn.is_none(), "unexpected cache warning: {warn:?}");
+        assert!(
+            final_store.find(&stale_key).is_none(),
+            "stale cache entry cleared mid-run must not be reintroduced"
+        );
+        assert_eq!(final_store.entries.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
