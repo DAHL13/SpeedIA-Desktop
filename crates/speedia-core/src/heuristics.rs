@@ -100,6 +100,10 @@ fn supports_param(param_id: &str, supported_flags: Option<&SupportedFlags>) -> b
 }
 
 /// Computes an initial [`EngineConfig`] and optional [`MemoryPlan`] following Section 6.6 heuristics.
+///
+/// Enforces the `param_catalog.json` minimum `ctx_size` (`128`) whenever `model.metadata.context_length >= 128`.
+/// For tiny models with `context_length < 128`, `config.ctx_size` is left as `None` (omitting `-c`)
+/// so `llama-server` uses the model's native trained context while `EngineConfig::validate()` stays valid.
 pub fn suggest_config(
     hardware: &HardwareFingerprint,
     model: Option<&ModelInfo>,
@@ -171,7 +175,13 @@ pub fn suggest_config(
         }
     };
 
-    let (ctx_size, plan, gpu_layers, no_mmap, mlock, cpu_moe) = if let Some(model_info) = model {
+    // Minimum `-c` accepted by `param_catalog.json` and `EngineConfig::validate()`.
+    const MIN_CATALOG_CTX_SIZE: u32 = 128;
+
+    let (ctx_size, batch_ctx_bound, plan, gpu_layers, no_mmap, mlock, cpu_moe) = if let Some(
+        model_info,
+    ) = model
+    {
         let model_max_ctx = model_info.metadata.context_length.max(1);
         let probe_plan = plan_memory(
             hardware,
@@ -183,7 +193,32 @@ pub fn suggest_config(
             },
         );
 
-        let chosen_ctx = if probe_plan.max_context_tokens == 0 {
+        let (chosen_ctx_opt, chosen_plan_ctx) = if model_max_ctx < MIN_CATALOG_CTX_SIZE {
+            // Keep `ctx_size = None` so tiny models (<128 tokens) rely on their trained
+            // default instead of violating the catalog minimum of 128.
+            if probe_plan.max_context_tokens == 0 {
+                notes.push(HeuristicNote {
+                        code: HeuristicNoteCode::ModelDoesNotFit,
+                        message:
+                            "Model exceeds the 90% safe memory budget; using a minimal fallback context."
+                                .to_owned(),
+                    });
+                (None, model_max_ctx)
+            } else {
+                if model_max_ctx < goal_ctx_cap {
+                    notes.push(HeuristicNote {
+                        code: HeuristicNoteCode::ContextCappedByModel,
+                        message: format!(
+                            "Context capped at the model's trained limit ({model_max_ctx} tokens)."
+                        ),
+                    });
+                }
+                (
+                    None,
+                    model_max_ctx.min(probe_plan.max_context_tokens).max(1),
+                )
+            }
+        } else if probe_plan.max_context_tokens == 0 {
             notes.push(HeuristicNote {
                 code: HeuristicNoteCode::ModelDoesNotFit,
                 message:
@@ -195,11 +230,13 @@ pub fn suggest_config(
                 OptimizationGoal::LongContext => 4096,
                 OptimizationGoal::Lightweight => 1024,
             };
-            model_max_ctx.min(fallback)
+            let ctx = model_max_ctx.min(fallback).max(MIN_CATALOG_CTX_SIZE);
+            (Some(ctx), ctx)
         } else {
             let capped = model_max_ctx
                 .min(probe_plan.max_context_tokens)
                 .min(goal_ctx_cap);
+            let ctx = capped.max(MIN_CATALOG_CTX_SIZE);
             if model_max_ctx < goal_ctx_cap && capped == model_max_ctx {
                 notes.push(HeuristicNote {
                     code: HeuristicNoteCode::ContextCappedByModel,
@@ -213,19 +250,18 @@ pub fn suggest_config(
                 notes.push(HeuristicNote {
                     code: HeuristicNoteCode::ContextCappedByPlanner,
                     message: format!(
-                        "Context capped at {} tokens to fit safely in available memory.",
-                        probe_plan.max_context_tokens
+                        "Context capped at {ctx} tokens to fit safely in available memory.",
                     ),
                 });
             }
-            capped.max(1)
+            (Some(ctx), ctx)
         };
 
         let final_plan = plan_memory(
             hardware,
             model_info,
             &PlanRequest {
-                target_ctx: Some(chosen_ctx),
+                target_ctx: Some(chosen_plan_ctx),
                 kv_cache_type: kv_type,
                 goal: Some(goal),
             },
@@ -243,10 +279,10 @@ pub fn suggest_config(
                     (true, true)
                 } else {
                     notes.push(HeuristicNote {
-                        code: HeuristicNoteCode::MemoryLockSkippedTight,
-                        message: "Skipped --no-mmap and --mlock because required RAM exceeds 70% of available RAM (headroom below 30%)."
-                            .to_owned(),
-                    });
+                            code: HeuristicNoteCode::MemoryLockSkippedTight,
+                            message: "Skipped --no-mmap and --mlock because required RAM exceeds 70% of available RAM (headroom below 30%)."
+                                .to_owned(),
+                        });
                     (false, false)
                 }
             }
@@ -263,7 +299,8 @@ pub fn suggest_config(
 
         let gpu_layers = final_plan.recommendations.suggested_gpu_layers;
         (
-            chosen_ctx,
+            chosen_ctx_opt,
+            chosen_plan_ctx,
             Some(final_plan),
             gpu_layers,
             no_mmap,
@@ -271,13 +308,30 @@ pub fn suggest_config(
             cpu_moe,
         )
     } else {
-        (fallback_ctx_no_model, None, None, false, false, false)
+        (
+            Some(fallback_ctx_no_model),
+            fallback_ctx_no_model,
+            None,
+            None,
+            false,
+            false,
+            false,
+        )
     };
 
     let (batch_size, ubatch_size) = match goal {
-        OptimizationGoal::Fast => (Some(2048.min(ctx_size)), Some(512.min(ctx_size))),
-        OptimizationGoal::LongContext => (Some(1024.min(ctx_size)), Some(512.min(ctx_size))),
-        OptimizationGoal::Lightweight => (Some(512.min(ctx_size)), Some(256.min(ctx_size))),
+        OptimizationGoal::Fast => (
+            Some(2048.min(batch_ctx_bound)),
+            Some(512.min(batch_ctx_bound)),
+        ),
+        OptimizationGoal::LongContext => (
+            Some(1024.min(batch_ctx_bound)),
+            Some(512.min(batch_ctx_bound)),
+        ),
+        OptimizationGoal::Lightweight => (
+            Some(512.min(batch_ctx_bound)),
+            Some(256.min(batch_ctx_bound)),
+        ),
     };
 
     let config = EngineConfig {
@@ -287,7 +341,7 @@ pub fn suggest_config(
         port,
         threads: Some(threads),
         gpu_layers,
-        ctx_size: Some(ctx_size),
+        ctx_size,
         batch_size,
         ubatch_size,
         flash_attn,
@@ -525,5 +579,61 @@ mod tests {
             "expected accurate usage/headroom wording, got: {}",
             note.message
         );
+    }
+
+    #[test]
+    fn tiny_context_and_minimal_memory_profiles_always_pass_validation_and_build_command() {
+        use crate::engine_config::build_command;
+        use crate::profile::resolve_builtin_profiles;
+
+        let roomy_hw = sample_hardware(16, PowerState::Ac, None);
+        let tiny_ctx_model = sample_model(1, 64, None);
+        let tiny_profiles =
+            resolve_builtin_profiles(&roomy_hw, Some(&tiny_ctx_model), None, "127.0.0.1", 8080);
+        for resolved in &tiny_profiles {
+            resolved
+                .profile
+                .config
+                .validate()
+                .expect("tiny context_length (<128) builtin profile must pass validate()");
+            build_command("llama-server.exe", &resolved.profile.config, None)
+                .expect("tiny context_length (<128) builtin profile must build command");
+        }
+
+        // Minimal memory where planner `max_context_tokens` falls strictly inside 1..128.
+        let min_hw = sample_hardware(4, PowerState::Ac, None);
+        let mut tight_model = sample_model(3, 8192, None);
+        tight_model.file_size_bytes = 3_215_000_000; // leaves ~47 tokens of KV headroom (< 128)
+        let check_plan = plan_memory(
+            &min_hw,
+            &tight_model,
+            &PlanRequest {
+                target_ctx: Some(8192),
+                kv_cache_type: KvCacheType::F16,
+                goal: Some(OptimizationGoal::Fast),
+            },
+        );
+        assert!(
+            (1..128).contains(&check_plan.max_context_tokens),
+            "expected test setup max_context_tokens in 1..128, got {}",
+            check_plan.max_context_tokens
+        );
+
+        let tight_profiles =
+            resolve_builtin_profiles(&min_hw, Some(&tight_model), None, "127.0.0.1", 8080);
+        for resolved in &tight_profiles {
+            resolved
+                .profile
+                .config
+                .validate()
+                .expect("minimal-memory builtin profile must pass validate()");
+            assert!(
+                resolved.profile.config.ctx_size.is_some_and(|c| c >= 128),
+                "minimal-memory profile for model_max_ctx >= 128 must enforce ctx_size >= 128, got {:?}",
+                resolved.profile.config.ctx_size
+            );
+            build_command("llama-server.exe", &resolved.profile.config, None)
+                .expect("minimal-memory builtin profile must build command");
+        }
     }
 }

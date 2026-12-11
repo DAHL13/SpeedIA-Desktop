@@ -3939,4 +3939,68 @@ fn main() {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn preview_engine_command_succeeds_for_tiny_context_and_minimal_memory_builtin_profiles() {
+        let root = std::env::temp_dir().join(format!("speedia_v06_preview_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let mut hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
+        hw.ram.total_bytes = speedia_core::hardware::Detected::known(8 * 1024 * 1024 * 1024);
+        hw.ram.available_bytes = speedia_core::hardware::Detected::known(4 * 1024 * 1024 * 1024);
+
+        let tiny_model = speedia_core::gguf::ModelInfo {
+            schema: speedia_core::gguf::MODEL_SCHEMA_V1.to_owned(),
+            path: "demo_tiny.gguf".to_owned(),
+            file_size_bytes: 512 * 1024 * 1024,
+            fast_hash: "tiny123".to_owned(),
+            metadata: speedia_core::gguf::GgufMetadata {
+                version: 3,
+                tensor_count: 10,
+                metadata_kv_count: 5,
+                architecture: "llama".to_owned(),
+                name: Some("TinyCtx".to_owned()),
+                file_type: Some(15),
+                quantization: speedia_core::gguf::QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 32,
+                n_embd: 4096,
+                n_head: 32,
+                n_head_kv: 8,
+                key_length: Some(128),
+                value_length: Some(128),
+                context_length: 64,
+                sliding_window: None,
+                expert_count: None,
+                expert_used_count: None,
+                split_count: None,
+                split_no: None,
+            },
+            split_files_found: None,
+            split_files_missing: None,
+        };
+        let mut tight_model = tiny_model.clone();
+        tight_model.file_size_bytes = 3_215_000_000;
+        tight_model.metadata.context_length = 8192;
+
+        for model in [&tiny_model, &tight_model] {
+            for resolved in resolve_builtin_profiles(&hw, Some(model), None, "127.0.0.1", 8080) {
+                resolved
+                    .profile
+                    .config
+                    .validate()
+                    .expect("builtin profile config validates");
+                preview_command_for_state(&state, None, &resolved.profile.config)
+                    .expect("preview_command_for_state succeeds");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
