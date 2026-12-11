@@ -48,6 +48,26 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | `H3-13` | Media | 3 | Corregido | `fbf9167` | Cubiertas las brechas críticas de pruebas en Rust y UI: en `gguf.rs` (GGUF v2, todos los tipos escalares y arrays 0..12, UTF-8 inválido, `MAX_KV_COUNT`/`MAX_STRING_LEN`/`MAX_ARRAY_LEN`, tipo desconocido y `from_filename_hint`), en `planner.rs` (RAM desconocida/0, `sliding_window`, `FitsTight` y `compare_kv_estimate` en extremos — corrigiendo además el caso `reported_bytes == 0` con `estimated_bytes > 0` que devolvía `within_tolerance = true`), en `tuner.rs` (frontera exacta +2.9 % vs +3.0 %, bisección OOM en Step 2 y agotamiento de presupuesto), pruebas E2E del binario `speedia-cli` (`info`, `detect --json`, `plan --json`, `system status --json`, `profile list --json`) y pruebas DOM de componentes React (`@testing-library/react` + `@testing-library/jest-dom` + `jsdom`, 0 vulnerabilidades `npm audit`) para `SimpleModePanel`, `AdvancedParamsPanel`, `TunerPanel` y `SystemSafetyPanel`. |
 | `H3-11` | Informativa | 3 | Corregido | `0417c25` | Re-verificados todos los bloques `unsafe` del workspace (sin UB ni problemas de memoria/COM; todos con comentarios `SAFETY:`); aplicadas las mejoras menores de higiene: bucle DXGI acotado (`0..64`) distinguiendo `DXGI_ERROR_NOT_FOUND` en `windows.rs`, tamaños de estructura Win32 comprobados en compilación (`const JOB_LIMIT_INFO_SIZE` y `THREAD_ENTRY_SIZE`) en `job_object.rs`, y bloqueo resistente a envenenamiento (`lock_env()`) en `bench_integration.rs` (actualizando además su aserción de caché para confirmar aislamiento por `goal` de `H3-07`). |
 
+## Fase 4 (verificación)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `V-01` | Alta | `H3-06` / `H3-07` | Corregido | *(este commit)* | Persistido el `TunerCheckpoint` tras `commit_step_best` también cuando `budget_exhausted == true` en los pasos 1..5 y en la rama final de `run_autotune`, evitando perder el ganador del paso al reanudar. |
+| `V-02` | Media | `H-03` | Pendiente |  |  |
+| `V-03` | Media | `H3-09` | Pendiente |  |  |
+| `V-04` | Media | `H3-07` | Pendiente |  |  |
+| `V-05` | Media | `H3-06` | Pendiente |  |  |
+| `V-06` | Media | `H-01` | Pendiente |  |  |
+| `V-07` | Media | `H3-14` | Pendiente |  |  |
+| `V-08` | Media | `H2-09` / `H2-11` | Pendiente |  |  |
+| `V-09` | Baja | `H-11` / `H3-15` | Pendiente |  |  |
+| `V-10` | Baja | `H3-08` | Pendiente |  |  |
+| `V-11` | Baja | `H2-05` | Pendiente |  |  |
+| `V-12` | Baja | `H2-01` | Pendiente |  |  |
+| `V-13` | Baja | `H2-04` | Pendiente |  |  |
+| `V-14` | Baja | `H3-04` | Pendiente |  |  |
+| `V-15` | Baja | `H3-10` | Pendiente |  |  |
+
 ## Hallazgos de otras fases anotados durante el trabajo
 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.

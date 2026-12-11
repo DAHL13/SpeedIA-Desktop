@@ -2158,8 +2158,8 @@ where
         );
         if !budget_exhausted {
             cp.current_step_index = 2;
-            save_cp(&mut cp);
         }
+        save_cp(&mut cp);
     }
 
     // Step 2: GPU Layers (0, half, max_fitting) with persisted last_ok_ngl, OOM ceiling & bisection
@@ -2316,8 +2316,8 @@ where
         );
         if !budget_exhausted {
             cp.current_step_index = 3;
-            save_cp(&mut cp);
         }
+        save_cp(&mut cp);
     }
 
     // Step 3: Batch (-b) and Ubatch (-ub)
@@ -2445,8 +2445,8 @@ where
 
         if !budget_exhausted {
             cp.current_step_index = 4;
-            save_cp(&mut cp);
         }
+        save_cp(&mut cp);
     }
 
     // Step 4: Flash Attention (On vs Off)
@@ -2497,7 +2497,10 @@ where
                 cp.current_step_index = 5;
                 save_cp(&mut cp);
             }
-            RunTrialAction::BudgetExhausted => budget_exhausted = true,
+            RunTrialAction::BudgetExhausted => {
+                budget_exhausted = true;
+                save_cp(&mut cp);
+            }
             RunTrialAction::Cancelled => {
                 save_cp(&mut cp);
                 return Ok(TunerOutcome::Cancelled {
@@ -2557,7 +2560,10 @@ where
                 cp.current_step_index = 6;
                 save_cp(&mut cp);
             }
-            RunTrialAction::BudgetExhausted => budget_exhausted = true,
+            RunTrialAction::BudgetExhausted => {
+                budget_exhausted = true;
+                save_cp(&mut cp);
+            }
             RunTrialAction::Cancelled => {
                 save_cp(&mut cp);
                 return Ok(TunerOutcome::Cancelled {
@@ -2685,6 +2691,8 @@ where
         if let Some(cp_path) = input.checkpoint_path.as_deref() {
             let _ = TunerCheckpoint::remove_file(cp_path);
         }
+    } else {
+        save_cp(&mut cp);
     }
 
     on_progress(TunerProgressEvent {
@@ -4662,5 +4670,192 @@ usage: llama-bench.exe [options]
             "expected time budget warning, got: {:?}",
             rep_budget.warnings
         );
+    }
+
+    #[test]
+    fn budget_exhaustion_persists_step_winner_for_resume() {
+        use std::sync::{Mutex, atomic::AtomicUsize};
+
+        struct FnBenchRunner<F> {
+            caps: BenchCapabilities,
+            calls: AtomicUsize,
+            handler: F,
+        }
+        impl<F> FnBenchRunner<F>
+        where
+            F: Fn(&BenchRunParams, usize) -> Result<BenchMeasurement, BenchFailureKind>,
+        {
+            fn new(caps: BenchCapabilities, handler: F) -> Self {
+                Self {
+                    caps,
+                    calls: AtomicUsize::new(0),
+                    handler,
+                }
+            }
+        }
+        impl<F> BenchRunner for FnBenchRunner<F>
+        where
+            F: Fn(&BenchRunParams, usize) -> Result<BenchMeasurement, BenchFailureKind>,
+        {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                (self.handler)(params, call)
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_tuner_budget_winner_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cp_path = dir.join("tuner_checkpoint.json");
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            "  -t, --threads N\n  -ngl, --n-gpu-layers N\n  -b, --batch-size N\n  -ub, --ubatch-size N\n  -fa, --flash-attn 0|1\n  -ctk, --cache-type-k TYPE\n  -ctv, --cache-type-v TYPE\n",
+            Some("b13091".to_owned()),
+            vec!["Vulkan".to_owned()],
+        );
+        let make_meas = |tg: f64, pp: f64| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp],
+            tg_samples: vec![tg],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: false,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("Vulkan".to_owned()),
+        };
+
+        let baseline_t = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        )
+        .config
+        .threads
+        .unwrap_or(6);
+        let non_base_threads: Vec<u32> = thread_candidates(&hw)
+            .into_iter()
+            .filter(|&t| t != baseline_t)
+            .collect();
+        let winner_t = non_base_threads[0];
+        let timeout_t = non_base_threads[1];
+
+        let runner1 = FnBenchRunner::new(caps.clone(), move |p, _| {
+            if p.threads == Some(winner_t) {
+                Ok(make_meas(15.0, 120.0))
+            } else if p.threads == Some(timeout_t) {
+                std::thread::sleep(Duration::from_millis(5_050));
+                Err(BenchFailureKind::Timeout)
+            } else {
+                Ok(make_meas(10.0, 100.0))
+            }
+        });
+        let input1 = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 5,
+                ..TunerOptions::default()
+            },
+            cache_path: None,
+            checkpoint_path: Some(cp_path.clone()),
+        };
+        let TunerOutcome::Completed(rep1) =
+            run_autotune(&input1, &runner1, |_| {}).expect("first run with budget exhaustion")
+        else {
+            panic!("expected completion on budget exhaustion");
+        };
+        assert!(rep1.budget_exhausted);
+        assert_eq!(rep1.chosen_config.threads, Some(winner_t));
+
+        let (saved_cp, warn) = TunerCheckpoint::load_or_quarantine(&cp_path);
+        assert!(warn.is_none(), "unexpected checkpoint warning: {warn:?}");
+        let saved_cp = saved_cp.expect("checkpoint should remain on budget exhaustion");
+        assert_eq!(
+            saved_cp
+                .current_best_config
+                .as_ref()
+                .and_then(|c| c.threads),
+            Some(winner_t),
+            "checkpoint on disk must persist the Step 1 winner when budget exhausts"
+        );
+
+        let winner_trial_cfg = rep1
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::Threads && t.config.threads == Some(winner_t))
+            .expect("winner trial recorded")
+            .config
+            .clone();
+        let winner_params = BenchRunParams::from_config_with_layers(
+            &winner_trial_cfg,
+            &BenchWorkload::for_hardware(&hw, &input1.options),
+            Some(model.metadata.n_layer),
+        );
+
+        let seen_params = Mutex::new(Vec::new());
+        let runner2 = FnBenchRunner::new(caps, |p, _| {
+            seen_params
+                .lock()
+                .expect("seen_params lock")
+                .push(p.clone());
+            Ok(make_meas(10.0, 100.0))
+        });
+        let input2 = TunerInput {
+            options: TunerOptions {
+                resume: true,
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            ..input1
+        };
+        let TunerOutcome::Completed(rep2) =
+            run_autotune(&input2, &runner2, |_| {}).expect("resumed run")
+        else {
+            panic!("expected resumed completion");
+        };
+        assert!(
+            !seen_params
+                .lock()
+                .expect("seen_params lock")
+                .contains(&winner_params),
+            "winner candidate from previous run should not be re-benchmarked on resume"
+        );
+        assert_eq!(
+            rep2.chosen_config.threads,
+            Some(winner_t),
+            "resumed report must retain the Step 1 winner"
+        );
+        assert!(
+            (rep2.chosen_tg_tps - 15.0).abs() < 1e-6,
+            "expected winning tg=15.0 to survive resume, got {}",
+            rep2.chosen_tg_tps
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
