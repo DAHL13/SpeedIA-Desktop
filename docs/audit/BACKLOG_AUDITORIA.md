@@ -15,6 +15,7 @@ Hallazgos de severidad baja o informativa que la verificación final (`AUDITORIA
 | `H2-11` | `THIRD_PARTY_LICENSES.txt` omite avisos de copyright individuales de algunos crates BSD/ISC/Zlib/MIT; migrar `tar` cuando exista `0.4.47`; revisar `rustls::crypto::ring` | `THIRD_PARTY_LICENSES.txt`; `Cargo.lock` |
 | `H3-10` | iGPUs recientes sin coincidencia DXGI (por ejemplo, Intel Arc o Radeon 8060S) se clasifican como `Dedicated` por VRAM | `hardware.rs` 391-435 y 608-616; `windows.rs` 766-835 |
 | `H3-06` | `config_bench_signature` omite `ctx_size`; `find_max_context` ignora `forced_gpu_layers` | `tuner.rs` 2810, 3131-3149; `planner.rs` 281-291 |
+| `H3-04` (residual) | Para modelos MoE con RAM libre en la franja de ~25.5 a 29 GiB, el planificador recomienda `--cpu-moe` pero deja `plan.{fits,status,ram,vram}` calculados con el reparto sin `--cpu-moe`. No hay prueba que ejercite esa franja (los tests saltan de 20 a 48 GiB). | `crates/speedia-core/src/planner.rs` 293-358, 438-451 |
 
 ## Informativos
 
