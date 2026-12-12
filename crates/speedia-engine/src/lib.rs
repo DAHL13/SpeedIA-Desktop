@@ -13,8 +13,11 @@ pub mod probe;
 pub mod traits;
 
 pub use bench::{
-    BenchBinaryProbe, LlamaBenchDriver, probe_llama_bench, probe_llama_bench_approved,
-    resolve_approved_bench_binary, resolve_bench_binary, run_autotune_with_engine,
+    BenchBinaryProbe, BenchCacheIdentity, BenchCacheQuery, BuiltinProfileResolution,
+    BuiltinProfileResolutionRequest, BuiltinProfileSource, CachedReportLookupResult,
+    LlamaBenchDriver, find_cached_tuner_report_for_paths, probe_llama_bench,
+    probe_llama_bench_approved, resolve_approved_bench_binary, resolve_bench_binary,
+    resolve_bench_cache_identity, resolve_builtin_profiles_with_cache, run_autotune_with_engine,
     run_autotune_with_engine_and_io_lock,
 };
 pub use discovery::{

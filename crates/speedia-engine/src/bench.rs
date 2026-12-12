@@ -10,16 +10,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use speedia_core::CoreError;
 use speedia_core::engine_config::{SupportedFlags, parse_llama_version};
 use speedia_core::gguf::ModelInfo;
 use speedia_core::hardware::{HardwareFingerprint, parse_llama_list_devices};
+use speedia_core::profile::{ResolvedProfile, resolve_builtin_profiles};
 use speedia_core::tuner::{
-    BenchCapabilities, BenchFailureKind, BenchMeasurement, BenchRunParams, BenchRunner,
-    DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TIME_BUDGET_SECS, TunerInput, TunerOptions, TunerOutcome,
-    TunerProgressEvent, build_llama_bench_args, is_oom_output, parse_llama_bench_json,
-    run_autotune_with_io_lock,
+    BenchCacheKey, BenchCacheStore, BenchCapabilities, BenchFailureKind, BenchMeasurement,
+    BenchRunParams, BenchRunner, BenchWorkload, DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TIME_BUDGET_SECS,
+    TunerInput, TunerOptions, TunerOutcome, TunerProgressEvent, TunerReport,
+    build_llama_bench_args, hydrate_builtin_profiles_from_report, is_oom_output,
+    parse_llama_bench_json, run_autotune_with_io_lock,
 };
+use speedia_core::{CoreError, OptimizationGoal};
 
 use speedia_platform::InstanceLock;
 
@@ -30,13 +32,251 @@ use crate::discovery::{
 };
 use crate::job_object::ProcessJobGuard;
 use crate::paths::SpeediaPaths;
-use crate::probe::{DEFAULT_PROBE_TIMEOUT, configure_background_command, run_probe_command};
+use crate::probe::{
+    DEFAULT_PROBE_TIMEOUT, EngineProbeResult, configure_background_command, run_probe_command,
+};
 
 /// Probe summary for a discovered `llama-bench` executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchBinaryProbe {
     pub binary_path: PathBuf,
     pub capabilities: BenchCapabilities,
+}
+
+/// Engine version and backend metadata used to key `bench_cache.json` and `tuner_checkpoint.json`.
+///
+/// Matches `run_autotune_with_engine` (V-04): prefers probed `llama-bench` metadata and falls
+/// back to `llama-server` probe metadata only when no approved `llama-bench` binary exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BenchCacheIdentity {
+    pub engine_version: Option<String>,
+    pub engine_backends: Vec<String>,
+}
+
+impl BenchCacheIdentity {
+    /// Builds cache identity from `llama-bench` probe metadata when available,
+    /// falling back to `llama-server` probe metadata otherwise.
+    pub fn from_probes(
+        bench_probe: Option<&BenchBinaryProbe>,
+        server_probe: Option<&EngineProbeResult>,
+    ) -> Self {
+        if let Some(bp) = bench_probe {
+            Self {
+                engine_version: bp.capabilities.version.clone(),
+                engine_backends: bp.capabilities.backends.clone(),
+            }
+        } else {
+            Self {
+                engine_version: server_probe.and_then(|p| p.version.clone()),
+                engine_backends: server_probe.map(|p| p.backends.clone()).unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// Resolves [`BenchCacheIdentity`] for `paths`, probing an approved `llama-bench` binary
+/// (matching `run_autotune_with_engine`) and falling back to `server_probe` when unavailable.
+pub fn resolve_bench_cache_identity(
+    paths: &SpeediaPaths,
+    explicit_server_or_bench: Option<&Path>,
+    server_probe: Option<&EngineProbeResult>,
+) -> BenchCacheIdentity {
+    let bench_probe = resolve_approved_bench_binary(paths, explicit_server_or_bench)
+        .ok()
+        .and_then(|approved| probe_llama_bench_approved(&approved).ok());
+    BenchCacheIdentity::from_probes(bench_probe.as_ref(), server_probe)
+}
+
+/// Inputs used to query `bench_cache.json` for an environment-compatible autotuner report.
+#[derive(Debug, Clone, Copy)]
+pub struct BenchCacheQuery<'a> {
+    pub paths: &'a SpeediaPaths,
+    pub hardware: &'a HardwareFingerprint,
+    pub model: &'a ModelInfo,
+    pub identity: &'a BenchCacheIdentity,
+    pub allow_kv_quality_loss: bool,
+    pub goal: Option<OptimizationGoal>,
+    pub workload: Option<&'a BenchWorkload>,
+    pub bench_io_lock: Option<&'a Mutex<()>>,
+}
+
+impl<'a> BenchCacheQuery<'a> {
+    /// Creates an environment lookup matching the desktop app (`allow_kv_quality_loss = false`,
+    /// `goal = None`, `workload = None`) while incorporating hardware, power state, and engine identity.
+    pub fn for_environment(
+        paths: &'a SpeediaPaths,
+        hardware: &'a HardwareFingerprint,
+        model: &'a ModelInfo,
+        identity: &'a BenchCacheIdentity,
+        bench_io_lock: Option<&'a Mutex<()>>,
+    ) -> Self {
+        Self {
+            paths,
+            hardware,
+            model,
+            identity,
+            allow_kv_quality_loss: false,
+            goal: None,
+            workload: None,
+            bench_io_lock,
+        }
+    }
+
+    /// Builds the [`BenchCacheKey`] incorporating model, quantization, engine version, backends,
+    /// hardware hash, power state, KV quality-loss policy, goal, and workload signature.
+    pub fn cache_key(&self) -> BenchCacheKey {
+        BenchCacheKey::build_full(
+            self.model,
+            self.identity.engine_version.as_deref(),
+            &self.identity.engine_backends,
+            self.hardware,
+            self.allow_kv_quality_loss,
+            self.goal,
+            self.workload,
+        )
+    }
+}
+
+/// Result of querying `bench_cache.json`.
+#[derive(Debug, Clone)]
+pub struct CachedReportLookupResult {
+    pub report: Option<TunerReport>,
+    pub cache_warning: Option<String>,
+}
+
+/// Loads `bench_cache.json` (quarantining corrupt files and optionally synchronizing on
+/// `query.bench_io_lock`) and returns the latest matching [`TunerReport`] with `from_cache = true`.
+pub fn find_cached_tuner_report_for_paths(query: &BenchCacheQuery<'_>) -> CachedReportLookupResult {
+    let cache_path = query.paths.bench_cache_path();
+    let (store, cache_warning) = match query.bench_io_lock {
+        Some(lock) => {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            BenchCacheStore::load_or_quarantine(&cache_path)
+        }
+        None => BenchCacheStore::load_or_quarantine(&cache_path),
+    };
+    let key = query.cache_key();
+    let report = store.find_for_environment(&key).map(|entry| {
+        let mut rep = entry.report.clone();
+        rep.from_cache = true;
+        rep
+    });
+    CachedReportLookupResult {
+        report,
+        cache_warning,
+    }
+}
+
+/// Provenance of a resolved built-in profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinProfileSource {
+    /// Hydrated from a matching autotuner report in `bench_cache.json`.
+    Cache,
+    /// Computed from cold Section 6.6 heuristics.
+    Heuristic,
+}
+
+/// Grouped inputs for resolving built-in profiles and hydrating them from `bench_cache.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinProfileResolutionRequest<'a> {
+    pub paths: &'a SpeediaPaths,
+    pub hardware: &'a HardwareFingerprint,
+    pub model: Option<&'a ModelInfo>,
+    pub supported_flags: Option<&'a SupportedFlags>,
+    pub cache_identity: &'a BenchCacheIdentity,
+    pub host: &'a str,
+    pub port: u16,
+    pub allow_kv_quality_loss: bool,
+    pub bench_io_lock: Option<&'a Mutex<()>>,
+}
+
+/// Resolved built-in profiles alongside cache-hit provenance and any cache quarantine warning.
+#[derive(Debug, Clone)]
+pub struct BuiltinProfileResolution {
+    pub profiles: Vec<ResolvedProfile>,
+    pub cached_report: Option<TunerReport>,
+    pub hydrated_goals: Vec<OptimizationGoal>,
+    pub cache_warning: Option<String>,
+}
+
+impl BuiltinProfileResolution {
+    /// Returns whether `goal` was hydrated from `bench_cache.json` or resolved from heuristics.
+    pub fn source_for_goal(&self, goal: OptimizationGoal) -> BuiltinProfileSource {
+        if self.hydrated_goals.contains(&goal) {
+            BuiltinProfileSource::Cache
+        } else {
+            BuiltinProfileSource::Heuristic
+        }
+    }
+
+    /// Consumes the resolution and pairs each built-in profile with its cache/heuristic source.
+    pub fn into_profiles_with_source(self) -> Vec<(ResolvedProfile, BuiltinProfileSource)> {
+        let hydrated = self.hydrated_goals;
+        self.profiles
+            .into_iter()
+            .map(|resolved| {
+                let source = if hydrated.contains(&resolved.profile.goal) {
+                    BuiltinProfileSource::Cache
+                } else {
+                    BuiltinProfileSource::Heuristic
+                };
+                (resolved, source)
+            })
+            .collect()
+    }
+}
+
+/// Resolves the three built-in profiles and hydrates any matching entries from `bench_cache.json`.
+///
+/// Shared by both the desktop app (`src-tauri`) and `speedia-cli` so cache key construction,
+/// `config.model_path` binding, and runtime `host`/`port` preservation stay identical.
+pub fn resolve_builtin_profiles_with_cache(
+    request: &BuiltinProfileResolutionRequest<'_>,
+) -> BuiltinProfileResolution {
+    let mut profiles = resolve_builtin_profiles(
+        request.hardware,
+        request.model,
+        request.supported_flags,
+        request.host,
+        request.port,
+    );
+
+    let Some(model_info) = request.model else {
+        return BuiltinProfileResolution {
+            profiles,
+            cached_report: None,
+            hydrated_goals: Vec::new(),
+            cache_warning: None,
+        };
+    };
+
+    let mut query = BenchCacheQuery::for_environment(
+        request.paths,
+        request.hardware,
+        model_info,
+        request.cache_identity,
+        request.bench_io_lock,
+    );
+    query.allow_kv_quality_loss = request.allow_kv_quality_loss;
+
+    let lookup = find_cached_tuner_report_for_paths(&query);
+    let hydrated_goals = lookup.report.as_ref().map_or_else(Vec::new, |report| {
+        hydrate_builtin_profiles_from_report(
+            &mut profiles,
+            report,
+            &model_info.path,
+            request.host,
+            request.port,
+        )
+    });
+
+    BuiltinProfileResolution {
+        profiles,
+        cached_report: lookup.report,
+        hydrated_goals,
+        cache_warning: lookup.cache_warning,
+    }
 }
 
 fn bench_exe_name() -> &'static str {
@@ -682,5 +922,383 @@ mod tests {
         let result = driver.run_bench(&params, Duration::MAX);
         let _ = std::fs::remove_dir_all(&root);
         assert!(matches!(result, Err(BenchFailureKind::Cancelled)));
+    }
+
+    fn sample_hardware_for_cache_tests(
+        power: speedia_core::hardware::PowerState,
+    ) -> HardwareFingerprint {
+        use speedia_core::hardware::{CpuInfo, Detected, HARDWARE_SCHEMA_V1, OsInfo, RamInfo};
+        HardwareFingerprint {
+            schema: HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: CpuInfo {
+                model: Detected::known("Test CPU".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: Detected::known(6),
+                logical_cores: Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned()],
+            },
+            ram: RamInfo {
+                total_bytes: Detected::known(32 * 1024 * 1024 * 1024),
+                available_bytes: Detected::known(24 * 1024 * 1024 * 1024),
+                speed_mts: Detected::known(3200),
+                channels: Detected::known(2),
+                memory_type: Detected::known("DDR4".to_owned()),
+                module_count: Detected::known(2),
+            },
+            gpus: Vec::new(),
+            gpu_detection_note: None,
+            gpu_detection_note_code: None,
+            os: OsInfo {
+                family: "windows".to_owned(),
+                name: Detected::known("Windows 11".to_owned()),
+                version: Detected::known("26300".to_owned()),
+            },
+            power: Detected::known(power),
+        }
+    }
+
+    fn sample_model_for_cache_tests(path: &str) -> ModelInfo {
+        use speedia_core::gguf::{GgufMetadata, MODEL_SCHEMA_V1, QuantizationType};
+        ModelInfo {
+            schema: MODEL_SCHEMA_V1.to_owned(),
+            path: path.to_owned(),
+            file_size_bytes: 12 * 1024 * 1024 * 1024,
+            fast_hash: "deadbeef1234567890".to_owned(),
+            metadata: GgufMetadata {
+                version: 3,
+                tensor_count: 200,
+                metadata_kv_count: 32,
+                architecture: "gpt-oss".to_owned(),
+                name: Some("gpt-oss-20b".to_owned()),
+                file_type: Some(15),
+                quantization: QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 24,
+                n_embd: 2880,
+                n_head: 64,
+                n_head_kv: 8,
+                key_length: Some(64),
+                value_length: Some(64),
+                context_length: 131072,
+                sliding_window: Some(128),
+                expert_count: Some(32),
+                expert_used_count: Some(4),
+                split_no: None,
+                split_count: None,
+            },
+            split_files_found: None,
+            split_files_missing: None,
+        }
+    }
+
+    fn build_cached_report_fixture(
+        key: &BenchCacheKey,
+        hw: &HardwareFingerprint,
+        cached_model: &ModelInfo,
+        gpu_layers: Option<u32>,
+    ) -> TunerReport {
+        use speedia_core::engine_config::EngineConfig;
+        use speedia_core::tuner::{TUNER_REPORT_SCHEMA_V1, generate_three_profiles};
+
+        let mut fast_cfg = EngineConfig::new(cached_model.path.clone());
+        fast_cfg.host = "127.0.0.1".to_owned();
+        fast_cfg.port = 8080;
+        fast_cfg.threads = Some(6);
+        fast_cfg.gpu_layers = gpu_layers;
+        fast_cfg.batch_size = Some(2048);
+        fast_cfg.ubatch_size = Some(512);
+
+        let best_meas = BenchMeasurement {
+            pp_tokens_per_sec: 81.2,
+            tg_tokens_per_sec: 13.7,
+            pp_samples: vec![81.2],
+            tg_samples: vec![13.7],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 1000,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: Some("7c02357ab".to_owned()),
+            backends: Some("vulkan".to_owned()),
+        };
+
+        let profiles = generate_three_profiles(
+            hw,
+            cached_model,
+            None,
+            Some(key.engine_version.as_str()),
+            &fast_cfg,
+            &best_meas,
+            &[],
+        );
+
+        TunerReport {
+            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: key.clone(),
+            cache_key_digest: key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "gpt-oss-20b".to_owned(),
+            quantization: cached_model.metadata.quantization.display_name(),
+            engine_version: Some(key.engine_version.clone()),
+            power_state: hw.power.as_option().copied(),
+            extended_thermal_test: true,
+            throttling_detected: false,
+            elapsed_ms: 1000,
+            baseline_config: fast_cfg.clone(),
+            baseline_pp_tps: 81.8,
+            baseline_tg_tps: 11.2,
+            chosen_config: fast_cfg,
+            chosen_pp_tps: 81.2,
+            chosen_tg_tps: 13.7,
+            tg_improvement_percent: 22.8,
+            pp_improvement_percent: -0.8,
+            heuristic_was_already_best: false,
+            profiles,
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bench_cache_identity_prefers_llama_bench_over_server_probe() {
+        let bench_probe = BenchBinaryProbe {
+            binary_path: PathBuf::from("llama-bench"),
+            capabilities: BenchCapabilities {
+                version: Some("13091 (bench)".to_owned()),
+                backends: vec!["Vulkan".to_owned()],
+                ..BenchCapabilities::default()
+            },
+        };
+        let server_probe = EngineProbeResult {
+            binary_path: PathBuf::from("llama-server"),
+            version: Some("99999 (srv)".to_owned()),
+            backends: vec!["cpu".to_owned()],
+            ..EngineProbeResult::default()
+        };
+
+        let preferred = BenchCacheIdentity::from_probes(Some(&bench_probe), Some(&server_probe));
+        assert_eq!(preferred.engine_version.as_deref(), Some("13091 (bench)"));
+        assert_eq!(preferred.engine_backends, vec!["Vulkan".to_owned()]);
+
+        let fallback = BenchCacheIdentity::from_probes(None, Some(&server_probe));
+        assert_eq!(fallback.engine_version.as_deref(), Some("99999 (srv)"));
+        assert_eq!(fallback.engine_backends, vec!["cpu".to_owned()]);
+    }
+
+    #[test]
+    fn resolve_builtin_profiles_with_cache_hydrates_and_overrides_model_path_and_endpoint() {
+        use speedia_core::hardware::PowerState;
+        let root =
+            std::env::temp_dir().join(format!("speedia_engine_hydrate_hit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let hw = sample_hardware_for_cache_tests(PowerState::Ac);
+        let cached_model = sample_model_for_cache_tests(r"C:\OldLocation\gpt-oss-20b.gguf");
+        let current_model = sample_model_for_cache_tests(r"D:\CurrentLocation\gpt-oss-20b.gguf");
+        let identity = BenchCacheIdentity {
+            engine_version: Some("1.1.1-dev (build 13091, commit 7c02357ab)".to_owned()),
+            engine_backends: vec!["Vulkan".to_owned()],
+        };
+        let workload = BenchWorkload {
+            n_prompt: 512,
+            n_gen: 128,
+            repetitions: 3,
+            extended_for_throttling: true,
+        };
+        let cache_key = BenchCacheKey::build_full(
+            &cached_model,
+            identity.engine_version.as_deref(),
+            &identity.engine_backends,
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            Some(&workload),
+        );
+        let report = build_cached_report_fixture(&cache_key, &hw, &cached_model, Some(0));
+        let mut store = BenchCacheStore::new();
+        store.upsert(cache_key, report);
+        store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save cache");
+
+        let resolution = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &paths,
+            hardware: &hw,
+            model: Some(&current_model),
+            supported_flags: None,
+            cache_identity: &identity,
+            host: "127.0.0.1",
+            port: 9091,
+            allow_kv_quality_loss: false,
+            bench_io_lock: None,
+        });
+
+        assert!(resolution.cache_warning.is_none());
+        assert_eq!(
+            resolution.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Cache
+        );
+        assert_eq!(
+            resolution.source_for_goal(OptimizationGoal::LongContext),
+            BuiltinProfileSource::Cache
+        );
+
+        let fast = resolution
+            .profiles
+            .iter()
+            .find(|r| r.profile.goal == OptimizationGoal::Fast)
+            .expect("fast profile");
+        assert_eq!(fast.profile.config.gpu_layers, Some(0));
+        assert_eq!(fast.profile.config.model_path, current_model.path);
+        assert_eq!(fast.profile.config.host, "127.0.0.1");
+        assert_eq!(fast.profile.config.port, 9091);
+        assert!(fast.profile.bench_result.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_builtin_profiles_with_cache_falls_back_to_heuristic_on_mismatch() {
+        use speedia_core::hardware::PowerState;
+        let root = std::env::temp_dir().join(format!(
+            "speedia_engine_hydrate_miss_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let hw_ac = sample_hardware_for_cache_tests(PowerState::Ac);
+        let hw_battery = sample_hardware_for_cache_tests(PowerState::Battery);
+        let model = sample_model_for_cache_tests(r"C:\Modelos\gpt-oss-20b.gguf");
+        let ac_identity = BenchCacheIdentity {
+            engine_version: Some("1.1.1-dev (build 13091)".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        let cache_key = BenchCacheKey::build_full(
+            &model,
+            ac_identity.engine_version.as_deref(),
+            &ac_identity.engine_backends,
+            &hw_ac,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let mut store = BenchCacheStore::new();
+        store.upsert(
+            cache_key.clone(),
+            build_cached_report_fixture(&cache_key, &hw_ac, &model, Some(0)),
+        );
+        store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save cache");
+
+        let heuristic_expected =
+            resolve_builtin_profiles(&hw_battery, Some(&model), None, "127.0.0.1", 8095);
+
+        // 1. Power-state mismatch (Battery vs cached AC) must fall back to heuristics.
+        let power_miss = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &paths,
+            hardware: &hw_battery,
+            model: Some(&model),
+            supported_flags: None,
+            cache_identity: &ac_identity,
+            host: "127.0.0.1",
+            port: 8095,
+            allow_kv_quality_loss: false,
+            bench_io_lock: None,
+        });
+        assert_eq!(
+            power_miss.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Heuristic
+        );
+        assert!(power_miss.cached_report.is_none());
+        assert_eq!(power_miss.profiles, heuristic_expected);
+
+        // 2. Engine version mismatch must fall back to heuristics.
+        let version_identity = BenchCacheIdentity {
+            engine_version: Some("1.2.0 (build 99999)".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        let version_miss = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &paths,
+            hardware: &hw_ac,
+            model: Some(&model),
+            supported_flags: None,
+            cache_identity: &version_identity,
+            host: "127.0.0.1",
+            port: 8095,
+            allow_kv_quality_loss: false,
+            bench_io_lock: None,
+        });
+        assert_eq!(
+            version_miss.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Heuristic
+        );
+        assert!(version_miss.profiles[0].profile.bench_result.is_none());
+
+        // 3. Backend mismatch (cpu vs cached vulkan) must fall back to heuristics.
+        let backend_identity = BenchCacheIdentity {
+            engine_version: ac_identity.engine_version.clone(),
+            engine_backends: vec!["cpu".to_owned()],
+        };
+        let backend_miss = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &paths,
+            hardware: &hw_ac,
+            model: Some(&model),
+            supported_flags: None,
+            cache_identity: &backend_identity,
+            host: "127.0.0.1",
+            port: 8095,
+            allow_kv_quality_loss: false,
+            bench_io_lock: None,
+        });
+        assert_eq!(
+            backend_miss.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Heuristic
+        );
+
+        // 4. KV-loss option mismatch (cached allow_kv_quality_loss=true vs query false) must fall back.
+        let kv_loss_key = BenchCacheKey::build_full(
+            &model,
+            version_identity.engine_version.as_deref(),
+            &version_identity.engine_backends,
+            &hw_ac,
+            true,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        store.upsert(
+            kv_loss_key.clone(),
+            build_cached_report_fixture(&kv_loss_key, &hw_ac, &model, Some(0)),
+        );
+        store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save kv_loss cache");
+        let kv_miss = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &paths,
+            hardware: &hw_ac,
+            model: Some(&model),
+            supported_flags: None,
+            cache_identity: &version_identity,
+            host: "127.0.0.1",
+            port: 8095,
+            allow_kv_quality_loss: false,
+            bench_io_lock: None,
+        });
+        assert_eq!(
+            kv_miss.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Heuristic
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

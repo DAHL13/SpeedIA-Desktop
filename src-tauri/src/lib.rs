@@ -18,7 +18,7 @@ use speedia_core::hardware::HardwareFingerprint;
 use speedia_core::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
 use speedia_core::profile::{
     BUILTIN_PROFILE_LIGHTWEIGHT_ID, PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile,
-    builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id, resolve_builtin_profiles,
+    builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id,
 };
 use speedia_core::restore::{
     ProcessPriority, SafetyWarning, SafetyWarningCode, SystemTuningOptions, now_unix_ms,
@@ -30,15 +30,17 @@ use speedia_core::tuner::{
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
-    AutoRestartConfig, BenchBinaryProbe, DiscoveredEngine, EngineError, EngineManager,
+    AutoRestartConfig, BenchBinaryProbe, BenchCacheIdentity, BenchCacheQuery,
+    BuiltinProfileResolutionRequest, DiscoveredEngine, EngineError, EngineManager,
     EngineProbeResult, EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry,
     LifecycleOptions, LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch,
     TargetOs, accept_installed_engine, discover_engines, discover_llama_binary,
     discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
-    load_settings_or_quarantine, probe_engine_devices, probe_engine_devices_for_paths,
-    probe_llama_bench_approved, resolve_active_server_binary, resolve_approved_bench_binary,
-    resolve_server_binary, run_autotune_with_engine_and_io_lock, save_settings, server_exe_name,
-    validate_asset_name, validate_local_path, validate_release_tag,
+    find_cached_tuner_report_for_paths, load_settings_or_quarantine, probe_engine_devices,
+    probe_engine_devices_for_paths, probe_llama_bench_approved, resolve_active_server_binary,
+    resolve_approved_bench_binary, resolve_builtin_profiles_with_cache, resolve_server_binary,
+    run_autotune_with_engine_and_io_lock, save_settings, server_exe_name, validate_asset_name,
+    validate_local_path, validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -246,15 +248,9 @@ impl AppEngineState {
         &self,
         explicit_server_or_bench: Option<&Path>,
         server_probe: Option<&EngineProbeResult>,
-    ) -> (Option<String>, Vec<String>) {
-        if let Some(bp) = self.probe_bench_cached(explicit_server_or_bench) {
-            (bp.capabilities.version, bp.capabilities.backends)
-        } else {
-            (
-                server_probe.and_then(|p| p.version.clone()),
-                server_probe.map(|p| p.backends.clone()).unwrap_or_default(),
-            )
-        }
+    ) -> BenchCacheIdentity {
+        let bench_probe = self.probe_bench_cached(explicit_server_or_bench);
+        BenchCacheIdentity::from_probes(bench_probe.as_ref(), server_probe)
     }
 }
 
@@ -841,7 +837,7 @@ pub fn build_profile_catalog_for_state(
         .as_deref()
         .and_then(|bin| state.manager.probe_cached(bin).ok());
     let supported_flags = probed.as_ref().map(|p| p.supported_flags.clone());
-    let (engine_version, engine_backends) = state
+    let cache_identity = state
         .resolve_bench_cache_identity(resolved_bin.as_deref().or(binary_path), probed.as_ref());
 
     let hardware = collect_hardware_for_platform(
@@ -850,40 +846,23 @@ pub fn build_profile_catalog_for_state(
         resolved_bin.as_deref(),
     );
 
-    let mut profiles = resolve_builtin_profiles(
-        &hardware,
-        model.as_ref(),
-        supported_flags.as_ref(),
-        &settings.host,
-        settings.port,
-    );
-
-    if let Some(model_info) = model.as_ref()
-        && let Some(cached_report) = find_cached_tuner_report(
-            state,
-            &hardware,
-            model_info,
-            engine_version.as_deref(),
-            &engine_backends,
-        )
-    {
-        for resolved in &mut profiles {
-            if let Some(tuned) = cached_report
-                .profiles
-                .iter()
-                .find(|p| p.profile.goal == resolved.profile.goal)
-            {
-                let mut cfg = tuned.profile.config.clone();
-                cfg.host = settings.host.clone();
-                cfg.port = settings.port;
-                cfg.model_path = model_info.path.clone();
-                resolved.profile.config = cfg;
-                resolved.profile.bench_result = tuned.profile.bench_result.clone();
-                resolved.profile.updated_at_unix_ms = tuned.profile.updated_at_unix_ms;
-                resolved.plan = Some(tuned.plan.clone());
-            }
-        }
+    let builtin_resolution =
+        resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+            paths: &state.paths,
+            hardware: &hardware,
+            model: model.as_ref(),
+            supported_flags: supported_flags.as_ref(),
+            cache_identity: &cache_identity,
+            host: &settings.host,
+            port: settings.port,
+            allow_kv_quality_loss: false,
+            bench_io_lock: Some(&state.bench_io_lock),
+        });
+    if let Some(msg) = builtin_resolution.cache_warning {
+        tracing::warn!("{msg}");
+        state.record_quarantine_notice(msg);
     }
+    let mut profiles = builtin_resolution.profiles;
 
     for custom in &store.custom_profiles {
         let plan = model.as_ref().map(|m| {
@@ -931,35 +910,27 @@ fn resolve_profile_launch_config(
         let model = read_model_info(model_path).map_err(|err| err.to_string())?;
         let probed = state.manager.probe_cached(binary_path).ok();
         let supported = probed.as_ref().map(|p| p.supported_flags.clone());
-        let (engine_version, engine_backends) =
-            state.resolve_bench_cache_identity(Some(binary_path), probed.as_ref());
+        let cache_identity = state.resolve_bench_cache_identity(Some(binary_path), probed.as_ref());
         let hardware =
             collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(binary_path));
-        if let Some(cached_report) = find_cached_tuner_report(
-            state,
-            &hardware,
-            &model,
-            engine_version.as_deref(),
-            &engine_backends,
-        ) && let Some(tuned) = cached_report
-            .profiles
-            .iter()
-            .find(|p| p.profile.goal == goal)
-        {
-            let mut cfg = tuned.profile.config.clone();
-            cfg.host = settings.host;
-            cfg.port = settings.port;
-            cfg.model_path = model_path.to_string_lossy().into_owned();
-            return Ok(cfg);
+        let builtin_resolution =
+            resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+                paths: &state.paths,
+                hardware: &hardware,
+                model: Some(&model),
+                supported_flags: supported.as_ref(),
+                cache_identity: &cache_identity,
+                host: &settings.host,
+                port: settings.port,
+                allow_kv_quality_loss: false,
+                bench_io_lock: Some(&state.bench_io_lock),
+            });
+        if let Some(msg) = builtin_resolution.cache_warning {
+            tracing::warn!("{msg}");
+            state.record_quarantine_notice(msg);
         }
-        let resolved = resolve_builtin_profiles(
-            &hardware,
-            Some(&model),
-            supported.as_ref(),
-            &settings.host,
-            settings.port,
-        );
-        let found = resolved
+        let found = builtin_resolution
+            .profiles
             .into_iter()
             .find(|r| r.profile.goal == goal)
             .ok_or_else(|| "built-in profile could not be resolved".to_owned())?;
@@ -1967,23 +1938,19 @@ async fn launch_with_profile(
             && let Ok(model_info) = read_model_info(&model)
         {
             let probed = temp_state.manager.probe_cached(&bin).ok();
-            let (engine_ver, engine_backends) =
+            let cache_identity =
                 temp_state.resolve_bench_cache_identity(Some(&bin), probed.as_ref());
             let hw = collect_hardware_for_platform(
                 temp_state.platform.as_ref(),
                 &temp_state.paths,
                 Some(&bin),
             );
-            if let Some(report) = find_cached_tuner_report(
-                &temp_state,
-                &hw,
-                &model_info,
-                engine_ver.as_deref(),
-                &engine_backends,
-            ) && let Some(light) = report
-                .profiles
-                .iter()
-                .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            if let Some(report) =
+                find_cached_tuner_report(&temp_state, &hw, &model_info, &cache_identity)
+                && let Some(light) = report
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
                 && light.recommended_priority == ProcessPriority::Normal
             {
                 priority_override = Some(ProcessPriority::Normal);
@@ -2010,27 +1977,21 @@ fn find_cached_tuner_report(
     state: &AppEngineState,
     hardware: &HardwareFingerprint,
     model: &ModelInfo,
-    engine_version: Option<&str>,
-    engine_backends: &[String],
+    identity: &BenchCacheIdentity,
 ) -> Option<TunerReport> {
-    let store = {
-        let _guard = lock_unpoisoned(&state.bench_io_lock);
-        state.load_bench_cache_checked()
-    };
-    let probe_key = BenchCacheKey::build_full(
-        model,
-        engine_version,
-        engine_backends,
+    let query = BenchCacheQuery::for_environment(
+        &state.paths,
         hardware,
-        false,
-        None,
-        None,
+        model,
+        identity,
+        Some(&state.bench_io_lock),
     );
-    store.find_for_environment(&probe_key).map(|e| {
-        let mut rep = e.report.clone();
-        rep.from_cache = true;
-        rep
-    })
+    let lookup = find_cached_tuner_report_for_paths(&query);
+    if let Some(msg) = lookup.cache_warning {
+        tracing::warn!("{msg}");
+        state.record_quarantine_notice(msg);
+    }
+    lookup.report
 }
 
 fn build_tuner_status_snapshot(
@@ -2047,7 +2008,7 @@ fn build_tuner_status_snapshot(
     let probed = resolved_bin
         .as_deref()
         .and_then(|bin| state.manager.probe_cached(bin).ok());
-    let (engine_ver, engine_backends) = state
+    let cache_identity = state
         .resolve_bench_cache_identity(resolved_bin.as_deref().or(binary_path), probed.as_ref());
     let hardware = collect_hardware_for_platform(
         state.platform.as_ref(),
@@ -2063,18 +2024,15 @@ fn build_tuner_status_snapshot(
     let mut compatible_key: Option<BenchCacheKey> = None;
 
     if let Some(m) = model_info.as_ref() {
-        let key = BenchCacheKey::build_full(
-            m,
-            engine_ver.as_deref(),
-            &engine_backends,
+        let query = BenchCacheQuery::for_environment(
+            &state.paths,
             &hardware,
-            false,
-            None,
-            None,
+            m,
+            &cache_identity,
+            Some(&state.bench_io_lock),
         );
-        if let Some(cached) =
-            find_cached_tuner_report(state, &hardware, m, engine_ver.as_deref(), &engine_backends)
-        {
+        let key = query.cache_key();
+        if let Some(cached) = find_cached_tuner_report(state, &hardware, m, &cache_identity) {
             cached_report_available = true;
             if snap.report.is_none() || snap.model_path.as_deref() != Some(m.path.as_str()) {
                 snap.report = Some(cached);
@@ -2166,22 +2124,21 @@ fn resolve_tuner_options_for_start(
             let probed = server_bin
                 .as_deref()
                 .and_then(|bin| state.manager.probe_cached(bin).ok());
-            let (engine_ver, engine_backends) =
+            let cache_identity =
                 state.resolve_bench_cache_identity(server_bin.as_deref(), probed.as_ref());
             let hardware = collect_hardware_for_platform(
                 state.platform.as_ref(),
                 &state.paths,
                 server_bin.as_deref(),
             );
-            let base_key = BenchCacheKey::build_full(
-                &model,
-                engine_ver.as_deref(),
-                &engine_backends,
+            let base_key = BenchCacheQuery::for_environment(
+                &state.paths,
                 &hardware,
-                false,
-                None,
-                None,
-            );
+                &model,
+                &cache_identity,
+                Some(&state.bench_io_lock),
+            )
+            .cache_key();
             let bench_bin = resolve_approved_bench_binary(&state.paths, server_bin.as_deref()).ok();
             if checkpoint_matches_runtime_env(
                 &cp,
@@ -4260,7 +4217,13 @@ fn main() {
         tight_model.metadata.context_length = 8192;
 
         for model in [&tiny_model, &tight_model] {
-            for resolved in resolve_builtin_profiles(&hw, Some(model), None, "127.0.0.1", 8080) {
+            for resolved in speedia_core::profile::resolve_builtin_profiles(
+                &hw,
+                Some(model),
+                None,
+                "127.0.0.1",
+                8080,
+            ) {
                 resolved
                     .profile
                     .config

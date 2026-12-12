@@ -16,9 +16,7 @@ use speedia_core::planner::{
     FitStatus, KvCacheType, KvValidationComparison, MemoryPlan, PlanRequest, compare_kv_estimate,
     parse_llama_kv_cache_log, plan_memory,
 };
-use speedia_core::profile::{
-    Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id, resolve_builtin_profiles,
-};
+use speedia_core::profile::{Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id};
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
 use speedia_core::tuner::{
     DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS, TunerOptions,
@@ -26,12 +24,14 @@ use speedia_core::tuner::{
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
-    AutoRestartConfig, DEFAULT_HOST, DEFAULT_PORT, EngineBackend, EngineManager, EngineStatus,
-    LifecycleOptions, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
-    discover_engines, discover_llama_binary_for_paths, download_and_install_asset,
-    fetch_llama_release_catalog, load_settings_or_quarantine, probe_engine_devices_approved,
-    probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
-    run_autotune_with_engine, select_asset_for_backend,
+    ApprovedEngineBinary, AutoRestartConfig, BenchCacheIdentity, BuiltinProfileResolution,
+    BuiltinProfileResolutionRequest, BuiltinProfileSource, DEFAULT_HOST, DEFAULT_PORT,
+    EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions, SpeediaPaths,
+    TargetArch, TargetOs, accept_installed_engine, discover_engines,
+    discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
+    load_settings_or_quarantine, probe_engine_devices_approved, probe_fit_capability_approved,
+    probe_llama_server_for_paths, resolve_active_server_binary, resolve_bench_cache_identity,
+    resolve_builtin_profiles_with_cache, run_autotune_with_engine, select_asset_for_backend,
 };
 use speedia_platform::{
     InstanceLock, RecoveryReport, SystemGuard, current_platform, detect_hardware,
@@ -442,11 +442,23 @@ fn resolve_cli_paths() -> Result<SpeediaPaths, ExitCode> {
     }
 }
 
-fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {
+fn gather_hardware_for_paths(
+    paths: &SpeediaPaths,
+    engine_bin: Option<&Path>,
+) -> HardwareFingerprint {
     let platform = current_platform();
-    let discovered = SpeediaPaths::resolve()
-        .ok()
-        .and_then(|paths| discover_llama_binary_for_paths(&paths, engine_bin));
+    let discovered = if let Some(explicit) = engine_bin {
+        discover_llama_binary_for_paths(paths, Some(explicit)).or_else(|| {
+            resolve_active_server_binary(paths, Some(explicit))
+                .ok()
+                .and_then(|bin| ApprovedEngineBinary::verify(paths, &bin).ok())
+        })
+    } else {
+        resolve_active_server_binary(paths, None)
+            .ok()
+            .and_then(|bin| ApprovedEngineBinary::verify(paths, &bin).ok())
+            .or_else(|| discover_llama_binary_for_paths(paths, None))
+    };
     let engine_devices =
         discovered
             .as_ref()
@@ -471,6 +483,13 @@ fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {
     }
 
     detect_hardware(platform.as_ref(), engine_devices.as_deref())
+}
+
+fn gather_hardware(engine_bin: Option<&Path>) -> HardwareFingerprint {
+    match SpeediaPaths::resolve() {
+        Ok(paths) => gather_hardware_for_paths(&paths, engine_bin),
+        Err(_) => detect_hardware(current_platform().as_ref(), None),
+    }
 }
 
 fn run_command(cli: Cli) -> ExitCode {
@@ -593,10 +612,83 @@ fn run_command(cli: Cli) -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CliProfileSource {
+    Cache,
+    Heuristic,
+    Custom,
+}
+
+impl CliProfileSource {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Heuristic => "heuristic",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl From<BuiltinProfileSource> for CliProfileSource {
+    fn from(source: BuiltinProfileSource) -> Self {
+        match source {
+            BuiltinProfileSource::Cache => Self::Cache,
+            BuiltinProfileSource::Heuristic => Self::Heuristic,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CliResolvedProfileEntry {
+    #[serde(flatten)]
+    resolved: ResolvedProfile,
+    source: CliProfileSource,
+}
+
 #[derive(Debug, Serialize)]
 struct ProfileListJsonOutput {
     active_profile_id: String,
-    profiles: Vec<ResolvedProfile>,
+    profiles: Vec<CliResolvedProfileEntry>,
+}
+
+struct CliEngineProbeContext {
+    server_probe: Option<EngineProbeResult>,
+    cache_identity: BenchCacheIdentity,
+}
+
+struct CliProfileResolutionContext<'a> {
+    paths: &'a SpeediaPaths,
+    hardware: &'a HardwareFingerprint,
+    model: Option<&'a ModelInfo>,
+    server_probe: Option<&'a EngineProbeResult>,
+    cache_identity: &'a BenchCacheIdentity,
+    host: &'a str,
+    port: u16,
+}
+
+struct ResolvedCliProfile {
+    profile: Profile,
+    source: CliProfileSource,
+}
+
+fn resolve_cli_engine_probe_context(
+    paths: &SpeediaPaths,
+    engine_bin: Option<&Path>,
+) -> CliEngineProbeContext {
+    let resolved_server = resolve_active_server_binary(paths, engine_bin).ok();
+    let server_probe = resolved_server
+        .as_deref()
+        .and_then(|bin| probe_llama_server_for_paths(paths, bin).ok());
+    let cache_identity = resolve_bench_cache_identity(
+        paths,
+        resolved_server.as_deref().or(engine_bin),
+        server_probe.as_ref(),
+    );
+    CliEngineProbeContext {
+        server_probe,
+        cache_identity,
+    }
 }
 
 fn resolve_supported_flags(
@@ -609,21 +701,40 @@ fn resolve_supported_flags(
         .map(|r| r.supported_flags)
 }
 
-fn resolve_profile_config_by_id(
+fn resolve_cli_builtin_profiles(ctx: &CliProfileResolutionContext<'_>) -> BuiltinProfileResolution {
+    let resolution = resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+        paths: ctx.paths,
+        hardware: ctx.hardware,
+        model: ctx.model,
+        supported_flags: ctx.server_probe.map(|p| &p.supported_flags),
+        cache_identity: ctx.cache_identity,
+        host: ctx.host,
+        port: ctx.port,
+        allow_kv_quality_loss: false,
+        bench_io_lock: None,
+    });
+    if let Some(msg) = &resolution.cache_warning {
+        eprintln!("Warning: {msg}");
+    }
+    resolution
+}
+
+fn resolve_profile_by_id(
     store: &ProfileStore,
     id_or_shorthand: &str,
-    hardware: &HardwareFingerprint,
-    model: Option<&ModelInfo>,
-    supported: Option<&SupportedFlags>,
-    host: &str,
-    port: u16,
-) -> Result<Profile, String> {
+    ctx: &CliProfileResolutionContext<'_>,
+) -> Result<ResolvedCliProfile, String> {
     if let Some(goal) = builtin_goal_for_id(id_or_shorthand) {
-        let builtins = resolve_builtin_profiles(hardware, model, supported, host, port);
+        let builtins = resolve_cli_builtin_profiles(ctx);
+        let source = CliProfileSource::from(builtins.source_for_goal(goal));
         return builtins
+            .profiles
             .into_iter()
             .find(|r| r.profile.goal == goal)
-            .map(|r| r.profile)
+            .map(|r| ResolvedCliProfile {
+                profile: r.profile,
+                source,
+            })
             .ok_or_else(|| "built-in profile not found".to_owned());
     }
     store
@@ -631,6 +742,10 @@ fn resolve_profile_config_by_id(
         .iter()
         .find(|p| p.id == id_or_shorthand)
         .cloned()
+        .map(|profile| ResolvedCliProfile {
+            profile,
+            source: CliProfileSource::Custom,
+        })
         .ok_or_else(|| format!("profile '{id_or_shorthand}' not found"))
 }
 
@@ -672,20 +787,34 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                 },
                 None => None,
             };
-            let hardware = gather_hardware(engine_bin.as_deref());
-            let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
-            let mut profiles = resolve_builtin_profiles(
-                &hardware,
-                model_info.as_ref(),
-                supported.as_ref(),
-                &settings.host,
-                settings.port,
-            );
+            let hardware = gather_hardware_for_paths(&paths, engine_bin.as_deref());
+            let probe_ctx = resolve_cli_engine_probe_context(&paths, engine_bin.as_deref());
+            let resolution_ctx = CliProfileResolutionContext {
+                paths: &paths,
+                hardware: &hardware,
+                model: model_info.as_ref(),
+                server_probe: probe_ctx.server_probe.as_ref(),
+                cache_identity: &probe_ctx.cache_identity,
+                host: &settings.host,
+                port: settings.port,
+            };
+            let mut profiles: Vec<CliResolvedProfileEntry> =
+                resolve_cli_builtin_profiles(&resolution_ctx)
+                    .into_profiles_with_source()
+                    .into_iter()
+                    .map(|(resolved, source)| CliResolvedProfileEntry {
+                        resolved,
+                        source: source.into(),
+                    })
+                    .collect();
             for custom in &store.custom_profiles {
-                profiles.push(ResolvedProfile {
-                    profile: custom.clone(),
-                    plan: None,
-                    notes: Vec::new(),
+                profiles.push(CliResolvedProfileEntry {
+                    resolved: ResolvedProfile {
+                        profile: custom.clone(),
+                        plan: None,
+                        notes: Vec::new(),
+                    },
+                    source: CliProfileSource::Custom,
                 });
             }
             let active_profile_id = store.resolve_active_profile_id();
@@ -704,31 +833,34 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
             } else {
                 println!("Active profile: {active_profile_id}");
                 for entry in &profiles {
-                    let marker = if entry.profile.id == active_profile_id {
+                    let marker = if entry.resolved.profile.id == active_profile_id {
                         "*"
                     } else {
                         " "
                     };
-                    let kind = if entry.profile.builtin {
-                        "builtin"
+                    let kind = if entry.resolved.profile.builtin {
+                        format!("builtin, {}", entry.source.as_label())
                     } else {
-                        "custom"
+                        entry.source.as_label().to_owned()
                     };
                     println!(
                         "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}",
-                        entry.profile.id,
-                        entry.profile.name,
+                        entry.resolved.profile.id,
+                        entry.resolved.profile.name,
                         entry
+                            .resolved
                             .profile
                             .config
                             .ctx_size
                             .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
                         entry
+                            .resolved
                             .profile
                             .config
                             .threads
                             .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
                         entry
+                            .resolved
                             .profile
                             .config
                             .gpu_layers
@@ -752,7 +884,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                 }
             };
             let settings = load_cli_settings(&paths);
-            let hardware = gather_hardware(engine_bin.as_deref());
+            let hardware = gather_hardware_for_paths(&paths, engine_bin.as_deref());
             let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
             let result: HeuristicResult = suggest_config(
                 &hardware,
@@ -826,18 +958,19 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                 },
                 None => None,
             };
-            let hardware = gather_hardware(engine_bin.as_deref());
-            let supported = resolve_supported_flags(&paths, engine_bin.as_deref());
-            let profile = match resolve_profile_config_by_id(
-                &store,
-                &id,
-                &hardware,
-                model_info.as_ref(),
-                supported.as_ref(),
-                &settings.host,
-                settings.port,
-            ) {
-                Ok(p) => p,
+            let hardware = gather_hardware_for_paths(&paths, engine_bin.as_deref());
+            let probe_ctx = resolve_cli_engine_probe_context(&paths, engine_bin.as_deref());
+            let resolution_ctx = CliProfileResolutionContext {
+                paths: &paths,
+                hardware: &hardware,
+                model: model_info.as_ref(),
+                server_probe: probe_ctx.server_probe.as_ref(),
+                cache_identity: &probe_ctx.cache_identity,
+                host: &settings.host,
+                port: settings.port,
+            };
+            let profile = match resolve_profile_by_id(&store, &id, &resolution_ctx) {
+                Ok(resolved) => resolved.profile,
                 Err(err) => {
                     eprintln!("Export failed: {err}");
                     return ExitCode::FAILURE;
@@ -1230,6 +1363,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     };
 
     let kv = args.kv_type.map(KvCacheType::from);
+    let mut resolved_profile_info: Option<(String, CliProfileSource)> = None;
     let mut config = if let Some(ref profile_id) = args.profile {
         let store = load_cli_profiles(&paths);
         let model_info = match read_model_info(&args.model) {
@@ -1240,26 +1374,30 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
             }
         };
         let settings = load_cli_settings(&paths);
-        let hardware = gather_hardware(args.engine_bin.as_deref());
-        let supported = probe_llama_server_for_paths(&paths, &binary)
-            .ok()
-            .map(|r| r.supported_flags);
-        let profile = match resolve_profile_config_by_id(
-            &store,
-            profile_id,
-            &hardware,
-            Some(&model_info),
-            supported.as_ref(),
-            args.host.as_deref().unwrap_or(&settings.host),
-            args.port.unwrap_or(settings.port),
-        ) {
+        let hardware = gather_hardware_for_paths(&paths, Some(&binary));
+        let server_probe = probe_llama_server_for_paths(&paths, &binary).ok();
+        let cache_identity =
+            resolve_bench_cache_identity(&paths, Some(&binary), server_probe.as_ref());
+        let resolution_ctx = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hardware,
+            model: Some(&model_info),
+            server_probe: server_probe.as_ref(),
+            cache_identity: &cache_identity,
+            host: args.host.as_deref().unwrap_or(&settings.host),
+            port: args.port.unwrap_or(settings.port),
+        };
+        let resolved = match resolve_profile_by_id(&store, profile_id, &resolution_ctx) {
             Ok(p) => p,
             Err(err) => {
                 eprintln!("Cannot resolve profile '{profile_id}': {err}");
                 return ExitCode::FAILURE;
             }
         };
-        profile.config_for_model(&args.model.to_string_lossy())
+        resolved_profile_info = Some((resolved.profile.id.clone(), resolved.source));
+        resolved
+            .profile
+            .config_for_model(&args.model.to_string_lossy())
     } else {
         let mut base = EngineConfig::new(args.model.to_string_lossy().into_owned());
         base.host = DEFAULT_HOST.to_owned();
@@ -1352,6 +1490,9 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         }
     };
 
+    if let Some((profile_id, source)) = &resolved_profile_info {
+        println!("Profile: {profile_id} (source: {})", source.as_label());
+    }
     println!("Command: {}", format_command_line(&preview.args));
     for omitted in &preview.omitted_flags {
         eprintln!(
@@ -1715,7 +1856,7 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
     };
 
     let settings = load_cli_settings(&paths);
-    let hardware = gather_hardware(args.bench_bin.as_deref());
+    let hardware = gather_hardware_for_paths(&paths, args.bench_bin.as_deref());
     let supported_server_flags = resolve_supported_flags(&paths, args.bench_bin.as_deref());
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -2173,5 +2314,377 @@ mod tests {
             recovery_exit_code(&failed_restore, false),
             ExitCode::FAILURE
         );
+    }
+
+    fn test_hardware(power: PowerState) -> HardwareFingerprint {
+        use speedia_core::hardware::{CpuInfo, HARDWARE_SCHEMA_V1, OsInfo, RamInfo};
+        HardwareFingerprint {
+            schema: HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: CpuInfo {
+                model: Detected::known("CLI Test CPU".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: Detected::known(6),
+                logical_cores: Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned()],
+            },
+            ram: RamInfo {
+                total_bytes: Detected::known(32 * 1024 * 1024 * 1024),
+                available_bytes: Detected::known(24 * 1024 * 1024 * 1024),
+                speed_mts: Detected::known(3200),
+                channels: Detected::known(2),
+                memory_type: Detected::known("DDR4".to_owned()),
+                module_count: Detected::known(2),
+            },
+            gpus: Vec::new(),
+            gpu_detection_note: None,
+            gpu_detection_note_code: None,
+            os: OsInfo {
+                family: "windows".to_owned(),
+                name: Detected::known("Windows 11".to_owned()),
+                version: Detected::known("26300".to_owned()),
+            },
+            power: Detected::known(power),
+        }
+    }
+
+    fn test_model(path: &str) -> ModelInfo {
+        use speedia_core::gguf::{GgufMetadata, MODEL_SCHEMA_V1, QuantizationType};
+        ModelInfo {
+            schema: MODEL_SCHEMA_V1.to_owned(),
+            path: path.to_owned(),
+            file_size_bytes: 12 * 1024 * 1024 * 1024,
+            fast_hash: "cli_test_fast_hash_1234".to_owned(),
+            metadata: GgufMetadata {
+                version: 3,
+                tensor_count: 100,
+                metadata_kv_count: 20,
+                architecture: "gpt-oss".to_owned(),
+                name: Some("gpt-oss-20b".to_owned()),
+                file_type: Some(15),
+                quantization: QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 24,
+                n_embd: 2880,
+                n_head: 64,
+                n_head_kv: 8,
+                key_length: Some(64),
+                value_length: Some(64),
+                context_length: 131072,
+                sliding_window: Some(128),
+                expert_count: Some(32),
+                expert_used_count: Some(4),
+                split_no: None,
+                split_count: None,
+            },
+            split_files_found: None,
+            split_files_missing: None,
+        }
+    }
+
+    fn seed_bench_cache(
+        paths: &SpeediaPaths,
+        hw: &HardwareFingerprint,
+        cached_model: &ModelInfo,
+        identity: &BenchCacheIdentity,
+        allow_kv_quality_loss: bool,
+        gpu_layers: Option<u32>,
+    ) {
+        use speedia_core::tuner::{
+            BenchCacheKey, BenchCacheStore, BenchMeasurement, TUNER_REPORT_SCHEMA_V1,
+            generate_three_profiles,
+        };
+
+        let key = BenchCacheKey::build_full(
+            cached_model,
+            identity.engine_version.as_deref(),
+            &identity.engine_backends,
+            hw,
+            allow_kv_quality_loss,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let mut fast_cfg = EngineConfig::new(cached_model.path.clone());
+        fast_cfg.host = "127.0.0.1".to_owned();
+        fast_cfg.port = 8080;
+        fast_cfg.threads = Some(6);
+        fast_cfg.gpu_layers = gpu_layers;
+        fast_cfg.batch_size = Some(2048);
+        fast_cfg.ubatch_size = Some(512);
+
+        let meas = BenchMeasurement {
+            pp_tokens_per_sec: 81.2,
+            tg_tokens_per_sec: 13.7,
+            pp_samples: vec![81.2],
+            tg_samples: vec![13.7],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 1000,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: None,
+        };
+
+        let profiles = generate_three_profiles(
+            hw,
+            cached_model,
+            None,
+            identity.engine_version.as_deref(),
+            &fast_cfg,
+            &meas,
+            &[],
+        );
+
+        let report = TunerReport {
+            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            cache_key: key.clone(),
+            cache_key_digest: key.digest(),
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "gpt-oss-20b".to_owned(),
+            quantization: cached_model.metadata.quantization.display_name(),
+            engine_version: identity.engine_version.clone(),
+            power_state: hw.power.as_option().copied(),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 1000,
+            baseline_config: fast_cfg.clone(),
+            baseline_pp_tps: 80.0,
+            baseline_tg_tps: 11.0,
+            chosen_config: fast_cfg,
+            chosen_pp_tps: 81.2,
+            chosen_tg_tps: 13.7,
+            tg_improvement_percent: 24.5,
+            pp_improvement_percent: 1.5,
+            heuristic_was_already_best: false,
+            profiles,
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut cache = BenchCacheStore::new();
+        cache.upsert(key, report);
+        cache
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save bench_cache.json");
+    }
+
+    #[test]
+    fn resolve_profile_by_id_hydrates_from_cache_and_preserves_model_and_endpoint() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_cli_hydrate_hit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let hw = test_hardware(PowerState::Ac);
+        let cached_model = test_model(r"C:\OldModels\gpt-oss-20b.gguf");
+        let current_model = test_model(r"C:\Modelos\gpt-oss-20b.gguf");
+        let identity = BenchCacheIdentity {
+            engine_version: Some("1.1.1-dev (build 13091, commit 7c02357ab)".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        seed_bench_cache(&paths, &hw, &cached_model, &identity, false, Some(0));
+
+        let store = ProfileStore::new();
+        let ctx = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hw,
+            model: Some(&current_model),
+            server_probe: None,
+            cache_identity: &identity,
+            host: "127.0.0.1",
+            port: 9095,
+        };
+
+        let resolved_fast =
+            resolve_profile_by_id(&store, "builtin:fast", &ctx).expect("resolve builtin:fast");
+        assert_eq!(resolved_fast.source, CliProfileSource::Cache);
+        assert_eq!(resolved_fast.profile.config.gpu_layers, Some(0));
+        assert_eq!(resolved_fast.profile.config.model_path, current_model.path);
+        assert_eq!(resolved_fast.profile.config.host, "127.0.0.1");
+        assert_eq!(resolved_fast.profile.config.port, 9095);
+        assert!(resolved_fast.profile.bench_result.is_some());
+
+        let resolved_lc = resolve_profile_by_id(&store, "builtin:long_context", &ctx)
+            .expect("resolve builtin:long_context");
+        assert_eq!(resolved_lc.source, CliProfileSource::Cache);
+        assert_eq!(resolved_lc.profile.config.gpu_layers, Some(0));
+        assert_eq!(resolved_lc.profile.config.model_path, current_model.path);
+        assert_eq!(resolved_lc.profile.config.port, 9095);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_profile_by_id_falls_back_to_heuristic_on_cache_mismatch() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_cli_hydrate_miss_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let hw_ac = test_hardware(PowerState::Ac);
+        let hw_battery = test_hardware(PowerState::Battery);
+        let model = test_model(r"C:\Modelos\gpt-oss-20b.gguf");
+        let cached_identity = BenchCacheIdentity {
+            engine_version: Some("1.1.1-dev (build 13091)".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        seed_bench_cache(&paths, &hw_ac, &model, &cached_identity, false, Some(0));
+
+        let store = ProfileStore::new();
+        let expected_heuristic = speedia_core::profile::resolve_builtin_profiles(
+            &hw_battery,
+            Some(&model),
+            None,
+            "127.0.0.1",
+            8090,
+        );
+
+        let ctx_power_miss = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hw_battery,
+            model: Some(&model),
+            server_probe: None,
+            cache_identity: &cached_identity,
+            host: "127.0.0.1",
+            port: 8090,
+        };
+        let resolved = resolve_profile_by_id(&store, "builtin:fast", &ctx_power_miss)
+            .expect("fallback to heuristic on power mismatch");
+        assert_eq!(resolved.source, CliProfileSource::Heuristic);
+        assert!(resolved.profile.bench_result.is_none());
+        assert_eq!(
+            resolved.profile.config,
+            expected_heuristic[0].profile.config
+        );
+        assert_eq!(resolved.profile.config.gpu_layers, None);
+
+        let different_identity = BenchCacheIdentity {
+            engine_version: Some("1.9.0 (build 99999)".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        let ctx_ver_miss = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hw_ac,
+            model: Some(&model),
+            server_probe: None,
+            cache_identity: &different_identity,
+            host: "127.0.0.1",
+            port: 8090,
+        };
+        let resolved_ver = resolve_profile_by_id(&store, "builtin:fast", &ctx_ver_miss)
+            .expect("fallback to heuristic on version mismatch");
+        assert_eq!(resolved_ver.source, CliProfileSource::Heuristic);
+        assert!(resolved_ver.profile.bench_result.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_probe_context_uses_llama_bench_metadata_when_server_diverges() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_cli_v04_divergence_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+
+        let bench_name = if cfg!(target_os = "windows") {
+            "llama-bench.exe"
+        } else {
+            "llama-bench"
+        };
+        let bench_bin = bin_dir.join(bench_name);
+        let fake_bench_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests/fixtures/fake_llama_bench.rs");
+        let bench_status = std::process::Command::new(&rustc)
+            .arg(&fake_bench_src)
+            .arg("-o")
+            .arg(&bench_bin)
+            .status()
+            .expect("compile fake_llama_bench");
+        assert!(bench_status.success(), "rustc failed on fake_llama_bench");
+
+        let server_src = root.join("divergent_server.rs");
+        std::fs::write(
+            &server_src,
+            r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("version: 99999 (divergent-srv)");
+    } else if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: llama-server [options]\n  -t, --threads N\n  -ngl, --gpu-layers N\n  -b, --batch-size N\n  -ub, --ubatch-size N");
+    }
+}
+"#,
+        )
+        .expect("write divergent server");
+        let server_bin = bin_dir.join(speedia_engine::server_exe_name());
+        let server_status = std::process::Command::new(&rustc)
+            .arg(&server_src)
+            .arg("-o")
+            .arg(&server_bin)
+            .status()
+            .expect("compile divergent server");
+        assert!(server_status.success(), "rustc failed on divergent server");
+
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests/fixtures/small_3b_q4_k_m.gguf");
+        let model = read_model_info(&fixture).expect("read fixture model");
+        let hw = test_hardware(PowerState::Ac);
+
+        // Seed cache with llama-bench's metadata ("13091 (fakebench)" / ["Vulkan"]).
+        let bench_identity = BenchCacheIdentity {
+            engine_version: Some("13091 (fakebench)".to_owned()),
+            engine_backends: vec!["Vulkan".to_owned()],
+        };
+        seed_bench_cache(&paths, &hw, &model, &bench_identity, false, Some(0));
+
+        // Probe via CLI helper pointing at the divergent llama-server: must resolve llama-bench metadata.
+        let probe_ctx = resolve_cli_engine_probe_context(&paths, Some(&server_bin));
+        assert_eq!(
+            probe_ctx
+                .server_probe
+                .as_ref()
+                .and_then(|p| p.version.as_deref()),
+            Some("99999 (divergent-srv)")
+        );
+        assert_eq!(
+            probe_ctx.cache_identity.engine_version.as_deref(),
+            Some("13091 (fakebench)")
+        );
+
+        let store = ProfileStore::new();
+        let ctx = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hw,
+            model: Some(&model),
+            server_probe: probe_ctx.server_probe.as_ref(),
+            cache_identity: &probe_ctx.cache_identity,
+            host: "127.0.0.1",
+            port: 8088,
+        };
+        let resolved =
+            resolve_profile_by_id(&store, "builtin:fast", &ctx).expect("resolve hydrated fast");
+        assert_eq!(resolved.source, CliProfileSource::Cache);
+        assert_eq!(resolved.profile.config.gpu_layers, Some(0));
+        assert_eq!(resolved.profile.config.port, 8088);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -22,7 +22,7 @@ use crate::planner::{
 };
 use crate::profile::{
     BENCH_RESULT_SCHEMA_V1, BUILTIN_PROFILE_FAST_ID, BUILTIN_PROFILE_LIGHTWEIGHT_ID,
-    BUILTIN_PROFILE_LONG_CONTEXT_ID, BenchResult, PROFILE_SCHEMA_V1, Profile,
+    BUILTIN_PROFILE_LONG_CONTEXT_ID, BenchResult, PROFILE_SCHEMA_V1, Profile, ResolvedProfile,
 };
 use crate::restore::{ProcessPriority, now_unix_ms};
 use crate::{
@@ -1142,6 +1142,41 @@ impl BenchCacheStore {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+/// Hydrates resolved built-in profiles in place from a cached [`TunerReport`], setting
+/// `config.model_path` to the current `model_path` and preserving the target `host`/`port`.
+///
+/// Non-built-in profiles are left untouched. Returns the [`OptimizationGoal`]s hydrated from cache.
+pub fn hydrate_builtin_profiles_from_report(
+    profiles: &mut [ResolvedProfile],
+    cached_report: &TunerReport,
+    model_path: &str,
+    host: &str,
+    port: u16,
+) -> Vec<OptimizationGoal> {
+    let mut hydrated_goals = Vec::new();
+    for resolved in profiles {
+        if !resolved.profile.builtin {
+            continue;
+        }
+        if let Some(tuned) = cached_report
+            .profiles
+            .iter()
+            .find(|p| p.profile.goal == resolved.profile.goal)
+        {
+            let mut cfg = tuned.profile.config.clone();
+            cfg.host = host.to_owned();
+            cfg.port = port;
+            cfg.model_path = model_path.to_owned();
+            resolved.profile.config = cfg;
+            resolved.profile.bench_result = tuned.profile.bench_result.clone();
+            resolved.profile.updated_at_unix_ms = tuned.profile.updated_at_unix_ms;
+            resolved.plan = Some(tuned.plan.clone());
+            hydrated_goals.push(resolved.profile.goal);
+        }
+    }
+    hydrated_goals
 }
 
 /// Phase/step of the Section 6.5 coordinate-descent autotuner.

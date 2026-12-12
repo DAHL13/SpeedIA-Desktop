@@ -103,19 +103,35 @@ fn cli_info_detect_plan_system_status_and_profile_list_end_to_end() {
     assert!(
         profiles
             .iter()
-            .any(|p| p["profile"]["id"] == "builtin:fast"),
-        "expected builtin:fast in profile list"
+            .any(|p| p["profile"]["id"] == "builtin:fast" && p["source"] == "heuristic"),
+        "expected builtin:fast with heuristic source in profile list"
     );
     assert!(
         profiles
             .iter()
-            .any(|p| p["profile"]["id"] == "builtin:long_context"),
-        "expected builtin:long_context in profile list"
+            .any(|p| p["profile"]["id"] == "builtin:long_context" && p["source"] == "heuristic"),
+        "expected builtin:long_context with heuristic source in profile list"
     );
     assert!(
         profiles
             .iter()
-            .any(|p| p["profile"]["id"] == "builtin:lightweight"),
-        "expected builtin:lightweight in profile list"
+            .any(|p| p["profile"]["id"] == "builtin:lightweight" && p["source"] == "heuristic"),
+        "expected builtin:lightweight with heuristic source in profile list"
+    );
+
+    // 6. profile list (text mode) reports cache vs heuristic source
+    let prof_text_out = Command::new(cli_bin())
+        .args(["profile", "list"])
+        .output()
+        .expect("run speedia-cli profile list");
+    assert!(
+        prof_text_out.status.success(),
+        "profile list failed: {}",
+        String::from_utf8_lossy(&prof_text_out.stderr)
+    );
+    let prof_text = String::from_utf8_lossy(&prof_text_out.stdout);
+    assert!(
+        prof_text.contains("(builtin, heuristic)"),
+        "expected heuristic source label in profile list text output: {prof_text}"
     );
 }
