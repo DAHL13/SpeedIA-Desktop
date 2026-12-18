@@ -998,7 +998,7 @@ mod tests {
         gpu_layers: Option<u32>,
     ) -> TunerReport {
         use speedia_core::engine_config::EngineConfig;
-        use speedia_core::tuner::{TUNER_REPORT_SCHEMA_V1, generate_three_profiles};
+        use speedia_core::tuner::{TUNER_REPORT_SCHEMA_V2, generate_three_profiles};
 
         let mut fast_cfg = EngineConfig::new(cached_model.path.clone());
         fast_cfg.host = "127.0.0.1".to_owned();
@@ -1035,7 +1035,7 @@ mod tests {
         );
 
         TunerReport {
-            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: key.clone(),
             cache_key_digest: key.digest(),
             from_cache: false,
@@ -1049,6 +1049,9 @@ mod tests {
             extended_thermal_test: true,
             throttling_detected: false,
             elapsed_ms: 1000,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: fast_cfg.clone(),
             baseline_pp_tps: 81.8,
             baseline_tg_tps: 11.2,
@@ -1057,6 +1060,11 @@ mod tests {
             chosen_tg_tps: 13.7,
             tg_improvement_percent: 22.8,
             pp_improvement_percent: -0.8,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 22.8,
+            pp_delta_vs_heuristic_percent: -0.8,
+            defaults_were_already_best: false,
             heuristic_was_already_best: false,
             profiles,
             trials: Vec::new(),

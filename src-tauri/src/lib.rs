@@ -2954,7 +2954,7 @@ mod tests {
             &[],
         );
         let report = TunerReport {
-            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: key.clone(),
             cache_key_digest: key.digest(),
             from_cache: false,
@@ -2968,6 +2968,9 @@ mod tests {
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 1000,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: fast_cfg.clone(),
             baseline_pp_tps: 180.0,
             baseline_tg_tps: 35.0,
@@ -2976,6 +2979,11 @@ mod tests {
             chosen_tg_tps: 48.2,
             tg_improvement_percent: 37.7,
             pp_improvement_percent: 23.6,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 37.7,
+            pp_delta_vs_heuristic_percent: 23.6,
+            defaults_were_already_best: false,
             heuristic_was_already_best: false,
             profiles: tuned_profiles,
             trials: Vec::new(),
@@ -3820,7 +3828,7 @@ mod tests {
             backends: Some("Vulkan".to_owned()),
         };
         let stale_report = TunerReport {
-            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: stale_key.clone(),
             cache_key_digest: stale_key.digest(),
             from_cache: false,
@@ -3834,6 +3842,9 @@ mod tests {
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 5,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: stale_cfg.clone(),
             baseline_pp_tps: 100.0,
             baseline_tg_tps: 20.0,
@@ -3842,6 +3853,11 @@ mod tests {
             chosen_tg_tps: 20.0,
             tg_improvement_percent: 0.0,
             pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
             heuristic_was_already_best: true,
             profiles: speedia_core::tuner::generate_three_profiles(
                 &hw,
@@ -3874,7 +3890,7 @@ mod tests {
         );
         let hit_cfg = EngineConfig::new(&model.path);
         let hit_report = TunerReport {
-            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: hit_key.clone(),
             cache_key_digest: hit_key.digest(),
             from_cache: false,
@@ -3888,6 +3904,9 @@ mod tests {
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 5,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: hit_cfg.clone(),
             baseline_pp_tps: 100.0,
             baseline_tg_tps: 20.0,
@@ -3896,6 +3915,11 @@ mod tests {
             chosen_tg_tps: 20.0,
             tg_improvement_percent: 0.0,
             pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
             heuristic_was_already_best: true,
             profiles: speedia_core::tuner::generate_three_profiles(
                 &hw,
@@ -4126,7 +4150,7 @@ fn main() {
             None,
         );
         let cp = TunerCheckpoint {
-            schema: speedia_core::tuner::TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            schema: speedia_core::tuner::TUNER_CHECKPOINT_SCHEMA_V2.to_owned(),
             cache_key: cp_key,
             model_path: model.path.clone(),
             binary_path: bench_bin.to_string_lossy().into_owned(),
@@ -4137,6 +4161,9 @@ fn main() {
             created_at_unix_ms: 1,
             updated_at_unix_ms: 2,
             elapsed_ms: 100,
+            defaults_attempted: true,
+            defaults_config: None,
+            defaults_measurement: None,
             baseline_config: Some(rep.baseline_config.clone()),
             baseline_measurement: None,
             current_best_config: Some(rep.chosen_config.clone()),

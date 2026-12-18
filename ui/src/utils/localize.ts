@@ -284,6 +284,9 @@ export function formatTunerAlternativeLabel(
 
 export function formatTunerCandidateLabel(label: string, t: TFunction): string {
   const clean = sanitizeDisplayText(label);
+  if (clean === "llama.cpp defaults") {
+    return t("tuner.candidateLabels.defaults");
+  }
   if (clean === "Loaded from cache") {
     return t("tuner.candidateLabels.loadedFromCache");
   }
@@ -334,9 +337,12 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
   const clean = sanitizeDisplayText(warning);
 
   if (
-    clean.startsWith(
-      "Thermal or power throttling detected during benchmark repetitions",
-    )
+    clean.startsWith("llama.cpp defaults ran out of memory")
+  ) {
+    return t("tuner.warningMessages.defaultsOomFallback");
+  }
+  if (
+    clean.startsWith("Thermal or power throttling detected during benchmark repetitions")
   ) {
     return t("tuner.warningMessages.throttlingDetected");
   }

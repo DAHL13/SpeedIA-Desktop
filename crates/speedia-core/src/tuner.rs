@@ -39,14 +39,26 @@ pub const MAX_BENCH_CACHE_ENTRIES: usize = 100;
 /// Maximum size permitted when loading `tuner_checkpoint.json` (2 MiB).
 pub const MAX_TUNER_CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Versioned schema identifier for persisted [`BenchCacheStore`] (`bench_cache.json`).
+/// Legacy v1 schema identifier for persisted [`BenchCacheStore`] (`bench_cache.json`).
 pub const BENCH_CACHE_SCHEMA_V1: &str = "speedia.bench_cache.v1";
 
-/// Versioned schema identifier for persisted [`TunerCheckpoint`] (`tuner_checkpoint.json`).
+/// Versioned schema identifier for persisted [`BenchCacheStore`] (`bench_cache.json`, D10 defaults baseline).
+pub const BENCH_CACHE_SCHEMA_V2: &str = "speedia.bench_cache.v2";
+
+/// Legacy v1 schema identifier for persisted [`TunerCheckpoint`] (`tuner_checkpoint.json`).
 pub const TUNER_CHECKPOINT_SCHEMA_V1: &str = "speedia.tuner_checkpoint.v1";
 
-/// Versioned schema identifier for [`TunerReport`].
+/// Versioned schema identifier for persisted [`TunerCheckpoint`] (`tuner_checkpoint.json`, D10 defaults baseline).
+pub const TUNER_CHECKPOINT_SCHEMA_V2: &str = "speedia.tuner_checkpoint.v2";
+
+/// Legacy v1 schema identifier for [`TunerReport`].
 pub const TUNER_REPORT_SCHEMA_V1: &str = "speedia.tuner_report.v1";
+
+/// Versioned schema identifier for [`TunerReport`] (D10 defaults baseline).
+pub const TUNER_REPORT_SCHEMA_V2: &str = "speedia.tuner_report.v2";
+
+/// Baseline comparison reference identifier stored in [`BenchCacheKey`] (D10).
+pub const BASELINE_REFERENCE_LLAMA_DEFAULTS: &str = "llama_defaults";
 
 /// Default benchmark repetitions after the discarded warmup run.
 pub const DEFAULT_REPETITIONS: u32 = 3;
@@ -889,9 +901,9 @@ fn hash_length_prefixed(hasher: &mut Sha256, tag: &[u8], value: &[u8]) {
     hasher.update(value);
 }
 
-/// Cache key specified in Section 6.5:
+/// Cache key specified in Section 6.5 and D10:
 /// model fast hash + quantization + engine version + engine backends + hardware hash + power state
-/// (+ KV policy, goal, and workload signature).
+/// (+ KV policy, goal, workload signature, and baseline reference).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchCacheKey {
     pub model_fast_hash: String,
@@ -907,6 +919,8 @@ pub struct BenchCacheKey {
     pub goal: Option<OptimizationGoal>,
     #[serde(default)]
     pub workload_signature: String,
+    #[serde(default)]
+    pub baseline_reference: String,
 }
 
 impl BenchCacheKey {
@@ -957,10 +971,11 @@ impl BenchCacheKey {
             allow_kv_quality_loss,
             goal,
             workload_signature: workload.map(format_workload_signature).unwrap_or_default(),
+            baseline_reference: BASELINE_REFERENCE_LLAMA_DEFAULTS.to_owned(),
         }
     }
 
-    /// Returns `true` when the environment, backends, model, and KV quality-loss policy match
+    /// Returns `true` when the environment, backends, model, baseline reference, and KV policy match
     /// (allowing profile hydration across goals/workloads while preventing backend or KV-policy bleed).
     pub fn matches_environment(&self, other: &Self) -> bool {
         self.model_fast_hash == other.model_fast_hash
@@ -970,6 +985,7 @@ impl BenchCacheKey {
             && self.hardware_hash == other.hardware_hash
             && self.power_state == other.power_state
             && self.allow_kv_quality_loss == other.allow_kv_quality_loss
+            && self.baseline_reference == other.baseline_reference
     }
 
     /// Deterministic length-prefixed SHA-256 hex digest of all cache key components.
@@ -1002,6 +1018,7 @@ impl BenchCacheKey {
         };
         hash_length_prefixed(&mut hasher, b"g:", goal_str.as_bytes());
         hash_length_prefixed(&mut hasher, b"w:", self.workload_signature.as_bytes());
+        hash_length_prefixed(&mut hasher, b"r:", self.baseline_reference.as_bytes());
         hex_encode(&hasher.finalize())
     }
 }
@@ -1030,17 +1047,17 @@ impl Default for BenchCacheStore {
 }
 
 impl BenchCacheStore {
-    /// Creates an empty v1 cache store.
+    /// Creates an empty v2 cache store.
     pub fn new() -> Self {
         Self {
-            schema: BENCH_CACHE_SCHEMA_V1.to_owned(),
+            schema: BENCH_CACHE_SCHEMA_V2.to_owned(),
             entries: Vec::new(),
         }
     }
 
     /// Validates cache schema version, digests, finite speeds, and embedded configs/profiles.
     pub fn validate(&self) -> Result<(), CoreError> {
-        validate_schema(&self.schema, BENCH_CACHE_SCHEMA_V1)?;
+        validate_schema(&self.schema, BENCH_CACHE_SCHEMA_V2)?;
         if self.entries.len() > MAX_BENCH_CACHE_ENTRIES * 4 {
             return Err(CoreError::Validation(format!(
                 "bench cache contains too many entries ({})",
@@ -1069,8 +1086,22 @@ impl BenchCacheStore {
         Ok(store)
     }
 
-    /// Loads `bench_cache.json`, quarantining corrupt files to `.corrupt.*.bak` with a warning.
+    /// Loads `bench_cache.json`, invalidating legacy v1 caches with an upgrade notice and
+    /// quarantining corrupt files to `.corrupt.*.bak` with a warning.
     pub fn load_or_quarantine(path: &Path) -> (Self, Option<String>) {
+        if let Some(legacy_count) = detect_legacy_v1_schema_file(
+            path,
+            MAX_BENCH_CACHE_BYTES,
+            BENCH_CACHE_SCHEMA_V1,
+            Some("entries"),
+        ) {
+            return (
+                Self::new(),
+                Some(format!(
+                    "bench_cache.json uses legacy schema '{BENCH_CACHE_SCHEMA_V1}' without llama.cpp defaults baseline; invalidated {legacy_count} old entry(ies) and started a clean '{BENCH_CACHE_SCHEMA_V2}' cache."
+                )),
+            );
+        }
         match Self::load_from_path(path) {
             Ok(store) => (store, None),
             Err(err) => {
@@ -1183,6 +1214,7 @@ pub fn hydrate_builtin_profiles_from_report(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunerStep {
+    Defaults,
     Baseline,
     Threads,
     GpuLayers,
@@ -1282,6 +1314,12 @@ pub struct TunerCheckpoint {
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub defaults_attempted: bool,
+    #[serde(default)]
+    pub defaults_config: Option<EngineConfig>,
+    #[serde(default)]
+    pub defaults_measurement: Option<BenchMeasurement>,
     pub baseline_config: Option<EngineConfig>,
     pub baseline_measurement: Option<BenchMeasurement>,
     pub current_best_config: Option<EngineConfig>,
@@ -1298,7 +1336,13 @@ pub struct TunerCheckpoint {
 impl TunerCheckpoint {
     /// Validates checkpoint schema, embedded configs, and finite positive speeds.
     pub fn validate(&self) -> Result<(), CoreError> {
-        validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V1)?;
+        validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V2)?;
+        if let Some(cfg) = &self.defaults_config {
+            cfg.validate_parameters()?;
+        }
+        if let Some(meas) = &self.defaults_measurement {
+            validate_bench_measurement(meas)?;
+        }
         if let Some(cfg) = &self.baseline_config {
             cfg.validate_parameters()?;
         }
@@ -1331,8 +1375,24 @@ impl TunerCheckpoint {
         Ok(Some(cp))
     }
 
-    /// Loads `tuner_checkpoint.json`, quarantining corrupt files to `.corrupt.*.bak`.
+    /// Loads `tuner_checkpoint.json`, ignoring legacy v1 checkpoints with an upgrade notice
+    /// and quarantining corrupt files to `.corrupt.*.bak`.
     pub fn load_or_quarantine(path: &Path) -> (Option<Self>, Option<String>) {
+        if detect_legacy_v1_schema_file(
+            path,
+            MAX_TUNER_CHECKPOINT_BYTES,
+            TUNER_CHECKPOINT_SCHEMA_V1,
+            None,
+        )
+        .is_some()
+        {
+            return (
+                None,
+                Some(format!(
+                    "tuner_checkpoint.json uses legacy schema '{TUNER_CHECKPOINT_SCHEMA_V1}' without llama.cpp defaults baseline; ignored so a fresh run can measure llama.cpp defaults."
+                )),
+            );
+        }
         match Self::load_from_path(path) {
             Ok(cp) => (cp, None),
             Err(err) => {
@@ -1419,14 +1479,33 @@ pub struct TunerReport {
     pub extended_thermal_test: bool,
     pub throttling_detected: bool,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_config: Option<EngineConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_pp_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults_tg_tps: Option<f64>,
     pub baseline_config: EngineConfig,
     pub baseline_pp_tps: f64,
     pub baseline_tg_tps: f64,
     pub chosen_config: EngineConfig,
     pub chosen_pp_tps: f64,
     pub chosen_tg_tps: f64,
+    /// Primary generation delta percentage against the D10 reference (`llama.cpp` defaults when
+    /// measured, falling back to SpeedIA's Section 6.6 heuristic when defaults could not fit).
     pub tg_improvement_percent: f64,
+    /// Primary prompt-processing delta percentage against the D10 reference.
     pub pp_improvement_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tg_delta_vs_defaults_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp_delta_vs_defaults_percent: Option<f64>,
+    #[serde(default)]
+    pub tg_delta_vs_heuristic_percent: f64,
+    #[serde(default)]
+    pub pp_delta_vs_heuristic_percent: f64,
+    #[serde(default)]
+    pub defaults_were_already_best: bool,
     pub heuristic_was_already_best: bool,
     pub profiles: Vec<TunedProfileEntry>,
     pub trials: Vec<BenchTrial>,
@@ -1544,7 +1623,7 @@ where
                 elapsed_secs: cached.elapsed_ms / 1000,
                 budget_secs: input.options.time_budget_secs,
                 current_candidate_label: "Loaded from cache".to_owned(),
-                baseline_tg: Some(cached.baseline_tg_tps),
+                baseline_tg: Some(cached.defaults_tg_tps.unwrap_or(cached.baseline_tg_tps)),
                 best_tg: Some(cached.chosen_tg_tps),
                 best_pp: Some(cached.chosen_pp_tps),
                 last_trial: cached.trials.last().cloned(),
@@ -1600,7 +1679,7 @@ where
     let thread_cands = thread_candidates(input.hardware);
     let gpu_cands = gpu_layers_candidates(input.hardware, input.model, &f16_plan, &caps.backends);
     let est_total_trials = u32::try_from(
-        1 + thread_cands.len()
+        2 + thread_cands.len()
             + gpu_cands.len()
             + 4 // batch
             + 4 // ubatch
@@ -1608,6 +1687,10 @@ where
             + usize::from(caps.supports_kv_cache_type() && (!f16_plan.fits || input.options.allow_kv_quality_loss)),
     )
     .unwrap_or(16);
+
+    let mut defaults_config = EngineConfig::new(input.model.path.clone());
+    defaults_config.host = input.options.host.clone();
+    defaults_config.port = input.options.port;
 
     // 2. Resume checkpoint if requested & compatible.
     let mut resumed_from_checkpoint = false;
@@ -1648,7 +1731,7 @@ where
         }
         let now = now_unix_ms();
         TunerCheckpoint {
-            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            schema: TUNER_CHECKPOINT_SCHEMA_V2.to_owned(),
             cache_key: cache_key.clone(),
             model_path: input.model.path.clone(),
             binary_path: current_binary_path.into_owned(),
@@ -1656,6 +1739,9 @@ where
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
             elapsed_ms: 0,
+            defaults_attempted: false,
+            defaults_config: None,
+            defaults_measurement: None,
             baseline_config: None,
             baseline_measurement: None,
             current_best_config: None,
@@ -1726,8 +1812,9 @@ where
             budget_secs,
             current_candidate_label: label,
             baseline_tg: cp
-                .baseline_measurement
+                .defaults_measurement
                 .as_ref()
+                .or(cp.baseline_measurement.as_ref())
                 .map(|m| m.tg_tokens_per_sec),
             best_tg: cp
                 .current_best_measurement
@@ -1742,8 +1829,202 @@ where
         });
     };
 
-    // Step 0: Baseline
-    if cp.baseline_measurement.is_none() {
+    enum RunTrialAction {
+        Continue,
+        BudgetExhausted,
+        Cancelled,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StepCriterion {
+        Tg,
+        Pp,
+        Kv,
+    }
+
+    struct StepBest {
+        trial_idx: usize,
+        config: EngineConfig,
+        measurement: BenchMeasurement,
+    }
+
+    fn evaluate_step_candidate(
+        criterion: StepCriterion,
+        cand: &BenchMeasurement,
+        step_entry: &BenchMeasurement,
+        peak_tg: f64,
+        peak_pp: f64,
+    ) -> (bool, bool, f64) {
+        let tg_ratio = if step_entry.tg_tokens_per_sec > 0.0 {
+            (cand.tg_tokens_per_sec / step_entry.tg_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        let pp_ratio = if step_entry.pp_tokens_per_sec > 0.0 {
+            (cand.pp_tokens_per_sec / step_entry.pp_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        match criterion {
+            StepCriterion::Tg => {
+                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.70;
+                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.tg_tokens_per_sec)
+            }
+            StepCriterion::Pp => {
+                let guard_ok = cand.tg_tokens_per_sec >= peak_tg * 0.97;
+                let eligible = pp_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && pp_ratio > 0.0 && pp_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.pp_tokens_per_sec)
+            }
+            StepCriterion::Kv => {
+                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.85;
+                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
+                let is_noise =
+                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.tg_tokens_per_sec)
+            }
+        }
+    }
+
+    // Step 0a: llama.cpp defaults (D10 primary comparison baseline — no tuning flags)
+    if !cp.defaults_attempted {
+        if runner.is_cancelled() {
+            save_cp(&mut cp);
+            return Ok(TunerOutcome::Cancelled {
+                checkpoint: Box::new(cp),
+            });
+        }
+        let Some(rem) = remaining_budget() else {
+            return Err(CoreError::Validation(
+                "autotuner time budget exhausted before llama.cpp defaults measurement".to_owned(),
+            ));
+        };
+        let label = "llama.cpp defaults".to_owned();
+        emit_progress(
+            TunerStep::Defaults,
+            label.clone(),
+            &cp,
+            None,
+            &mut on_progress,
+        );
+
+        let sig = config_bench_signature(&defaults_config);
+        let params = BenchRunParams::from_config_with_layers(
+            &defaults_config,
+            &workload,
+            Some(input.model.metadata.n_layer),
+        );
+        let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+        match runner.run_bench(&params, trial_budget) {
+            Ok(meas) => {
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let trial = BenchTrial {
+                    step: TunerStep::Defaults,
+                    candidate_label: label.clone(),
+                    config: defaults_config.clone(),
+                    measurement: Some(meas.clone()),
+                    outcome: TrialOutcome::Baseline,
+                    tg_delta_percent: Some(0.0),
+                    pp_delta_percent: Some(0.0),
+                    note: None,
+                };
+                cp.defaults_attempted = true;
+                cp.defaults_config = Some(defaults_config.clone());
+                cp.defaults_measurement = Some(meas.clone());
+                cp.current_best_config = Some(defaults_config.clone());
+                cp.current_best_measurement = Some(meas);
+                cp.completed_trials.push(trial.clone());
+                save_cp(&mut cp);
+                emit_progress(
+                    TunerStep::Defaults,
+                    label,
+                    &cp,
+                    Some(trial),
+                    &mut on_progress,
+                );
+            }
+            Err(BenchFailureKind::Cancelled) => {
+                save_cp(&mut cp);
+                return Ok(TunerOutcome::Cancelled {
+                    checkpoint: Box::new(cp),
+                });
+            }
+            Err(BenchFailureKind::OutOfMemory { detail }) => {
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let trial = BenchTrial {
+                    step: TunerStep::Defaults,
+                    candidate_label: label.clone(),
+                    config: defaults_config.clone(),
+                    measurement: None,
+                    outcome: TrialOutcome::OutOfMemory,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                cp.defaults_attempted = true;
+                cp.warnings.push(
+                    "llama.cpp defaults ran out of memory; falling back to SpeedIA heuristic baseline."
+                        .to_owned(),
+                );
+                cp.completed_trials.push(trial.clone());
+                save_cp(&mut cp);
+                emit_progress(
+                    TunerStep::Defaults,
+                    label,
+                    &cp,
+                    Some(trial),
+                    &mut on_progress,
+                );
+            }
+            Err(BenchFailureKind::Timeout) => {
+                if remaining_budget().is_none() {
+                    save_cp(&mut cp);
+                    return Err(CoreError::Validation(
+                        "autotuner timed out during llama.cpp defaults benchmark".to_owned(),
+                    ));
+                }
+                tested_set.insert(sig.clone());
+                cp.tested_signatures.push(sig);
+                let detail = format!(
+                    "Candidate '{label}' exceeded the {DEFAULT_TRIAL_TIMEOUT_SECS}s per-trial timeout; skipped."
+                );
+                cp.warnings.push(detail.clone());
+                let trial = BenchTrial {
+                    step: TunerStep::Defaults,
+                    candidate_label: label.clone(),
+                    config: defaults_config.clone(),
+                    measurement: None,
+                    outcome: TrialOutcome::Failed,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                cp.defaults_attempted = true;
+                cp.completed_trials.push(trial.clone());
+                save_cp(&mut cp);
+                emit_progress(
+                    TunerStep::Defaults,
+                    label,
+                    &cp,
+                    Some(trial),
+                    &mut on_progress,
+                );
+            }
+            Err(err) => {
+                save_cp(&mut cp);
+                return Err(CoreError::Validation(err.to_string()));
+            }
+        }
+    }
+
+    // Step 0b: SpeedIA 6.6 heuristic baseline
+    if cp.baseline_measurement.is_none() && !budget_exhausted {
         let mut candidate = base_config.clone();
         loop {
             if runner.is_cancelled() {
@@ -1752,7 +2033,23 @@ where
                     checkpoint: Box::new(cp),
                 });
             }
+            let sig = config_bench_signature(&candidate);
+            if tested_set.contains(&sig)
+                && let Some(dm) = cp.defaults_measurement.clone()
+            {
+                cp.baseline_config = Some(candidate.clone());
+                cp.baseline_measurement = Some(dm);
+                cp.last_ok_ngl = candidate.gpu_layers;
+                cp.current_step_index = 1;
+                save_cp(&mut cp);
+                break;
+            }
             let Some(rem) = remaining_budget() else {
+                if cp.defaults_measurement.is_some() {
+                    budget_exhausted = true;
+                    save_cp(&mut cp);
+                    break;
+                }
                 return Err(CoreError::Validation(
                     "autotuner time budget exhausted before baseline measurement".to_owned(),
                 ));
@@ -1766,7 +2063,6 @@ where
                 &mut on_progress,
             );
 
-            let sig = config_bench_signature(&candidate);
             let params = BenchRunParams::from_config_with_layers(
                 &candidate,
                 &workload,
@@ -1777,20 +2073,55 @@ where
                 Ok(meas) => {
                     tested_set.insert(sig.clone());
                     cp.tested_signatures.push(sig);
+                    let (outcome, tg_delta, pp_delta) =
+                        if let Some(ref dm) = cp.defaults_measurement {
+                            let tg_d = pct_delta(meas.tg_tokens_per_sec, dm.tg_tokens_per_sec);
+                            let pp_d = pct_delta(meas.pp_tokens_per_sec, dm.pp_tokens_per_sec);
+                            let (elig_tg, noise_tg, _) = evaluate_step_candidate(
+                                StepCriterion::Tg,
+                                &meas,
+                                dm,
+                                dm.tg_tokens_per_sec,
+                                dm.pp_tokens_per_sec,
+                            );
+                            let (elig_pp, noise_pp, _) =
+                                if input.options.goal == OptimizationGoal::LongContext {
+                                    evaluate_step_candidate(
+                                        StepCriterion::Pp,
+                                        &meas,
+                                        dm,
+                                        dm.tg_tokens_per_sec,
+                                        dm.pp_tokens_per_sec,
+                                    )
+                                } else {
+                                    (false, false, 0.0)
+                                };
+                            if elig_tg || elig_pp {
+                                cp.current_best_config = Some(candidate.clone());
+                                cp.current_best_measurement = Some(meas.clone());
+                                (TrialOutcome::Accepted, tg_d, pp_d)
+                            } else if noise_tg || noise_pp {
+                                (TrialOutcome::RejectedNoise, tg_d, pp_d)
+                            } else {
+                                (TrialOutcome::RejectedSlower, tg_d, pp_d)
+                            }
+                        } else {
+                            cp.current_best_config = Some(candidate.clone());
+                            cp.current_best_measurement = Some(meas.clone());
+                            (TrialOutcome::Baseline, 0.0, 0.0)
+                        };
                     let trial = BenchTrial {
                         step: TunerStep::Baseline,
                         candidate_label: label.clone(),
                         config: candidate.clone(),
                         measurement: Some(meas.clone()),
-                        outcome: TrialOutcome::Baseline,
-                        tg_delta_percent: Some(0.0),
-                        pp_delta_percent: Some(0.0),
+                        outcome,
+                        tg_delta_percent: Some(tg_delta),
+                        pp_delta_percent: Some(pp_delta),
                         note: None,
                     };
                     cp.baseline_config = Some(candidate.clone());
-                    cp.baseline_measurement = Some(meas.clone());
-                    cp.current_best_config = Some(candidate.clone());
-                    cp.current_best_measurement = Some(meas);
+                    cp.baseline_measurement = Some(meas);
                     cp.last_ok_ngl = candidate.gpu_layers;
                     cp.current_step_index = 1;
                     cp.completed_trials.push(trial.clone());
@@ -1860,6 +2191,13 @@ where
                         );
                         save_cp(&mut cp);
                         continue;
+                    } else if cp.defaults_measurement.is_some() {
+                        cp.warnings.push(format!(
+                            "SpeedIA heuristic baseline ran out of memory ({detail}); continuing from llama.cpp defaults."
+                        ));
+                        cp.current_step_index = 1;
+                        save_cp(&mut cp);
+                        break;
                     } else {
                         save_cp(&mut cp);
                         return Err(CoreError::Validation(format!(
@@ -1868,6 +2206,11 @@ where
                     }
                 }
                 Err(BenchFailureKind::Timeout) => {
+                    if cp.defaults_measurement.is_some() && remaining_budget().is_none() {
+                        budget_exhausted = true;
+                        save_cp(&mut cp);
+                        break;
+                    }
                     save_cp(&mut cp);
                     return Err(CoreError::Validation(
                         "autotuner timed out during baseline benchmark".to_owned(),
@@ -1881,13 +2224,17 @@ where
         }
     }
 
+    let defaults_meas = cp.defaults_measurement.clone();
+    let defaults_cfg_measured = cp.defaults_config.clone();
     let baseline_config = cp
         .baseline_config
         .clone()
+        .or_else(|| defaults_cfg_measured.clone())
         .ok_or_else(|| CoreError::Validation("missing baseline config".to_owned()))?;
     let baseline_meas = cp
         .baseline_measurement
         .clone()
+        .or_else(|| defaults_meas.clone())
         .ok_or_else(|| CoreError::Validation("missing baseline measurement".to_owned()))?;
 
     let mut best_config = cp
@@ -1909,67 +2256,6 @@ where
             (best_meas.tg_tokens_per_sec, best_meas.pp_tokens_per_sec),
             |(tg, pp), m| (tg.max(m.tg_tokens_per_sec), pp.max(m.pp_tokens_per_sec)),
         );
-
-    enum RunTrialAction {
-        Continue,
-        BudgetExhausted,
-        Cancelled,
-    }
-
-    #[derive(Clone, Copy)]
-    enum StepCriterion {
-        Tg,
-        Pp,
-        Kv,
-    }
-
-    struct StepBest {
-        trial_idx: usize,
-        config: EngineConfig,
-        measurement: BenchMeasurement,
-    }
-
-    fn evaluate_step_candidate(
-        criterion: StepCriterion,
-        cand: &BenchMeasurement,
-        step_entry: &BenchMeasurement,
-        peak_tg: f64,
-        peak_pp: f64,
-    ) -> (bool, bool, f64) {
-        let tg_ratio = if step_entry.tg_tokens_per_sec > 0.0 {
-            (cand.tg_tokens_per_sec / step_entry.tg_tokens_per_sec) - 1.0
-        } else {
-            0.0
-        };
-        let pp_ratio = if step_entry.pp_tokens_per_sec > 0.0 {
-            (cand.pp_tokens_per_sec / step_entry.pp_tokens_per_sec) - 1.0
-        } else {
-            0.0
-        };
-        match criterion {
-            StepCriterion::Tg => {
-                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.70;
-                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
-                let is_noise =
-                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
-                (eligible, is_noise, cand.tg_tokens_per_sec)
-            }
-            StepCriterion::Pp => {
-                let guard_ok = cand.tg_tokens_per_sec >= peak_tg * 0.97;
-                let eligible = pp_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
-                let is_noise =
-                    !eligible && pp_ratio > 0.0 && pp_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
-                (eligible, is_noise, cand.pp_tokens_per_sec)
-            }
-            StepCriterion::Kv => {
-                let guard_ok = cand.pp_tokens_per_sec >= peak_pp * 0.85;
-                let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
-                let is_noise =
-                    !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
-                (eligible, is_noise, cand.tg_tokens_per_sec)
-            }
-        }
-    }
 
     fn commit_step_best(
         step_best: Option<StepBest>,
@@ -2388,7 +2674,7 @@ where
         for b in b_cands {
             let mut cand = step_entry_config.clone();
             cand.batch_size = Some(b);
-            if cand.ubatch_size.is_some_and(|ub| ub > b) {
+            if cand.ubatch_size.unwrap_or(512) > b {
                 cand.ubatch_size = Some(b);
             }
             let (action, _) = try_candidate(
@@ -2512,36 +2798,60 @@ where
         let step_entry_config = best_config.clone();
         let step_entry_meas = best_meas.clone();
         let mut step_best: Option<StepBest> = None;
-        let alt_fa = match step_entry_config.flash_attn {
-            Some(FlashAttnMode::On) => FlashAttnMode::Off,
-            _ => FlashAttnMode::On,
+        let fa_candidates = match step_entry_config.flash_attn {
+            Some(FlashAttnMode::On) => vec![FlashAttnMode::Off],
+            Some(FlashAttnMode::Off) => vec![FlashAttnMode::On],
+            Some(FlashAttnMode::Auto) | None => vec![FlashAttnMode::On, FlashAttnMode::Off],
         };
-        let mut cand = step_entry_config;
-        cand.flash_attn = Some(alt_fa);
         let fa_criterion = if input.options.goal == OptimizationGoal::LongContext {
             StepCriterion::Pp
         } else {
             StepCriterion::Tg
         };
-        let (action, _) = try_candidate(
-            TunerStep::FlashAttn,
-            format!("Flash Attention: -fa {}", alt_fa.llama_flag_value()),
-            cand,
-            fa_criterion,
-            &step_entry_meas,
-            peak_tg,
-            peak_pp,
-            &mut step_best,
-            &workload,
-            model_n_layers,
-            runner,
-            &mut cp,
-            &mut tested_set,
-            &remaining_budget,
-            &save_cp,
-            &mut emit_progress,
-            &mut on_progress,
-        );
+        for alt_fa in fa_candidates {
+            let mut cand = step_entry_config.clone();
+            cand.flash_attn = Some(alt_fa);
+            let (action, _) = try_candidate(
+                TunerStep::FlashAttn,
+                format!("Flash Attention: -fa {}", alt_fa.llama_flag_value()),
+                cand,
+                fa_criterion,
+                &step_entry_meas,
+                peak_tg,
+                peak_pp,
+                &mut step_best,
+                &workload,
+                model_n_layers,
+                runner,
+                &mut cp,
+                &mut tested_set,
+                &remaining_budget,
+                &save_cp,
+                &mut emit_progress,
+                &mut on_progress,
+            );
+            match action {
+                RunTrialAction::Continue => {}
+                RunTrialAction::BudgetExhausted => {
+                    budget_exhausted = true;
+                    break;
+                }
+                RunTrialAction::Cancelled => {
+                    commit_step_best(
+                        step_best,
+                        &mut best_config,
+                        &mut best_meas,
+                        &mut peak_tg,
+                        &mut peak_pp,
+                        &mut cp,
+                    );
+                    save_cp(&mut cp);
+                    return Ok(TunerOutcome::Cancelled {
+                        checkpoint: Box::new(cp),
+                    });
+                }
+            }
+        }
         commit_step_best(
             step_best,
             &mut best_config,
@@ -2550,22 +2860,10 @@ where
             &mut peak_pp,
             &mut cp,
         );
-        match action {
-            RunTrialAction::Continue => {
-                cp.current_step_index = 5;
-                save_cp(&mut cp);
-            }
-            RunTrialAction::BudgetExhausted => {
-                budget_exhausted = true;
-                save_cp(&mut cp);
-            }
-            RunTrialAction::Cancelled => {
-                save_cp(&mut cp);
-                return Ok(TunerOutcome::Cancelled {
-                    checkpoint: Box::new(cp),
-                });
-            }
+        if !budget_exhausted {
+            cp.current_step_index = 5;
         }
+        save_cp(&mut cp);
     }
 
     // Step 5: KV Cache (f16 by default; q8_0 only if f16 didn't fit or user allowed quality trade-off)
@@ -2661,6 +2959,26 @@ where
         );
     }
 
+    // D10: If llama.cpp defaults were measured and the tuned candidate does not beat defaults
+    // by at least the 3% noise threshold on either generation or prompt processing, keep defaults
+    // so the winning profile uses minimal flags.
+    if let (Some(dc), Some(dm)) = (&defaults_cfg_measured, &defaults_meas) {
+        let tg_ratio = if dm.tg_tokens_per_sec > 0.0 {
+            (best_meas.tg_tokens_per_sec / dm.tg_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        let pp_ratio = if dm.pp_tokens_per_sec > 0.0 {
+            (best_meas.pp_tokens_per_sec / dm.pp_tokens_per_sec) - 1.0
+        } else {
+            0.0
+        };
+        if tg_ratio < NOISE_THRESHOLD_RATIO && pp_ratio < NOISE_THRESHOLD_RATIO {
+            best_config = dc.clone();
+            best_meas = dm.clone();
+        }
+    }
+
     let profiles = generate_three_profiles(
         input.hardware,
         input.model,
@@ -2685,12 +3003,26 @@ where
         .and_then(|p| p.profile.bench_result.as_ref())
         .map_or(best_meas.tg_tokens_per_sec, |b| b.tg_tokens_per_sec);
 
-    let tg_improvement_percent =
+    let defaults_were_already_best = defaults_cfg_measured
+        .as_ref()
+        .is_some_and(|dc| config_bench_signature(&best_config) == config_bench_signature(dc));
+    let heuristic_was_already_best = !defaults_were_already_best
+        && config_bench_signature(&best_config) == config_bench_signature(&baseline_config);
+
+    let tg_delta_vs_defaults_percent = defaults_meas
+        .as_ref()
+        .map(|dm| pct_delta(best_meas.tg_tokens_per_sec, dm.tg_tokens_per_sec));
+    let pp_delta_vs_defaults_percent = defaults_meas
+        .as_ref()
+        .map(|dm| pct_delta(best_meas.pp_tokens_per_sec, dm.pp_tokens_per_sec));
+    let tg_delta_vs_heuristic_percent =
         pct_delta(best_meas.tg_tokens_per_sec, baseline_meas.tg_tokens_per_sec);
-    let pp_improvement_percent =
+    let pp_delta_vs_heuristic_percent =
         pct_delta(best_meas.pp_tokens_per_sec, baseline_meas.pp_tokens_per_sec);
-    let heuristic_was_already_best =
-        config_bench_signature(&best_config) == config_bench_signature(&baseline_config);
+    let tg_improvement_percent =
+        tg_delta_vs_defaults_percent.unwrap_or(tg_delta_vs_heuristic_percent);
+    let pp_improvement_percent =
+        pp_delta_vs_defaults_percent.unwrap_or(pp_delta_vs_heuristic_percent);
 
     let alternatives = build_estimated_alternatives(
         input.hardware,
@@ -2702,7 +3034,7 @@ where
     );
 
     let mut report = TunerReport {
-        schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+        schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
         cache_key: cache_key.clone(),
         cache_key_digest: cache_key.digest(),
         from_cache: false,
@@ -2721,6 +3053,9 @@ where
         extended_thermal_test: workload.extended_for_throttling,
         throttling_detected,
         elapsed_ms,
+        defaults_config: defaults_cfg_measured,
+        defaults_pp_tps: defaults_meas.as_ref().map(|m| m.pp_tokens_per_sec),
+        defaults_tg_tps: defaults_meas.as_ref().map(|m| m.tg_tokens_per_sec),
         baseline_config,
         baseline_pp_tps: baseline_meas.pp_tokens_per_sec,
         baseline_tg_tps: baseline_meas.tg_tokens_per_sec,
@@ -2729,6 +3064,11 @@ where
         chosen_tg_tps,
         tg_improvement_percent,
         pp_improvement_percent,
+        tg_delta_vs_defaults_percent,
+        pp_delta_vs_defaults_percent,
+        tg_delta_vs_heuristic_percent,
+        pp_delta_vs_heuristic_percent,
+        defaults_were_already_best,
         heuristic_was_already_best,
         profiles,
         trials: cp.completed_trials.clone(),
@@ -2765,7 +3105,7 @@ where
         elapsed_secs: elapsed_ms / 1000,
         budget_secs,
         current_candidate_label: "Optimization complete".to_owned(),
-        baseline_tg: Some(report.baseline_tg_tps),
+        baseline_tg: Some(report.defaults_tg_tps.unwrap_or(report.baseline_tg_tps)),
         best_tg: Some(report.chosen_tg_tps),
         best_pp: Some(report.chosen_pp_tps),
         last_trial: report.trials.last().cloned(),
@@ -2820,8 +3160,10 @@ pub fn generate_three_profiles(
         fast_cfg.gpu_layers,
         Some(fast_cfg.cpu_moe),
     );
-    fast_cfg.no_mmap = fast_plan.recommendations.suggested_mlock;
-    fast_cfg.mlock = fast_plan.recommendations.suggested_mlock;
+    if !is_llama_defaults_config(best_config) {
+        fast_cfg.no_mmap = fast_plan.recommendations.suggested_mlock;
+        fast_cfg.mlock = fast_plan.recommendations.suggested_mlock;
+    }
     let fast_estimated = config_bench_signature(&fast_cfg) != config_bench_signature(best_config);
     let fast_entry = TunedProfileEntry {
         profile: Profile {
@@ -3234,12 +3576,58 @@ fn validate_bench_measurement(meas: &BenchMeasurement) -> Result<(), CoreError> 
     Ok(())
 }
 
+/// Returns `true` when `cfg` sets no tuning overrides (pure `llama.cpp` defaults).
+pub fn is_llama_defaults_config(cfg: &EngineConfig) -> bool {
+    cfg.threads.is_none()
+        && cfg.gpu_layers.is_none()
+        && cfg.batch_size.is_none()
+        && cfg.ubatch_size.is_none()
+        && cfg.flash_attn.is_none()
+        && cfg.cache_type_k.is_none()
+        && cfg.cache_type_v.is_none()
+        && !cfg.no_mmap
+        && !cfg.mlock
+        && !cfg.cpu_moe
+        && cfg.n_cpu_moe.is_none()
+        && cfg.override_tensors.is_empty()
+}
+
+fn detect_legacy_v1_schema_file(
+    path: &Path,
+    max_bytes: u64,
+    legacy_schema: &str,
+    count_array_field: Option<&str>,
+) -> Option<usize> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = read_bounded_utf8_file(path, max_bytes).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if parsed.get("schema").and_then(serde_json::Value::as_str) != Some(legacy_schema) {
+        return None;
+    }
+    let count = count_array_field
+        .and_then(|field| parsed.get(field))
+        .and_then(serde_json::Value::as_array)
+        .map_or(1, Vec::len);
+    Some(count)
+}
+
 fn validate_tuner_report(report: &TunerReport) -> Result<(), CoreError> {
-    validate_schema(&report.schema, TUNER_REPORT_SCHEMA_V1)?;
+    validate_schema(&report.schema, TUNER_REPORT_SCHEMA_V2)?;
     if report.cache_key_digest != report.cache_key.digest() {
         return Err(CoreError::Validation(
             "tuner report cache_key_digest does not match cache_key".to_owned(),
         ));
+    }
+    if let Some(cfg) = &report.defaults_config {
+        cfg.validate_parameters()?;
+    }
+    if let Some(pp) = report.defaults_pp_tps {
+        validate_positive_speed(pp, "defaults_pp_tps")?;
+    }
+    if let Some(tg) = report.defaults_tg_tps {
+        validate_positive_speed(tg, "defaults_tg_tps")?;
     }
     report.baseline_config.validate_parameters()?;
     report.chosen_config.validate_parameters()?;
@@ -3760,7 +4148,13 @@ usage: llama-bench.exe [options]
             panic!("expected completion");
         };
         assert!(report.heuristic_was_already_best);
-        assert_eq!(report.tg_improvement_percent, 0.0);
+        assert!(!report.defaults_were_already_best);
+        assert_eq!(report.tg_delta_vs_heuristic_percent, 0.0);
+        assert!(report.tg_delta_vs_defaults_percent.is_some_and(|d| d > 3.0));
+        assert_eq!(
+            report.tg_improvement_percent,
+            report.tg_delta_vs_defaults_percent.unwrap()
+        );
     }
 
     #[test]
@@ -3773,7 +4167,7 @@ usage: llama-bench.exe [options]
         let mut bad_cfg = EngineConfig::new("m.gguf");
         bad_cfg.host = "0.0.0.0".to_owned();
         let bad_report = TunerReport {
-            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: key.clone(),
             cache_key_digest: key.digest(),
             from_cache: false,
@@ -3787,6 +4181,9 @@ usage: llama-bench.exe [options]
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 100,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: bad_cfg.clone(),
             baseline_pp_tps: 100.0,
             baseline_tg_tps: 30.0,
@@ -3795,6 +4192,11 @@ usage: llama-bench.exe [options]
             chosen_tg_tps: 30.0,
             tg_improvement_percent: 0.0,
             pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
             heuristic_was_already_best: true,
             profiles: Vec::new(),
             trials: Vec::new(),
@@ -3810,7 +4212,7 @@ usage: llama-bench.exe [options]
 
         // Checkpoint with invalid baseline_config or non-positive speed must fail validate().
         let bad_cp = TunerCheckpoint {
-            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            schema: TUNER_CHECKPOINT_SCHEMA_V2.to_owned(),
             cache_key: key,
             model_path: "m.gguf".to_owned(),
             binary_path: "llama-bench".to_owned(),
@@ -3818,6 +4220,9 @@ usage: llama-bench.exe [options]
             created_at_unix_ms: 1,
             updated_at_unix_ms: 2,
             elapsed_ms: 10,
+            defaults_attempted: true,
+            defaults_config: None,
+            defaults_measurement: None,
             baseline_config: Some(bad_cfg.clone()),
             baseline_measurement: Some(BenchMeasurement {
                 pp_tokens_per_sec: 100.0,
@@ -4108,12 +4513,15 @@ usage: llama-bench.exe [options]
         };
         let _ = run_autotune(&input, &runner, |_| {}).expect("MoE autotune");
         let calls = runner.calls.borrow();
-        assert!(!calls.is_empty());
+        assert!(calls.len() >= 2);
+        // First call is pure llama.cpp defaults (D10: no tuning flags); all subsequent MoE trials
+        // preserve cpu_moe=true and fallback_cpu_moe_layers=Some(32).
+        assert!(!calls[0].cpu_moe);
         assert!(
-            calls
+            calls[1..]
                 .iter()
                 .all(|c| c.cpu_moe && c.fallback_cpu_moe_layers == Some(32)),
-            "all MoE trials should preserve cpu_moe=true and fallback_cpu_moe_layers=Some(32)"
+            "all non-defaults MoE trials should preserve cpu_moe=true and fallback_cpu_moe_layers=Some(32)"
         );
     }
 
@@ -4231,21 +4639,31 @@ usage: llama-bench.exe [options]
             "-50% tg with +0.1% pp must be RejectedSlower, not RejectedNoise"
         );
 
+        let b128_trial = report
+            .trials
+            .iter()
+            .find(|t| t.step == TunerStep::BatchSize && t.config.batch_size == Some(128))
+            .expect("b=128 trial");
+        assert_eq!(
+            b128_trial.config.ubatch_size,
+            Some(128),
+            "b=128 must clamp implicit/explicit ubatch to 128"
+        );
         let b512_trial = report
             .trials
             .iter()
             .find(|t| t.step == TunerStep::BatchSize && t.config.batch_size == Some(512))
             .expect("b=512 trial");
-        assert_eq!(
+        assert_ne!(
             b512_trial.config.ubatch_size,
-            Some(512),
-            "b=512 must keep entry ubatch_size=512 without contamination from b=128"
+            Some(128),
+            "b=512 must keep entry ubatch without contamination from b=128"
         );
         assert_eq!(report.chosen_config.batch_size, Some(512));
 
-        assert_eq!(
+        assert_ne!(
             report.chosen_config.ubatch_size,
-            Some(512),
+            Some(256),
             "cumulative tg drop below 97% of peak tg must be rejected"
         );
 
@@ -4964,7 +5382,7 @@ usage: llama-bench.exe [options]
             backends: Some("CPU".to_owned()),
         };
         let stale_report = TunerReport {
-            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: stale_key.clone(),
             cache_key_digest: stale_key.digest(),
             from_cache: false,
@@ -4978,6 +5396,9 @@ usage: llama-bench.exe [options]
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 5,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: stale_cfg.clone(),
             baseline_pp_tps: 100.0,
             baseline_tg_tps: 10.0,
@@ -4986,6 +5407,11 @@ usage: llama-bench.exe [options]
             chosen_tg_tps: 10.0,
             tg_improvement_percent: 0.0,
             pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
             heuristic_was_already_best: true,
             profiles: generate_three_profiles(
                 &hw,
@@ -5162,7 +5588,7 @@ usage: llama-bench.exe [options]
         rejected_noise_cfg.threads = Some(3);
 
         let cp = TunerCheckpoint {
-            schema: TUNER_CHECKPOINT_SCHEMA_V1.to_owned(),
+            schema: TUNER_CHECKPOINT_SCHEMA_V2.to_owned(),
             cache_key,
             model_path: model.path.clone(),
             binary_path: "llama-bench.exe".to_owned(),
@@ -5170,6 +5596,9 @@ usage: llama-bench.exe [options]
             created_at_unix_ms: 1,
             updated_at_unix_ms: 2,
             elapsed_ms: 100,
+            defaults_attempted: true,
+            defaults_config: None,
+            defaults_measurement: None,
             baseline_config: Some(base_cfg.clone()),
             baseline_measurement: Some(base_meas.clone()),
             current_best_config: Some(base_cfg.clone()),
@@ -5268,6 +5697,145 @@ usage: llama-bench.exe [options]
             fa_trial.outcome,
             TrialOutcome::Accepted,
             "FlashAttn (+50% tg, unchanged pp=100) must not be rejected due to RejectedSlower/RejectedNoise pp spike"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t01_defaults_measured_first_minimal_flags_when_defaults_win_and_v1_cache_invalidated() {
+        let dir = std::env::temp_dir().join(format!("speedia_t01_core_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // 1. Legacy v1 bench_cache.json and tuner_checkpoint.json must be invalidated cleanly with notice.
+        let legacy_cache = dir.join("bench_cache.json");
+        fs::write(
+            &legacy_cache,
+            r#"{"schema":"speedia.bench_cache.v1","entries":[{"id":"legacy"}]}"#,
+        )
+        .expect("write legacy v1 cache");
+        let (store, warn) = BenchCacheStore::load_or_quarantine(&legacy_cache);
+        assert_eq!(store.schema, BENCH_CACHE_SCHEMA_V2);
+        assert!(store.entries.is_empty());
+        let warn_msg = warn.expect("expected upgrade invalidation warning");
+        assert!(
+            warn_msg.contains(BENCH_CACHE_SCHEMA_V1) && warn_msg.contains("invalidated 1"),
+            "unexpected legacy cache warning: {warn_msg}"
+        );
+
+        let legacy_cp = dir.join("tuner_checkpoint.json");
+        fs::write(&legacy_cp, r#"{"schema":"speedia.tuner_checkpoint.v1"}"#)
+            .expect("write legacy v1 checkpoint");
+        let (cp, cp_warn) = TunerCheckpoint::load_or_quarantine(&legacy_cp);
+        assert!(cp.is_none());
+        assert!(
+            cp_warn
+                .as_deref()
+                .is_some_and(|w| w.contains(TUNER_CHECKPOINT_SCHEMA_V1)),
+            "expected legacy checkpoint warning, got: {cp_warn:?}"
+        );
+
+        // 2. First candidate must invoke llama-bench with NO tuning flags; when defaults beat
+        //    heuristic (and no step beats defaults by >= 3%), defaults win with minimal flags.
+        struct DefaultsWinRunner {
+            caps: BenchCapabilities,
+            calls: RefCell<Vec<BenchRunParams>>,
+        }
+        impl BenchRunner for DefaultsWinRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _rem: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                self.calls.borrow_mut().push(params.clone());
+                let is_defaults = params.threads.is_none()
+                    && params.gpu_layers.is_none()
+                    && params.batch_size.is_none()
+                    && params.ubatch_size.is_none()
+                    && params.flash_attn.is_none()
+                    && params.cache_type_k.is_none()
+                    && params.cache_type_v.is_none()
+                    && !params.no_mmap
+                    && !params.mlock;
+                let (tg, pp) = if is_defaults {
+                    (12.4, 83.5)
+                } else {
+                    (11.2, 80.0)
+                };
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: pp,
+                    tg_tokens_per_sec: tg,
+                    pp_samples: vec![pp],
+                    tg_samples: vec![tg],
+                    repetitions: params.repetitions,
+                    n_prompt: params.n_prompt,
+                    n_gen: params.n_gen,
+                    warmup_discarded: true,
+                    elapsed_ms: 10,
+                    throttling_detected: false,
+                    build_number: Some(13091),
+                    build_commit: None,
+                    backends: Some("Vulkan".to_owned()),
+                })
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        let runner = DefaultsWinRunner {
+            caps,
+            calls: RefCell::new(Vec::new()),
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: Some(legacy_cache.clone()),
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(report) =
+            run_autotune(&input, &runner, |_| {}).expect("defaults win run")
+        else {
+            panic!("expected completion");
+        };
+
+        // First call must have zero tuning flags.
+        let first_call = runner.calls.borrow()[0].clone();
+        let first_args = build_llama_bench_args(&first_call, Some(&runner.caps), false);
+        for forbidden in ["-t", "-ngl", "-b", "-ub", "-fa", "-ctk", "-ctv", "-lm"] {
+            assert!(
+                !first_args.iter().any(|a| a == forbidden),
+                "first defaults call must not pass '{forbidden}': {first_args:?}"
+            );
+        }
+
+        assert_eq!(report.schema, TUNER_REPORT_SCHEMA_V2);
+        assert!(report.defaults_were_already_best);
+        assert!(!report.heuristic_was_already_best);
+        assert_eq!(report.defaults_tg_tps, Some(12.4));
+        assert_eq!(report.baseline_tg_tps, 11.2);
+        assert_eq!(report.tg_delta_vs_defaults_percent, Some(0.0));
+        assert!(report.tg_delta_vs_heuristic_percent > 10.0);
+        assert_eq!(report.tg_improvement_percent, 0.0);
+        assert!(
+            is_llama_defaults_config(&report.chosen_config),
+            "winning Fast profile must use minimal flags when llama.cpp defaults win: {:?}",
+            report.chosen_config
         );
 
         let _ = fs::remove_dir_all(&dir);

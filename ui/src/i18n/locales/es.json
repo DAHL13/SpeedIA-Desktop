@@ -425,6 +425,10 @@
     "liveBestSummary": "Mejor hasta ahora: {{tg}} tok/s gen · {{pp}} tok/s pp",
     "headline": "Tu equipo da ~{{tg}} tokens/s con este modelo",
     "subheadline": "Lectura del prompt: {{pp}} tokens/s · Base heurística: {{baselineTg}} tok/s ({{delta}})",
+    "subheadlineDual": "Lectura del prompt: {{pp}} tokens/s · llama.cpp por defecto: {{defaultsTg}} tok/s ({{defaultsDelta}}) · Heurística SpeedIA: {{heuristicTg}} tok/s ({{heuristicDelta}})",
+    "defaultsOptimalNote": "Los valores por defecto de llama.cpp ya son óptimos para este modelo y equipo.",
+    "defaultsAlreadyBest": "Valores por defecto óptimos",
+    "improvedVsDefaultsBadge": "{{delta}} frente a llama.cpp por defecto",
     "heuristicAlreadyBest": "La heurística ya era la mejor",
     "improvedBadge": "{{delta}} frente a heurística",
     "generatedProfilesHeading": "Perfiles medidos",
@@ -438,6 +442,7 @@
       "gpu_offload": "Con capas en GPU (-ngl {{ngl}}): {{tg}} tok/s gen"
     },
     "candidateLabels": {
+      "defaults": "Valores por defecto de llama.cpp",
       "loadedFromCache": "Cargado desde caché",
       "optimizationComplete": "Optimización completada",
       "generatingProfiles": "Generando perfiles Rápido, Contexto largo y Ligero",
@@ -451,6 +456,7 @@
       "kvCache": "Caché KV: {{flag}}"
     },
     "warningMessages": {
+      "defaultsOomFallback": "Los valores por defecto de llama.cpp se quedaron sin memoria; se continúa con la heurística de SpeedIA.",
       "throttlingDetected": "Se detectó estrangulamiento térmico o de energía durante las repeticiones (la velocidad de generación cayó >10 %).",
       "stoppedServerBeforeBench": "Se detuvo el servidor de inferencia activo antes de medir para que llama-bench dispusiera de toda la memoria.",
       "incompatibleCheckpoint": "Se ignoró un punto de control incompatible (cambió el binario del motor, el backend o las opciones de carga).",
@@ -471,6 +477,7 @@
     "trialDelta": "Cambio",
     "trialOutcome": "Resultado",
     "steps": {
+      "defaults": "Midiendo valores por defecto de llama.cpp",
       "baseline": "Midiendo línea base heurística",
       "threads": "Ajustando hilos de CPU",
       "gpu_layers": "Ajustando capas en GPU",

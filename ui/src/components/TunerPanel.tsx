@@ -342,25 +342,53 @@ export function TunerPanel({
                 })}
               </div>
               <p className="note-muted">
-                {t("tuner.subheadline", {
-                  pp: formatTokensPerSec(report.chosen_pp_tps),
-                  baselineTg: formatTokensPerSec(report.baseline_tg_tps),
-                  delta: formatDeltaPercent(report.tg_improvement_percent),
-                })}
+                {report.defaults_tg_tps != null
+                  ? t("tuner.subheadlineDual", {
+                      pp: formatTokensPerSec(report.chosen_pp_tps),
+                      defaultsTg: formatTokensPerSec(report.defaults_tg_tps),
+                      defaultsDelta: formatDeltaPercent(
+                        report.tg_delta_vs_defaults_percent ??
+                          report.tg_improvement_percent,
+                      ),
+                      heuristicTg: formatTokensPerSec(report.baseline_tg_tps),
+                      heuristicDelta: formatDeltaPercent(
+                        report.tg_delta_vs_heuristic_percent ?? 0,
+                      ),
+                    })
+                  : t("tuner.subheadline", {
+                      pp: formatTokensPerSec(report.chosen_pp_tps),
+                      baselineTg: formatTokensPerSec(report.baseline_tg_tps),
+                      delta: formatDeltaPercent(report.tg_improvement_percent),
+                    })}
               </p>
+              {report.defaults_were_already_best && (
+                <p className="note-muted">{t("tuner.defaultsOptimalNote")}</p>
+              )}
             </div>
             <span
               className={
+                report.defaults_were_already_best ||
                 report.heuristic_was_already_best
                   ? "badge badge-neutral"
                   : "badge badge-ok"
               }
             >
-              {report.heuristic_was_already_best
-                ? t("tuner.heuristicAlreadyBest")
-                : t("tuner.improvedBadge", {
-                    delta: formatDeltaPercent(report.tg_improvement_percent),
-                  })}
+              {report.defaults_were_already_best
+                ? t("tuner.defaultsAlreadyBest")
+                : report.defaults_tg_tps != null
+                  ? t("tuner.improvedVsDefaultsBadge", {
+                      delta: formatDeltaPercent(
+                        report.tg_delta_vs_defaults_percent ??
+                          report.tg_improvement_percent,
+                      ),
+                    })
+                  : report.heuristic_was_already_best
+                    ? t("tuner.heuristicAlreadyBest")
+                    : t("tuner.improvedBadge", {
+                        delta: formatDeltaPercent(
+                          report.tg_improvement_percent,
+                        ),
+                      })}
             </span>
           </div>
 

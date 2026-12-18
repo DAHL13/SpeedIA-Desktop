@@ -640,6 +640,7 @@ export interface LogSnapshot {
 }
 
 export type TunerStep =
+  | "defaults"
   | "baseline"
   | "threads"
   | "gpu_layers"
@@ -738,6 +739,9 @@ export interface TunerReport {
   extended_thermal_test: boolean;
   throttling_detected: boolean;
   elapsed_ms: number;
+  defaults_config?: EngineConfig | null;
+  defaults_pp_tps?: number | null;
+  defaults_tg_tps?: number | null;
   baseline_config: EngineConfig;
   baseline_pp_tps: number;
   baseline_tg_tps: number;
@@ -746,6 +750,11 @@ export interface TunerReport {
   chosen_tg_tps: number;
   tg_improvement_percent: number;
   pp_improvement_percent: number;
+  tg_delta_vs_defaults_percent?: number | null;
+  pp_delta_vs_defaults_percent?: number | null;
+  tg_delta_vs_heuristic_percent?: number;
+  pp_delta_vs_heuristic_percent?: number;
+  defaults_were_already_best?: boolean;
   heuristic_was_already_best: boolean;
   profiles: TunedProfileEntry[];
   trials: BenchTrial[];

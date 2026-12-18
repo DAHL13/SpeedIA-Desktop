@@ -14,7 +14,9 @@ use speedia_core::hardware::{
     CpuInfo, Detected, GpuInfo, GpuKind, GpuSource, HardwareFingerprint, OsInfo, PowerState,
     RamInfo,
 };
-use speedia_core::tuner::{TrialOutcome, TunerOptions, TunerOutcome, TunerStep};
+use speedia_core::tuner::{
+    TrialOutcome, TunerOptions, TunerOutcome, TunerStep, is_llama_defaults_config,
+};
 use speedia_engine::{SpeediaPaths, probe_llama_bench, run_autotune_with_engine};
 
 static FAKE_BENCH_BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -130,6 +132,8 @@ fn probes_fake_bench_improves_over_heuristic_and_uses_cache() {
         "SPEEDIA_FAKE_BENCH_OOM_NGL",
         "SPEEDIA_FAKE_BENCH_DELAY_MS",
         "SPEEDIA_FAKE_BENCH_HEURISTIC_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC",
         "SPEEDIA_FAKE_BENCH_THROTTLE",
     ]);
 
@@ -262,6 +266,8 @@ fn handles_oom_backoff_heuristic_best_throttling_and_cancel_resume() {
         "SPEEDIA_FAKE_BENCH_OOM_NGL",
         "SPEEDIA_FAKE_BENCH_DELAY_MS",
         "SPEEDIA_FAKE_BENCH_HEURISTIC_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC",
         "SPEEDIA_FAKE_BENCH_THROTTLE",
     ]);
 
@@ -389,5 +395,141 @@ fn handles_oom_backoff_heuristic_best_throttling_and_cancel_resume() {
     assert!(rep3.trials.iter().any(|t| t.step == TunerStep::Threads));
     assert!(!paths3.tuner_checkpoint_path().exists());
 
+    let _ = std::fs::remove_dir_all(&root3);
+}
+
+#[test]
+fn t01_compares_against_llama_defaults_and_heuristic_with_accurate_deltas() {
+    let _lock = lock_env();
+    let _reset = EnvReset(&[
+        "SPEEDIA_FAKE_BENCH_OOM_NGL",
+        "SPEEDIA_FAKE_BENCH_DELAY_MS",
+        "SPEEDIA_FAKE_BENCH_HEURISTIC_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC",
+        "SPEEDIA_FAKE_BENCH_THROTTLE",
+    ]);
+
+    let bench_bin = fake_bench_binary();
+    let model = read_model_info(&fixture_model_path()).expect("read model");
+    let hw = sample_hw(PowerState::Ac);
+
+    // Case 1: llama.cpp defaults outperform heuristic and all tuned candidates -> defaults win
+    // with minimal flags, 0% delta vs defaults, and positive delta vs heuristic.
+    let (root1, paths1) = temp_paths("t01_defaults_best");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEST", "1");
+    }
+    let TunerOutcome::Completed(rep_def) = run_autotune_with_engine(
+        &paths1,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("defaults best run") else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        rep_def.trials.first().map(|t| t.step),
+        Some(TunerStep::Defaults),
+        "first trial must measure llama.cpp defaults"
+    );
+    assert!(rep_def.defaults_were_already_best);
+    assert!(!rep_def.heuristic_was_already_best);
+    assert!(rep_def.defaults_tg_tps.unwrap() > rep_def.baseline_tg_tps);
+    assert!((rep_def.tg_delta_vs_defaults_percent.unwrap()).abs() < 1e-6);
+    assert!(
+        rep_def.tg_delta_vs_heuristic_percent > 15.0,
+        "expected positive delta vs slower heuristic, got {}",
+        rep_def.tg_delta_vs_heuristic_percent
+    );
+    assert!(
+        is_llama_defaults_config(&rep_def.chosen_config),
+        "chosen config must keep minimal flags when defaults win: {:?}",
+        rep_def.chosen_config
+    );
+    let _ = std::fs::remove_dir_all(&root1);
+
+    // Case 2: E1 scenario — defaults (12.4/83.5) beat heuristic (11.2/80.0), while -ngl 0
+    // (13.5/78.0) beats defaults on tg (+8.9%) with negative pp delta (-6.6%) and larger
+    // positive tg delta vs heuristic (+20.5%).
+    let (root2, paths2) = temp_paths("t01_e1_scenario");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::remove_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEST");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC", "1");
+    }
+    let TunerOutcome::Completed(rep_e1) = run_autotune_with_engine(
+        &paths2,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("e1 scenario run") else {
+        panic!("expected completion");
+    };
+    assert!(!rep_e1.defaults_were_already_best);
+    assert!(!rep_e1.heuristic_was_already_best);
+    assert_eq!(rep_e1.chosen_config.gpu_layers, Some(0));
+    let tg_vs_def = rep_e1.tg_delta_vs_defaults_percent.unwrap();
+    let pp_vs_def = rep_e1.pp_delta_vs_defaults_percent.unwrap();
+    assert!(
+        (8.0..10.0).contains(&tg_vs_def),
+        "expected ~+8.9% tg vs defaults, got {tg_vs_def}"
+    );
+    assert!(
+        pp_vs_def < -5.0,
+        "expected negative pp delta vs defaults, got {pp_vs_def}"
+    );
+    assert!(
+        rep_e1.tg_delta_vs_heuristic_percent > tg_vs_def + 8.0,
+        "expected larger tg delta vs slower heuristic ({}) than vs defaults ({tg_vs_def})",
+        rep_e1.tg_delta_vs_heuristic_percent
+    );
+    assert!(
+        rep_e1.pp_delta_vs_heuristic_percent < 0.0,
+        "expected negative pp delta vs heuristic, got {}",
+        rep_e1.pp_delta_vs_heuristic_percent
+    );
+    let _ = std::fs::remove_dir_all(&root2);
+
+    // Case 3: Heuristic outperforms defaults (and stays best) -> positive delta vs defaults,
+    // 0% delta vs heuristic.
+    let (root3, paths3) = temp_paths("t01_heuristic_beats_defaults");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::remove_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_HEURISTIC_BEST", "1");
+    }
+    let TunerOutcome::Completed(rep_h) = run_autotune_with_engine(
+        &paths3,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("heuristic beats defaults run") else {
+        panic!("expected completion");
+    };
+    assert!(!rep_h.defaults_were_already_best);
+    assert!(rep_h.heuristic_was_already_best);
+    assert!(
+        rep_h.tg_delta_vs_defaults_percent.unwrap() > 25.0,
+        "expected positive tg delta vs defaults when heuristic wins, got {:?}",
+        rep_h.tg_delta_vs_defaults_percent
+    );
+    assert!((rep_h.tg_delta_vs_heuristic_percent).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(&root3);
 }

@@ -1982,16 +1982,36 @@ fn print_tuner_report(report: &TunerReport) {
             "freshly benchmarked"
         }
     );
+    if let (Some(def_tg), Some(def_pp)) = (report.defaults_tg_tps, report.defaults_pp_tps) {
+        let def_tg_delta = report.tg_delta_vs_defaults_percent.unwrap_or(0.0);
+        let def_pp_delta = report.pp_delta_vs_defaults_percent.unwrap_or(0.0);
+        let verdict = if report.defaults_were_already_best {
+            "llama.cpp defaults are already optimal for this model and machine"
+        } else {
+            "tuned vs llama.cpp defaults"
+        };
+        println!(
+            "Baseline (llama.cpp defaults): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen / {:+.1}% pp ({verdict})",
+            def_tg, def_pp, def_tg_delta, def_pp_delta
+        );
+    } else {
+        println!(
+            "Baseline (llama.cpp defaults): unavailable (out of memory or failed; using heuristic reference)"
+        );
+    }
+    let heur_verdict = if report.heuristic_was_already_best {
+        "heuristic was already optimal"
+    } else if report.defaults_were_already_best {
+        "defaults outperformed or matched heuristic"
+    } else {
+        "tuned vs heuristic"
+    };
     println!(
-        "Baseline (6.6 heuristic): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen ({})",
+        "Baseline (6.6 heuristic): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen / {:+.1}% pp ({heur_verdict})",
         report.baseline_tg_tps,
         report.baseline_pp_tps,
-        report.tg_improvement_percent,
-        if report.heuristic_was_already_best {
-            "heuristic was already optimal"
-        } else {
-            "tuned improvement"
-        }
+        report.tg_delta_vs_heuristic_percent,
+        report.pp_delta_vs_heuristic_percent
     );
     if report.throttling_detected {
         println!("Warning: thermal/power throttling detected across repetitions (>10% drop).");
@@ -2390,7 +2410,7 @@ mod tests {
         gpu_layers: Option<u32>,
     ) {
         use speedia_core::tuner::{
-            BenchCacheKey, BenchCacheStore, BenchMeasurement, TUNER_REPORT_SCHEMA_V1,
+            BenchCacheKey, BenchCacheStore, BenchMeasurement, TUNER_REPORT_SCHEMA_V2,
             generate_three_profiles,
         };
 
@@ -2438,7 +2458,7 @@ mod tests {
         );
 
         let report = TunerReport {
-            schema: TUNER_REPORT_SCHEMA_V1.to_owned(),
+            schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
             cache_key: key.clone(),
             cache_key_digest: key.digest(),
             from_cache: false,
@@ -2452,6 +2472,9 @@ mod tests {
             extended_thermal_test: false,
             throttling_detected: false,
             elapsed_ms: 1000,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
             baseline_config: fast_cfg.clone(),
             baseline_pp_tps: 80.0,
             baseline_tg_tps: 11.0,
@@ -2460,6 +2483,11 @@ mod tests {
             chosen_tg_tps: 13.7,
             tg_improvement_percent: 24.5,
             pp_improvement_percent: 1.5,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 24.5,
+            pp_delta_vs_heuristic_percent: 1.5,
+            defaults_were_already_best: false,
             heuristic_was_already_best: false,
             profiles,
             trials: Vec::new(),

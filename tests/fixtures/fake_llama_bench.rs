@@ -55,33 +55,56 @@ fn main() {
     let mut n_prompt: u32 = 512;
     let mut n_gen: u32 = 128;
     let mut reps: usize = 3;
+    let mut ngl_set = false;
+    let mut any_tuning_flag = false;
 
     let mut idx = 1;
     while idx < args.len() {
         match args[idx].as_str() {
             "-t" | "--threads" if idx + 1 < args.len() => {
                 threads = args[idx + 1].parse().unwrap_or(threads);
+                any_tuning_flag = true;
                 idx += 2;
             }
             "-ngl" | "--n-gpu-layers" if idx + 1 < args.len() => {
                 ngl = args[idx + 1].parse().unwrap_or(ngl);
+                ngl_set = true;
+                any_tuning_flag = true;
                 idx += 2;
             }
             "-b" | "--batch-size" if idx + 1 < args.len() => {
                 batch = args[idx + 1].parse().unwrap_or(batch);
+                any_tuning_flag = true;
                 idx += 2;
             }
             "-ub" | "--ubatch-size" if idx + 1 < args.len() => {
                 ubatch = args[idx + 1].parse().unwrap_or(ubatch);
+                any_tuning_flag = true;
                 idx += 2;
             }
             "-fa" | "--flash-attn" if idx + 1 < args.len() => {
                 flash_attn = args[idx + 1].clone();
+                any_tuning_flag = true;
                 idx += 2;
             }
             "-ctk" | "--cache-type-k" if idx + 1 < args.len() => {
                 ctk = args[idx + 1].clone();
+                any_tuning_flag = true;
                 idx += 2;
+            }
+            "-ctv" | "--cache-type-v" if idx + 1 < args.len() => {
+                any_tuning_flag = true;
+                idx += 2;
+            }
+            "-lm" | "--load-mode" | "-ncmoe" | "--n-cpu-moe" | "-ot" | "--override-tensor"
+                if idx + 1 < args.len() =>
+            {
+                any_tuning_flag = true;
+                idx += 2;
+            }
+            "--no-mmap" | "--mlock" | "--cpu-moe" | "-cmoe" => {
+                any_tuning_flag = true;
+                idx += 1;
             }
             "-p" | "--n-prompt" if idx + 1 < args.len() => {
                 n_prompt = args[idx + 1].parse().unwrap_or(n_prompt);
@@ -125,11 +148,35 @@ fn main() {
         }
     }
 
+    let defaults_best =
+        std::env::var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEST").ok().as_deref() == Some("1");
+    let defaults_beat_heuristic = std::env::var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC")
+        .ok()
+        .as_deref()
+        == Some("1");
     let heuristic_best =
         std::env::var("SPEEDIA_FAKE_BENCH_HEURISTIC_BEST").ok().as_deref() == Some("1");
     let throttle = std::env::var("SPEEDIA_FAKE_BENCH_THROTTLE").ok().as_deref() == Some("1");
 
-    let (tg_base, pp_base) = if heuristic_best {
+    let (tg_base, pp_base) = if defaults_best {
+        // Pure llama.cpp defaults (no tuning flags) beat every tuned candidate.
+        if !any_tuning_flag {
+            (52.0, 240.0)
+        } else {
+            (44.0, 210.0)
+        }
+    } else if defaults_beat_heuristic {
+        // Simulates E1 (20B): defaults (12.4/83.5) beat heuristic (11.2/80.0),
+        // while -ngl 0 (13.5/78.0) improves tg by +8.9% vs defaults (+20.5% vs heuristic)
+        // with slightly lower prompt speed (-6.6% vs defaults, -2.5% vs heuristic).
+        if !any_tuning_flag {
+            (12.4, 83.5)
+        } else if ngl_set && ngl == 0 {
+            (13.5, 78.0)
+        } else {
+            (11.2, 80.0)
+        }
+    } else if heuristic_best {
         // Baseline (6 physical cores, max ngl, b=2048, ub=512, fa=on, kv=f16) wins.
         let t_score = if threads == 6 { 42.0 } else { 37.0 };
         let g_score = if ngl >= 28 { 14.0 } else { 4.0 };
