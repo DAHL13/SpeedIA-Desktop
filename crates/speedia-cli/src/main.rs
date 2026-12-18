@@ -1925,6 +1925,7 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
     }
 
     let json_mode = args.json;
+    let mut last_progress_line: Option<String> = None;
     let outcome = match run_autotune_with_engine(
         &paths,
         args.bench_bin.as_deref(),
@@ -1934,18 +1935,10 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
         options,
         cancel_flag,
         |ev| {
-            if !json_mode && ev.phase != TunerStep::Completed {
-                let best_info = ev
-                    .best_tg
-                    .map(|tg| format!(" | best={tg:.1} tok/s"))
-                    .unwrap_or_default();
-                println!(
-                    "  [{}/{} {:>3.0}%] {}{best_info}",
-                    ev.completed_trials,
-                    ev.estimated_total_trials,
-                    ev.percent,
-                    ev.current_candidate_label
-                );
+            if !json_mode {
+                if let Some(line) = format_tuner_progress_line(&ev, &mut last_progress_line) {
+                    println!("{line}");
+                }
                 if let Some(notice) = ev.notice.as_deref() {
                     println!("  Note: {notice}");
                 }
@@ -1993,6 +1986,51 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn format_tuner_progress_line(
+    ev: &speedia_core::tuner::TunerProgressEvent,
+    last_printed: &mut Option<String>,
+) -> Option<String> {
+    if ev.phase == TunerStep::Completed {
+        return None;
+    }
+    // Skip pre-trial "starting..." events (which carry no new measurement) so each candidate
+    // prints once with its result rather than twice consecutively with the same step label.
+    if ev.last_trial.is_none() && ev.phase != TunerStep::GeneratingProfiles {
+        return None;
+    }
+
+    let trial_info = ev.last_trial.as_ref().map_or_else(String::new, |trial| {
+        let outcome = match trial.outcome {
+            speedia_core::tuner::TrialOutcome::Baseline => "baseline",
+            speedia_core::tuner::TrialOutcome::Accepted => "accepted",
+            speedia_core::tuner::TrialOutcome::RejectedNoise => "noise",
+            speedia_core::tuner::TrialOutcome::RejectedSlower => "slower",
+            speedia_core::tuner::TrialOutcome::OutOfMemory => "oom",
+            speedia_core::tuner::TrialOutcome::Failed => "failed",
+        };
+        match &trial.measurement {
+            Some(m) => format!(
+                " -> {:.1} tok/s gen, {:.1} tok/s pp ({outcome})",
+                m.tg_tokens_per_sec, m.pp_tokens_per_sec
+            ),
+            None => format!(" -> ({outcome})"),
+        }
+    });
+    let best_info = ev
+        .best_tg
+        .map(|tg| format!(" | best={tg:.1} tok/s"))
+        .unwrap_or_default();
+    let line = format!(
+        "  [{}/{} {:>3.0}%] {}{trial_info}{best_info}",
+        ev.completed_trials, ev.estimated_total_trials, ev.percent, ev.current_candidate_label
+    );
+    if last_printed.as_deref() == Some(line.as_str()) {
+        return None;
+    }
+    *last_printed = Some(line.clone());
+    Some(line)
 }
 
 fn format_profile_flags_summary(cfg: &EngineConfig) -> String {
@@ -3548,6 +3586,90 @@ fn main() {
         assert!(
             !list_out.contains("Some(") && !list_out.contains("None"),
             "profile list output must not contain Rust Option debug formatting:\n{list_out}"
+        );
+    }
+
+    #[test]
+    fn t06_cli_progress_formatter_skips_duplicate_lines_and_finishes_at_n_of_n() {
+        let mut last = None;
+        let sample_trial = speedia_core::tuner::BenchTrial {
+            step: TunerStep::Threads,
+            candidate_label: "Threads: -t 3".to_owned(),
+            config: EngineConfig::new("m.gguf"),
+            measurement: Some(speedia_core::tuner::BenchMeasurement {
+                pp_tokens_per_sec: 126.4,
+                tg_tokens_per_sec: 20.4,
+                pp_samples: vec![126.4],
+                tg_samples: vec![20.4],
+                repetitions: 3,
+                n_prompt: 512,
+                n_gen: 128,
+                warmup_discarded: true,
+                elapsed_ms: 100,
+                throttling_detected: false,
+                build_number: Some(13091),
+                build_commit: None,
+                backends: Some("Vulkan".to_owned()),
+            }),
+            outcome: speedia_core::tuner::TrialOutcome::RejectedNoise,
+            tg_delta_percent: Some(0.0),
+            pp_delta_percent: Some(-0.1),
+            note: None,
+        };
+
+        let pre_ev = speedia_core::tuner::TunerProgressEvent {
+            phase: TunerStep::Threads,
+            completed_trials: 1,
+            estimated_total_trials: 10,
+            percent: 10.0,
+            elapsed_secs: 5,
+            budget_secs: 600,
+            current_candidate_label: "Threads: -t 3".to_owned(),
+            baseline_tg: Some(20.4),
+            best_tg: Some(20.4),
+            best_pp: Some(126.5),
+            last_trial: None,
+            resumed_from_checkpoint: false,
+            notice: None,
+        };
+        assert!(
+            format_tuner_progress_line(&pre_ev, &mut last).is_none(),
+            "pre-trial event without new result must not print a duplicate line"
+        );
+
+        let post_ev = speedia_core::tuner::TunerProgressEvent {
+            completed_trials: 2,
+            percent: 20.0,
+            last_trial: Some(sample_trial),
+            ..pre_ev.clone()
+        };
+        let line1 = format_tuner_progress_line(&post_ev, &mut last).expect("post-trial line");
+        assert!(
+            line1.contains("[2/10")
+                && line1.contains("20.4 tok/s gen")
+                && line1.contains("(noise)"),
+            "post-trial line should include measured speed and outcome: {line1}"
+        );
+        assert!(
+            format_tuner_progress_line(&post_ev, &mut last).is_none(),
+            "identical consecutive line must be suppressed"
+        );
+
+        let final_gen = speedia_core::tuner::TunerProgressEvent {
+            phase: TunerStep::GeneratingProfiles,
+            completed_trials: 10,
+            estimated_total_trials: 10,
+            percent: 100.0,
+            current_candidate_label: "Generating Fast, Long Context, and Lightweight profiles"
+                .to_owned(),
+            last_trial: None,
+            ..pre_ev
+        };
+        let gen_line =
+            format_tuner_progress_line(&final_gen, &mut last).expect("GeneratingProfiles line");
+        assert!(
+            gen_line.contains("[10/10 100%]"),
+            "final progress line must reach N/N (100%): {gen_line}"
         );
     }
 }

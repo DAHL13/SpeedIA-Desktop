@@ -2,7 +2,7 @@
 //! coordinate-descent optimization (Section 6.5), result caching, checkpointing
 //! for cancel/resume, automatic 3-profile generation, and estimated alternatives.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1724,15 +1724,11 @@ where
 
     let thread_cands = thread_candidates(input.hardware);
     let gpu_cands = gpu_layers_candidates(input.hardware, input.model, &f16_plan, &caps.backends);
-    let est_total_trials = u32::try_from(
-        2 + thread_cands.len()
-            + gpu_cands.len()
-            + 4 // batch
-            + 4 // ubatch
-            + usize::from(caps.supports_flash_attn())
-            + usize::from(caps.supports_kv_cache_type() && (!f16_plan.fits || input.options.allow_kv_quality_loss)),
-    )
-    .unwrap_or(16);
+    let initial_batch_cands = batch_candidates(base_config.ctx_size.unwrap_or(8192));
+    let initial_ubatch_cands = batch_candidates(base_config.batch_size.unwrap_or(1024).min(1024));
+    let supports_fa = caps.supports_flash_attn();
+    let kv_step_applicable =
+        caps.supports_kv_cache_type() && (!f16_plan.fits || input.options.allow_kv_quality_loss);
 
     let mut defaults_config = EngineConfig::new(input.model.path.clone());
     defaults_config.host = input.options.host.clone();
@@ -1824,6 +1820,104 @@ where
     let mut budget_exhausted = false;
     let mut budget_estimated = resumed_from_checkpoint;
 
+    struct ProgressPlan {
+        step0_remaining: u32,
+        step1_remaining: u32,
+        step2_remaining: u32,
+        step3a_remaining: u32,
+        step3b_remaining: u32,
+        step4_remaining: u32,
+        step5_remaining: u32,
+    }
+
+    impl ProgressPlan {
+        fn total_remaining(&self) -> u32 {
+            self.step0_remaining
+                .saturating_add(self.step1_remaining)
+                .saturating_add(self.step2_remaining)
+                .saturating_add(self.step3a_remaining)
+                .saturating_add(self.step3b_remaining)
+                .saturating_add(self.step4_remaining)
+                .saturating_add(self.step5_remaining)
+        }
+
+        fn planned_total(&self, completed: u32) -> u32 {
+            completed.saturating_add(self.total_remaining())
+        }
+
+        fn on_trial_completed(&mut self, step: TunerStep) {
+            match step {
+                TunerStep::Defaults | TunerStep::Baseline => {
+                    self.step0_remaining = self.step0_remaining.saturating_sub(1);
+                }
+                TunerStep::Threads => {
+                    self.step1_remaining = self.step1_remaining.saturating_sub(1);
+                }
+                TunerStep::GpuLayers => {
+                    self.step2_remaining = self.step2_remaining.saturating_sub(1);
+                }
+                TunerStep::BatchSize => {
+                    self.step3a_remaining = self.step3a_remaining.saturating_sub(1);
+                }
+                TunerStep::UbatchSize => {
+                    self.step3b_remaining = self.step3b_remaining.saturating_sub(1);
+                }
+                TunerStep::FlashAttn => {
+                    self.step4_remaining = self.step4_remaining.saturating_sub(1);
+                }
+                TunerStep::KvCache => {
+                    self.step5_remaining = self.step5_remaining.saturating_sub(1);
+                }
+                TunerStep::GeneratingProfiles | TunerStep::Completed | TunerStep::Cancelled => {}
+            }
+        }
+
+        fn clear_all(&mut self) {
+            self.step0_remaining = 0;
+            self.step1_remaining = 0;
+            self.step2_remaining = 0;
+            self.step3a_remaining = 0;
+            self.step3b_remaining = 0;
+            self.step4_remaining = 0;
+            self.step5_remaining = 0;
+        }
+    }
+
+    let progress_plan = RefCell::new(ProgressPlan {
+        step0_remaining: u32::from(!cp.defaults_attempted)
+            + u32::from(cp.baseline_measurement.is_none()),
+        step1_remaining: if cp.current_step_index <= 1 {
+            u32::try_from(thread_cands.len()).unwrap_or(0)
+        } else {
+            0
+        },
+        step2_remaining: if cp.current_step_index <= 2 {
+            u32::try_from(gpu_cands.len()).unwrap_or(0)
+        } else {
+            0
+        },
+        step3a_remaining: if cp.current_step_index <= 3 {
+            u32::try_from(initial_batch_cands.len()).unwrap_or(0)
+        } else {
+            0
+        },
+        step3b_remaining: if cp.current_step_index <= 3 {
+            u32::try_from(initial_ubatch_cands.len()).unwrap_or(0)
+        } else {
+            0
+        },
+        step4_remaining: if cp.current_step_index <= 4 && supports_fa {
+            1
+        } else {
+            0
+        },
+        step5_remaining: if cp.current_step_index <= 5 && kv_step_applicable {
+            1
+        } else {
+            0
+        },
+    });
+
     let save_cp = |cp: &mut TunerCheckpoint| {
         cp.updated_at_unix_ms = now_unix_ms();
         cp.elapsed_ms = total_elapsed_ms();
@@ -1846,17 +1940,26 @@ where
                              last: Option<BenchTrial>,
                              notice: Option<String>,
                              on_progress: &mut F| {
+        if last.is_some() {
+            progress_plan.borrow_mut().on_trial_completed(phase);
+        }
         let completed = u32::try_from(cp.completed_trials.len()).unwrap_or(u32::MAX);
-        let pct = if est_total_trials == 0 {
+        let (total, remaining) = {
+            let plan = progress_plan.borrow();
+            (
+                plan.planned_total(completed).max(completed),
+                plan.total_remaining(),
+            )
+        };
+        let pct = if total == 0 || (remaining == 0 && completed >= total) {
             100.0
         } else {
-            ((f64::from(completed) / f64::from(est_total_trials.max(completed))) * 100.0)
-                .clamp(0.0, 99.0)
+            ((f64::from(completed) / f64::from(total)) * 100.0).clamp(0.0, 99.0)
         };
         on_progress(TunerProgressEvent {
             phase,
             completed_trials: completed,
-            estimated_total_trials: est_total_trials.max(completed),
+            estimated_total_trials: total,
             percent: pct,
             elapsed_secs: total_elapsed_ms() / 1000,
             budget_secs: budget_secs.get(),
@@ -1897,6 +2000,13 @@ where
         if single_trial_ms == 0 {
             return None;
         }
+        let completed = u32::try_from(cp.completed_trials.len()).unwrap_or(0);
+        // Subtract 1 because `emit_progress` for this trial has not decremented `step0_remaining` yet.
+        let est_total_trials = progress_plan
+            .borrow()
+            .planned_total(completed)
+            .saturating_sub(1)
+            .max(completed);
         let trial_secs = (single_trial_ms as f64) / 1000.0;
         let est_total_secs = (trial_secs * f64::from(est_total_trials)).ceil() as u64;
         let prev_budget = budget_secs.get();
@@ -2147,6 +2257,7 @@ where
                 cp.baseline_measurement = Some(dm);
                 cp.last_ok_ngl = candidate.gpu_layers;
                 cp.current_step_index = 1;
+                progress_plan.borrow_mut().step0_remaining = 0;
                 save_cp(&mut cp);
                 break;
             }
@@ -2308,6 +2419,7 @@ where
                             "SpeedIA heuristic baseline ran out of memory ({detail}); continuing from llama.cpp defaults."
                         ));
                         cp.current_step_index = 1;
+                        progress_plan.borrow_mut().step0_remaining = 0;
                         save_cp(&mut cp);
                         break;
                     } else {
@@ -2625,6 +2737,15 @@ where
             let v = step1_cands.remove(pos);
             step1_cands.push(v);
         }
+        let step1_runnable = step1_cands
+            .iter()
+            .filter(|&&t| {
+                let mut cand = step_entry_config.clone();
+                cand.threads = Some(t);
+                !tested_set.contains(&config_bench_signature(&cand))
+            })
+            .count();
+        progress_plan.borrow_mut().step1_remaining = u32::try_from(step1_runnable).unwrap_or(0);
         for t in step1_cands {
             let mut cand = step_entry_config.clone();
             cand.threads = Some(t);
@@ -2690,6 +2811,7 @@ where
         );
         if !budget_exhausted {
             cp.current_step_index = 2;
+            progress_plan.borrow_mut().step1_remaining = 0;
         }
         save_cp(&mut cp);
     }
@@ -2714,6 +2836,18 @@ where
                 step2_cands.dedup();
             }
         }
+        let step2_runnable = step2_cands
+            .iter()
+            .filter(|&&ngl| {
+                if cp.oom_ngl_ceiling.is_some_and(|ceil| ngl >= ceil) {
+                    return false;
+                }
+                let mut cand = step_entry_config.clone();
+                cand.gpu_layers = Some(ngl);
+                !tested_set.contains(&config_bench_signature(&cand))
+            })
+            .count();
+        progress_plan.borrow_mut().step2_remaining = u32::try_from(step2_runnable).unwrap_or(0);
 
         let mut consecutive_non_improving = 0_u32;
         for ngl in step2_cands {
@@ -2878,6 +3012,7 @@ where
         );
         if !budget_exhausted {
             cp.current_step_index = 3;
+            progress_plan.borrow_mut().step2_remaining = 0;
         }
         save_cp(&mut cp);
     }
@@ -2889,6 +3024,18 @@ where
         let mut step_best: Option<StepBest> = None;
         let ctx_cap = step_entry_config.ctx_size.unwrap_or(8192);
         let b_cands = batch_candidates(ctx_cap);
+        let step3a_runnable = b_cands
+            .iter()
+            .filter(|&&b| {
+                let mut cand = step_entry_config.clone();
+                cand.batch_size = Some(b);
+                if cand.ubatch_size.unwrap_or(512) > b {
+                    cand.ubatch_size = Some(b);
+                }
+                !tested_set.contains(&config_bench_signature(&cand))
+            })
+            .count();
+        progress_plan.borrow_mut().step3a_remaining = u32::try_from(step3a_runnable).unwrap_or(0);
         let mut consecutive_non_improving = 0_u32;
         for b in b_cands {
             let mut cand = step_entry_config.clone();
@@ -2958,6 +3105,7 @@ where
         );
 
         if !budget_exhausted {
+            progress_plan.borrow_mut().step3a_remaining = 0;
             let ub_entry_config = best_config.clone();
             let ub_entry_meas = best_meas.clone();
             let mut ub_best: Option<StepBest> = None;
@@ -2971,6 +3119,16 @@ where
                 let v = ub_cands.remove(pos);
                 ub_cands.push(v);
             }
+            let step3b_runnable = ub_cands
+                .iter()
+                .filter(|&&ub| {
+                    let mut cand = ub_entry_config.clone();
+                    cand.ubatch_size = Some(ub);
+                    !tested_set.contains(&config_bench_signature(&cand))
+                })
+                .count();
+            progress_plan.borrow_mut().step3b_remaining =
+                u32::try_from(step3b_runnable).unwrap_or(0);
             let mut ub_non_improving = 0_u32;
             for ub in ub_cands {
                 let mut cand = ub_entry_config.clone();
@@ -3039,12 +3197,13 @@ where
 
         if !budget_exhausted {
             cp.current_step_index = 4;
+            progress_plan.borrow_mut().step3b_remaining = 0;
         }
         save_cp(&mut cp);
     }
 
     // Step 4: Flash Attention (On vs Off)
-    if cp.current_step_index <= 4 && !budget_exhausted && caps.supports_flash_attn() {
+    if cp.current_step_index <= 4 && !budget_exhausted && supports_fa {
         let step_entry_config = best_config.clone();
         let step_entry_meas = best_meas.clone();
         let mut step_best: Option<StepBest> = None;
@@ -3053,6 +3212,15 @@ where
             Some(FlashAttnMode::Off) => vec![FlashAttnMode::On],
             Some(FlashAttnMode::Auto) | None => vec![FlashAttnMode::On, FlashAttnMode::Off],
         };
+        let step4_runnable = fa_candidates
+            .iter()
+            .filter(|&&alt_fa| {
+                let mut cand = step_entry_config.clone();
+                cand.flash_attn = Some(alt_fa);
+                !tested_set.contains(&config_bench_signature(&cand))
+            })
+            .count();
+        progress_plan.borrow_mut().step4_remaining = u32::try_from(step4_runnable).unwrap_or(0);
         let fa_criterion = if input.options.goal == OptimizationGoal::LongContext {
             StepCriterion::Pp
         } else {
@@ -3112,16 +3280,13 @@ where
         );
         if !budget_exhausted {
             cp.current_step_index = 5;
+            progress_plan.borrow_mut().step4_remaining = 0;
         }
         save_cp(&mut cp);
     }
 
     // Step 5: KV Cache (f16 by default; q8_0 only if f16 didn't fit or user allowed quality trade-off)
-    if cp.current_step_index <= 5
-        && !budget_exhausted
-        && caps.supports_kv_cache_type()
-        && (!f16_plan.fits || input.options.allow_kv_quality_loss)
-    {
+    if cp.current_step_index <= 5 && !budget_exhausted && kv_step_applicable {
         let step_entry_config = best_config.clone();
         let step_entry_meas = best_meas.clone();
         let mut step_best: Option<StepBest> = None;
@@ -3134,6 +3299,8 @@ where
         let mut cand = step_entry_config;
         cand.cache_type_k = Some(alt_kv);
         cand.cache_type_v = Some(alt_kv);
+        let step5_runnable = u32::from(!tested_set.contains(&config_bench_signature(&cand)));
+        progress_plan.borrow_mut().step5_remaining = step5_runnable;
         let res = try_candidate(
             TunerStep::KvCache,
             format!("KV Cache: -ctk/-ctv {}", alt_kv.llama_flag_value()),
@@ -3164,6 +3331,7 @@ where
         match res.action {
             RunTrialAction::Continue => {
                 cp.current_step_index = 6;
+                progress_plan.borrow_mut().step5_remaining = 0;
                 save_cp(&mut cp);
             }
             RunTrialAction::BudgetExhausted => {
@@ -3180,6 +3348,9 @@ where
     }
 
     // Generate the 3 profiles & final report from measured trials.
+    if !budget_exhausted {
+        progress_plan.borrow_mut().clear_all();
+    }
     emit_progress(
         TunerStep::GeneratingProfiles,
         "Generating Fast, Long Context, and Lightweight profiles".to_owned(),
@@ -3287,7 +3458,10 @@ where
 
     let steps_done = u32::try_from(cp.completed_trials.len()).unwrap_or(0);
     let steps_total = if budget_exhausted {
-        est_total_trials.max(steps_done)
+        progress_plan
+            .borrow()
+            .planned_total(steps_done)
+            .max(steps_done)
     } else {
         steps_done
     };
@@ -6713,5 +6887,54 @@ usage: llama-bench.exe [options]
         assert!(!light_meas_br.is_estimated);
         assert!((light_meas_br.tg_tokens_per_sec - 17.2).abs() < 1e-6);
         assert!((light_meas_br.pp_tokens_per_sec - 98.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t06_progress_reaches_exact_n_of_n_despite_skips_and_early_stop() {
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        let mut runner = MockBenchRunner::new(caps);
+        runner.heuristic_best = true;
+        let mut events = Vec::new();
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(report) =
+            run_autotune(&input, &runner, |ev| events.push(ev)).expect("run")
+        else {
+            panic!("expected completion");
+        };
+
+        let gen_ev = events
+            .iter()
+            .find(|ev| ev.phase == TunerStep::GeneratingProfiles)
+            .expect("GeneratingProfiles progress event");
+        let n = u32::try_from(report.trials.len()).unwrap();
+        assert_eq!(gen_ev.completed_trials, n);
+        assert_eq!(
+            gen_ev.estimated_total_trials, n,
+            "GeneratingProfiles progress must finish at exact N/N ({n}/{n}), got {}/{}",
+            gen_ev.completed_trials, gen_ev.estimated_total_trials
+        );
+        assert!((gen_ev.percent - 100.0).abs() < 1e-6);
+
+        let done_ev = events.last().expect("Completed event");
+        assert_eq!(done_ev.phase, TunerStep::Completed);
+        assert_eq!(done_ev.completed_trials, n);
+        assert_eq!(done_ev.estimated_total_trials, n);
+        assert_eq!(report.steps_done, Some(n));
+        assert_eq!(report.steps_total, Some(n));
     }
 }
