@@ -33,12 +33,13 @@ use speedia_engine::{
     AutoRestartConfig, BenchBinaryProbe, BenchCacheIdentity, BenchCacheQuery,
     BuiltinProfileResolutionRequest, DiscoveredEngine, EngineError, EngineManager,
     EngineProbeResult, EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry,
-    LifecycleOptions, LogSnapshot, ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch,
-    TargetOs, accept_installed_engine, discover_engines, discover_llama_binary,
-    discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
-    find_cached_tuner_report_for_paths, load_settings_or_quarantine, probe_engine_devices,
-    probe_engine_devices_for_paths, probe_llama_bench_approved, resolve_active_server_binary,
-    resolve_approved_bench_binary, resolve_builtin_profiles_with_cache, resolve_server_binary,
+    LifecycleOptions, LogSnapshot, PartialCacheNotice, ReleaseAssetOption, ReleaseCatalog,
+    SpeediaPaths, TargetArch, TargetOs, accept_installed_engine, discover_engines,
+    discover_llama_binary, discover_llama_binary_for_paths, download_and_install_asset,
+    fetch_llama_release_catalog, find_cached_tuner_report_for_paths, load_settings_or_quarantine,
+    probe_engine_devices, probe_engine_devices_for_paths, probe_llama_bench_approved,
+    resolve_active_server_binary, resolve_approved_bench_binary,
+    resolve_builtin_profiles_with_cache, resolve_server_binary,
     run_autotune_with_engine_and_io_lock, save_settings, server_exe_name, validate_asset_name,
     validate_local_path, validate_release_tag,
 };
@@ -569,6 +570,8 @@ pub struct ProfileCatalogResponse {
     pub hardware: HardwareFingerprint,
     pub model: Option<ModelInfo>,
     pub supported_flags: Option<SupportedFlags>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_cache: Option<PartialCacheNotice>,
 }
 
 /// Event emitted when the active profile changes (from UI or system tray).
@@ -862,6 +865,7 @@ pub fn build_profile_catalog_for_state(
         tracing::warn!("{msg}");
         state.record_quarantine_notice(msg);
     }
+    let partial_cache = builtin_resolution.partial_cache;
     let mut profiles = builtin_resolution.profiles;
 
     for custom in &store.custom_profiles {
@@ -889,6 +893,7 @@ pub fn build_profile_catalog_for_state(
         hardware,
         model,
         supported_flags,
+        partial_cache,
     })
 }
 
@@ -2369,7 +2374,7 @@ async fn start_autotune(
                         },
                     );
                 }
-                let is_cached = !report.budget_exhausted;
+                let is_cached = report.saved_to_cache || !report.budget_exhausted;
                 let remaining_cp = if report.budget_exhausted {
                     let loaded_cp = {
                         let _guard = lock_unpoisoned(&temp_state.bench_io_lock);
@@ -2960,6 +2965,9 @@ mod tests {
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: true,
             selected_goal: OptimizationGoal::Fast,
             model_name: "Llama-3.2-3B".to_owned(),
             quantization: "Q4_K_M".to_owned(),
@@ -3834,6 +3842,9 @@ mod tests {
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: true,
             selected_goal: OptimizationGoal::Fast,
             model_name: "stale".to_owned(),
             quantization: "Q4_K_M".to_owned(),
@@ -3896,6 +3907,9 @@ mod tests {
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: true,
             selected_goal: OptimizationGoal::Fast,
             model_name: "small".to_owned(),
             quantization: "Q4_K_M".to_owned(),

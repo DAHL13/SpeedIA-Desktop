@@ -500,6 +500,22 @@ export function SimpleModePanel({
           </button>
         </div>
 
+        {profilesResponse?.partial_cache && (
+          <p className="warning-banner" role="status">
+            {t("profiles.partialCacheNotice", {
+              done: profilesResponse.partial_cache.steps_done,
+              total: profilesResponse.partial_cache.steps_total,
+            })}
+          </p>
+        )}
+
+        {profilesResponse?.model &&
+          !profilesResponse.partial_cache &&
+          builtinProfiles.length > 0 &&
+          builtinProfiles.every((entry) => entry.profile.bench_result === null) && (
+            <p className="note-muted">{t("profiles.heuristicNoCacheNotice")}</p>
+          )}
+
         <div className="profile-card-grid" role="radiogroup" aria-label={t("simple.step2Heading")}>
           {builtinProfiles.map((entry, idx) => {
             const selected = entry.profile.id === activeProfileId;

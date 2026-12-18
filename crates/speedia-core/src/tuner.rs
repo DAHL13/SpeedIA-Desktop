@@ -1023,12 +1023,22 @@ impl BenchCacheKey {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted autotuner cache entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchCacheEntry {
     pub key: BenchCacheKey,
     pub key_digest: String,
     pub created_at_unix_ms: u64,
+    #[serde(default = "default_true")]
+    pub complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_done: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_total: Option<u32>,
     pub report: TunerReport,
 }
 
@@ -1135,22 +1145,38 @@ impl BenchCacheStore {
     }
 
     /// Finds a matching entry for the same model + quantization + engine + hardware + power state.
+    ///
+    /// Complete entries always take precedence over partial entries (D11).
     pub fn find_for_environment(&self, key: &BenchCacheKey) -> Option<&BenchCacheEntry> {
-        self.find(key).or_else(|| {
-            self.entries
-                .iter()
-                .filter(|e| e.key.matches_environment(key))
-                .max_by_key(|e| e.created_at_unix_ms)
-        })
+        let exact_digest = key.digest();
+        self.entries
+            .iter()
+            .filter(|e| e.key.matches_environment(key))
+            .max_by_key(|e| {
+                let is_exact = e.key_digest == exact_digest && &e.key == key;
+                (e.complete, is_exact, e.created_at_unix_ms)
+            })
     }
 
     /// Inserts or updates a cache entry for `report`, evicting oldest entries beyond [`MAX_BENCH_CACHE_ENTRIES`].
-    pub fn upsert(&mut self, key: BenchCacheKey, report: TunerReport) {
+    ///
+    /// D11 rule: a complete result always replaces a partial entry, while a partial result
+    /// (`!report.completed || report.budget_exhausted`) **never** overwrites an existing complete entry.
+    /// Returns `true` if the cache was updated, or `false` if an existing complete entry was preserved.
+    pub fn upsert(&mut self, key: BenchCacheKey, report: TunerReport) -> bool {
         let digest = key.digest();
+        let complete = report.completed && !report.budget_exhausted;
+        let steps_done = report
+            .steps_done
+            .or_else(|| u32::try_from(report.trials.len()).ok());
+        let steps_total = report.steps_total.or(steps_done);
         let entry = BenchCacheEntry {
             key: key.clone(),
             key_digest: digest.clone(),
             created_at_unix_ms: now_unix_ms(),
+            complete,
+            steps_done,
+            steps_total,
             report,
         };
         if let Some(existing) = self
@@ -1158,15 +1184,19 @@ impl BenchCacheStore {
             .iter_mut()
             .find(|e| e.key_digest == digest && e.key == key)
         {
+            if existing.complete && !complete {
+                return false;
+            }
             *existing = entry;
         } else {
             self.entries.push(entry);
         }
         if self.entries.len() > MAX_BENCH_CACHE_ENTRIES {
             self.entries
-                .sort_by_key(|a| std::cmp::Reverse(a.created_at_unix_ms));
+                .sort_by_key(|a| std::cmp::Reverse((a.complete, a.created_at_unix_ms)));
             self.entries.truncate(MAX_BENCH_CACHE_ENTRIES);
         }
+        true
     }
 
     /// Clears all entries.
@@ -1471,6 +1501,12 @@ pub struct TunerReport {
     pub from_cache: bool,
     pub completed: bool,
     pub budget_exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_done: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_total: Option<u32>,
+    #[serde(default)]
+    pub saved_to_cache: bool,
     pub selected_goal: OptimizationGoal,
     pub model_name: String,
     pub quantization: String,
@@ -1600,7 +1636,7 @@ where
         if let Some(msg) = warn {
             initial_warnings.push(msg);
         }
-        if let Some(entry) = store.find(&cache_key) {
+        if let Some(entry) = store.find(&cache_key).filter(|e| e.complete) {
             let mut cached = entry.report.clone();
             cached.from_cache = true;
             cached.selected_goal = input.options.goal;
@@ -3033,6 +3069,13 @@ where
         &profiles,
     );
 
+    let steps_done = u32::try_from(cp.completed_trials.len()).unwrap_or(0);
+    let steps_total = if budget_exhausted {
+        est_total_trials.max(steps_done)
+    } else {
+        steps_done
+    };
+
     let mut report = TunerReport {
         schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
         cache_key: cache_key.clone(),
@@ -3040,6 +3083,9 @@ where
         from_cache: false,
         completed: !budget_exhausted,
         budget_exhausted,
+        steps_done: Some(steps_done),
+        steps_total: Some(steps_total),
+        saved_to_cache: false,
         selected_goal: input.options.goal,
         model_name: input
             .model
@@ -3076,18 +3122,29 @@ where
         warnings,
     };
 
-    if !budget_exhausted {
-        if let Some(cache_path) = input.cache_path.as_deref() {
-            with_optional_io_lock(bench_io_lock, || -> Result<(), CoreError> {
-                let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
-                if let Some(warn) = quarantine_warn {
-                    report.warnings.push(warn);
-                }
-                store.upsert(cache_key, report.clone());
+    if let Some(cache_path) = input.cache_path.as_deref() {
+        with_optional_io_lock(bench_io_lock, || -> Result<(), CoreError> {
+            let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
+            if let Some(warn) = quarantine_warn {
+                report.warnings.push(warn);
+            }
+            let mut to_store = report.clone();
+            to_store.saved_to_cache = true;
+            let saved = store.upsert(cache_key, to_store);
+            report.saved_to_cache = saved;
+            if saved {
                 store.save_to_path(cache_path)
-            })?;
-        }
+            } else {
+                report.warnings.push(
+                    "Kept existing complete bench cache entry instead of overwriting it with this partial result."
+                        .to_owned(),
+                );
+                Ok(())
+            }
+        })?;
+    }
 
+    if !budget_exhausted {
         if let Some(cp_path) = input.checkpoint_path.as_deref() {
             with_optional_io_lock(bench_io_lock, || {
                 let _ = TunerCheckpoint::remove_file(cp_path);
@@ -4173,6 +4230,9 @@ usage: llama-bench.exe [options]
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: false,
             selected_goal: OptimizationGoal::Fast,
             model_name: "Demo".to_owned(),
             quantization: "Q4_K_M".to_owned(),
@@ -5388,6 +5448,9 @@ usage: llama-bench.exe [options]
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: false,
             selected_goal: OptimizationGoal::Fast,
             model_name: "stale".to_owned(),
             quantization: "Q4_K_M".to_owned(),
@@ -5837,6 +5900,191 @@ usage: llama-bench.exe [options]
             "winning Fast profile must use minimal flags when llama.cpp defaults win: {:?}",
             report.chosen_config
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t02_partial_cache_saved_on_budget_exhaustion_upgraded_on_resume_and_never_overwrites_complete()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct BudgetFnRunner<F> {
+            caps: BenchCapabilities,
+            calls: AtomicUsize,
+            handler: F,
+        }
+        impl<F> BenchRunner for BudgetFnRunner<F>
+        where
+            F: Fn(&BenchRunParams, usize) -> Result<BenchMeasurement, BenchFailureKind>,
+        {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _rem: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                let n = self.calls.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                (self.handler)(params, n)
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("speedia_t02_partial_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let cache_path = dir.join("bench_cache.json");
+        let cp_path = dir.join("tuner_checkpoint.json");
+
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["cpu".to_owned()],
+        );
+        let make_meas = |tg: f64, pp: f64| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp],
+            tg_samples: vec![tg],
+            repetitions: 1,
+            n_prompt: 128,
+            n_gen: 64,
+            warmup_discarded: true,
+            elapsed_ms: 5,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("CPU".to_owned()),
+        };
+
+        // 1. Run that exhausts budget mid-way -> saves complete=false to bench_cache.json + keeps checkpoint.
+        let runner_partial = BudgetFnRunner {
+            caps: caps.clone(),
+            calls: AtomicUsize::new(0),
+            handler: |p: &BenchRunParams, call: usize| {
+                if call <= 3 {
+                    let tg = if p.threads == Some(3) { 25.0 } else { 20.0 };
+                    Ok(make_meas(tg, 120.0))
+                } else {
+                    std::thread::sleep(Duration::from_millis(5_050));
+                    Err(BenchFailureKind::Timeout)
+                }
+            },
+        };
+        let input_partial = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions {
+                time_budget_secs: 5,
+                ..TunerOptions::default()
+            },
+            cache_path: Some(cache_path.clone()),
+            checkpoint_path: Some(cp_path.clone()),
+        };
+        let TunerOutcome::Completed(rep_partial) =
+            run_autotune(&input_partial, &runner_partial, |_| {}).expect("partial run")
+        else {
+            panic!("expected partial completion");
+        };
+        assert!(rep_partial.budget_exhausted);
+        assert!(!rep_partial.completed);
+        assert!(rep_partial.saved_to_cache);
+        assert!(cp_path.is_file(), "checkpoint must remain for --resume");
+
+        let (store1, warn1) = BenchCacheStore::load_or_quarantine(&cache_path);
+        assert!(warn1.is_none(), "unexpected cache warning: {warn1:?}");
+        assert_eq!(store1.entries.len(), 1);
+        let partial_entry = &store1.entries[0];
+        assert!(!partial_entry.complete);
+        assert_eq!(partial_entry.steps_done, Some(3));
+        assert!(partial_entry.steps_total.unwrap_or(0) >= 3);
+
+        // Verify serde backward compatibility: omitting `complete` defaults to `true`.
+        let mut entry_json = serde_json::to_value(partial_entry).expect("serialize entry");
+        entry_json
+            .as_object_mut()
+            .expect("entry object")
+            .remove("complete");
+        let parsed_default: BenchCacheEntry =
+            serde_json::from_value(entry_json).expect("deserialize entry without complete");
+        assert!(parsed_default.complete);
+
+        // 2. Resume completes the run -> replaces partial entry with complete=true and removes checkpoint.
+        let runner_complete = BudgetFnRunner {
+            caps: caps.clone(),
+            calls: AtomicUsize::new(0),
+            handler: |p: &BenchRunParams, _: usize| {
+                let tg = if p.threads == Some(5) { 30.0 } else { 20.0 };
+                Ok(make_meas(tg, 140.0))
+            },
+        };
+        let input_resume = TunerInput {
+            options: TunerOptions {
+                resume: true,
+                time_budget_secs: 60,
+                ..TunerOptions::default()
+            },
+            ..input_partial.clone()
+        };
+        let TunerOutcome::Completed(rep_complete) =
+            run_autotune(&input_resume, &runner_complete, |_| {}).expect("resume complete")
+        else {
+            panic!("expected full completion");
+        };
+        assert!(rep_complete.completed);
+        assert!(!rep_complete.budget_exhausted);
+        assert!(rep_complete.saved_to_cache);
+        assert!(!cp_path.exists());
+
+        let (store2, _) = BenchCacheStore::load_or_quarantine(&cache_path);
+        assert_eq!(store2.entries.len(), 1);
+        assert!(store2.entries[0].complete);
+        let complete_tg = store2.entries[0].report.chosen_tg_tps;
+
+        // 3. Subsequent partial run (force_rerun + exhausted budget) must NEVER overwrite complete entry.
+        let runner_partial2 = BudgetFnRunner {
+            caps,
+            calls: AtomicUsize::new(0),
+            handler: |_: &BenchRunParams, call: usize| {
+                if call <= 2 {
+                    Ok(make_meas(10.0, 90.0))
+                } else {
+                    std::thread::sleep(Duration::from_millis(5_050));
+                    Err(BenchFailureKind::Timeout)
+                }
+            },
+        };
+        let input_partial2 = TunerInput {
+            options: TunerOptions {
+                force_rerun: true,
+                time_budget_secs: 5,
+                ..TunerOptions::default()
+            },
+            ..input_partial
+        };
+        let TunerOutcome::Completed(rep_partial2) =
+            run_autotune(&input_partial2, &runner_partial2, |_| {}).expect("second partial run")
+        else {
+            panic!("expected second partial completion");
+        };
+        assert!(rep_partial2.budget_exhausted);
+        assert!(
+            !rep_partial2.saved_to_cache,
+            "partial run must not overwrite existing complete cache entry"
+        );
+        let (store3, _) = BenchCacheStore::load_or_quarantine(&cache_path);
+        assert_eq!(store3.entries.len(), 1);
+        assert!(store3.entries[0].complete);
+        assert_eq!(store3.entries[0].report.chosen_tg_tps, complete_tg);
 
         let _ = fs::remove_dir_all(&dir);
     }

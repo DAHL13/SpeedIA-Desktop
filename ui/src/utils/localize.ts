@@ -337,6 +337,11 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
   const clean = sanitizeDisplayText(warning);
 
   if (
+    clean.startsWith("Kept existing complete bench cache entry")
+  ) {
+    return t("tuner.warningMessages.keptCompleteCache");
+  }
+  if (
     clean.startsWith("llama.cpp defaults ran out of memory")
   ) {
     return t("tuner.warningMessages.defaultsOomFallback");

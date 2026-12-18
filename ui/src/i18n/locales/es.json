@@ -363,7 +363,9 @@
     "comparisonHeading": "Cambios respecto al perfil elegido",
     "diffParam": "Parámetro",
     "diffSuggested": "Valor del perfil",
-    "diffCurrent": "Valor actual"
+    "diffCurrent": "Valor actual",
+    "partialCacheNotice": "Resultado parcial ({{done}} de {{total}} pasos); reanuda la optimización (o ejecuta `bench --resume`) para completarlo.",
+    "heuristicNoCacheNotice": "Perfil heurístico, sin autoajuste en caché para este modelo."
   },
   "catalog": {
     "heading": "Parámetros avanzados (Catálogo)",
@@ -400,6 +402,7 @@
     "heading": "Optimización automática (llama-bench)",
     "description": "Mide velocidades reales de lectura y generación paso a paso para encontrar la mejor configuración y generar los tres perfiles.",
     "fromCacheBadge": "Desde caché",
+    "partialBadge": "Parcial ({{done}}/{{total}})",
     "runningBadge": "Midiendo...",
     "optimizeButton": "Optimizar ({{goal}})",
     "optimizingButton": "Optimizando...",
@@ -427,6 +430,12 @@
     "subheadline": "Lectura del prompt: {{pp}} tokens/s · Base heurística: {{baselineTg}} tok/s ({{delta}})",
     "subheadlineDual": "Lectura del prompt: {{pp}} tokens/s · llama.cpp por defecto: {{defaultsTg}} tok/s ({{defaultsDelta}}) · Heurística SpeedIA: {{heuristicTg}} tok/s ({{heuristicDelta}})",
     "defaultsOptimalNote": "Los valores por defecto de llama.cpp ya son óptimos para este modelo y equipo.",
+    "cacheStatusLoadedComplete": "Resultado completo cargado desde caché.",
+    "cacheStatusLoadedPartial": "Resultado parcial ({{done}} de {{total}} pasos) cargado desde caché; pulsa Reanudar para completarlo.",
+    "cacheStatusSavedComplete": "Resultado completo guardado en caché.",
+    "cacheStatusSavedPartial": "Resultado parcial ({{done}} de {{total}} pasos) guardado en caché; pulsa Reanudar para completarlo.",
+    "cacheStatusKeptComplete": "El resultado parcial ({{done}} de {{total}} pasos) no sobrescribió la entrada completa existente en caché.",
+    "cacheStatusNotSaved": "El resultado no se guardó en caché.",
     "defaultsAlreadyBest": "Valores por defecto óptimos",
     "improvedVsDefaultsBadge": "{{delta}} frente a llama.cpp por defecto",
     "heuristicAlreadyBest": "La heurística ya era la mejor",
@@ -456,6 +465,7 @@
       "kvCache": "Caché KV: {{flag}}"
     },
     "warningMessages": {
+      "keptCompleteCache": "Se conservó la entrada completa existente en la caché en lugar de sobrescribirla con este resultado parcial.",
       "defaultsOomFallback": "Los valores por defecto de llama.cpp se quedaron sin memoria; se continúa con la heurística de SpeedIA.",
       "throttlingDetected": "Se detectó estrangulamiento térmico o de energía durante las repeticiones (la velocidad de generación cayó >10 %).",
       "stoppedServerBeforeBench": "Se detuvo el servidor de inferencia activo antes de medir para que llama-bench dispusiera de toda la memoria.",

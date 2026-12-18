@@ -137,10 +137,18 @@ impl<'a> BenchCacheQuery<'a> {
     }
 }
 
+/// Partial-cache status attached when profiles are hydrated from an incomplete bench run (D11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCacheNotice {
+    pub steps_done: u32,
+    pub steps_total: u32,
+}
+
 /// Result of querying `bench_cache.json`.
 #[derive(Debug, Clone)]
 pub struct CachedReportLookupResult {
     pub report: Option<TunerReport>,
+    pub partial_cache: Option<PartialCacheNotice>,
     pub cache_warning: Option<String>,
 }
 
@@ -156,13 +164,34 @@ pub fn find_cached_tuner_report_for_paths(query: &BenchCacheQuery<'_>) -> Cached
         None => BenchCacheStore::load_or_quarantine(&cache_path),
     };
     let key = query.cache_key();
-    let report = store.find_for_environment(&key).map(|entry| {
-        let mut rep = entry.report.clone();
-        rep.from_cache = true;
-        rep
-    });
+    let (report, partial_cache) = match store.find_for_environment(&key) {
+        Some(entry) => {
+            let mut rep = entry.report.clone();
+            rep.from_cache = true;
+            let partial = if !entry.complete {
+                let done = entry
+                    .steps_done
+                    .or(rep.steps_done)
+                    .unwrap_or_else(|| u32::try_from(rep.trials.len()).unwrap_or(0));
+                let total = entry
+                    .steps_total
+                    .or(rep.steps_total)
+                    .unwrap_or(done)
+                    .max(done);
+                Some(PartialCacheNotice {
+                    steps_done: done,
+                    steps_total: total,
+                })
+            } else {
+                None
+            };
+            (Some(rep), partial)
+        }
+        None => (None, None),
+    };
     CachedReportLookupResult {
         report,
+        partial_cache,
         cache_warning,
     }
 }
@@ -197,6 +226,7 @@ pub struct BuiltinProfileResolution {
     pub profiles: Vec<ResolvedProfile>,
     pub cached_report: Option<TunerReport>,
     pub hydrated_goals: Vec<OptimizationGoal>,
+    pub partial_cache: Option<PartialCacheNotice>,
     pub cache_warning: Option<String>,
 }
 
@@ -247,6 +277,7 @@ pub fn resolve_builtin_profiles_with_cache(
             profiles,
             cached_report: None,
             hydrated_goals: Vec::new(),
+            partial_cache: None,
             cache_warning: None,
         };
     };
@@ -275,6 +306,7 @@ pub fn resolve_builtin_profiles_with_cache(
         profiles,
         cached_report: lookup.report,
         hydrated_goals,
+        partial_cache: lookup.partial_cache,
         cache_warning: lookup.cache_warning,
     }
 }
@@ -1041,6 +1073,9 @@ mod tests {
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: true,
             selected_goal: OptimizationGoal::Fast,
             model_name: "gpt-oss-20b".to_owned(),
             quantization: cached_model.metadata.quantization.display_name(),

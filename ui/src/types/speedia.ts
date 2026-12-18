@@ -565,12 +565,18 @@ export interface ResolvedProfile {
   notes: HeuristicNote[];
 }
 
+export interface PartialCacheNotice {
+  steps_done: number;
+  steps_total: number;
+}
+
 export interface ProfileCatalogResponse {
   active_profile_id: string;
   profiles: ResolvedProfile[];
   hardware: HardwareFingerprint;
   model: ModelInfo | null;
   supported_flags: SupportedFlags | null;
+  partial_cache?: PartialCacheNotice | null;
 }
 
 export interface ProfileChangedEvent {
@@ -731,6 +737,9 @@ export interface TunerReport {
   from_cache: boolean;
   completed: boolean;
   budget_exhausted: boolean;
+  steps_done?: number | null;
+  steps_total?: number | null;
+  saved_to_cache?: boolean;
   selected_goal: OptimizationGoal;
   model_name: string;
   quantization: string;

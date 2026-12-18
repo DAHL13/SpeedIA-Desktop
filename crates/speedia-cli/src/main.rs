@@ -26,12 +26,13 @@ use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     ApprovedEngineBinary, AutoRestartConfig, BenchCacheIdentity, BuiltinProfileResolution,
     BuiltinProfileResolutionRequest, BuiltinProfileSource, DEFAULT_HOST, DEFAULT_PORT,
-    EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions, SpeediaPaths,
-    TargetArch, TargetOs, accept_installed_engine, discover_engines,
-    discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
-    load_settings_or_quarantine, probe_engine_devices_approved, probe_fit_capability_approved,
-    probe_llama_server_for_paths, resolve_active_server_binary, resolve_bench_cache_identity,
-    resolve_builtin_profiles_with_cache, run_autotune_with_engine, select_asset_for_backend,
+    EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions,
+    PartialCacheNotice, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
+    discover_engines, discover_llama_binary_for_paths, download_and_install_asset,
+    fetch_llama_release_catalog, load_settings_or_quarantine, probe_engine_devices_approved,
+    probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
+    resolve_bench_cache_identity, resolve_builtin_profiles_with_cache, run_autotune_with_engine,
+    select_asset_for_backend,
 };
 use speedia_platform::{
     InstanceLock, RecoveryReport, SystemGuard, current_platform, detect_hardware,
@@ -649,6 +650,8 @@ struct CliResolvedProfileEntry {
 #[derive(Debug, Serialize)]
 struct ProfileListJsonOutput {
     active_profile_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial_cache: Option<PartialCacheNotice>,
     profiles: Vec<CliResolvedProfileEntry>,
 }
 
@@ -670,6 +673,7 @@ struct CliProfileResolutionContext<'a> {
 struct ResolvedCliProfile {
     profile: Profile,
     source: CliProfileSource,
+    partial_cache: Option<PartialCacheNotice>,
 }
 
 fn resolve_cli_engine_probe_context(
@@ -727,6 +731,11 @@ fn resolve_profile_by_id(
     if let Some(goal) = builtin_goal_for_id(id_or_shorthand) {
         let builtins = resolve_cli_builtin_profiles(ctx);
         let source = CliProfileSource::from(builtins.source_for_goal(goal));
+        let partial_cache = if source == CliProfileSource::Cache {
+            builtins.partial_cache.clone()
+        } else {
+            None
+        };
         return builtins
             .profiles
             .into_iter()
@@ -734,6 +743,7 @@ fn resolve_profile_by_id(
             .map(|r| ResolvedCliProfile {
                 profile: r.profile,
                 source,
+                partial_cache,
             })
             .ok_or_else(|| "built-in profile not found".to_owned());
     }
@@ -745,6 +755,7 @@ fn resolve_profile_by_id(
         .map(|profile| ResolvedCliProfile {
             profile,
             source: CliProfileSource::Custom,
+            partial_cache: None,
         })
         .ok_or_else(|| format!("profile '{id_or_shorthand}' not found"))
 }
@@ -798,15 +809,17 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                 host: &settings.host,
                 port: settings.port,
             };
-            let mut profiles: Vec<CliResolvedProfileEntry> =
-                resolve_cli_builtin_profiles(&resolution_ctx)
-                    .into_profiles_with_source()
-                    .into_iter()
-                    .map(|(resolved, source)| CliResolvedProfileEntry {
-                        resolved,
-                        source: source.into(),
-                    })
-                    .collect();
+            let builtin_resolution = resolve_cli_builtin_profiles(&resolution_ctx);
+            let partial_cache = builtin_resolution.partial_cache.clone();
+            let has_cached_builtins = !builtin_resolution.hydrated_goals.is_empty();
+            let mut profiles: Vec<CliResolvedProfileEntry> = builtin_resolution
+                .into_profiles_with_source()
+                .into_iter()
+                .map(|(resolved, source)| CliResolvedProfileEntry {
+                    resolved,
+                    source: source.into(),
+                })
+                .collect();
             for custom in &store.custom_profiles {
                 profiles.push(CliResolvedProfileEntry {
                     resolved: ResolvedProfile {
@@ -821,6 +834,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
             if json {
                 let output = ProfileListJsonOutput {
                     active_profile_id,
+                    partial_cache,
                     profiles,
                 };
                 match serde_json::to_string_pretty(&output) {
@@ -831,42 +845,16 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                     }
                 }
             } else {
-                println!("Active profile: {active_profile_id}");
-                for entry in &profiles {
-                    let marker = if entry.resolved.profile.id == active_profile_id {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let kind = if entry.resolved.profile.builtin {
-                        format!("builtin, {}", entry.source.as_label())
-                    } else {
-                        entry.source.as_label().to_owned()
-                    };
-                    println!(
-                        "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}",
-                        entry.resolved.profile.id,
-                        entry.resolved.profile.name,
-                        entry
-                            .resolved
-                            .profile
-                            .config
-                            .ctx_size
-                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                        entry
-                            .resolved
-                            .profile
-                            .config
-                            .threads
-                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                        entry
-                            .resolved
-                            .profile
-                            .config
-                            .gpu_layers
-                            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
-                    );
-                }
+                print!(
+                    "{}",
+                    format_profile_list_text(
+                        &active_profile_id,
+                        &profiles,
+                        model_info.is_some(),
+                        has_cached_builtins,
+                        partial_cache.as_ref(),
+                    )
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1363,7 +1351,8 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     };
 
     let kv = args.kv_type.map(KvCacheType::from);
-    let mut resolved_profile_info: Option<(String, CliProfileSource)> = None;
+    let mut resolved_profile_info: Option<(String, CliProfileSource, Option<PartialCacheNotice>)> =
+        None;
     let mut config = if let Some(ref profile_id) = args.profile {
         let store = load_cli_profiles(&paths);
         let model_info = match read_model_info(&args.model) {
@@ -1394,7 +1383,11 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        resolved_profile_info = Some((resolved.profile.id.clone(), resolved.source));
+        resolved_profile_info = Some((
+            resolved.profile.id.clone(),
+            resolved.source,
+            resolved.partial_cache.clone(),
+        ));
         resolved
             .profile
             .config_for_model(&args.model.to_string_lossy())
@@ -1490,8 +1483,25 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         }
     };
 
-    if let Some((profile_id, source)) = &resolved_profile_info {
-        println!("Profile: {profile_id} (source: {})", source.as_label());
+    if let Some((profile_id, source, partial_cache)) = &resolved_profile_info {
+        match (source, partial_cache) {
+            (CliProfileSource::Cache, Some(notice)) => {
+                println!(
+                    "Profile: {profile_id} (source: partial cache, {} of {} steps)",
+                    notice.steps_done, notice.steps_total
+                );
+                println!(
+                    "Notice: partial result ({} of {} steps); run `speedia-cli bench --resume` to complete it.",
+                    notice.steps_done, notice.steps_total
+                );
+            }
+            (CliProfileSource::Heuristic, _) => {
+                println!("Profile: {profile_id} (source: heuristic profile, no cached autotune)");
+            }
+            _ => {
+                println!("Profile: {profile_id} (source: {})", source.as_label());
+            }
+        }
     }
     println!("Command: {}", format_command_line(&preview.args));
     for omitted in &preview.omitted_flags {
@@ -1970,14 +1980,86 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
     }
 }
 
-fn print_tuner_report(report: &TunerReport) {
-    println!();
-    println!(
+fn format_profile_list_text(
+    active_profile_id: &str,
+    profiles: &[CliResolvedProfileEntry],
+    has_model: bool,
+    has_cached_builtins: bool,
+    partial_cache: Option<&PartialCacheNotice>,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "Active profile: {active_profile_id}");
+    if let Some(notice) = partial_cache {
+        let _ = writeln!(
+            out,
+            "Notice: partial result ({} of {} steps); run `speedia-cli bench --resume` to complete it.",
+            notice.steps_done, notice.steps_total
+        );
+    } else if has_model && !has_cached_builtins {
+        let _ = writeln!(
+            out,
+            "Notice: heuristic profile, no cached autotune found for this model."
+        );
+    }
+    for entry in profiles {
+        let marker = if entry.resolved.profile.id == active_profile_id {
+            "*"
+        } else {
+            " "
+        };
+        let kind = if entry.resolved.profile.builtin {
+            if entry.source == CliProfileSource::Cache && partial_cache.is_some() {
+                "builtin, partial cache".to_owned()
+            } else {
+                format!("builtin, {}", entry.source.as_label())
+            }
+        } else {
+            entry.source.as_label().to_owned()
+        };
+        let _ = writeln!(
+            out,
+            "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}",
+            entry.resolved.profile.id,
+            entry.resolved.profile.name,
+            entry
+                .resolved
+                .profile
+                .config
+                .ctx_size
+                .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+            entry
+                .resolved
+                .profile
+                .config
+                .threads
+                .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+            entry
+                .resolved
+                .profile
+                .config
+                .gpu_layers
+                .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        );
+    }
+    out
+}
+
+fn format_tuner_report_text(report: &TunerReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
         "Result: ~{:.1} tok/s gen | {:.1} tok/s prompt ({})",
         report.chosen_tg_tps,
         report.chosen_pp_tps,
         if report.from_cache {
-            "loaded from cache"
+            if report.completed && !report.budget_exhausted {
+                "loaded from cache"
+            } else {
+                "loaded from partial cache"
+            }
         } else {
             "freshly benchmarked"
         }
@@ -1990,12 +2072,14 @@ fn print_tuner_report(report: &TunerReport) {
         } else {
             "tuned vs llama.cpp defaults"
         };
-        println!(
+        let _ = writeln!(
+            out,
             "Baseline (llama.cpp defaults): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen / {:+.1}% pp ({verdict})",
             def_tg, def_pp, def_tg_delta, def_pp_delta
         );
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "Baseline (llama.cpp defaults): unavailable (out of memory or failed; using heuristic reference)"
         );
     }
@@ -2006,24 +2090,65 @@ fn print_tuner_report(report: &TunerReport) {
     } else {
         "tuned vs heuristic"
     };
-    println!(
+    let _ = writeln!(
+        out,
         "Baseline (6.6 heuristic): {:.1} tok/s gen | {:.1} tok/s prompt | Delta: {:+.1}% gen / {:+.1}% pp ({heur_verdict})",
         report.baseline_tg_tps,
         report.baseline_pp_tps,
         report.tg_delta_vs_heuristic_percent,
         report.pp_delta_vs_heuristic_percent
     );
+    let done = report
+        .steps_done
+        .unwrap_or_else(|| u32::try_from(report.trials.len()).unwrap_or(0));
+    let total = report.steps_total.unwrap_or(done).max(done);
+    if report.from_cache {
+        if report.completed && !report.budget_exhausted {
+            let _ = writeln!(
+                out,
+                "Cache: loaded complete result from bench_cache.json (use `--no-cache` to re-run)."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Cache: loaded partial result ({done} of {total} steps) from bench_cache.json; run `speedia-cli bench --resume` to complete it."
+            );
+        }
+    } else if report.completed && !report.budget_exhausted {
+        if report.saved_to_cache {
+            let _ = writeln!(
+                out,
+                "Cache: saved complete result ({done} of {total} steps) to bench_cache.json."
+            );
+        } else {
+            let _ = writeln!(out, "Cache: complete result was not persisted to cache.");
+        }
+    } else if report.saved_to_cache {
+        let _ = writeln!(
+            out,
+            "Cache: saved partial result ({done} of {total} steps) to bench_cache.json; run `speedia-cli bench --resume` to complete it."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Cache: partial result ({done} of {total} steps) was not saved (existing complete cache entry preserved); run `speedia-cli bench --resume` to finish."
+        );
+    }
     if report.throttling_detected {
-        println!("Warning: thermal/power throttling detected across repetitions (>10% drop).");
+        let _ = writeln!(
+            out,
+            "Warning: thermal/power throttling detected across repetitions (>10% drop)."
+        );
     }
     for warn in &report.warnings {
-        println!("Note: {warn}");
+        let _ = writeln!(out, "Note: {warn}");
     }
-    println!();
-    println!("Generated Profiles:");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Generated Profiles:");
     for entry in &report.profiles {
         let br = entry.profile.bench_result.as_ref();
-        println!(
+        let _ = writeln!(
+            out,
             "  - [{}] {} | {:.1} tok/s gen | {:.1} tok/s pp | -t {:?} -c {:?} -ngl {:?} -b {:?} -ub {:?} | priority={}",
             entry.profile.id,
             entry.profile.name,
@@ -2038,10 +2163,11 @@ fn print_tuner_report(report: &TunerReport) {
         );
     }
     if !report.alternatives.is_empty() {
-        println!();
-        println!("Alternatives:");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Alternatives:");
         for alt in &report.alternatives {
-            println!(
+            let _ = writeln!(
+                out,
                 "  - {} [{} | fits={}]",
                 alt.label,
                 if alt.is_measured {
@@ -2053,6 +2179,11 @@ fn print_tuner_report(report: &TunerReport) {
             );
         }
     }
+    out
+}
+
+fn print_tuner_report(report: &TunerReport) {
+    print!("{}", format_tuner_report_text(report));
 }
 
 #[cfg(test)]
@@ -2464,6 +2595,9 @@ mod tests {
             from_cache: false,
             completed: true,
             budget_exhausted: false,
+            steps_done: None,
+            steps_total: None,
+            saved_to_cache: true,
             selected_goal: OptimizationGoal::Fast,
             model_name: "gpt-oss-20b".to_owned(),
             quantization: cached_model.metadata.quantization.display_name(),
@@ -2712,6 +2846,173 @@ fn main() {
         assert_eq!(resolved.source, CliProfileSource::Cache);
         assert_eq!(resolved.profile.config.gpu_layers, Some(0));
         assert_eq!(resolved.profile.config.port, 8088);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t02_profile_list_and_bench_report_surface_partial_cache_and_heuristic_notices() {
+        use speedia_core::tuner::{
+            BenchCacheKey, BenchCacheStore, BenchMeasurement, TUNER_REPORT_SCHEMA_V2,
+            generate_three_profiles,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("speedia_cli_t02_partial_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let hw = test_hardware(PowerState::Ac);
+        let model = test_model(r"C:\Modelos\llama-3b.gguf");
+        let identity = BenchCacheIdentity {
+            engine_version: Some("13091".to_owned()),
+            engine_backends: vec!["vulkan".to_owned()],
+        };
+        let ctx = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hw,
+            model: Some(&model),
+            server_probe: None,
+            cache_identity: &identity,
+            host: "127.0.0.1",
+            port: 8080,
+        };
+
+        // 1. No cache entry -> profile list explicitly notices heuristic without cache.
+        let empty_res = resolve_cli_builtin_profiles(&ctx);
+        assert!(empty_res.hydrated_goals.is_empty());
+        assert!(empty_res.partial_cache.is_none());
+        let empty_entries: Vec<CliResolvedProfileEntry> = empty_res
+            .into_profiles_with_source()
+            .into_iter()
+            .map(|(resolved, source)| CliResolvedProfileEntry {
+                resolved,
+                source: source.into(),
+            })
+            .collect();
+        let empty_out = format_profile_list_text("builtin:fast", &empty_entries, true, false, None);
+        assert!(
+            empty_out.contains("heuristic profile, no cached autotune"),
+            "expected no-cache heuristic notice in profile list, got:\n{empty_out}"
+        );
+
+        // 2. Seed a partial cache entry (complete=false, 15 of 19 steps) -> profile list hydrates
+        //    from it and shows the visible partial-cache warning with `bench --resume`.
+        let key = BenchCacheKey::build_full(
+            &model,
+            identity.engine_version.as_deref(),
+            &identity.engine_backends,
+            &hw,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let mut fast_cfg = EngineConfig::new(&model.path);
+        fast_cfg.threads = Some(5);
+        fast_cfg.gpu_layers = Some(0);
+        let meas = BenchMeasurement {
+            pp_tokens_per_sec: 120.0,
+            tg_tokens_per_sec: 20.4,
+            pp_samples: vec![120.0],
+            tg_samples: vec![20.4],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 600_000,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("vulkan".to_owned()),
+        };
+        let profiles =
+            generate_three_profiles(&hw, &model, None, Some("13091"), &fast_cfg, &meas, &[]);
+        let partial_report = TunerReport {
+            schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
+            cache_key: key.clone(),
+            cache_key_digest: key.digest(),
+            from_cache: false,
+            completed: false,
+            budget_exhausted: true,
+            steps_done: Some(15),
+            steps_total: Some(19),
+            saved_to_cache: true,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "Llama-3.2-3B".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("13091".to_owned()),
+            power_state: Some(PowerState::Ac),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 600_000,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
+            baseline_config: fast_cfg.clone(),
+            baseline_pp_tps: 120.0,
+            baseline_tg_tps: 20.4,
+            chosen_config: fast_cfg,
+            chosen_pp_tps: 120.0,
+            chosen_tg_tps: 20.4,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
+            heuristic_was_already_best: true,
+            profiles,
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut cache = BenchCacheStore::new();
+        assert!(cache.upsert(key, partial_report.clone()));
+        cache
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save partial cache");
+
+        let partial_res = resolve_cli_builtin_profiles(&ctx);
+        assert_eq!(
+            partial_res.partial_cache,
+            Some(PartialCacheNotice {
+                steps_done: 15,
+                steps_total: 19
+            })
+        );
+        let partial_notice = partial_res.partial_cache.clone();
+        let has_cached = !partial_res.hydrated_goals.is_empty();
+        assert!(has_cached);
+        let partial_entries: Vec<CliResolvedProfileEntry> = partial_res
+            .into_profiles_with_source()
+            .into_iter()
+            .map(|(resolved, source)| CliResolvedProfileEntry {
+                resolved,
+                source: source.into(),
+            })
+            .collect();
+        assert_eq!(partial_entries[0].resolved.profile.config.threads, Some(5));
+        let partial_out = format_profile_list_text(
+            "builtin:fast",
+            &partial_entries,
+            true,
+            has_cached,
+            partial_notice.as_ref(),
+        );
+        assert!(
+            partial_out.contains("partial result (15 of 19 steps)")
+                && partial_out.contains("bench --resume"),
+            "expected partial cache warning in profile list, got:\n{partial_out}"
+        );
+
+        let report_out = format_tuner_report_text(&partial_report);
+        assert!(
+            report_out.contains("Cache: saved partial result (15 of 19 steps)")
+                && report_out.contains("--resume"),
+            "expected explicit partial cache status in bench report, got:\n{report_out}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

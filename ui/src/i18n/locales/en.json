@@ -363,7 +363,9 @@
     "comparisonHeading": "Changes vs Selected Profile",
     "diffParam": "Parameter",
     "diffSuggested": "Profile value",
-    "diffCurrent": "Current value"
+    "diffCurrent": "Current value",
+    "partialCacheNotice": "Partial autotune result ({{done}} of {{total}} steps); resume optimization (or run `bench --resume`) to complete it.",
+    "heuristicNoCacheNotice": "Heuristic profile, no cached autotune found for this model yet."
   },
   "catalog": {
     "heading": "Advanced Parameters (Catalog)",
@@ -400,6 +402,7 @@
     "heading": "Automatic Optimization (llama-bench)",
     "description": "Measures real prompt and generation speeds step by step to find the best configuration and hydrate all three profiles.",
     "fromCacheBadge": "From cache",
+    "partialBadge": "Partial ({{done}}/{{total}})",
     "runningBadge": "Benchmarking...",
     "optimizeButton": "Optimize ({{goal}})",
     "optimizingButton": "Optimizing...",
@@ -427,6 +430,12 @@
     "subheadline": "Prompt reading: {{pp}} tokens/s · Heuristic baseline: {{baselineTg}} tok/s ({{delta}})",
     "subheadlineDual": "Prompt reading: {{pp}} tokens/s · llama.cpp defaults: {{defaultsTg}} tok/s ({{defaultsDelta}}) · SpeedIA heuristic: {{heuristicTg}} tok/s ({{heuristicDelta}})",
     "defaultsOptimalNote": "llama.cpp defaults are already optimal for this model and machine.",
+    "cacheStatusLoadedComplete": "Loaded complete result from cache.",
+    "cacheStatusLoadedPartial": "Loaded partial result ({{done}} of {{total}} steps) from cache; click Resume to complete it.",
+    "cacheStatusSavedComplete": "Saved complete result to cache.",
+    "cacheStatusSavedPartial": "Saved partial result ({{done}} of {{total}} steps) to cache; click Resume to complete it.",
+    "cacheStatusKeptComplete": "Partial result ({{done}} of {{total}} steps) did not overwrite an existing complete cache entry.",
+    "cacheStatusNotSaved": "Result was not persisted to cache.",
     "defaultsAlreadyBest": "llama.cpp defaults optimal",
     "improvedVsDefaultsBadge": "{{delta}} vs llama.cpp defaults",
     "heuristicAlreadyBest": "Heuristic was already optimal",
@@ -456,6 +465,7 @@
       "kvCache": "KV Cache: {{flag}}"
     },
     "warningMessages": {
+      "keptCompleteCache": "Kept the existing complete bench cache entry instead of overwriting it with this partial result.",
       "defaultsOomFallback": "llama.cpp defaults ran out of memory; falling back to SpeedIA heuristic baseline.",
       "throttlingDetected": "Thermal or power throttling detected during benchmark repetitions (generation speed dropped >10% across runs).",
       "stoppedServerBeforeBench": "Stopped the running inference server before benchmarking so llama-bench could access full memory.",

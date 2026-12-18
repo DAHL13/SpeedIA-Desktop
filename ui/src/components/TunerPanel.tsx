@@ -107,6 +107,17 @@ export function TunerPanel({
         </div>
 
         <div className="badge-row">
+          {report && (!report.completed || report.budget_exhausted) && (
+            <span className="badge badge-warn">
+              {t("tuner.partialBadge", {
+                done: report.steps_done ?? report.trials.length,
+                total:
+                  report.steps_total ??
+                  report.steps_done ??
+                  report.trials.length,
+              })}
+            </span>
+          )}
           {report?.from_cache && (
             <span className="badge badge-ok">{t("tuner.fromCacheBadge")}</span>
           )}
@@ -364,6 +375,37 @@ export function TunerPanel({
               {report.defaults_were_already_best && (
                 <p className="note-muted">{t("tuner.defaultsOptimalNote")}</p>
               )}
+              <p className="note-muted">
+                {report.from_cache
+                  ? report.completed && !report.budget_exhausted
+                    ? t("tuner.cacheStatusLoadedComplete")
+                    : t("tuner.cacheStatusLoadedPartial", {
+                        done: report.steps_done ?? report.trials.length,
+                        total:
+                          report.steps_total ??
+                          report.steps_done ??
+                          report.trials.length,
+                      })
+                  : report.completed && !report.budget_exhausted
+                    ? report.saved_to_cache !== false
+                      ? t("tuner.cacheStatusSavedComplete")
+                      : t("tuner.cacheStatusNotSaved")
+                    : report.saved_to_cache
+                      ? t("tuner.cacheStatusSavedPartial", {
+                          done: report.steps_done ?? report.trials.length,
+                          total:
+                            report.steps_total ??
+                            report.steps_done ??
+                            report.trials.length,
+                        })
+                      : t("tuner.cacheStatusKeptComplete", {
+                          done: report.steps_done ?? report.trials.length,
+                          total:
+                            report.steps_total ??
+                            report.steps_done ??
+                            report.trials.length,
+                        })}
+              </p>
             </div>
             <span
               className={
