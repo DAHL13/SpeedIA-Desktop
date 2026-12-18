@@ -2870,7 +2870,7 @@ mod tests {
         );
 
         let catalog = ParamCatalog::default_catalog();
-        assert_eq!(catalog.advanced_parameters().len(), 15);
+        assert_eq!(catalog.advanced_parameters().len(), 16);
 
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
