@@ -891,22 +891,7 @@ fn handle_profile_command(action: ProfileCommand) -> ExitCode {
                     }
                 }
             } else {
-                println!("Goal: {:?}", result.goal);
-                println!(
-                    "Threads: {:?} | Ctx: {:?} | NGL: {:?} | FA: {:?} | KV: {:?}/{:?} | no_mmap={} mlock={} cpu_moe={}",
-                    result.config.threads,
-                    result.config.ctx_size,
-                    result.config.gpu_layers,
-                    result.config.flash_attn,
-                    result.config.cache_type_k,
-                    result.config.cache_type_v,
-                    result.config.no_mmap,
-                    result.config.mlock,
-                    result.config.cpu_moe
-                );
-                for note in &result.notes {
-                    println!("  Note: {}", note.message);
-                }
+                print!("{}", format_profile_suggest_text(&result));
             }
             ExitCode::SUCCESS
         }
@@ -1052,7 +1037,27 @@ fn handle_system_command(action: SystemCommand) -> ExitCode {
                     snap.pending_journal_entries.len()
                 );
                 for entry in &snap.pending_journal_entries {
-                    println!("  - [{}] {:?}", entry.id, entry.action);
+                    let action_desc = match &entry.action {
+                        speedia_core::restore::RestoreAction::PowerPlan {
+                            original_plan_name,
+                            original_plan_id,
+                            target_plan_name,
+                            target_plan_id,
+                        } => {
+                            let target = target_plan_name.as_deref().unwrap_or(target_plan_id);
+                            format!(
+                                "power_plan: restore '{original_plan_name}' ({original_plan_id}) from '{target}'"
+                            )
+                        }
+                        speedia_core::restore::RestoreAction::ProcessPriority {
+                            pid,
+                            original_priority,
+                            target_priority,
+                        } => format!(
+                            "process_priority: PID {pid} ({target_priority} -> {original_priority})"
+                        ),
+                    };
+                    println!("  - [{}] {action_desc}", entry.id);
                 }
             }
             if snap.journal_error.is_some() {
@@ -1990,6 +1995,80 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
     }
 }
 
+fn format_profile_flags_summary(cfg: &EngineConfig) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = cfg.threads {
+        parts.push(format!("-t {t}"));
+    }
+    if let Some(c) = cfg.ctx_size {
+        parts.push(format!("-c {c}"));
+    }
+    if let Some(ngl) = cfg.gpu_layers {
+        parts.push(format!("-ngl {ngl}"));
+    }
+    if let Some(b) = cfg.batch_size {
+        parts.push(format!("-b {b}"));
+    }
+    if let Some(ub) = cfg.ubatch_size {
+        parts.push(format!("-ub {ub}"));
+    }
+    if let Some(fa) = cfg.flash_attn {
+        parts.push(format!("-fa {}", fa.llama_flag_value()));
+    }
+    if let Some(ctk) = cfg.cache_type_k {
+        parts.push(format!("-ctk {}", ctk.llama_flag_value()));
+    }
+    if let Some(ctv) = cfg.cache_type_v {
+        parts.push(format!("-ctv {}", ctv.llama_flag_value()));
+    }
+    if parts.is_empty() {
+        "defaults (auto)".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_profile_suggest_text(result: &HeuristicResult) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "Goal: {:?}", result.goal);
+    let _ = writeln!(
+        out,
+        "Threads: {} | Ctx: {} | NGL: {} | FA: {} | KV: {}/{} | no_mmap={} mlock={} cpu_moe={}",
+        result
+            .config
+            .threads
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        result
+            .config
+            .ctx_size
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        result
+            .config
+            .gpu_layers
+            .map_or_else(|| "auto".to_owned(), |v| v.to_string()),
+        result
+            .config
+            .flash_attn
+            .map_or("auto", FlashAttnMode::llama_flag_value),
+        result
+            .config
+            .cache_type_k
+            .map_or("auto", KvCacheType::llama_flag_value),
+        result
+            .config
+            .cache_type_v
+            .map_or("auto", KvCacheType::llama_flag_value),
+        result.config.no_mmap,
+        result.config.mlock,
+        result.config.cpu_moe
+    );
+    for note in &result.notes {
+        let _ = writeln!(out, "  Note: {}", note.message);
+    }
+    out
+}
+
 fn format_profile_list_text(
     active_profile_id: &str,
     profiles: &[CliResolvedProfileEntry],
@@ -2189,17 +2268,11 @@ fn format_tuner_report_text(report: &TunerReport) -> String {
             }
             None => "unmeasured [estimated]".to_owned(),
         };
+        let flags_summary = format_profile_flags_summary(&entry.profile.config);
         let _ = writeln!(
             out,
-            "  - [{}] {} | {speed_display} | -t {:?} -c {:?} -ngl {:?} -b {:?} -ub {:?} | priority={}",
-            entry.profile.id,
-            entry.profile.name,
-            entry.profile.config.threads,
-            entry.profile.config.ctx_size,
-            entry.profile.config.gpu_layers,
-            entry.profile.config.batch_size,
-            entry.profile.config.ubatch_size,
-            entry.recommended_priority
+            "  - [{}] {} | {speed_display} | {flags_summary} | priority={}",
+            entry.profile.id, entry.profile.name, entry.recommended_priority
         );
     }
     if !report.alternatives.is_empty() {
@@ -3301,6 +3374,180 @@ fn main() {
         assert!(
             list_light_meas.contains("[measured]") && list_light_meas.contains("17.8 tok/s gen"),
             "profile list must show [measured] for directly measured lightweight: {list_light_meas}"
+        );
+    }
+
+    #[test]
+    fn t05_cli_outputs_never_contain_rust_option_debug_formatting() {
+        let hw = HardwareFingerprint {
+            schema: speedia_core::hardware::HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: speedia_core::hardware::CpuInfo {
+                model: speedia_core::hardware::Detected::known("AMD Ryzen 5 7530U".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: speedia_core::hardware::Detected::known(6),
+                logical_cores: speedia_core::hardware::Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned()],
+            },
+            ram: speedia_core::hardware::RamInfo {
+                total_bytes: speedia_core::hardware::Detected::known(32 * 1024 * 1024 * 1024),
+                available_bytes: speedia_core::hardware::Detected::known(20 * 1024 * 1024 * 1024),
+                speed_mts: speedia_core::hardware::Detected::known(3200),
+                channels: speedia_core::hardware::Detected::known(2),
+                memory_type: speedia_core::hardware::Detected::known("DDR4".to_owned()),
+                module_count: speedia_core::hardware::Detected::known(2),
+            },
+            gpus: Vec::new(),
+            gpu_detection_note: None,
+            gpu_detection_note_code: None,
+            os: speedia_core::hardware::OsInfo {
+                family: "windows".to_owned(),
+                name: speedia_core::hardware::Detected::known("Windows 11".to_owned()),
+                version: speedia_core::hardware::Detected::known("26300".to_owned()),
+            },
+            power: speedia_core::hardware::Detected::known(PowerState::Ac),
+        };
+        let model = ModelInfo {
+            schema: speedia_core::gguf::MODEL_SCHEMA_V1.to_owned(),
+            path: "C:\\models\\llama-3.2-3b-q4_k_m.gguf".to_owned(),
+            file_size_bytes: 2 * 1024 * 1024 * 1024,
+            fast_hash: "t05hash".to_owned(),
+            metadata: speedia_core::gguf::GgufMetadata {
+                version: 3,
+                tensor_count: 255,
+                metadata_kv_count: 20,
+                architecture: "llama".to_owned(),
+                name: Some("Llama-3.2-3B".to_owned()),
+                file_type: Some(15),
+                quantization: speedia_core::gguf::QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 28,
+                n_embd: 3072,
+                n_head: 24,
+                n_head_kv: 8,
+                key_length: Some(128),
+                value_length: Some(128),
+                context_length: 131072,
+                sliding_window: None,
+                expert_count: None,
+                expert_used_count: None,
+                split_count: None,
+                split_no: None,
+            },
+            split_files_found: None,
+            split_files_missing: None,
+        };
+
+        let suggestion = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        );
+        let suggest_out = format_profile_suggest_text(&suggestion);
+        assert!(
+            !suggest_out.contains("Some(") && !suggest_out.contains("None"),
+            "profile suggest output must not contain Rust Option debug formatting:\n{suggest_out}"
+        );
+
+        let mut fast_cfg = suggestion.config.clone();
+        fast_cfg.threads = Some(6);
+        fast_cfg.ctx_size = Some(8192);
+        fast_cfg.gpu_layers = None;
+        fast_cfg.batch_size = Some(2048);
+        fast_cfg.ubatch_size = Some(512);
+        let fast_meas = speedia_core::tuner::BenchMeasurement {
+            pp_tokens_per_sec: 126.5,
+            tg_tokens_per_sec: 20.4,
+            pp_samples: vec![126.5],
+            tg_samples: vec![20.4],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 100,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("CPU".to_owned()),
+        };
+        let profiles = speedia_core::tuner::generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            Some("13091"),
+            &fast_cfg,
+            &fast_meas,
+            &[],
+        );
+
+        let key = speedia_core::tuner::BenchCacheKey::build(&model, Some("13091"), &hw, false);
+        let report = speedia_core::tuner::TunerReport {
+            schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V2.to_owned(),
+            cache_key_digest: key.digest(),
+            cache_key: key,
+            from_cache: false,
+            completed: true,
+            budget_exhausted: false,
+            steps_done: Some(10),
+            steps_total: Some(10),
+            saved_to_cache: true,
+            selected_goal: OptimizationGoal::Fast,
+            model_name: "Llama-3.2-3B".to_owned(),
+            quantization: "Q4_K_M".to_owned(),
+            engine_version: Some("13091".to_owned()),
+            power_state: Some(PowerState::Ac),
+            extended_thermal_test: false,
+            throttling_detected: false,
+            elapsed_ms: 5000,
+            defaults_config: None,
+            defaults_pp_tps: None,
+            defaults_tg_tps: None,
+            baseline_config: fast_cfg.clone(),
+            baseline_pp_tps: 126.5,
+            baseline_tg_tps: 20.4,
+            chosen_config: fast_cfg,
+            chosen_pp_tps: 126.5,
+            chosen_tg_tps: 20.4,
+            tg_improvement_percent: 0.0,
+            pp_improvement_percent: 0.0,
+            tg_delta_vs_defaults_percent: None,
+            pp_delta_vs_defaults_percent: None,
+            tg_delta_vs_heuristic_percent: 0.0,
+            pp_delta_vs_heuristic_percent: 0.0,
+            defaults_were_already_best: false,
+            heuristic_was_already_best: true,
+            profiles: profiles.clone(),
+            trials: Vec::new(),
+            alternatives: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let bench_out = format_tuner_report_text(&report);
+        assert!(
+            !bench_out.contains("Some(") && !bench_out.contains("None"),
+            "bench output must not contain Rust Option debug formatting:\n{bench_out}"
+        );
+        assert!(
+            bench_out.contains("-t 6 -c 8192 -b 2048 -ub 512"),
+            "bench output should format defined flags cleanly without None fields:\n{bench_out}"
+        );
+
+        let list_entries: Vec<CliResolvedProfileEntry> = profiles
+            .into_iter()
+            .map(|p| CliResolvedProfileEntry {
+                resolved: speedia_core::profile::ResolvedProfile {
+                    profile: p.profile,
+                    plan: Some(p.plan),
+                    notes: Vec::new(),
+                },
+                source: CliProfileSource::Cache,
+            })
+            .collect();
+        let list_out = format_profile_list_text("builtin:fast", &list_entries, true, true, None);
+        assert!(
+            !list_out.contains("Some(") && !list_out.contains("None"),
+            "profile list output must not contain Rust Option debug formatting:\n{list_out}"
         );
     }
 }
