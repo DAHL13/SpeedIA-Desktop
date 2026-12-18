@@ -2059,6 +2059,12 @@ fn format_profile_flags_summary(cfg: &EngineConfig) -> String {
     if let Some(ctv) = cfg.cache_type_v {
         parts.push(format!("-ctv {}", ctv.llama_flag_value()));
     }
+    if cfg.no_op_offload
+        && let Some(spec) =
+            speedia_core::catalog::ParamCatalog::default_catalog().get("no_op_offload")
+    {
+        parts.push(spec.flag.clone());
+    }
     if parts.is_empty() {
         "defaults (auto)".to_owned()
     } else {

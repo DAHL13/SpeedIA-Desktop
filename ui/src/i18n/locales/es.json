@@ -459,6 +459,7 @@
       "threads": "Hilos: {{flag}}",
       "gpuLayers": "Capas en GPU: {{flag}}",
       "gpuLayersBackoff": "Retroceso de capas GPU: {{flag}}",
+      "noOpOffload": "Descarga de ops del host: {{flag}}",
       "batchSize": "Tamaño de lote: {{flag}}",
       "ubatchSize": "Tamaño de microlote: {{flag}}",
       "flashAttn": "Flash Attention: {{flag}}",
@@ -476,6 +477,7 @@
       "baselineOomNgl": "Sin memoria en línea base con -ngl {{failedNgl}}; reintentando con -ngl {{nextNgl}}.",
       "estimatedExceedsBudget": "El tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso) supera el presupuesto de {{budgetSecs}} s; considera ampliarlo a ~{{suggestedSecs}} s.",
       "adaptedDefaultBudget": "Tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso); se adaptó el presupuesto por defecto de {{prevSecs}} s a {{nextSecs}} s.",
+      "skippedNoOpOffload": "Se omitió el candidato {{flag}} tras -ngl 0 porque esta compilación de llama.cpp no lo soporta.",
       "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas."
     },
     "measuredTag": "Medido",

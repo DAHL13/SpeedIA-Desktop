@@ -442,6 +442,7 @@ export interface EngineConfig {
   cache_type_v: KvCacheType | null;
   no_mmap: boolean;
   mlock: boolean;
+  no_op_offload?: boolean;
   cpu_moe: boolean;
   n_cpu_moe: number | null;
   override_tensors: string[];

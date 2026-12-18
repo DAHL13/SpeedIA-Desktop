@@ -75,6 +75,8 @@ pub struct EngineConfig {
     pub cache_type_v: Option<KvCacheType>,
     pub no_mmap: bool,
     pub mlock: bool,
+    #[serde(default)]
+    pub no_op_offload: bool,
     pub cpu_moe: bool,
     pub n_cpu_moe: Option<u32>,
     pub override_tensors: Vec<String>,
@@ -97,6 +99,7 @@ impl Default for EngineConfig {
             cache_type_v: None,
             no_mmap: false,
             mlock: false,
+            no_op_offload: false,
             cpu_moe: false,
             n_cpu_moe: None,
             override_tensors: Vec::new(),
@@ -476,6 +479,15 @@ pub fn build_command(
                 push_bool_opt(&mut args, &mut omitted_flags, catalog, "mlock", supported);
             }
         }
+    }
+    if config.no_op_offload {
+        push_bool_opt(
+            &mut args,
+            &mut omitted_flags,
+            catalog,
+            "no_op_offload",
+            supported,
+        );
     }
     if config.cpu_moe {
         push_bool_opt(&mut args, &mut omitted_flags, catalog, "cpu_moe", supported);
@@ -1139,5 +1151,34 @@ usage: llama-server [options]
             "extra_args": ["--host", "0.0.0.0"]
         }"#;
         assert!(serde_json::from_str::<EngineConfig>(payload_with_extra_args).is_err());
+    }
+
+    #[test]
+    fn build_command_resolves_no_op_offload_from_catalog_and_omits_when_unsupported() {
+        let mut cfg = EngineConfig::new("model.gguf");
+        cfg.gpu_layers = Some(0);
+        cfg.no_op_offload = true;
+
+        let supported = parse_llama_help(
+            "  -m, --model FNAME\n  --host HOST\n  --port PORT\n  -ngl, --n-gpu-layers N\n  --op-offload, --no-op-offload   whether to offload host tensor ops\n",
+        );
+        let built = build_command("llama-server", &cfg, Some(&supported)).expect("build supported");
+        assert!(built.args.contains(&"--no-op-offload".to_owned()));
+        assert!(built.omitted_flags.is_empty());
+
+        let unsupported = parse_llama_help(
+            "  -m, --model FNAME\n  --host HOST\n  --port PORT\n  -ngl, --n-gpu-layers N\n",
+        );
+        let built_missing =
+            build_command("llama-server", &cfg, Some(&unsupported)).expect("build unsupported");
+        assert!(!built_missing.args.contains(&"--no-op-offload".to_owned()));
+        assert!(
+            built_missing
+                .omitted_flags
+                .iter()
+                .any(|w| w.param == "no_op_offload"),
+            "expected omitted warning for unsupported no_op_offload: {:?}",
+            built_missing.omitted_flags
+        );
     }
 }

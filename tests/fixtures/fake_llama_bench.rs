@@ -33,6 +33,13 @@ fn main() {
         println!("  -fa, --flash-attn <on|off|auto>");
         println!("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>");
         println!("  -ot, --override-tensor <expr>");
+        if std::env::var("SPEEDIA_FAKE_BENCH_HIDE_NO_OP_OFFLOAD")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            println!("  -nopo, --no-op-offload <0|1>");
+        }
         return;
     }
 
@@ -56,6 +63,7 @@ fn main() {
     let mut n_gen: u32 = 128;
     let mut reps: usize = 3;
     let mut ngl_set = false;
+    let mut no_op_offload = false;
     let mut any_tuning_flag = false;
 
     let mut idx = 1;
@@ -101,6 +109,16 @@ fn main() {
             {
                 any_tuning_flag = true;
                 idx += 2;
+            }
+            "-nopo" | "--no-op-offload" => {
+                any_tuning_flag = true;
+                if idx + 1 < args.len() && (args[idx + 1] == "0" || args[idx + 1] == "1") {
+                    no_op_offload = args[idx + 1] == "1";
+                    idx += 2;
+                } else {
+                    no_op_offload = true;
+                    idx += 1;
+                }
             }
             "--no-mmap" | "--mlock" | "--cpu-moe" | "-cmoe" => {
                 any_tuning_flag = true;
@@ -154,6 +172,10 @@ fn main() {
         .ok()
         .as_deref()
         == Some("1");
+    let no_op_offload_helps = std::env::var("SPEEDIA_FAKE_BENCH_NO_OP_OFFLOAD_HELPS")
+        .ok()
+        .as_deref()
+        == Some("1");
     let heuristic_best =
         std::env::var("SPEEDIA_FAKE_BENCH_HEURISTIC_BEST").ok().as_deref() == Some("1");
     let throttle = std::env::var("SPEEDIA_FAKE_BENCH_THROTTLE").ok().as_deref() == Some("1");
@@ -169,8 +191,12 @@ fn main() {
         // Simulates E1 (20B): defaults (12.4/83.5) beat heuristic (11.2/80.0),
         // while -ngl 0 (13.5/78.0) improves tg by +8.9% vs defaults (+20.5% vs heuristic)
         // with slightly lower prompt speed (-6.6% vs defaults, -2.5% vs heuristic).
+        // When SPEEDIA_FAKE_BENCH_NO_OP_OFFLOAD_HELPS=1, --no-op-offload with -ngl 0
+        // recovers prompt speed to 86.0 (+10.3%) without losing generation speed (13.6).
         if !any_tuning_flag {
             (12.4, 83.5)
+        } else if ngl_set && ngl == 0 && no_op_offload && no_op_offload_helps {
+            (13.6, 86.0)
         } else if ngl_set && ngl == 0 {
             (13.5, 78.0)
         } else {

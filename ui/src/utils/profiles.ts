@@ -40,6 +40,8 @@ export function getConfigParamValue(config: EngineConfig, id: string): unknown {
       return config.no_mmap;
     case "mlock":
       return config.mlock;
+    case "no_op_offload":
+      return Boolean(config.no_op_offload);
     case "cpu_moe":
       return config.cpu_moe;
     case "n_cpu_moe":
@@ -104,6 +106,9 @@ export function setConfigParamValue(
       break;
     case "mlock":
       next.mlock = Boolean(value);
+      break;
+    case "no_op_offload":
+      next.no_op_offload = Boolean(value);
       break;
     case "cpu_moe":
       next.cpu_moe = Boolean(value);

@@ -46,6 +46,28 @@
       }
     },
     {
+      "id": "no_op_offload",
+      "flag": "--no-op-offload",
+      "aliases": ["--no-op-offload", "-nopo"],
+      "param_type": "boolean",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": false,
+      "risk": "advanced",
+      "category": "compute",
+      "benchmarked": true,
+      "visible_in_advanced": true,
+      "label": {
+        "en": "Disable Host Op Offload (--no-op-offload)",
+        "es": "Desactivar descarga de ops a GPU (--no-op-offload)"
+      },
+      "description": {
+        "en": "Prevents llama.cpp from offloading large host tensor operations to the GPU when running weights on CPU (-ngl 0).",
+        "es": "Evita que llama.cpp descargue operaciones grandes de tensores a la GPU cuando los pesos corren en CPU (-ngl 0)."
+      }
+    },
+    {
       "id": "batch_size",
       "flag": "-b",
       "aliases": ["-b", "--batch-size"],

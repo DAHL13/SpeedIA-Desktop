@@ -223,8 +223,14 @@ mod tests {
     fn embedded_catalog_loads_and_validates() {
         let catalog = ParamCatalog::default_catalog();
         assert_eq!(catalog.schema, PARAM_CATALOG_SCHEMA_V1);
-        assert_eq!(catalog.parameters.len(), 17);
-        assert_eq!(catalog.advanced_parameters().len(), 15);
+        assert_eq!(catalog.parameters.len(), 18);
+        assert_eq!(catalog.advanced_parameters().len(), 16);
+
+        let no_op = catalog.get("no_op_offload").expect("no_op_offload param");
+        assert_eq!(no_op.flag, "--no-op-offload");
+        assert_eq!(no_op.aliases, vec!["--no-op-offload", "-nopo"]);
+        assert_eq!(no_op.risk, ParamRisk::Advanced);
+        assert!(no_op.benchmarked);
 
         let threads = catalog.get("threads").expect("threads param");
         assert_eq!(threads.flag, "-t");

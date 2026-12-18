@@ -625,3 +625,94 @@ fn t03_pre_estimation_warns_when_exceeding_budget_and_completes_when_fitting() {
     );
     let _ = std::fs::remove_dir_all(&root_fit);
 }
+
+#[test]
+fn t07_no_op_offload_adopted_when_supported_and_skipped_with_warning_when_unsupported() {
+    let _lock = lock_env();
+    let _reset = EnvReset(&[
+        "SPEEDIA_FAKE_BENCH_OOM_NGL",
+        "SPEEDIA_FAKE_BENCH_DELAY_MS",
+        "SPEEDIA_FAKE_BENCH_HEURISTIC_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC",
+        "SPEEDIA_FAKE_BENCH_THROTTLE",
+        "SPEEDIA_FAKE_BENCH_NO_OP_OFFLOAD_HELPS",
+        "SPEEDIA_FAKE_BENCH_HIDE_NO_OP_OFFLOAD",
+    ]);
+
+    let bench_bin = fake_bench_binary();
+    let model = read_model_info(&fixture_model_path()).expect("read model");
+    let hw = sample_hw(PowerState::Ac);
+
+    // (a) Flag supported by fake llama-bench and improves pp > 3% without losing tg -> adopted!
+    let (root_a, paths_a) = temp_paths("t07_supported");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC", "1");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_NO_OP_OFFLOAD_HELPS", "1");
+        std::env::remove_var("SPEEDIA_FAKE_BENCH_HIDE_NO_OP_OFFLOAD");
+    }
+    let TunerOutcome::Completed(rep_a) = run_autotune_with_engine(
+        &paths_a,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("t07 supported run") else {
+        panic!("expected completion");
+    };
+    assert_eq!(rep_a.chosen_config.gpu_layers, Some(0));
+    assert!(
+        rep_a.chosen_config.no_op_offload,
+        "expected --no-op-offload to be adopted after -ngl 0 won on GPU and improved pp > 3% without losing tg"
+    );
+    assert!(
+        rep_a
+            .trials
+            .iter()
+            .any(|t| t.config.no_op_offload && t.outcome == TrialOutcome::Accepted),
+        "expected accepted --no-op-offload trial"
+    );
+    let _ = std::fs::remove_dir_all(&root_a);
+
+    // (b) Flag NOT advertised by fake llama-bench --help -> skipped cleanly with warning!
+    let (root_b, paths_b) = temp_paths("t07_unsupported");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC", "1");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_NO_OP_OFFLOAD_HELPS", "1");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_HIDE_NO_OP_OFFLOAD", "1");
+    }
+    let TunerOutcome::Completed(rep_b) = run_autotune_with_engine(
+        &paths_b,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("t07 unsupported run") else {
+        panic!("expected completion");
+    };
+    assert_eq!(rep_b.chosen_config.gpu_layers, Some(0));
+    assert!(!rep_b.chosen_config.no_op_offload);
+    assert!(
+        !rep_b.trials.iter().any(|t| t.config.no_op_offload),
+        "unsupported --no-op-offload must not be benchmarked"
+    );
+    assert!(
+        rep_b
+            .warnings
+            .iter()
+            .any(|w| w.contains("--no-op-offload") && w.contains("Skipped")),
+        "expected skip warning when --no-op-offload is unsupported, got {:?}",
+        rep_b.warnings
+    );
+    let _ = std::fs::remove_dir_all(&root_b);
+}

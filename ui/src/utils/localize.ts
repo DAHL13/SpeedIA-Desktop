@@ -313,6 +313,10 @@ export function formatTunerCandidateLabel(label: string, t: TFunction): string {
   if (m) {
     return t("tuner.candidateLabels.gpuLayersBackoff", { flag: m[1] });
   }
+  m = clean.match(/^Host op offload:\s*(\S+)$/);
+  if (m) {
+    return t("tuner.candidateLabels.noOpOffload", { flag: m[1] });
+  }
   m = clean.match(/^Batch size:\s*(-b\s+\S+)$/);
   if (m) {
     return t("tuner.candidateLabels.batchSize", { flag: m[1] });
@@ -415,6 +419,13 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
       prevSecs: m[4],
       nextSecs: m[5],
     });
+  }
+
+  m = clean.match(
+    /^Skipped (\S+) candidate after -ngl 0 because this llama\.cpp build does not advertise it\.$/,
+  );
+  if (m) {
+    return t("tuner.warningMessages.skippedNoOpOffload", { flag: m[1] });
   }
 
   m = clean.match(

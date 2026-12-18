@@ -941,6 +941,7 @@ mod tests {
             cache_type_v: None,
             no_mmap: false,
             mlock: false,
+            no_op_offload: false,
             cpu_moe: false,
             n_cpu_moe: None,
             fallback_cpu_moe_layers: None,

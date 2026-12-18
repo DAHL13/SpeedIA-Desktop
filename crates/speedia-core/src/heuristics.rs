@@ -349,6 +349,7 @@ pub fn suggest_config(
         cache_type_v,
         no_mmap,
         mlock,
+        no_op_offload: false,
         cpu_moe,
         n_cpu_moe: None,
         override_tensors: Vec::new(),

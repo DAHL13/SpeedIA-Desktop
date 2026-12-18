@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::catalog::ParamCatalog;
 use crate::engine_config::{
     EngineConfig, FlashAttnFlagStyle, FlashAttnMode, SupportedFlags, parse_llama_help,
 };
@@ -105,6 +106,8 @@ pub struct BenchCapabilities {
     pub has_load_mode: bool,
     pub has_mmap_flag: bool,
     pub flash_attn_numeric: bool,
+    #[serde(default)]
+    pub no_op_offload_numeric: bool,
     pub backends: Vec<String>,
 }
 
@@ -118,6 +121,16 @@ impl BenchCapabilities {
                 && (trimmed.contains("-fa") || trimmed.contains("--flash-attn"))
                 && trimmed.contains("0|1")
         });
+        let no_op_aliases: Vec<&str> = ParamCatalog::default_catalog()
+            .get("no_op_offload")
+            .map(|spec| spec.aliases.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let no_op_offload_numeric = help_text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with('-')
+                && no_op_aliases.iter().any(|alias| trimmed.contains(alias))
+                && trimmed.contains("0|1")
+        });
 
         Self {
             version,
@@ -128,9 +141,27 @@ impl BenchCapabilities {
             has_mmap_flag: supported_flags.supports("--mmap")
                 || supported_flags.supports("--no-mmap"),
             flash_attn_numeric,
+            no_op_offload_numeric,
             supported_flags,
             backends,
         }
+    }
+
+    /// Returns the supported CLI flag for catalog parameter `no_op_offload` if advertised.
+    pub fn resolve_no_op_offload_flag(&self) -> Option<String> {
+        let spec = ParamCatalog::default_catalog().get("no_op_offload")?;
+        if self.supported_flags.supports(&spec.flag) {
+            return Some(spec.flag.clone());
+        }
+        spec.aliases
+            .iter()
+            .find(|alias| self.supported_flags.supports(alias))
+            .cloned()
+    }
+
+    /// Returns `true` if `llama-bench` advertises the catalog `no_op_offload` flag.
+    pub fn supports_no_op_offload(&self) -> bool {
+        self.resolve_no_op_offload_flag().is_some()
     }
 
     /// Returns `true` if `llama-bench` supports KV cache quantization flags (`-ctk`/`-ctv`).
@@ -159,6 +190,8 @@ pub struct BenchRunParams {
     pub cache_type_v: Option<KvCacheType>,
     pub no_mmap: bool,
     pub mlock: bool,
+    #[serde(default)]
+    pub no_op_offload: bool,
     #[serde(default)]
     pub cpu_moe: bool,
     pub n_cpu_moe: Option<u32>,
@@ -195,6 +228,7 @@ impl BenchRunParams {
             cache_type_v: config.cache_type_v,
             no_mmap: config.no_mmap,
             mlock: config.mlock,
+            no_op_offload: config.no_op_offload,
             cpu_moe: config.cpu_moe,
             n_cpu_moe: config.n_cpu_moe,
             fallback_cpu_moe_layers: model_n_layers,
@@ -337,6 +371,25 @@ pub fn build_llama_bench_args(
             args.push("0".to_owned());
         } else if params.no_mmap && caps.is_some_and(|c| c.supported_flags.supports("--no-mmap")) {
             args.push("--no-mmap".to_owned());
+        }
+    }
+
+    if params.no_op_offload
+        && let Some(spec) = ParamCatalog::default_catalog().get("no_op_offload")
+    {
+        match caps {
+            Some(c) => {
+                if let Some(flag) = c.resolve_no_op_offload_flag() {
+                    args.push(flag);
+                    if c.no_op_offload_numeric {
+                        args.push("1".to_owned());
+                    }
+                }
+            }
+            None => {
+                args.push(spec.flag.clone());
+                args.push("1".to_owned());
+            }
         }
     }
 
@@ -2048,6 +2101,7 @@ where
         Tg,
         Pp,
         Kv,
+        NoOpOffload,
     }
 
     struct StepBest {
@@ -2093,6 +2147,14 @@ where
                 let eligible = tg_ratio >= NOISE_THRESHOLD_RATIO && guard_ok;
                 let is_noise =
                     !eligible && tg_ratio > 0.0 && tg_ratio < NOISE_THRESHOLD_RATIO && guard_ok;
+                (eligible, is_noise, cand.tg_tokens_per_sec)
+            }
+            StepCriterion::NoOpOffload => {
+                // T-07: adopt --no-op-offload only if tg or pp improves >= 3% WITHOUT losing tg speed.
+                let no_tg_loss = cand.tg_tokens_per_sec >= step_entry.tg_tokens_per_sec;
+                let eligible = no_tg_loss
+                    && (tg_ratio >= NOISE_THRESHOLD_RATIO || pp_ratio >= NOISE_THRESHOLD_RATIO);
+                let is_noise = !eligible && no_tg_loss && (tg_ratio > 0.0 || pp_ratio > 0.0);
                 (eligible, is_noise, cand.tg_tokens_per_sec)
             }
         }
@@ -2580,7 +2642,9 @@ where
 
                 let prev_best_score = step_best.as_ref().map(|b| match criterion {
                     StepCriterion::Pp => b.measurement.pp_tokens_per_sec,
-                    StepCriterion::Tg | StepCriterion::Kv => b.measurement.tg_tokens_per_sec,
+                    StepCriterion::Tg | StepCriterion::Kv | StepCriterion::NoOpOffload => {
+                        b.measurement.tg_tokens_per_sec
+                    }
                 });
 
                 let outcome = if eligible && prev_best_score.is_none_or(|prev| score > prev) {
@@ -3010,6 +3074,83 @@ where
             &mut peak_pp,
             &mut cp,
         );
+
+        // Step 2b (T-07): When -ngl 0 won on a GPU backend, probe catalog param `no_op_offload`
+        // to see whether disabling host-to-GPU op offloading improves tg or pp >= 3% without losing tg.
+        let has_gpu_backend = caps.backends.iter().any(|b| !b.eq_ignore_ascii_case("cpu"))
+            || input.hardware.gpus.iter().any(|g| {
+                g.backend
+                    .as_option()
+                    .is_some_and(|b| !b.eq_ignore_ascii_case("cpu"))
+            })
+            || input.hardware.best_integrated_gpu().is_some();
+        if !budget_exhausted
+            && has_gpu_backend
+            && best_config.gpu_layers == Some(0)
+            && !best_config.no_op_offload
+            && let Some(no_op_spec) = ParamCatalog::default_catalog().get("no_op_offload")
+        {
+            let server_supports_no_op = input
+                .supported_server_flags
+                .is_none_or(|sf| no_op_spec.aliases.iter().any(|alias| sf.supports(alias)));
+            if caps.supports_no_op_offload() && server_supports_no_op {
+                let mut cand = best_config.clone();
+                cand.no_op_offload = true;
+                if !tested_set.contains(&config_bench_signature(&cand)) {
+                    progress_plan.borrow_mut().step2_remaining = 1;
+                    let nopo_entry_meas = best_meas.clone();
+                    let mut nopo_best: Option<StepBest> = None;
+                    let res = try_candidate(
+                        TunerStep::GpuLayers,
+                        format!("Host op offload: {}", no_op_spec.flag),
+                        cand,
+                        StepCriterion::NoOpOffload,
+                        &nopo_entry_meas,
+                        peak_tg,
+                        peak_pp,
+                        &mut nopo_best,
+                        &workload,
+                        model_n_layers,
+                        runner,
+                        &mut cp,
+                        &mut tested_set,
+                        &remaining_budget,
+                        &save_cp,
+                        &mut emit_progress,
+                        &mut on_progress,
+                    );
+                    commit_step_best(
+                        nopo_best,
+                        &mut best_config,
+                        &mut best_meas,
+                        &mut peak_tg,
+                        &mut peak_pp,
+                        &mut cp,
+                    );
+                    match res.action {
+                        RunTrialAction::Continue => {}
+                        RunTrialAction::BudgetExhausted => {
+                            budget_exhausted = true;
+                        }
+                        RunTrialAction::Cancelled => {
+                            save_cp(&mut cp);
+                            return Ok(TunerOutcome::Cancelled {
+                                checkpoint: Box::new(cp),
+                            });
+                        }
+                    }
+                }
+            } else {
+                let warn = format!(
+                    "Skipped {} candidate after -ngl 0 because this llama.cpp build does not advertise it.",
+                    no_op_spec.flag
+                );
+                if !cp.warnings.iter().any(|w| w == &warn) {
+                    cp.warnings.push(warn);
+                }
+            }
+        }
+
         if !budget_exhausted {
             cp.current_step_index = 3;
             progress_plan.borrow_mut().step2_remaining = 0;
@@ -4056,7 +4197,7 @@ fn config_bench_signature(cfg: &EngineConfig) -> String {
     let ctk = cfg.cache_type_k.unwrap_or(KvCacheType::F16);
     let ctv = cfg.cache_type_v.unwrap_or(KvCacheType::F16);
     format!(
-        "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|cmoe={}|ncmoe={:?}|ot={:?}",
+        "t={:?}|ngl={:?}|b={:?}|ub={:?}|fa={:?}|ctk={:?}|ctv={:?}|nm={}|ml={}|nopo={}|cmoe={}|ncmoe={:?}|ot={:?}",
         cfg.threads,
         cfg.gpu_layers,
         cfg.batch_size,
@@ -4066,6 +4207,7 @@ fn config_bench_signature(cfg: &EngineConfig) -> String {
         ctv,
         cfg.no_mmap,
         cfg.mlock,
+        cfg.no_op_offload,
         cfg.cpu_moe,
         cfg.n_cpu_moe,
         cfg.override_tensors
@@ -4099,6 +4241,7 @@ pub fn is_llama_defaults_config(cfg: &EngineConfig) -> bool {
         && cfg.cache_type_v.is_none()
         && !cfg.no_mmap
         && !cfg.mlock
+        && !cfg.no_op_offload
         && !cfg.cpu_moe
         && cfg.n_cpu_moe.is_none()
         && cfg.override_tensors.is_empty()
@@ -4463,6 +4606,7 @@ usage: llama-bench.exe [options]
             cache_type_v: Some(KvCacheType::Q8_0),
             no_mmap: true,
             mlock: true,
+            no_op_offload: false,
             cpu_moe: false,
             n_cpu_moe: None,
             fallback_cpu_moe_layers: None,
@@ -6936,5 +7080,136 @@ usage: llama-bench.exe [options]
         assert_eq!(done_ev.estimated_total_trials, n);
         assert_eq!(report.steps_done, Some(n));
         assert_eq!(report.steps_total, Some(n));
+    }
+
+    #[test]
+    fn t07_no_op_offload_rejects_tg_regression_and_only_runs_when_ngl0_won_on_gpu() {
+        let help_with_nopo = format!("{REAL_BENCH_HELP_B13091}  -nopo, --no-op-offload <0|1>\n");
+        let caps_supported = BenchCapabilities::from_help(
+            &help_with_nopo,
+            Some("13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+        assert!(caps_supported.supports_no_op_offload());
+        assert!(caps_supported.no_op_offload_numeric);
+
+        let mut cfg_nopo = EngineConfig::new("model.gguf");
+        cfg_nopo.gpu_layers = Some(0);
+        cfg_nopo.no_op_offload = true;
+        let workload = BenchWorkload {
+            n_prompt: 512,
+            n_gen: 128,
+            repetitions: 3,
+            extended_for_throttling: false,
+        };
+        let args = build_llama_bench_args(
+            &BenchRunParams::from_config(&cfg_nopo, &workload),
+            Some(&caps_supported),
+            false,
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--no-op-offload", "1"]),
+            "expected numeric --no-op-offload 1 in llama-bench args: {args:?}"
+        );
+
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let make_meas = |tg: f64, pp: f64| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp],
+            tg_samples: vec![tg],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 10,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("Vulkan".to_owned()),
+        };
+
+        struct NopoFnRunner<F> {
+            caps: BenchCapabilities,
+            f: F,
+        }
+        impl<F> BenchRunner for NopoFnRunner<F>
+        where
+            F: Fn(&BenchRunParams) -> BenchMeasurement,
+        {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _rem: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                Ok((self.f)(params))
+            }
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        // 1. -ngl 0 wins, --no-op-offload boosts pp +15% BUT loses tg (-1%) -> MUST BE REJECTED!
+        let runner_tg_drop = NopoFnRunner {
+            caps: caps_supported.clone(),
+            f: |p: &BenchRunParams| {
+                if p.gpu_layers == Some(0) && p.no_op_offload {
+                    make_meas(13.3, 95.0) // pp +18% but tg drops from 13.5 to 13.3
+                } else if p.gpu_layers == Some(0) {
+                    make_meas(13.5, 80.0)
+                } else {
+                    make_meas(11.0, 82.0)
+                }
+            },
+        };
+        let input = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(rep_drop) =
+            run_autotune(&input, &runner_tg_drop, |_| {}).expect("tg drop run")
+        else {
+            panic!("expected completion");
+        };
+        assert_eq!(rep_drop.chosen_config.gpu_layers, Some(0));
+        assert!(
+            !rep_drop.chosen_config.no_op_offload,
+            "must reject --no-op-offload when tg regresses even if pp improves"
+        );
+        assert!(
+            rep_drop.trials.iter().any(|t| t.config.no_op_offload),
+            "should have probed --no-op-offload after -ngl 0 won on GPU"
+        );
+
+        // 2. -ngl 29 wins (not -ngl 0) -> --no-op-offload must NOT be tested at all!
+        let runner_gpu_wins = NopoFnRunner {
+            caps: caps_supported,
+            f: |p: &BenchRunParams| {
+                if p.gpu_layers.unwrap_or(0) >= 28 {
+                    make_meas(45.0, 220.0)
+                } else {
+                    make_meas(12.0, 80.0)
+                }
+            },
+        };
+        let TunerOutcome::Completed(rep_gpu) =
+            run_autotune(&input, &runner_gpu_wins, |_| {}).expect("gpu wins run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(
+            !rep_gpu.trials.iter().any(|t| t.config.no_op_offload),
+            "must NOT probe --no-op-offload when -ngl 0 did not win"
+        );
     }
 }
