@@ -392,6 +392,32 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
   }
 
   m = clean.match(
+    /^Estimated run time \(~(\d+)s for (\d+) steps at ~([0-9.]+)s\/step\) exceeds the (\d+)s time budget; consider passing --budget-secs (\d+)\.$/,
+  );
+  if (m) {
+    return t("tuner.warningMessages.estimatedExceedsBudget", {
+      estimatedSecs: m[1],
+      steps: m[2],
+      stepSecs: m[3],
+      budgetSecs: m[4],
+      suggestedSecs: m[5],
+    });
+  }
+
+  m = clean.match(
+    /^Estimated run time \(~(\d+)s for (\d+) steps at ~([0-9.]+)s\/step\); adapted default time budget from (\d+)s to (\d+)s\.$/,
+  );
+  if (m) {
+    return t("tuner.warningMessages.adaptedDefaultBudget", {
+      estimatedSecs: m[1],
+      steps: m[2],
+      stepSecs: m[3],
+      prevSecs: m[4],
+      nextSecs: m[5],
+    });
+  }
+
+  m = clean.match(
     /^Discarded -ngl (\d+) after out-of-memory error; backing off\.$/,
   );
   if (m) {

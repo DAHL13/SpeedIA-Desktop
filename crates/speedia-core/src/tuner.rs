@@ -2,6 +2,7 @@
 //! coordinate-descent optimization (Section 6.5), result caching, checkpointing
 //! for cancel/resume, automatic 3-profile generation, and estimated alternatives.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,8 +70,24 @@ pub const MIN_TIME_BUDGET_SECS: u64 = 5;
 /// Default autotuner time budget in seconds (10 minutes).
 pub const DEFAULT_TIME_BUDGET_SECS: u64 = 600;
 
+/// Lower bound for adaptive default time budget (seconds).
+pub const ADAPTIVE_BUDGET_MIN_SECS: u64 = DEFAULT_TIME_BUDGET_SECS;
+
+/// Upper bound for adaptive default time budget (seconds, 30 minutes).
+pub const ADAPTIVE_BUDGET_MAX_SECS: u64 = 1_800;
+
+/// Stop exploring additional candidates in a step after this many consecutive non-improving trials.
+pub const MAX_CONSECUTIVE_NON_IMPROVING: u32 = 2;
+
 /// Maximum autotuner time budget in seconds (1 hour).
 pub const MAX_TIME_BUDGET_SECS: u64 = 3_600;
+
+/// Computes the adaptive default time budget from an estimated total run duration:
+/// `clamp(ceil(estimated_total_secs * 1.2), 600, 1800)`.
+pub fn compute_adaptive_budget_secs(estimated_total_secs: u64) -> u64 {
+    let padded = ((estimated_total_secs as f64) * 1.2).ceil() as u64;
+    padded.clamp(ADAPTIVE_BUDGET_MIN_SECS, ADAPTIVE_BUDGET_MAX_SECS)
+}
 
 /// Improvements strictly below 3% are treated as measurement noise (Section 6.5).
 pub const NOISE_THRESHOLD_RATIO: f64 = 0.03;
@@ -648,7 +665,9 @@ fn is_likely_mobile_cpu(model: &str) -> bool {
         })
 }
 
-/// Generates up to 6 thread candidates from `max(1, phys/2)` to `logical` in steps of 2.
+/// Generates up to 3 focused thread candidates around the heuristic:
+/// half physical cores, the heuristic thread count (`phys` on AC or `2/3 * phys` on battery),
+/// and logical cores.
 pub fn thread_candidates(hardware: &HardwareFingerprint) -> Vec<u32> {
     let phys = hardware
         .cpu
@@ -666,45 +685,21 @@ pub fn thread_candidates(hardware: &HardwareFingerprint) -> Vec<u32> {
         .map(|n| n as u32)
         .filter(|&n| n >= phys)
         .unwrap_or(phys);
+    let on_battery = matches!(
+        hardware.power.as_option().copied(),
+        Some(PowerState::Battery)
+    );
+    let heuristic = if on_battery {
+        ((phys * 2) / 3).max(1)
+    } else {
+        phys
+    };
 
-    let start = (phys / 2).max(1);
-    let end = logical.max(start);
-    let mut raw = Vec::new();
-    let mut cur = start;
-    while cur < end {
-        raw.push(cur);
-        cur = cur.saturating_add(2);
-    }
-    raw.push(end);
-    if phys >= start && phys <= end && !raw.contains(&phys) {
-        raw.push(phys);
-    }
-    raw.sort_unstable();
-    raw.dedup();
-
-    if raw.len() <= 6 {
-        return raw;
-    }
-
-    // Subsample evenly to <= 6 candidates while always retaining start, phys, and end.
     let mut selected = BTreeSet::new();
-    selected.insert(start);
-    if phys >= start && phys <= end {
-        selected.insert(phys);
-    }
-    selected.insert(end);
-
-    let max_idx = raw.len() - 1;
-    let slots = 6_usize;
-    for i in 0..slots {
-        if selected.len() >= 6 {
-            break;
-        }
-        let idx = (i * max_idx) / (slots - 1);
-        selected.insert(raw[idx]);
-    }
-
-    selected.into_iter().collect()
+    selected.insert((phys / 2).max(1));
+    selected.insert(heuristic);
+    selected.insert(logical.max(1));
+    selected.into_iter().take(3).collect()
 }
 
 /// Generates GPU layer candidates (`0`, `max_fitting / 2`, `max_fitting`) when a GPU backend exists.
@@ -750,9 +745,13 @@ pub fn gpu_layers_candidates(
     out
 }
 
-/// Generates batch/ubatch candidates (`128, 256, 512, 1024, 2048`) capped by `limit`.
+/// Generates batch/ubatch candidates (`1024, 512, 256, 128, 2048`) capped by `limit`.
+///
+/// Orders `1024` and `512` ahead of smaller batches and `2048` (which matches the llama.cpp and
+/// heuristic default) so early-stopping after two consecutive non-improving trials explores the
+/// most plausible alternatives first and prunes slow small batches.
 pub fn batch_candidates(limit: u32) -> Vec<u32> {
-    let base = [128_u32, 256, 512, 1024, 2048];
+    let base = [1024_u32, 512, 256, 128, 2048];
     let filtered: Vec<u32> = base.into_iter().filter(|&v| v <= limit).collect();
     if filtered.is_empty() {
         vec![limit.clamp(1, 512)]
@@ -1287,6 +1286,8 @@ pub struct BenchTrial {
 pub struct TunerOptions {
     pub goal: OptimizationGoal,
     pub time_budget_secs: u64,
+    #[serde(default)]
+    pub time_budget_explicit: bool,
     pub allow_kv_quality_loss: bool,
     pub force_rerun: bool,
     pub resume: bool,
@@ -1303,6 +1304,7 @@ impl Default for TunerOptions {
         Self {
             goal: OptimizationGoal::Fast,
             time_budget_secs: DEFAULT_TIME_BUDGET_SECS,
+            time_budget_explicit: false,
             allow_kv_quality_loss: false,
             force_rerun: false,
             resume: false,
@@ -1331,6 +1333,8 @@ pub struct TunerProgressEvent {
     pub best_pp: Option<f64>,
     pub last_trial: Option<BenchTrial>,
     pub resumed_from_checkpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Checkpoint persisted after each trial to allow clean cancellation and resumption.
@@ -1664,16 +1668,19 @@ where
                 best_pp: Some(cached.chosen_pp_tps),
                 last_trial: cached.trials.last().cloned(),
                 resumed_from_checkpoint: false,
+                notice: None,
             });
             return Ok(TunerOutcome::Completed(Box::new(cached)));
         }
     }
 
-    let budget_secs = input
+    let initial_budget_secs = input
         .options
         .time_budget_secs
         .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS);
-    let budget_duration = Duration::from_secs(budget_secs);
+    let is_adaptive_budget =
+        !input.options.time_budget_explicit && initial_budget_secs == DEFAULT_TIME_BUDGET_SECS;
+    let budget_secs = Cell::new(initial_budget_secs);
 
     // Initial heuristic baseline (6.6): start from Fast heuristic so baseline measures full speed.
     let initial_heuristic = suggest_config(
@@ -1805,11 +1812,14 @@ where
         } else {
             Duration::from_millis(total_elapsed_ms())
         };
-        budget_duration.checked_sub(used).filter(|d| !d.is_zero())
+        Duration::from_secs(budget_secs.get())
+            .checked_sub(used)
+            .filter(|d| !d.is_zero())
     };
 
     let mut tested_set: HashSet<String> = cp.tested_signatures.iter().cloned().collect();
     let mut budget_exhausted = false;
+    let mut budget_estimated = resumed_from_checkpoint;
 
     let save_cp = |cp: &mut TunerCheckpoint| {
         cp.updated_at_unix_ms = now_unix_ms();
@@ -1831,6 +1841,7 @@ where
                              label: String,
                              cp: &TunerCheckpoint,
                              last: Option<BenchTrial>,
+                             notice: Option<String>,
                              on_progress: &mut F| {
         let completed = u32::try_from(cp.completed_trials.len()).unwrap_or(u32::MAX);
         let pct = if est_total_trials == 0 {
@@ -1845,7 +1856,7 @@ where
             estimated_total_trials: est_total_trials.max(completed),
             percent: pct,
             elapsed_secs: total_elapsed_ms() / 1000,
-            budget_secs,
+            budget_secs: budget_secs.get(),
             current_candidate_label: label,
             baseline_tg: cp
                 .defaults_measurement
@@ -1862,7 +1873,55 @@ where
                 .map(|m| m.pp_tokens_per_sec),
             last_trial: last,
             resumed_from_checkpoint,
+            notice,
         });
+    };
+
+    let maybe_estimate_budget = |meas: &BenchMeasurement,
+                                 wall_ms: u64,
+                                 cp: &mut TunerCheckpoint,
+                                 budget_estimated: &mut bool|
+     -> Option<String> {
+        if *budget_estimated {
+            return None;
+        }
+        *budget_estimated = true;
+        let single_trial_ms = if meas.elapsed_ms > 0 {
+            meas.elapsed_ms
+        } else {
+            wall_ms
+        };
+        if single_trial_ms == 0 {
+            return None;
+        }
+        let trial_secs = (single_trial_ms as f64) / 1000.0;
+        let est_total_secs = (trial_secs * f64::from(est_total_trials)).ceil() as u64;
+        let prev_budget = budget_secs.get();
+        if is_adaptive_budget {
+            let adapted = compute_adaptive_budget_secs(est_total_secs);
+            if adapted > prev_budget {
+                budget_secs.set(adapted);
+                cp.options.time_budget_secs = adapted;
+            }
+        }
+        let active_budget = budget_secs.get();
+        if est_total_secs > active_budget {
+            let suggested = (((est_total_secs as f64) * 1.2).ceil() as u64)
+                .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS);
+            let msg = format!(
+                "Estimated run time (~{est_total_secs}s for {est_total_trials} steps at ~{trial_secs:.1}s/step) exceeds the {active_budget}s time budget; consider passing --budget-secs {suggested}."
+            );
+            cp.warnings.push(msg.clone());
+            Some(msg)
+        } else if active_budget > prev_budget {
+            let msg = format!(
+                "Estimated run time (~{est_total_secs}s for {est_total_trials} steps at ~{trial_secs:.1}s/step); adapted default time budget from {prev_budget}s to {active_budget}s."
+            );
+            cp.warnings.push(msg.clone());
+            Some(msg)
+        } else {
+            None
+        }
     };
 
     enum RunTrialAction {
@@ -1945,6 +2004,7 @@ where
             label.clone(),
             &cp,
             None,
+            None,
             &mut on_progress,
         );
 
@@ -1955,8 +2015,10 @@ where
             Some(input.model.metadata.n_layer),
         );
         let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+        let trial_started = Instant::now();
         match runner.run_bench(&params, trial_budget) {
             Ok(meas) => {
+                let wall_ms = u64::try_from(trial_started.elapsed().as_millis()).unwrap_or(0);
                 tested_set.insert(sig.clone());
                 cp.tested_signatures.push(sig);
                 let trial = BenchTrial {
@@ -1973,14 +2035,17 @@ where
                 cp.defaults_config = Some(defaults_config.clone());
                 cp.defaults_measurement = Some(meas.clone());
                 cp.current_best_config = Some(defaults_config.clone());
-                cp.current_best_measurement = Some(meas);
+                cp.current_best_measurement = Some(meas.clone());
                 cp.completed_trials.push(trial.clone());
+                let budget_notice =
+                    maybe_estimate_budget(&meas, wall_ms, &mut cp, &mut budget_estimated);
                 save_cp(&mut cp);
                 emit_progress(
                     TunerStep::Defaults,
                     label,
                     &cp,
                     Some(trial),
+                    budget_notice,
                     &mut on_progress,
                 );
             }
@@ -2015,6 +2080,7 @@ where
                     label,
                     &cp,
                     Some(trial),
+                    None,
                     &mut on_progress,
                 );
             }
@@ -2049,6 +2115,7 @@ where
                     label,
                     &cp,
                     Some(trial),
+                    None,
                     &mut on_progress,
                 );
             }
@@ -2096,6 +2163,7 @@ where
                 label.clone(),
                 &cp,
                 None,
+                None,
                 &mut on_progress,
             );
 
@@ -2105,8 +2173,10 @@ where
                 Some(input.model.metadata.n_layer),
             );
             let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+            let trial_started = Instant::now();
             match runner.run_bench(&params, trial_budget) {
                 Ok(meas) => {
+                    let wall_ms = u64::try_from(trial_started.elapsed().as_millis()).unwrap_or(0);
                     tested_set.insert(sig.clone());
                     cp.tested_signatures.push(sig);
                     let (outcome, tg_delta, pp_delta) =
@@ -2157,16 +2227,19 @@ where
                         note: None,
                     };
                     cp.baseline_config = Some(candidate.clone());
-                    cp.baseline_measurement = Some(meas);
+                    cp.baseline_measurement = Some(meas.clone());
                     cp.last_ok_ngl = candidate.gpu_layers;
                     cp.current_step_index = 1;
                     cp.completed_trials.push(trial.clone());
+                    let budget_notice =
+                        maybe_estimate_budget(&meas, wall_ms, &mut cp, &mut budget_estimated);
                     save_cp(&mut cp);
                     emit_progress(
                         TunerStep::Baseline,
                         label,
                         &cp,
                         Some(trial),
+                        budget_notice,
                         &mut on_progress,
                     );
                     break;
@@ -2311,8 +2384,21 @@ where
         }
     }
 
-    type ProgressEmitter<'a, F> =
-        &'a mut dyn FnMut(TunerStep, String, &TunerCheckpoint, Option<BenchTrial>, &mut F);
+    type ProgressEmitter<'a, F> = &'a mut dyn FnMut(
+        TunerStep,
+        String,
+        &TunerCheckpoint,
+        Option<BenchTrial>,
+        Option<String>,
+        &mut F,
+    );
+
+    struct TrialDispatchResult {
+        action: RunTrialAction,
+        failure: Option<BenchFailureKind>,
+        executed: bool,
+        improved: bool,
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn try_candidate<F>(
@@ -2333,23 +2419,38 @@ where
         save_cp: &dyn Fn(&mut TunerCheckpoint),
         emit_progress: ProgressEmitter<'_, F>,
         on_progress: &mut F,
-    ) -> (RunTrialAction, Option<BenchFailureKind>)
+    ) -> TrialDispatchResult
     where
         F: FnMut(TunerProgressEvent),
     {
         if runner.is_cancelled() {
             save_cp(cp);
-            return (RunTrialAction::Cancelled, None);
+            return TrialDispatchResult {
+                action: RunTrialAction::Cancelled,
+                failure: None,
+                executed: false,
+                improved: false,
+            };
         }
         let sig = config_bench_signature(&candidate);
         if tested_set.contains(&sig) {
-            return (RunTrialAction::Continue, None);
+            return TrialDispatchResult {
+                action: RunTrialAction::Continue,
+                failure: None,
+                executed: false,
+                improved: false,
+            };
         }
         let Some(rem) = remaining_budget() else {
-            return (RunTrialAction::BudgetExhausted, None);
+            return TrialDispatchResult {
+                action: RunTrialAction::BudgetExhausted,
+                failure: None,
+                executed: false,
+                improved: false,
+            };
         };
 
-        emit_progress(step, label.clone(), cp, None, on_progress);
+        emit_progress(step, label.clone(), cp, None, None, on_progress);
         let params =
             BenchRunParams::from_config_with_layers(&candidate, workload, Some(model_n_layers));
         let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
@@ -2385,6 +2486,7 @@ where
                 } else {
                     TrialOutcome::RejectedSlower
                 };
+                let improved = outcome == TrialOutcome::Accepted;
                 let trial = BenchTrial {
                     step,
                     candidate_label: label.clone(),
@@ -2397,20 +2499,32 @@ where
                 };
                 cp.completed_trials.push(trial.clone());
                 save_cp(cp);
-                emit_progress(step, label, cp, Some(trial), on_progress);
-                (RunTrialAction::Continue, None)
+                emit_progress(step, label, cp, Some(trial), None, on_progress);
+                TrialDispatchResult {
+                    action: RunTrialAction::Continue,
+                    failure: None,
+                    executed: true,
+                    improved,
+                }
             }
             Err(BenchFailureKind::Cancelled) => {
                 save_cp(cp);
-                (RunTrialAction::Cancelled, Some(BenchFailureKind::Cancelled))
+                TrialDispatchResult {
+                    action: RunTrialAction::Cancelled,
+                    failure: Some(BenchFailureKind::Cancelled),
+                    executed: false,
+                    improved: false,
+                }
             }
             Err(BenchFailureKind::Timeout) => {
                 if remaining_budget().is_none() {
                     save_cp(cp);
-                    (
-                        RunTrialAction::BudgetExhausted,
-                        Some(BenchFailureKind::Timeout),
-                    )
+                    TrialDispatchResult {
+                        action: RunTrialAction::BudgetExhausted,
+                        failure: Some(BenchFailureKind::Timeout),
+                        executed: false,
+                        improved: false,
+                    }
                 } else {
                     tested_set.insert(sig.clone());
                     cp.tested_signatures.push(sig);
@@ -2430,8 +2544,13 @@ where
                     };
                     cp.completed_trials.push(trial.clone());
                     save_cp(cp);
-                    emit_progress(step, label, cp, Some(trial), on_progress);
-                    (RunTrialAction::Continue, Some(BenchFailureKind::Timeout))
+                    emit_progress(step, label, cp, Some(trial), None, on_progress);
+                    TrialDispatchResult {
+                        action: RunTrialAction::Continue,
+                        failure: Some(BenchFailureKind::Timeout),
+                        executed: true,
+                        improved: false,
+                    }
                 }
             }
             Err(BenchFailureKind::OutOfMemory { detail }) => {
@@ -2449,11 +2568,13 @@ where
                 };
                 cp.completed_trials.push(trial.clone());
                 save_cp(cp);
-                emit_progress(step, label, cp, Some(trial), on_progress);
-                (
-                    RunTrialAction::Continue,
-                    Some(BenchFailureKind::OutOfMemory { detail }),
-                )
+                emit_progress(step, label, cp, Some(trial), None, on_progress);
+                TrialDispatchResult {
+                    action: RunTrialAction::Continue,
+                    failure: Some(BenchFailureKind::OutOfMemory { detail }),
+                    executed: true,
+                    improved: false,
+                }
             }
             Err(err) => {
                 tested_set.insert(sig.clone());
@@ -2471,23 +2592,40 @@ where
                 };
                 cp.completed_trials.push(trial.clone());
                 save_cp(cp);
-                emit_progress(step, label, cp, Some(trial), on_progress);
-                (RunTrialAction::Continue, Some(err))
+                emit_progress(step, label, cp, Some(trial), None, on_progress);
+                TrialDispatchResult {
+                    action: RunTrialAction::Continue,
+                    failure: Some(err),
+                    executed: true,
+                    improved: false,
+                }
             }
         }
     }
 
     let model_n_layers = input.model.metadata.n_layer;
 
-    // Step 1: Threads
+    // Step 1: Threads (up to 3 focused candidates; early-stop after 2 consecutive non-improving)
     if cp.current_step_index <= 1 && !budget_exhausted {
         let step_entry_config = best_config.clone();
         let step_entry_meas = best_meas.clone();
         let mut step_best: Option<StepBest> = None;
-        for t in thread_cands {
+        let mut consecutive_non_improving = 0_u32;
+        let mut step1_cands = thread_cands;
+        // When llama.cpp defaults won Step 0 (threads=None, which llama.cpp defaults to physical
+        // cores), probe the distinct thread counts (half-phys, logical) before re-testing the
+        // heuristic physical count so early-stopping does not spend a slot on the implicit default.
+        if step_entry_config.threads.is_none()
+            && let Some(heur_t) = base_config.threads
+            && let Some(pos) = step1_cands.iter().position(|&v| v == heur_t)
+        {
+            let v = step1_cands.remove(pos);
+            step1_cands.push(v);
+        }
+        for t in step1_cands {
             let mut cand = step_entry_config.clone();
             cand.threads = Some(t);
-            let (action, _) = try_candidate(
+            let res = try_candidate(
                 TunerStep::Threads,
                 format!("Threads: -t {t}"),
                 cand,
@@ -2506,8 +2644,19 @@ where
                 &mut emit_progress,
                 &mut on_progress,
             );
-            match action {
-                RunTrialAction::Continue => {}
+            match res.action {
+                RunTrialAction::Continue => {
+                    if res.executed {
+                        if res.improved {
+                            consecutive_non_improving = 0;
+                        } else {
+                            consecutive_non_improving += 1;
+                            if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                break;
+                            }
+                        }
+                    }
+                }
                 RunTrialAction::BudgetExhausted => {
                     budget_exhausted = true;
                     break;
@@ -2563,13 +2712,14 @@ where
             }
         }
 
+        let mut consecutive_non_improving = 0_u32;
         for ngl in step2_cands {
             if cp.oom_ngl_ceiling.is_some_and(|ceil| ngl >= ceil) {
                 continue;
             }
             let mut cand = step_entry_config.clone();
             cand.gpu_layers = Some(ngl);
-            let (action, err) = try_candidate(
+            let res = try_candidate(
                 TunerStep::GpuLayers,
                 format!("GPU layers: -ngl {ngl}"),
                 cand,
@@ -2588,15 +2738,16 @@ where
                 &mut emit_progress,
                 &mut on_progress,
             );
-            match action {
+            match res.action {
                 RunTrialAction::Continue => {
-                    if let Some(BenchFailureKind::OutOfMemory { .. }) = err {
+                    if let Some(BenchFailureKind::OutOfMemory { .. }) = res.failure {
                         cp.oom_ngl_ceiling =
                             Some(cp.oom_ngl_ceiling.map_or(ngl, |prev| prev.min(ngl)));
                         cp.warnings.push(format!(
                             "Discarded -ngl {ngl} after out-of-memory error; backing off."
                         ));
                         let mut hi = ngl;
+                        let mut backoff_improved = false;
                         for _ in 0..3 {
                             let mid = last_ok_ngl.midpoint(hi);
                             if mid <= last_ok_ngl || mid >= hi {
@@ -2604,7 +2755,7 @@ where
                             }
                             let mut backoff = step_entry_config.clone();
                             backoff.gpu_layers = Some(mid);
-                            let (b_action, b_err) = try_candidate(
+                            let b_res = try_candidate(
                                 TunerStep::GpuLayers,
                                 format!("GPU layers backoff: -ngl {mid}"),
                                 backoff,
@@ -2623,14 +2774,19 @@ where
                                 &mut emit_progress,
                                 &mut on_progress,
                             );
-                            match b_action {
+                            match b_res.action {
                                 RunTrialAction::Continue => {
-                                    if let Some(BenchFailureKind::OutOfMemory { .. }) = b_err {
+                                    if b_res.improved {
+                                        backoff_improved = true;
+                                    }
+                                    if let Some(BenchFailureKind::OutOfMemory { .. }) =
+                                        b_res.failure
+                                    {
                                         cp.oom_ngl_ceiling = Some(
                                             cp.oom_ngl_ceiling.map_or(mid, |prev| prev.min(mid)),
                                         );
                                         hi = mid;
-                                    } else if b_err.is_none() {
+                                    } else if b_res.failure.is_none() {
                                         last_ok_ngl = last_ok_ngl.max(mid);
                                         cp.last_ok_ngl = Some(last_ok_ngl);
                                         break;
@@ -2661,9 +2817,32 @@ where
                         if budget_exhausted {
                             break;
                         }
-                    } else if err.is_none() {
-                        last_ok_ngl = last_ok_ngl.max(ngl);
-                        cp.last_ok_ngl = Some(last_ok_ngl);
+                        if backoff_improved {
+                            consecutive_non_improving = 0;
+                        } else {
+                            consecutive_non_improving += 1;
+                            if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                break;
+                            }
+                        }
+                    } else if res.failure.is_none() {
+                        if res.executed {
+                            last_ok_ngl = last_ok_ngl.max(ngl);
+                            cp.last_ok_ngl = Some(last_ok_ngl);
+                            if res.improved {
+                                consecutive_non_improving = 0;
+                            } else {
+                                consecutive_non_improving += 1;
+                                if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if res.executed {
+                        consecutive_non_improving += 1;
+                        if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                            break;
+                        }
                     }
                 }
                 RunTrialAction::BudgetExhausted => {
@@ -2700,20 +2879,21 @@ where
         save_cp(&mut cp);
     }
 
-    // Step 3: Batch (-b) and Ubatch (-ub)
+    // Step 3: Batch (-b) and Ubatch (-ub) with early-stop after 2 consecutive non-improving trials
     if cp.current_step_index <= 3 && !budget_exhausted {
         let step_entry_config = best_config.clone();
         let step_entry_meas = best_meas.clone();
         let mut step_best: Option<StepBest> = None;
         let ctx_cap = step_entry_config.ctx_size.unwrap_or(8192);
         let b_cands = batch_candidates(ctx_cap);
+        let mut consecutive_non_improving = 0_u32;
         for b in b_cands {
             let mut cand = step_entry_config.clone();
             cand.batch_size = Some(b);
             if cand.ubatch_size.unwrap_or(512) > b {
                 cand.ubatch_size = Some(b);
             }
-            let (action, _) = try_candidate(
+            let res = try_candidate(
                 TunerStep::BatchSize,
                 format!("Batch size: -b {b}"),
                 cand,
@@ -2732,8 +2912,19 @@ where
                 &mut emit_progress,
                 &mut on_progress,
             );
-            match action {
-                RunTrialAction::Continue => {}
+            match res.action {
+                RunTrialAction::Continue => {
+                    if res.executed {
+                        if res.improved {
+                            consecutive_non_improving = 0;
+                        } else {
+                            consecutive_non_improving += 1;
+                            if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                break;
+                            }
+                        }
+                    }
+                }
                 RunTrialAction::BudgetExhausted => {
                     budget_exhausted = true;
                     break;
@@ -2768,11 +2959,20 @@ where
             let ub_entry_meas = best_meas.clone();
             let mut ub_best: Option<StepBest> = None;
             let best_b = ub_entry_config.batch_size.unwrap_or(1024);
-            let ub_cands = batch_candidates(best_b.min(1024));
+            let mut ub_cands = batch_candidates(best_b.min(1024));
+            // When ubatch is still implicit (llama.cpp default 512), probe 1024/256 before
+            // re-measuring 512 so early-stopping does not spend a slot on the implicit default.
+            if ub_entry_config.ubatch_size.is_none()
+                && let Some(pos) = ub_cands.iter().position(|&v| v == 512)
+            {
+                let v = ub_cands.remove(pos);
+                ub_cands.push(v);
+            }
+            let mut ub_non_improving = 0_u32;
             for ub in ub_cands {
                 let mut cand = ub_entry_config.clone();
                 cand.ubatch_size = Some(ub);
-                let (action, _) = try_candidate(
+                let res = try_candidate(
                     TunerStep::UbatchSize,
                     format!("Micro-batch size: -ub {ub}"),
                     cand,
@@ -2791,8 +2991,19 @@ where
                     &mut emit_progress,
                     &mut on_progress,
                 );
-                match action {
-                    RunTrialAction::Continue => {}
+                match res.action {
+                    RunTrialAction::Continue => {
+                        if res.executed {
+                            if res.improved {
+                                ub_non_improving = 0;
+                            } else {
+                                ub_non_improving += 1;
+                                if ub_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     RunTrialAction::BudgetExhausted => {
                         budget_exhausted = true;
                         break;
@@ -2847,7 +3058,7 @@ where
         for alt_fa in fa_candidates {
             let mut cand = step_entry_config.clone();
             cand.flash_attn = Some(alt_fa);
-            let (action, _) = try_candidate(
+            let res = try_candidate(
                 TunerStep::FlashAttn,
                 format!("Flash Attention: -fa {}", alt_fa.llama_flag_value()),
                 cand,
@@ -2866,7 +3077,7 @@ where
                 &mut emit_progress,
                 &mut on_progress,
             );
-            match action {
+            match res.action {
                 RunTrialAction::Continue => {}
                 RunTrialAction::BudgetExhausted => {
                     budget_exhausted = true;
@@ -2920,7 +3131,7 @@ where
         let mut cand = step_entry_config;
         cand.cache_type_k = Some(alt_kv);
         cand.cache_type_v = Some(alt_kv);
-        let (action, _) = try_candidate(
+        let res = try_candidate(
             TunerStep::KvCache,
             format!("KV Cache: -ctk/-ctv {}", alt_kv.llama_flag_value()),
             cand,
@@ -2947,7 +3158,7 @@ where
             &mut peak_pp,
             &mut cp,
         );
-        match action {
+        match res.action {
             RunTrialAction::Continue => {
                 cp.current_step_index = 6;
                 save_cp(&mut cp);
@@ -2971,6 +3182,7 @@ where
         "Generating Fast, Long Context, and Lightweight profiles".to_owned(),
         &cp,
         None,
+        None,
         &mut on_progress,
     );
 
@@ -2982,10 +3194,11 @@ where
         .filter_map(|t| t.measurement.as_ref())
         .any(|m| m.throttling_detected);
 
+    let active_budget_secs = budget_secs.get();
     let mut warnings = cp.warnings.clone();
     if budget_exhausted {
         warnings.push(format!(
-            "Time budget ({budget_secs}s) reached; finalized using best measured configuration so far."
+            "Time budget ({active_budget_secs}s) reached; finalized using best measured configuration so far."
         ));
     }
     if throttling_detected {
@@ -3160,13 +3373,14 @@ where
         estimated_total_trials: u32::try_from(report.trials.len()).unwrap_or(0),
         percent: 100.0,
         elapsed_secs: elapsed_ms / 1000,
-        budget_secs,
+        budget_secs: active_budget_secs,
         current_candidate_label: "Optimization complete".to_owned(),
         baseline_tg: Some(report.defaults_tg_tps.unwrap_or(report.baseline_tg_tps)),
         best_tg: Some(report.chosen_tg_tps),
         best_pp: Some(report.chosen_pp_tps),
         last_trial: report.trials.last().cloned(),
         resumed_from_checkpoint,
+        notice: None,
     });
 
     Ok(TunerOutcome::Completed(Box::new(report)))
@@ -4029,11 +4243,9 @@ usage: llama-bench.exe [options]
     fn thread_and_gpu_candidates_respect_section_6_5_rules() {
         let hw = sample_hw(PowerState::Ac, Some(8));
         let threads = thread_candidates(&hw);
-        // 6 physical, 12 logical -> [3, 5, 6, 7, 9, 11, 12] capped <= 6
-        assert!(threads.len() <= 6);
-        assert!(threads.contains(&3));
-        assert!(threads.contains(&6));
-        assert!(threads.contains(&12));
+        // 6 physical, 12 logical -> focused <= 3 candidates: half phys (3), heuristic (6), logical (12)
+        assert!(threads.len() <= 3);
+        assert_eq!(threads, vec![3, 6, 12]);
 
         let model = sample_model();
         let plan = plan_memory(&hw, &model, &PlanRequest::default());
@@ -4610,8 +4822,7 @@ usage: llama-bench.exe [options]
 
                 let (mut tg, mut pp) = match t {
                     3 => (103.5, 200.0),
-                    5 => (106.4, 200.0),
-                    9 => (50.0, 200.2),
+                    12 => (106.4, 200.0),
                     _ => (100.0, 200.0),
                 };
 
@@ -4631,7 +4842,8 @@ usage: llama-bench.exe [options]
                 }
 
                 if fa == FlashAttnMode::Off {
-                    tg *= 0.95;
+                    tg *= 0.50;
+                    pp *= 1.001;
                 }
 
                 Ok(BenchMeasurement {
@@ -4684,17 +4896,19 @@ usage: llama-bench.exe [options]
 
         assert_eq!(
             report.chosen_config.threads,
-            Some(5),
-            "t=5 (+6.4%) must win over t=3 (+3.5%)"
+            Some(12),
+            "t=12 (+6.4%) must win over t=3 (+3.5%)"
         );
 
-        let t9_trial = report
+        let fa_off_trial = report
             .trials
             .iter()
-            .find(|t| t.step == TunerStep::Threads && t.config.threads == Some(9))
-            .expect("t=9 trial");
+            .find(|t| {
+                t.step == TunerStep::FlashAttn && t.config.flash_attn == Some(FlashAttnMode::Off)
+            })
+            .expect("fa=off trial");
         assert_eq!(
-            t9_trial.outcome,
+            fa_off_trial.outcome,
             TrialOutcome::RejectedSlower,
             "-50% tg with +0.1% pp must be RejectedSlower, not RejectedNoise"
         );
@@ -6087,5 +6301,182 @@ usage: llama-bench.exe [options]
         assert_eq!(store3.entries[0].report.chosen_tg_tps, complete_tg);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t03_adaptive_budget_pre_estimation_warning_and_early_stop_pruning() {
+        // 1. Adaptive budget formula: clamp(ceil(est * 1.2), 600, 1800)
+        assert_eq!(compute_adaptive_budget_secs(100), 600);
+        assert_eq!(compute_adaptive_budget_secs(500), 600);
+        assert_eq!(compute_adaptive_budget_secs(700), 840);
+        assert_eq!(compute_adaptive_budget_secs(1_400), 1_680);
+        assert_eq!(compute_adaptive_budget_secs(2_000), 1_800);
+
+        struct SimulatedSlowRunner {
+            caps: BenchCapabilities,
+            simulated_trial_ms: u64,
+            calls: RefCell<Vec<BenchRunParams>>,
+        }
+
+        impl BenchRunner for SimulatedSlowRunner {
+            fn capabilities(&self) -> &BenchCapabilities {
+                &self.caps
+            }
+
+            fn run_bench(
+                &self,
+                params: &BenchRunParams,
+                _remaining_budget: Duration,
+            ) -> Result<BenchMeasurement, BenchFailureKind> {
+                self.calls.borrow_mut().push(params.clone());
+                // Constant performance across all candidates so early-stopping triggers
+                // after MAX_CONSECUTIVE_NON_IMPROVING (2) trials per multi-candidate step.
+                Ok(BenchMeasurement {
+                    pp_tokens_per_sec: 120.0,
+                    tg_tokens_per_sec: 20.0,
+                    pp_samples: vec![120.0, 120.0, 120.0],
+                    tg_samples: vec![20.0, 20.0, 20.0],
+                    repetitions: 3,
+                    n_prompt: params.n_prompt,
+                    n_gen: params.n_gen,
+                    warmup_discarded: true,
+                    elapsed_ms: self.simulated_trial_ms,
+                    throttling_detected: false,
+                    build_number: Some(13091),
+                    build_commit: None,
+                    backends: Some("Vulkan".to_owned()),
+                })
+            }
+
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+        }
+
+        let hw = sample_hw(PowerState::Ac, Some(8));
+        let model = sample_model();
+        let caps = BenchCapabilities::from_help(
+            REAL_BENCH_HELP_B13091,
+            Some("b13091".to_owned()),
+            vec!["vulkan".to_owned()],
+        );
+
+        // 2. Default (non-explicit) budget adapts upward from 600s when 50s/trial exceeds 600s.
+        let runner_adapt = SimulatedSlowRunner {
+            caps: caps.clone(),
+            simulated_trial_ms: 50_000,
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut adapt_events = Vec::new();
+        let input_adapt = TunerInput {
+            hardware: &hw,
+            model: &model,
+            supported_server_flags: None,
+            engine_version: Some("b13091"),
+            binary_path: Path::new("llama-bench.exe"),
+            options: TunerOptions::default(),
+            cache_path: None,
+            checkpoint_path: None,
+        };
+        let TunerOutcome::Completed(rep_adapt) =
+            run_autotune(&input_adapt, &runner_adapt, |ev| adapt_events.push(ev))
+                .expect("adaptive run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(
+            adapt_events
+                .iter()
+                .any(|ev| ev.budget_secs > DEFAULT_TIME_BUDGET_SECS
+                    && ev.budget_secs <= ADAPTIVE_BUDGET_MAX_SECS),
+            "default budget must adapt within 600..=1800 when estimated duration > 600s"
+        );
+        assert!(
+            adapt_events.iter().any(|ev| ev
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("adapted default time budget"))),
+            "pre-estimation must emit an adaptive budget notice on progress"
+        );
+        assert!(
+            rep_adapt
+                .warnings
+                .iter()
+                .any(|w| w.contains("adapted default time budget")),
+            "adaptive budget adjustment should be recorded in report warnings"
+        );
+
+        // Early-stopping must prune batch/ubatch/gpu steps after 2 consecutive non-improving trials.
+        let batch_trials = rep_adapt
+            .trials
+            .iter()
+            .filter(|t| t.step == TunerStep::BatchSize)
+            .count();
+        assert_eq!(
+            batch_trials, 2,
+            "BatchSize step should early-stop after 2 consecutive non-improving trials, ran {batch_trials}"
+        );
+        let ubatch_trials = rep_adapt
+            .trials
+            .iter()
+            .filter(|t| t.step == TunerStep::UbatchSize)
+            .count();
+        assert_eq!(
+            ubatch_trials, 2,
+            "UbatchSize step should early-stop after 2 consecutive non-improving trials, ran {ubatch_trials}"
+        );
+        let thread_trials = rep_adapt
+            .trials
+            .iter()
+            .filter(|t| t.step == TunerStep::Threads)
+            .count();
+        assert!(
+            thread_trials <= 2,
+            "Threads step with <= 3 focused candidates and early-stop should run <= 2 trials, ran {thread_trials}"
+        );
+
+        // 3. Explicit user budget (600s) is ALWAYS respected (never expanded) and warns with --budget-secs.
+        let runner_explicit = SimulatedSlowRunner {
+            caps,
+            simulated_trial_ms: 50_000,
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut explicit_events = Vec::new();
+        let input_explicit = TunerInput {
+            options: TunerOptions {
+                time_budget_secs: DEFAULT_TIME_BUDGET_SECS,
+                time_budget_explicit: true,
+                ..TunerOptions::default()
+            },
+            ..input_adapt
+        };
+        let TunerOutcome::Completed(rep_explicit) =
+            run_autotune(&input_explicit, &runner_explicit, |ev| {
+                explicit_events.push(ev)
+            })
+            .expect("explicit budget run")
+        else {
+            panic!("expected completion");
+        };
+        assert!(
+            explicit_events
+                .iter()
+                .all(|ev| ev.budget_secs == DEFAULT_TIME_BUDGET_SECS),
+            "explicit user time budget must never be overridden by adaptive expansion"
+        );
+        assert!(
+            explicit_events.iter().any(|ev| ev
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("--budget-secs"))),
+            "must emit pre-estimation warning suggesting --budget-secs when estimate > explicit budget"
+        );
+        assert!(
+            rep_explicit
+                .warnings
+                .iter()
+                .any(|w| w.contains("--budget-secs")),
+            "report warnings must retain --budget-secs suggestion"
+        );
     }
 }

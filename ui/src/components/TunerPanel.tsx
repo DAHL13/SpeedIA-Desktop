@@ -46,6 +46,7 @@ export function TunerPanel({
   const [showOptions, setShowOptions] = useState(!compact);
   const [showTrials, setShowTrials] = useState(false);
   const [budgetMinutes, setBudgetMinutes] = useState("10");
+  const [budgetEdited, setBudgetEdited] = useState(false);
   const [allowKvQualityLoss, setAllowKvQualityLoss] = useState(false);
   const [extendedThermal, setExtendedThermal] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
@@ -77,6 +78,7 @@ export function TunerPanel({
     overrides?: Partial<TunerStartOptions>,
   ): TunerStartOptions => ({
     time_budget_secs: parsedBudgetSecs,
+    time_budget_explicit: budgetEdited || hasResumableCheckpoint,
     allow_kv_quality_loss: effectiveAllowKvQualityLoss,
     extended_thermal_test: effectiveExtendedThermal,
     force_rerun: false,
@@ -256,7 +258,10 @@ export function TunerPanel({
                 className="text-input"
                 value={effectiveBudgetMinutes}
                 disabled={isRunning || hasResumableCheckpoint}
-                onChange={(e) => setBudgetMinutes(e.target.value)}
+                onChange={(e) => {
+                  setBudgetMinutes(e.target.value);
+                  setBudgetEdited(true);
+                }}
               />
             </div>
 
@@ -339,6 +344,11 @@ export function TunerPanel({
                 </span>
               )}
             </div>
+          )}
+          {progress?.notice && (
+            <p className="note-muted">
+              {formatTunerWarning(progress.notice, t)}
+            </p>
           )}
         </div>
       )}

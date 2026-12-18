@@ -784,10 +784,12 @@ export interface TunerProgressEvent {
   best_pp: number | null;
   last_trial: BenchTrial | null;
   resumed_from_checkpoint: boolean;
+  notice?: string | null;
 }
 
 export interface TunerStartOptions {
   time_budget_secs?: number;
+  time_budget_explicit?: boolean;
   allow_kv_quality_loss?: boolean;
   force_rerun?: boolean;
   resume?: boolean;

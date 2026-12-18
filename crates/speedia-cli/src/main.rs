@@ -150,9 +150,9 @@ struct BenchArgs {
     /// Optional path to llama-bench binary, llama-server binary, or directory.
     #[arg(long)]
     bench_bin: Option<PathBuf>,
-    /// Maximum optimization time budget in seconds.
-    #[arg(long, default_value_t = DEFAULT_TIME_BUDGET_SECS)]
-    budget_secs: u64,
+    /// Maximum optimization time budget in seconds (defaults to adaptive 600-1800s).
+    #[arg(long)]
+    budget_secs: Option<u64>,
     /// Allow testing q8_0 KV cache even when f16 already fits (may slightly reduce quality).
     #[arg(long)]
     allow_kv_quality_loss: bool,
@@ -1881,11 +1881,14 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
         }
     });
 
+    let time_budget_explicit = args.budget_secs.is_some();
     let options = TunerOptions {
         goal: args.goal.into(),
         time_budget_secs: args
             .budget_secs
+            .unwrap_or(DEFAULT_TIME_BUDGET_SECS)
             .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS),
+        time_budget_explicit,
         allow_kv_quality_loss: args.allow_kv_quality_loss,
         force_rerun: args.no_cache,
         resume: args.resume,
@@ -1898,16 +1901,20 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
     };
 
     if !args.json {
+        let budget_label = if time_budget_explicit {
+            format!("{}s", options.time_budget_secs)
+        } else {
+            format!("{}s (adaptive up to 1800s)", options.time_budget_secs)
+        };
         println!(
-            "Autotuning '{}' ({}) | goal: {:?} | budget: {}s",
+            "Autotuning '{}' ({}) | goal: {:?} | budget: {budget_label}",
             model
                 .metadata
                 .name
                 .as_deref()
                 .unwrap_or(&model.metadata.architecture),
             model.metadata.quantization.display_name(),
-            options.goal,
-            options.time_budget_secs
+            options.goal
         );
         println!("Press Ctrl+C to cancel cleanly and save a resumable checkpoint.");
     }
@@ -1934,6 +1941,9 @@ fn handle_bench_command(args: BenchArgs) -> ExitCode {
                     ev.percent,
                     ev.current_candidate_label
                 );
+                if let Some(notice) = ev.notice.as_deref() {
+                    println!("  Note: {notice}");
+                }
             }
         },
     ) {
@@ -2417,7 +2427,7 @@ mod tests {
             bench_cmd.command,
             Command::Bench(BenchArgs {
                 goal: CliGoal::LongContext,
-                budget_secs: 120,
+                budget_secs: Some(120),
                 allow_kv_quality_loss: true,
                 no_cache: true,
                 resume: true,

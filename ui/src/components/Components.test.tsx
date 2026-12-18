@@ -753,6 +753,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Reanudar \(4/i }));
     expect(onStartOptimize).toHaveBeenCalledWith({
       time_budget_secs: 900,
+      time_budget_explicit: true,
       allow_kv_quality_loss: true,
       extended_thermal_test: true,
       force_rerun: false,

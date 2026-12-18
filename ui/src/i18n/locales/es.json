@@ -474,6 +474,8 @@
       "baselineOomF16Kv": "Sin memoria en línea base con caché KV f16; reintentando con caché KV q8_0.",
       "budgetReached": "Se alcanzó el presupuesto de tiempo ({{secs}} s); se finalizó con la mejor configuración medida hasta ese momento.",
       "baselineOomNgl": "Sin memoria en línea base con -ngl {{failedNgl}}; reintentando con -ngl {{nextNgl}}.",
+      "estimatedExceedsBudget": "El tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso) supera el presupuesto de {{budgetSecs}} s; considera ampliarlo a ~{{suggestedSecs}} s.",
+      "adaptedDefaultBudget": "Tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso); se adaptó el presupuesto por defecto de {{prevSecs}} s a {{nextSecs}} s.",
       "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas."
     },
     "measuredTag": "Medido",

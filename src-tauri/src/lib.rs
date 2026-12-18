@@ -270,6 +270,7 @@ pub enum TunerStateKind {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TunerStartOptions {
     pub time_budget_secs: Option<u64>,
+    pub time_budget_explicit: Option<bool>,
     pub allow_kv_quality_loss: Option<bool>,
     pub force_rerun: Option<bool>,
     pub resume: Option<bool>,
@@ -2103,9 +2104,15 @@ fn resolve_tuner_options_for_start(
     settings: &EngineSettings,
     time_budget_secs: u64,
 ) -> TunerOptions {
+    let time_budget_explicit = start_opts.time_budget_explicit.unwrap_or_else(|| {
+        start_opts
+            .time_budget_secs
+            .is_some_and(|v| v != DEFAULT_TIME_BUDGET_SECS)
+    });
     let mut tuner_opts = TunerOptions {
         goal,
         time_budget_secs,
+        time_budget_explicit,
         allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
         force_rerun: start_opts.force_rerun.unwrap_or(false),
         resume: start_opts.resume.unwrap_or(false),
@@ -2155,6 +2162,7 @@ fn resolve_tuner_options_for_start(
                     .options
                     .time_budget_secs
                     .clamp(MIN_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS);
+                tuner_opts.time_budget_explicit = cp.options.time_budget_explicit;
                 tuner_opts.allow_kv_quality_loss = cp.options.allow_kv_quality_loss;
                 tuner_opts.extended_thermal_test = cp.options.extended_thermal_test;
                 tuner_opts.repetitions_override = cp.options.repetitions_override;
@@ -4602,6 +4610,7 @@ fn main() {
         let cancel_trigger = Arc::clone(&cancel_first);
         let first_opts = TunerStartOptions {
             time_budget_secs: Some(900),
+            time_budget_explicit: Some(true),
             allow_kv_quality_loss: Some(true),
             force_rerun: Some(false),
             resume: Some(false),
@@ -4646,6 +4655,7 @@ fn main() {
         //    goal=Fast). Backend must inherit cp.options and actually resume without discarding progress.
         let resume_opts = TunerStartOptions {
             time_budget_secs: Some(600),
+            time_budget_explicit: Some(false),
             allow_kv_quality_loss: Some(false),
             force_rerun: Some(false),
             resume: Some(true),

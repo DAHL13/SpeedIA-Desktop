@@ -533,3 +533,95 @@ fn t01_compares_against_llama_defaults_and_heuristic_with_accurate_deltas() {
     assert!((rep_h.tg_delta_vs_heuristic_percent).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(&root3);
 }
+
+#[test]
+fn t03_pre_estimation_warns_when_exceeding_budget_and_completes_when_fitting() {
+    let _lock = lock_env();
+    let _reset = EnvReset(&[
+        "SPEEDIA_FAKE_BENCH_OOM_NGL",
+        "SPEEDIA_FAKE_BENCH_DELAY_MS",
+        "SPEEDIA_FAKE_BENCH_HEURISTIC_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEST",
+        "SPEEDIA_FAKE_BENCH_DEFAULTS_BEAT_HEURISTIC",
+        "SPEEDIA_FAKE_BENCH_THROTTLE",
+    ]);
+
+    let bench_bin = fake_bench_binary();
+    let model = read_model_info(&fixture_model_path()).expect("read model");
+    let hw = sample_hw(PowerState::Ac);
+
+    // (a) Simulated 600ms/trial (~10s estimated) vs explicit 5s budget -> warns before continuing
+    //     with --budget-secs suggestion right after the first trial.
+    let (root_warn, paths_warn) = temp_paths("t03_warn");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DELAY_MS", "600");
+        std::env::set_var("SPEEDIA_FAKE_BENCH_HEURISTIC_BEST", "1");
+    }
+    let mut notices = Vec::new();
+    let TunerOutcome::Completed(rep_warn) = run_autotune_with_engine(
+        &paths_warn,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions {
+            time_budget_secs: 5,
+            time_budget_explicit: true,
+            ..TunerOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let Some(notice) = ev.notice {
+                notices.push((ev.completed_trials, notice));
+            }
+        },
+    )
+    .expect("t03 warn run") else {
+        panic!("expected completion");
+    };
+    assert!(
+        notices
+            .iter()
+            .any(|(done, msg)| *done == 1 && msg.contains("--budget-secs")),
+        "expected early pre-estimation warning after trial 1 suggesting --budget-secs, got {notices:?}"
+    );
+    assert!(
+        rep_warn
+            .warnings
+            .iter()
+            .any(|w| w.contains("--budget-secs")),
+        "expected --budget-secs warning in final report, got {:?}",
+        rep_warn.warnings
+    );
+    let _ = std::fs::remove_dir_all(&root_warn);
+
+    // (b) Simulated 20ms/trial (~0.3s estimated) comfortably fits inside default budget ->
+    //     completes cleanly without budget exhaustion or exceeds-budget warning.
+    let (root_fit, paths_fit) = temp_paths("t03_fit");
+    // SAFETY: Serialized via ENV_MUTEX.
+    unsafe {
+        std::env::set_var("SPEEDIA_FAKE_BENCH_DELAY_MS", "20");
+    }
+    let TunerOutcome::Completed(rep_fit) = run_autotune_with_engine(
+        &paths_fit,
+        Some(bench_bin),
+        &hw,
+        &model,
+        None,
+        TunerOptions::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .expect("t03 fit run") else {
+        panic!("expected completion");
+    };
+    assert!(rep_fit.completed);
+    assert!(!rep_fit.budget_exhausted);
+    assert!(
+        !rep_fit.warnings.iter().any(|w| w.contains("--budget-secs")),
+        "should not warn about exceeding budget when estimate fits: {:?}",
+        rep_fit.warnings
+    );
+    let _ = std::fs::remove_dir_all(&root_fit);
+}
