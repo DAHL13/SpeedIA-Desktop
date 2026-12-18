@@ -282,10 +282,12 @@
       "highPerfAbsent": "[dry-run] High Performance power plan absent; would keep '{{name}}' ({{id}}).",
       "inspectPowerPlanFailed": "[dry-run] Could not inspect power plan: {{error}}",
       "wouldSetPriority": "[dry-run] Would journal and set process priority of PID {{pid}} to '{{priority}}'.",
+      "wouldSetPriorityEngine": "[dry-run] Would journal and set process priority of the engine process to '{{priority}}'.",
       "wouldUpdatePidPriority": "[dry-run] Would update tracked engine PID to {{pid}} and set priority '{{priority}}'.",
       "wouldRestorePowerPlan": "[dry-run] Would restore power plan '{{name}}' ({{id}}).",
       "wouldRecoverPowerPlan": "[dry-run] Would restore power plan '{{name}}' ({{id}}) after unexpected exit.",
       "wouldClearPriority": "[dry-run] Would clear process priority entry for PID {{pid}}.",
+      "wouldClearPriorityEngine": "[dry-run] Would clear process priority entry for the engine process.",
       "wouldPreserveActiveEntry": "[dry-run] Engine PID {{pid}} is active; would preserve journal entry '{{entryId}}'.",
       "wouldRemoveStalePriority": "[dry-run] Would remove stale process priority entry for dead PID {{pid}}."
     },

@@ -282,10 +282,12 @@
       "highPerfAbsent": "[dry-run] No existe plan de Alto rendimiento; se mantendría '{{name}}' ({{id}}).",
       "inspectPowerPlanFailed": "[dry-run] No se pudo inspeccionar el plan de energía: {{error}}",
       "wouldSetPriority": "[dry-run] Se registraría y aplicaría prioridad '{{priority}}' al proceso PID {{pid}}.",
+      "wouldSetPriorityEngine": "[dry-run] Se registraría y aplicaría prioridad '{{priority}}' al proceso del motor.",
       "wouldUpdatePidPriority": "[dry-run] Se actualizaría el PID del motor a {{pid}} con prioridad '{{priority}}'.",
       "wouldRestorePowerPlan": "[dry-run] Se restauraría el plan de energía '{{name}}' ({{id}}).",
       "wouldRecoverPowerPlan": "[dry-run] Se restauraría el plan de energía '{{name}}' ({{id}}) tras un cierre inesperado.",
       "wouldClearPriority": "[dry-run] Se limpiaría la entrada de prioridad del proceso PID {{pid}}.",
+      "wouldClearPriorityEngine": "[dry-run] Se limpiaría la entrada de prioridad del proceso del motor.",
       "wouldPreserveActiveEntry": "[dry-run] El PID del motor {{pid}} sigue activo; se conservaría la entrada '{{entryId}}'.",
       "wouldRemoveStalePriority": "[dry-run] Se eliminaría la entrada obsoleta de prioridad del PID inactivo {{pid}}."
     },

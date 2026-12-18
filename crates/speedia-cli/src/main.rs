@@ -1468,8 +1468,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         tuning.dry_run,
     ));
 
-    let recovery = guard.recover_on_startup();
-    if recovery.found_pending_entries {
+    if let Some(recovery) = run_startup_recovery_if_applicable(&guard, tuning.dry_run) {
         eprintln!(
             "Notice: detected pending restore journal entries from a previous unexpected shutdown."
         );
@@ -1517,19 +1516,36 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     }
 
     if args.dry_run {
-        let sim_apply = guard.apply_for_engine(0, &tuning);
-        for rec in &sim_apply.dry_run_records {
-            println!("{}", rec.description);
-        }
-        for w in &sim_apply.warnings {
-            println!("Safety note ({:?}): {}", w.code, w.message);
-        }
-        let sim_restore = guard.restore_all();
-        for rec in &sim_restore.dry_run_records {
-            println!("{}", rec.description);
-        }
+        print!("{}", format_dry_run_safety_output(&guard, &tuning));
         return ExitCode::SUCCESS;
     }
+
+    // Arm the Ctrl+C handler BEFORE starting the engine (and keep it active across shutdown)
+    // so early or repeated Ctrl+C presses never abort before SystemGuard::restore_all() finishes.
+    let ctrl_c_pressed = Arc::new(AtomicBool::new(false));
+    let ctrl_c_flag = Arc::clone(&ctrl_c_pressed);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async move {
+                let first = tokio::signal::ctrl_c();
+                tokio::pin!(first);
+                let _ = ready_tx.send(());
+                let _ = first.await;
+                ctrl_c_flag.store(true, Ordering::SeqCst);
+                // Continue swallowing subsequent Ctrl+C signals while manager.stop() restores OS state.
+                while tokio::signal::ctrl_c().await.is_ok() {
+                    ctrl_c_flag.store(true, Ordering::SeqCst);
+                }
+            });
+        } else {
+            let _ = ready_tx.send(());
+        }
+    });
+    let _ = ready_rx.recv_timeout(Duration::from_secs(2));
 
     let options = LifecycleOptions {
         idle_timeout_secs: args.idle_timeout,
@@ -1546,18 +1562,6 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         eprintln!("Failed to start engine: {err}");
         return ExitCode::FAILURE;
     }
-
-    let ctrl_c_pressed = Arc::new(AtomicBool::new(false));
-    let ctrl_c_flag = Arc::clone(&ctrl_c_pressed);
-    std::thread::spawn(move || {
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            let _ = rt.block_on(tokio::signal::ctrl_c());
-            ctrl_c_flag.store(true, Ordering::SeqCst);
-        }
-    });
 
     let mut next_seq = 1_u64;
     let mut announced_running = false;
@@ -1608,6 +1612,36 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
     }
 
     exit_code
+}
+
+fn run_startup_recovery_if_applicable(
+    guard: &SystemGuard,
+    dry_run: bool,
+) -> Option<RecoveryReport> {
+    // T-08: In --dry-run / --system-dry-run mode the restore journal is never modified during this
+    // run, so do not emit repeated "previous unexpected shutdown" notices.
+    if dry_run {
+        return None;
+    }
+    let recovery = guard.recover_on_startup();
+    recovery.found_pending_entries.then_some(recovery)
+}
+
+fn format_dry_run_safety_output(guard: &SystemGuard, tuning: &SystemTuningOptions) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let sim_apply = guard.apply_for_engine(0, tuning);
+    for rec in &sim_apply.dry_run_records {
+        let _ = writeln!(out, "{}", rec.description);
+    }
+    for w in &sim_apply.warnings {
+        let _ = writeln!(out, "Safety note ({:?}): {}", w.code, w.message);
+    }
+    let sim_restore = guard.restore_all();
+    for rec in &sim_restore.dry_run_records {
+        let _ = writeln!(out, "{}", rec.description);
+    }
+    out
 }
 
 fn print_hardware(hw: &HardwareFingerprint) {
@@ -3677,5 +3711,70 @@ fn main() {
             gen_line.contains("[10/10 100%]"),
             "final progress line must reach N/N (100%): {gen_line}"
         );
+    }
+
+    #[test]
+    fn t08_dry_run_suppresses_stale_journal_warning_and_replaces_pid_0() {
+        let root = std::env::temp_dir().join(format!("speedia_cli_t08_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let journal_path = root.join("restore.json");
+
+        // Seed a stale process priority entry in restore.json.
+        let mut journal = speedia_core::restore::RestoreJournal::new();
+        journal.push(speedia_core::restore::RestoreEntry {
+            id: "stale-1".to_owned(),
+            created_at_unix_ms: 1_700_000_000_000,
+            owner_pid: 999_999,
+            session_id: Some("sess-stale".to_owned()),
+            engine_pid: Some(17048),
+            engine_process_created_at_100ns: None,
+            engine_image_name: None,
+            action: speedia_core::restore::RestoreAction::ProcessPriority {
+                pid: 17048,
+                original_priority: ProcessPriority::Normal,
+                target_priority: ProcessPriority::AboveNormal,
+            },
+        });
+        journal
+            .save_to_path(&journal_path)
+            .expect("seed stale restore.json");
+
+        let platform = Arc::new(speedia_platform::MockPlatform::windows_with_high_performance());
+        let dry_guard = SystemGuard::new(journal_path.clone(), platform.clone(), true);
+
+        // 1. In dry-run mode, do NOT trigger "previous unexpected shutdown" notice and do NOT alter restore.json.
+        assert!(
+            run_startup_recovery_if_applicable(&dry_guard, true).is_none(),
+            "dry-run must not warn about previous unexpected shutdown when journal is unmodified"
+        );
+        let after_dry = speedia_core::restore::RestoreJournal::load_from_path(&journal_path)
+            .expect("reload restore.json");
+        assert_eq!(after_dry.entries.len(), 1);
+
+        // 2. Dry-run output must replace 'PID 0' with 'the engine process'.
+        let tuning = SystemTuningOptions {
+            dry_run: true,
+            process_priority: ProcessPriority::AboveNormal,
+            ..SystemTuningOptions::default()
+        };
+        let dry_out = format_dry_run_safety_output(&dry_guard, &tuning);
+        assert!(
+            !dry_out.contains("PID 0"),
+            "dry-run output must never mention 'PID 0':\n{dry_out}"
+        );
+        assert!(
+            dry_out.contains("the engine process"),
+            "dry-run output should refer to 'the engine process':\n{dry_out}"
+        );
+
+        // 3. In real (non-dry-run) mode, startup recovery STILL detects and cleans the stale entry.
+        let real_guard = SystemGuard::new(journal_path, platform, false);
+        let recovery = run_startup_recovery_if_applicable(&real_guard, false)
+            .expect("real run must recover stale journal entry");
+        assert!(recovery.found_pending_entries);
+        assert!(recovery.recovered);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

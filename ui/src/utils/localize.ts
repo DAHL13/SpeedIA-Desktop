@@ -194,6 +194,15 @@ export function formatDryRunRecord(
   }
 
   m = desc.match(
+    /^\[dry-run\] Would journal and set process priority of the engine process to '([^']+)'\.$/,
+  );
+  if (m) {
+    return t("safety.dryRunMessages.wouldSetPriorityEngine", {
+      priority: formatPriorityLabel(m[1], t),
+    });
+  }
+
+  m = desc.match(
     /^\[dry-run\] Would update tracked engine PID to (\d+) and set priority '([^']+)'\.$/,
   );
   if (m) {
@@ -226,6 +235,10 @@ export function formatDryRunRecord(
   );
   if (m) {
     return t("safety.dryRunMessages.wouldClearPriority", { pid: m[1] });
+  }
+
+  if (desc === "[dry-run] Would clear process priority entry for the engine process") {
+    return t("safety.dryRunMessages.wouldClearPriorityEngine");
   }
 
   m = desc.match(

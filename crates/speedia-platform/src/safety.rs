@@ -626,17 +626,20 @@ impl SystemGuard {
         }
 
         if options.process_priority != ProcessPriority::Normal {
+            let target = if engine_pid == 0 {
+                "the engine process".to_owned()
+            } else {
+                format!("PID {engine_pid}")
+            };
             records.push(DryRunRecord {
                 timestamp_unix_ms: now_unix_ms(),
                 phase: DryRunPhase::Apply,
                 description: format!(
-                    "[dry-run] Would journal and set process priority of PID {engine_pid} to '{}'.",
+                    "[dry-run] Would journal and set process priority of {target} to '{}'.",
                     options.process_priority
                 ),
             });
-            simulated_pending.push(format!(
-                "Would clear process priority entry for PID {engine_pid}"
-            ));
+            simulated_pending.push(format!("Would clear process priority entry for {target}"));
         }
 
         warnings.push(SafetyWarning {
@@ -2139,6 +2142,66 @@ mod tests {
         );
         let _ = guard.restore_all();
         assert_eq!(guard.active_modified_power_plan_name(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t08_dry_run_with_pid_zero_uses_engine_process_text_instead_of_pid_0() {
+        let (dir, journal_path) = temp_journal("t08_pid_zero");
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        let dry_guard = SystemGuard::new(journal_path, platform, true);
+        let opts = SystemTuningOptions {
+            dry_run: true,
+            process_priority: ProcessPriority::AboveNormal,
+            ..SystemTuningOptions::default()
+        };
+
+        let apply = dry_guard.apply_for_engine(0, &opts);
+        assert!(
+            apply
+                .dry_run_records
+                .iter()
+                .all(|r| !r.description.contains("PID 0")),
+            "dry-run apply must not mention 'PID 0': {:?}",
+            apply.dry_run_records
+        );
+        assert!(
+            apply.dry_run_records.iter().any(|r| r
+                .description
+                .contains("of the engine process to 'above_normal'")),
+            "dry-run apply with pid=0 should refer to 'the engine process': {:?}",
+            apply.dry_run_records
+        );
+
+        let restore = dry_guard.restore_all();
+        assert!(
+            restore
+                .dry_run_records
+                .iter()
+                .all(|r| !r.description.contains("PID 0")),
+            "dry-run restore must not mention 'PID 0': {:?}",
+            restore.dry_run_records
+        );
+        assert!(
+            restore
+                .dry_run_records
+                .iter()
+                .any(|r| r.description.contains("for the engine process")),
+            "dry-run restore with pid=0 should refer to 'the engine process': {:?}",
+            restore.dry_run_records
+        );
+
+        // Non-zero PID still preserves explicit PID formatting.
+        let apply_real_pid = dry_guard.apply_for_engine(4321, &opts);
+        assert!(
+            apply_real_pid
+                .dry_run_records
+                .iter()
+                .any(|r| r.description.contains("PID 4321")),
+            "dry-run apply with real PID should keep 'PID 4321': {:?}",
+            apply_real_pid.dry_run_records
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

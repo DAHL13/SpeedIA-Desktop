@@ -137,6 +137,30 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
     ).toContain("Por encima de lo normal");
 
     expect(
+      formatDryRunRecord(
+        {
+          timestamp_unix_ms: 2,
+          phase: "apply",
+          description:
+            "[dry-run] Would journal and set process priority of the engine process to 'above_normal'.",
+        },
+        t,
+      ),
+    ).toContain("al proceso del motor");
+
+    expect(
+      formatDryRunRecord(
+        {
+          timestamp_unix_ms: 3,
+          phase: "restore",
+          description:
+            "[dry-run] Would clear process priority entry for the engine process",
+        },
+        t,
+      ),
+    ).toContain("del proceso del motor");
+
+    expect(
       formatEngineNote(
         "Automatic idle unload suspended: /slots endpoint returned HTTP 501 (cannot verify active inference).",
         { kind: "idle_unload_suspended_slots_http", status_code: 501 },
