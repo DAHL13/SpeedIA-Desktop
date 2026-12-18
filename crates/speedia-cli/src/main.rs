@@ -2027,9 +2027,26 @@ fn format_profile_list_text(
         } else {
             entry.source.as_label().to_owned()
         };
+        let speed_suffix =
+            entry
+                .resolved
+                .profile
+                .bench_result
+                .as_ref()
+                .map_or_else(String::new, |br| {
+                    let (prefix, tag) = if br.is_estimated {
+                        ("~", "estimated")
+                    } else {
+                        ("", "measured")
+                    };
+                    format!(
+                        " | {prefix}{:.1} tok/s gen, {prefix}{:.1} tok/s pp [{tag}]",
+                        br.tg_tokens_per_sec, br.pp_tokens_per_sec
+                    )
+                });
         let _ = writeln!(
             out,
-            "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}",
+            "{marker} [{}] {} ({kind}) - ctx={} threads={} ngl={}{speed_suffix}",
             entry.resolved.profile.id,
             entry.resolved.profile.name,
             entry
@@ -2157,13 +2174,26 @@ fn format_tuner_report_text(report: &TunerReport) -> String {
     let _ = writeln!(out, "Generated Profiles:");
     for entry in &report.profiles {
         let br = entry.profile.bench_result.as_ref();
+        let is_estimated = entry.estimated_only || br.is_some_and(|b| b.is_estimated);
+        let speed_display = match br {
+            Some(b) => {
+                let (prefix, tag) = if is_estimated {
+                    ("~", "estimated")
+                } else {
+                    ("", "measured")
+                };
+                format!(
+                    "{prefix}{:.1} tok/s gen | {prefix}{:.1} tok/s pp [{tag}]",
+                    b.tg_tokens_per_sec, b.pp_tokens_per_sec
+                )
+            }
+            None => "unmeasured [estimated]".to_owned(),
+        };
         let _ = writeln!(
             out,
-            "  - [{}] {} | {:.1} tok/s gen | {:.1} tok/s pp | -t {:?} -c {:?} -ngl {:?} -b {:?} -ub {:?} | priority={}",
+            "  - [{}] {} | {speed_display} | -t {:?} -c {:?} -ngl {:?} -b {:?} -ub {:?} | priority={}",
             entry.profile.id,
             entry.profile.name,
-            br.map_or(0.0, |b| b.tg_tokens_per_sec),
-            br.map_or(0.0, |b| b.pp_tokens_per_sec),
             entry.profile.config.threads,
             entry.profile.config.ctx_size,
             entry.profile.config.gpu_layers,
@@ -3025,5 +3055,252 @@ fn main() {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t04_cli_report_and_profile_list_label_measured_vs_estimated_lightweight() {
+        let hw = HardwareFingerprint {
+            schema: speedia_core::hardware::HARDWARE_SCHEMA_V1.to_owned(),
+            cpu: speedia_core::hardware::CpuInfo {
+                model: speedia_core::hardware::Detected::known("AMD Ryzen 5 7530U".to_owned()),
+                arch: "x86_64".to_owned(),
+                physical_cores: speedia_core::hardware::Detected::known(6),
+                logical_cores: speedia_core::hardware::Detected::known(12),
+                instruction_sets: vec!["avx2".to_owned()],
+            },
+            ram: speedia_core::hardware::RamInfo {
+                total_bytes: speedia_core::hardware::Detected::known(32 * 1024 * 1024 * 1024),
+                available_bytes: speedia_core::hardware::Detected::known(20 * 1024 * 1024 * 1024),
+                speed_mts: speedia_core::hardware::Detected::known(3200),
+                channels: speedia_core::hardware::Detected::known(2),
+                memory_type: speedia_core::hardware::Detected::known("DDR4".to_owned()),
+                module_count: speedia_core::hardware::Detected::known(2),
+            },
+            gpus: Vec::new(),
+            gpu_detection_note: None,
+            gpu_detection_note_code: None,
+            os: speedia_core::hardware::OsInfo {
+                family: "windows".to_owned(),
+                name: speedia_core::hardware::Detected::known("Windows 11".to_owned()),
+                version: speedia_core::hardware::Detected::known("26300".to_owned()),
+            },
+            power: speedia_core::hardware::Detected::known(PowerState::Ac),
+        };
+        let model = ModelInfo {
+            schema: speedia_core::gguf::MODEL_SCHEMA_V1.to_owned(),
+            path: "C:\\models\\llama-3.2-3b-q4_k_m.gguf".to_owned(),
+            file_size_bytes: 2 * 1024 * 1024 * 1024,
+            fast_hash: "t04hash".to_owned(),
+            metadata: speedia_core::gguf::GgufMetadata {
+                version: 3,
+                tensor_count: 255,
+                metadata_kv_count: 20,
+                architecture: "llama".to_owned(),
+                name: Some("Llama-3.2-3B".to_owned()),
+                file_type: Some(15),
+                quantization: speedia_core::gguf::QuantizationType::Q4KM,
+                quantization_version: Some(2),
+                n_layer: 28,
+                n_embd: 3072,
+                n_head: 24,
+                n_head_kv: 8,
+                key_length: Some(128),
+                value_length: Some(128),
+                context_length: 131072,
+                sliding_window: None,
+                expert_count: None,
+                expert_used_count: None,
+                split_count: None,
+                split_no: None,
+            },
+            split_files_found: None,
+            split_files_missing: None,
+        };
+        let mut fast_cfg = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        )
+        .config;
+        fast_cfg.threads = Some(6);
+        fast_cfg.batch_size = Some(2048);
+        fast_cfg.ubatch_size = Some(512);
+        let fast_meas = speedia_core::tuner::BenchMeasurement {
+            pp_tokens_per_sec: 126.5,
+            tg_tokens_per_sec: 20.4,
+            pp_samples: vec![126.5],
+            tg_samples: vec![20.4],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 100,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("CPU".to_owned()),
+        };
+
+        let key = speedia_core::tuner::BenchCacheKey::build(&model, Some("13091"), &hw, false);
+        let build_report = |profiles: Vec<speedia_core::tuner::TunedProfileEntry>| {
+            speedia_core::tuner::TunerReport {
+                schema: speedia_core::tuner::TUNER_REPORT_SCHEMA_V2.to_owned(),
+                cache_key_digest: key.digest(),
+                cache_key: key.clone(),
+                from_cache: false,
+                completed: true,
+                budget_exhausted: false,
+                steps_done: Some(10),
+                steps_total: Some(10),
+                saved_to_cache: true,
+                selected_goal: OptimizationGoal::Fast,
+                model_name: "Llama-3.2-3B".to_owned(),
+                quantization: "Q4_K_M".to_owned(),
+                engine_version: Some("13091".to_owned()),
+                power_state: Some(PowerState::Ac),
+                extended_thermal_test: false,
+                throttling_detected: false,
+                elapsed_ms: 5000,
+                defaults_config: None,
+                defaults_pp_tps: None,
+                defaults_tg_tps: None,
+                baseline_config: fast_cfg.clone(),
+                baseline_pp_tps: 126.5,
+                baseline_tg_tps: 20.4,
+                chosen_config: fast_cfg.clone(),
+                chosen_pp_tps: 126.5,
+                chosen_tg_tps: 20.4,
+                tg_improvement_percent: 0.0,
+                pp_improvement_percent: 0.0,
+                tg_delta_vs_defaults_percent: None,
+                pp_delta_vs_defaults_percent: None,
+                tg_delta_vs_heuristic_percent: 0.0,
+                pp_delta_vs_heuristic_percent: 0.0,
+                defaults_were_already_best: false,
+                heuristic_was_already_best: true,
+                profiles,
+                trials: Vec::new(),
+                alternatives: Vec::new(),
+                warnings: Vec::new(),
+            }
+        };
+
+        // 1. Unmeasured lightweight -> [estimated] in bench report and profile list
+        let unmeasured_profiles = speedia_core::tuner::generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            Some("13091"),
+            &fast_cfg,
+            &fast_meas,
+            &[],
+        );
+        let light_cfg = unmeasured_profiles
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            .expect("light")
+            .profile
+            .config
+            .clone();
+        let unmeasured_report = build_report(unmeasured_profiles.clone());
+        let unmeasured_report_text = format_tuner_report_text(&unmeasured_report);
+        let light_line_est = unmeasured_report_text
+            .lines()
+            .find(|l| l.contains("[builtin:lightweight]"))
+            .expect("lightweight line");
+        assert!(
+            light_line_est.contains("[estimated]"),
+            "unmeasured lightweight must show [estimated]: {light_line_est}"
+        );
+        let fast_line = unmeasured_report_text
+            .lines()
+            .find(|l| l.contains("[builtin:fast]"))
+            .expect("fast line");
+        assert!(
+            fast_line.contains("[measured]"),
+            "measured fast must show [measured]: {fast_line}"
+        );
+
+        let list_entries_est: Vec<CliResolvedProfileEntry> = unmeasured_profiles
+            .into_iter()
+            .map(|p| CliResolvedProfileEntry {
+                resolved: speedia_core::profile::ResolvedProfile {
+                    profile: p.profile,
+                    plan: Some(p.plan),
+                    notes: Vec::new(),
+                },
+                source: CliProfileSource::Cache,
+            })
+            .collect();
+        let list_text_est =
+            format_profile_list_text("builtin:fast", &list_entries_est, true, true, None);
+        let list_light_est = list_text_est
+            .lines()
+            .find(|l| l.contains("[builtin:lightweight]"))
+            .expect("list lightweight line");
+        assert!(
+            list_light_est.contains("[estimated]"),
+            "profile list must show [estimated] for unmeasured lightweight: {list_light_est}"
+        );
+
+        // 2. Directly measured lightweight -> [measured] in bench report and profile list
+        let measured_trial = speedia_core::tuner::BenchTrial {
+            step: TunerStep::UbatchSize,
+            candidate_label: "Micro-batch size: -ub 256".to_owned(),
+            config: light_cfg,
+            measurement: Some(speedia_core::tuner::BenchMeasurement {
+                pp_tokens_per_sec: 95.2,
+                tg_tokens_per_sec: 17.8,
+                ..fast_meas.clone()
+            }),
+            outcome: speedia_core::tuner::TrialOutcome::Accepted,
+            tg_delta_percent: Some(0.0),
+            pp_delta_percent: Some(0.0),
+            note: None,
+        };
+        let measured_profiles = speedia_core::tuner::generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            Some("13091"),
+            &fast_cfg,
+            &fast_meas,
+            &[measured_trial],
+        );
+        let measured_report = build_report(measured_profiles.clone());
+        let measured_report_text = format_tuner_report_text(&measured_report);
+        let light_line_meas = measured_report_text
+            .lines()
+            .find(|l| l.contains("[builtin:lightweight]"))
+            .expect("measured lightweight line");
+        assert!(
+            light_line_meas.contains("[measured]") && light_line_meas.contains("17.8 tok/s gen"),
+            "directly measured lightweight must show [measured] with exact speed: {light_line_meas}"
+        );
+
+        let list_entries_meas: Vec<CliResolvedProfileEntry> = measured_profiles
+            .into_iter()
+            .map(|p| CliResolvedProfileEntry {
+                resolved: speedia_core::profile::ResolvedProfile {
+                    profile: p.profile,
+                    plan: Some(p.plan),
+                    notes: Vec::new(),
+                },
+                source: CliProfileSource::Cache,
+            })
+            .collect();
+        let list_text_meas =
+            format_profile_list_text("builtin:fast", &list_entries_meas, true, true, None);
+        let list_light_meas = list_text_meas
+            .lines()
+            .find(|l| l.contains("[builtin:lightweight]"))
+            .expect("list measured lightweight line");
+        assert!(
+            list_light_meas.contains("[measured]") && list_light_meas.contains("17.8 tok/s gen"),
+            "profile list must show [measured] for directly measured lightweight: {list_light_meas}"
+        );
     }
 }

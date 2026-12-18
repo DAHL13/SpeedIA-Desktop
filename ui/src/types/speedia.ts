@@ -545,6 +545,7 @@ export interface BenchResult {
   repetitions: number;
   power_state: PowerState | null;
   engine_version: string | null;
+  is_estimated?: boolean;
 }
 
 export interface Profile {

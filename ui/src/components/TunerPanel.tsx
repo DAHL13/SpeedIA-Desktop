@@ -458,30 +458,45 @@ export function TunerPanel({
                 {t("tuner.generatedProfilesHeading")}
               </SubHeading>
               <div className="tuner-mini-profiles">
-                {report.profiles.map((entry) => (
-                  <button
-                    key={entry.profile.id}
-                    type="button"
-                    className="tuner-mini-profile-btn"
-                    onClick={() => void onSelectProfile(entry.profile.id)}
-                  >
-                    <strong>
-                      {t(`profiles.builtinNames.${entry.profile.goal}`, {
-                        defaultValue: entry.profile.name,
-                      })}
-                    </strong>
-                    <span className="mono-text">
-                      {t("tuner.miniProfileSpeed", {
-                        tg: formatTokensPerSec(
-                          entry.profile.bench_result?.tg_tokens_per_sec,
-                        ),
-                        pp: formatTokensPerSec(
-                          entry.profile.bench_result?.pp_tokens_per_sec,
-                        ),
-                      })}
-                    </span>
-                  </button>
-                ))}
+                {report.profiles.map((entry) => {
+                  const br = entry.profile.bench_result;
+                  const isEstimated =
+                    entry.estimated_only || Boolean(br?.is_estimated);
+                  const speedPrefix = isEstimated ? "~" : "";
+                  return (
+                    <button
+                      key={entry.profile.id}
+                      type="button"
+                      className="tuner-mini-profile-btn"
+                      onClick={() => void onSelectProfile(entry.profile.id)}
+                    >
+                      <div className="badge-row">
+                        <strong>
+                          {t(`profiles.builtinNames.${entry.profile.goal}`, {
+                            defaultValue: entry.profile.name,
+                          })}
+                        </strong>
+                        <span
+                          className={
+                            isEstimated ? "badge badge-neutral" : "badge badge-ok"
+                          }
+                        >
+                          {isEstimated
+                            ? t("tuner.estimatedTag")
+                            : t("tuner.measuredTag")}
+                        </span>
+                      </div>
+                      <span className="mono-text">
+                        {br
+                          ? t("tuner.miniProfileSpeed", {
+                              tg: `${speedPrefix}${formatTokensPerSec(br.tg_tokens_per_sec)}`,
+                              pp: `${speedPrefix}${formatTokensPerSec(br.pp_tokens_per_sec)}`,
+                            })
+                          : t("tuner.estimatedTag")}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

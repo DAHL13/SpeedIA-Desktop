@@ -552,12 +552,21 @@ export function SimpleModePanel({
                   <strong>{getProfileTitle(entry)}</strong>
                   <div className="badge-row">
                     {entry.profile.bench_result && (
-                      <span className="badge badge-ok">
-                        ~
+                      <span
+                        className={
+                          entry.profile.bench_result.is_estimated
+                            ? "badge badge-neutral"
+                            : "badge badge-ok"
+                        }
+                      >
+                        {entry.profile.bench_result.is_estimated ? "~" : ""}
                         {formatTokensPerSec(
                           entry.profile.bench_result.tg_tokens_per_sec,
                         )}{" "}
-                        tok/s
+                        tok/s ·{" "}
+                        {entry.profile.bench_result.is_estimated
+                          ? t("tuner.estimatedTag")
+                          : t("tuner.measuredTag")}
                       </span>
                     )}
                     {entry.plan && (

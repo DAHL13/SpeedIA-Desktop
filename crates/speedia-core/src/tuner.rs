@@ -1230,7 +1230,10 @@ pub fn hydrate_builtin_profiles_from_report(
             cfg.port = port;
             cfg.model_path = model_path.to_owned();
             resolved.profile.config = cfg;
-            resolved.profile.bench_result = tuned.profile.bench_result.clone();
+            resolved.profile.bench_result = tuned.profile.bench_result.clone().map(|mut br| {
+                br.is_estimated |= tuned.estimated_only;
+                br
+            });
             resolved.profile.updated_at_unix_ms = tuned.profile.updated_at_unix_ms;
             resolved.plan = Some(tuned.plan.clone());
             hydrated_goals.push(resolved.profile.goal);
@@ -3399,14 +3402,64 @@ pub fn generate_three_profiles(
     let power_state = hardware.power.as_option().copied();
     let now = now_unix_ms();
 
-    let to_bench_result = |cfg: &EngineConfig, meas: &BenchMeasurement| BenchResult {
-        schema: BENCH_RESULT_SCHEMA_V1.to_owned(),
-        config: cfg.clone(),
-        pp_tokens_per_sec: meas.pp_tokens_per_sec,
-        tg_tokens_per_sec: meas.tg_tokens_per_sec,
-        repetitions: meas.repetitions,
-        power_state,
-        engine_version: engine_version.map(str::to_owned),
+    let to_bench_result =
+        |cfg: &EngineConfig, meas: &BenchMeasurement, is_estimated: bool| BenchResult {
+            schema: BENCH_RESULT_SCHEMA_V1.to_owned(),
+            config: cfg.clone(),
+            pp_tokens_per_sec: meas.pp_tokens_per_sec,
+            tg_tokens_per_sec: meas.tg_tokens_per_sec,
+            repetitions: meas.repetitions,
+            power_state,
+            engine_version: engine_version.map(str::to_owned),
+            is_estimated,
+        };
+
+    let best_sig = config_bench_signature(best_config);
+    let find_exact_measured = |cfg: &EngineConfig| -> Option<&BenchMeasurement> {
+        let target_sig = config_bench_signature(cfg);
+        if target_sig == best_sig {
+            return Some(best_meas);
+        }
+        trials.iter().rev().find_map(|t| {
+            t.measurement
+                .as_ref()
+                .filter(|_| config_bench_signature(&t.config) == target_sig)
+        })
+    };
+
+    let estimate_from_reference = |ref_cfg: &EngineConfig,
+                                   ref_meas: &BenchMeasurement,
+                                   target_cfg: &EngineConfig|
+     -> BenchMeasurement {
+        let mut est = ref_meas.clone();
+        if let (Some(ref_t), Some(target_t)) = (ref_cfg.threads, target_cfg.threads)
+            && target_t < ref_t
+            && ref_t > 0
+        {
+            let scale = ((target_t as f64) / (ref_t as f64)).clamp(0.45, 1.0);
+            est.tg_tokens_per_sec *= 0.85 + 0.15 * scale;
+            est.pp_tokens_per_sec *= 0.65 + 0.35 * scale;
+        }
+        let ref_b = ref_cfg.batch_size.unwrap_or(2048).max(1) as f64;
+        let target_b = target_cfg.batch_size.unwrap_or(2048).max(1) as f64;
+        if target_b < ref_b {
+            let b_ratio = (target_b / ref_b).clamp(0.25, 1.0);
+            est.pp_tokens_per_sec *= 0.80 + 0.20 * b_ratio;
+            est.tg_tokens_per_sec *= 0.98;
+        }
+        let ref_ub = ref_cfg.ubatch_size.unwrap_or(512).max(1) as f64;
+        let target_ub = target_cfg.ubatch_size.unwrap_or(512).max(1) as f64;
+        if target_ub < ref_ub {
+            let ub_ratio = (target_ub / ref_ub).clamp(0.25, 1.0);
+            est.pp_tokens_per_sec *= 0.90 + 0.10 * ub_ratio;
+        }
+        let ref_kv = ref_cfg.cache_type_k.unwrap_or(KvCacheType::F16);
+        let target_kv = target_cfg.cache_type_k.unwrap_or(KvCacheType::F16);
+        if target_kv != ref_kv {
+            est.tg_tokens_per_sec *= 0.97;
+            est.pp_tokens_per_sec *= 0.95;
+        }
+        est
     };
 
     // 1. Fast profile: recompute RAM headroom / mlock using the final measured gpu_layers & cpu_moe.
@@ -3435,7 +3488,13 @@ pub fn generate_three_profiles(
         fast_cfg.no_mmap = fast_plan.recommendations.suggested_mlock;
         fast_cfg.mlock = fast_plan.recommendations.suggested_mlock;
     }
-    let fast_estimated = config_bench_signature(&fast_cfg) != config_bench_signature(best_config);
+    let (fast_meas, fast_estimated) = match find_exact_measured(&fast_cfg) {
+        Some(m) => (m.clone(), false),
+        None => (
+            estimate_from_reference(best_config, best_meas, &fast_cfg),
+            true,
+        ),
+    };
     let fast_entry = TunedProfileEntry {
         profile: Profile {
             schema: PROFILE_SCHEMA_V1.to_owned(),
@@ -3448,7 +3507,7 @@ pub fn generate_three_profiles(
                     .to_owned(),
             ),
             config: fast_cfg.clone(),
-            bench_result: Some(to_bench_result(&fast_cfg, best_meas)),
+            bench_result: Some(to_bench_result(&fast_cfg, &fast_meas, fast_estimated)),
             updated_at_unix_ms: now,
         },
         recommended_priority: ProcessPriority::AboveNormal,
@@ -3456,7 +3515,8 @@ pub fn generate_three_profiles(
         plan: fast_plan,
     };
 
-    // 2. Long Context profile: pick highest-pp trial keeping >=85% of best tg, apply q8_0 KV if supported.
+    // 2. Long Context profile: depart from best_config only if a trial beats best_meas pp by >= 3%
+    //    (noise threshold) while keeping >= 85% of best tg, avoiding noisy flips across runs.
     let long_heur = suggest_config(
         hardware,
         Some(model),
@@ -3465,12 +3525,16 @@ pub fn generate_three_profiles(
         &best_config.host,
         best_config.port,
     );
-    let (lc_base_cfg, lc_meas) = trials
+    let min_lc_pp = best_meas.pp_tokens_per_sec * (1.0 + NOISE_THRESHOLD_RATIO);
+    let (lc_base_cfg, lc_base_meas) = trials
         .iter()
         .filter_map(|t| {
             t.measurement
                 .as_ref()
-                .filter(|m| m.tg_tokens_per_sec >= best_meas.tg_tokens_per_sec * 0.85)
+                .filter(|m| {
+                    m.tg_tokens_per_sec >= best_meas.tg_tokens_per_sec * 0.85
+                        && m.pp_tokens_per_sec >= min_lc_pp
+                })
                 .map(|m| (&t.config, m))
         })
         .max_by(|(_, a), (_, b)| a.pp_tokens_per_sec.total_cmp(&b.pp_tokens_per_sec))
@@ -3490,7 +3554,13 @@ pub fn generate_three_profiles(
     }
     lc_cfg.no_mmap = false;
     lc_cfg.mlock = false;
-    let lc_estimated = config_bench_signature(&lc_cfg) != config_bench_signature(&lc_base_cfg);
+    let (lc_meas, lc_estimated) = match find_exact_measured(&lc_cfg) {
+        Some(m) => (m.clone(), false),
+        None => (
+            estimate_from_reference(&lc_base_cfg, lc_base_meas, &lc_cfg),
+            true,
+        ),
+    };
     let lc_plan = plan_memory_with_overrides(
         hardware,
         model,
@@ -3514,7 +3584,7 @@ pub fn generate_three_profiles(
                     .to_owned(),
             ),
             config: lc_cfg.clone(),
-            bench_result: Some(to_bench_result(&lc_cfg, lc_meas)),
+            bench_result: Some(to_bench_result(&lc_cfg, &lc_meas, lc_estimated)),
             updated_at_unix_ms: now,
         },
         recommended_priority: ProcessPriority::AboveNormal,
@@ -3532,10 +3602,10 @@ pub fn generate_three_profiles(
         best_config.port,
     );
     let light_thread_cap = light_heur.config.threads.unwrap_or(2);
-    let measured_light = trials
+    let measured_light_ref = trials
         .iter()
         .filter_map(|t| {
-            let t_threads = t.config.threads.unwrap_or(light_thread_cap);
+            let t_threads = t.config.threads?;
             t.measurement
                 .as_ref()
                 .filter(|_| t_threads <= light_thread_cap)
@@ -3543,18 +3613,11 @@ pub fn generate_three_profiles(
         })
         .max_by(|(_, a), (_, b)| a.tg_tokens_per_sec.total_cmp(&b.tg_tokens_per_sec));
 
-    let (light_base_cfg, light_meas, mut light_estimated) = match measured_light {
-        Some((cfg, meas)) => (cfg.clone(), meas.clone(), false),
-        None => {
-            let mut est_meas = best_meas.clone();
-            let base_t = best_config.threads.unwrap_or(light_thread_cap).max(1) as f64;
-            let scale = ((light_thread_cap as f64) / base_t).clamp(0.45, 1.0);
-            est_meas.tg_tokens_per_sec *= 0.85 + 0.15 * scale;
-            est_meas.pp_tokens_per_sec *= 0.65 + 0.35 * scale;
-            (best_config.clone(), est_meas, true)
-        }
+    let (light_ref_cfg, light_ref_meas) = match measured_light_ref {
+        Some((cfg, meas)) => (cfg.clone(), meas),
+        None => (best_config.clone(), best_meas),
     };
-    let mut light_cfg = light_base_cfg.clone();
+    let mut light_cfg = light_ref_cfg.clone();
     light_cfg.threads = Some(light_thread_cap);
     light_cfg.ctx_size = light_heur.config.ctx_size;
     let ctx_bound = light_cfg.ctx_size.unwrap_or(2048).max(1);
@@ -3571,9 +3634,13 @@ pub fn generate_three_profiles(
     light_cfg.cache_type_v = light_heur.config.cache_type_v;
     light_cfg.no_mmap = false;
     light_cfg.mlock = false;
-    if config_bench_signature(&light_cfg) != config_bench_signature(&light_base_cfg) {
-        light_estimated = true;
-    }
+    let (light_meas, light_estimated) = match find_exact_measured(&light_cfg) {
+        Some(m) => (m.clone(), false),
+        None => (
+            estimate_from_reference(&light_ref_cfg, light_ref_meas, &light_cfg),
+            true,
+        ),
+    };
     let light_plan = plan_memory_with_overrides(
         hardware,
         model,
@@ -3597,7 +3664,7 @@ pub fn generate_three_profiles(
                     .to_owned(),
             ),
             config: light_cfg.clone(),
-            bench_result: Some(to_bench_result(&light_cfg, &light_meas)),
+            bench_result: Some(to_bench_result(&light_cfg, &light_meas, light_estimated)),
             updated_at_unix_ms: now,
         },
         recommended_priority: ProcessPriority::Normal,
@@ -6478,5 +6545,173 @@ usage: llama-bench.exe [options]
                 .any(|w| w.contains("--budget-secs")),
             "report warnings must retain --budget-secs suggestion"
         );
+    }
+
+    #[test]
+    fn t04_derived_profiles_distinguish_measured_vs_estimated_and_never_copy_raw_fast() {
+        let hw = sample_hw(PowerState::Ac, None);
+        let model = sample_model();
+
+        let make_meas = |tg: f64, pp: f64| BenchMeasurement {
+            pp_tokens_per_sec: pp,
+            tg_tokens_per_sec: tg,
+            pp_samples: vec![pp, pp, pp],
+            tg_samples: vec![tg, tg, tg],
+            repetitions: 3,
+            n_prompt: 512,
+            n_gen: 128,
+            warmup_discarded: true,
+            elapsed_ms: 100,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("Vulkan".to_owned()),
+        };
+
+        let mut fast_cfg = suggest_config(
+            &hw,
+            Some(&model),
+            OptimizationGoal::Fast,
+            None,
+            "127.0.0.1",
+            8080,
+        )
+        .config;
+        fast_cfg.threads = Some(6);
+        fast_cfg.batch_size = Some(2048);
+        fast_cfg.ubatch_size = Some(512);
+        fast_cfg.flash_attn = Some(FlashAttnMode::On);
+        fast_cfg.cache_type_k = Some(KvCacheType::F16);
+        fast_cfg.cache_type_v = Some(KvCacheType::F16);
+        let fast_meas = make_meas(20.4, 126.5);
+
+        // Case 1: Lightweight was NOT directly measured (only t=3 with b=2048, ub=512 ran;
+        // plus a noisy t=5 trial with +0.5% pp that must not flip LongContext).
+        let mut t3_large_batch = fast_cfg.clone();
+        t3_large_batch.threads = Some(3);
+        let mut t5_noisy = fast_cfg.clone();
+        t5_noisy.threads = Some(5);
+        let trials_unmeasured = vec![
+            BenchTrial {
+                step: TunerStep::Baseline,
+                candidate_label: "Baseline".to_owned(),
+                config: fast_cfg.clone(),
+                measurement: Some(fast_meas.clone()),
+                outcome: TrialOutcome::Baseline,
+                tg_delta_percent: Some(0.0),
+                pp_delta_percent: Some(0.0),
+                note: None,
+            },
+            BenchTrial {
+                step: TunerStep::Threads,
+                candidate_label: "Threads: -t 3".to_owned(),
+                config: t3_large_batch,
+                measurement: Some(make_meas(20.4, 126.4)),
+                outcome: TrialOutcome::RejectedNoise,
+                tg_delta_percent: Some(0.0),
+                pp_delta_percent: Some(-0.1),
+                note: None,
+            },
+            BenchTrial {
+                step: TunerStep::Threads,
+                candidate_label: "Threads: -t 5".to_owned(),
+                config: t5_noisy,
+                measurement: Some(make_meas(20.3, 127.1)), // +0.47% pp (< 3% noise)
+                outcome: TrialOutcome::RejectedNoise,
+                tg_delta_percent: Some(-0.5),
+                pp_delta_percent: Some(0.5),
+                note: None,
+            },
+        ];
+
+        let profiles_unmeasured = generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            Some("13091"),
+            &fast_cfg,
+            &fast_meas,
+            &trials_unmeasured,
+        );
+        let fast_p = profiles_unmeasured
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::Fast)
+            .expect("fast");
+        let lc_p = profiles_unmeasured
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::LongContext)
+            .expect("long_context");
+        let light_p = profiles_unmeasured
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            .expect("lightweight");
+
+        assert!(!fast_p.estimated_only);
+        assert!(!fast_p.profile.bench_result.as_ref().unwrap().is_estimated);
+
+        // LongContext must NOT flip to noisy t=5 (<3% pp gain), and must be marked estimated.
+        assert_eq!(lc_p.profile.config.threads, Some(6));
+        assert!(lc_p.estimated_only);
+        let lc_br = lc_p.profile.bench_result.as_ref().expect("lc bench result");
+        assert!(lc_br.is_estimated);
+        assert!(
+            (lc_br.tg_tokens_per_sec - fast_meas.tg_tokens_per_sec).abs() > 0.1,
+            "estimated LongContext (q8_0 KV) must not copy Fast's raw measured speed"
+        );
+
+        // Lightweight was NOT measured with b=512, ub=256 -> estimated_only & scaled pp/tg.
+        assert!(light_p.estimated_only);
+        let light_br = light_p
+            .profile
+            .bench_result
+            .as_ref()
+            .expect("light bench result");
+        assert!(light_br.is_estimated);
+        assert!(
+            light_br.pp_tokens_per_sec < 120.0,
+            "unmeasured Lightweight (b=512, ub=256) must estimate lower pp instead of copying 126.4, got {}",
+            light_br.pp_tokens_per_sec
+        );
+
+        // Case 2: Lightweight WAS directly measured (exact signature match in trials) -> [measured]!
+        let exact_light_cfg = light_p.profile.config.clone();
+        let exact_light_meas = make_meas(17.2, 98.5);
+        let mut trials_measured = trials_unmeasured;
+        trials_measured.push(BenchTrial {
+            step: TunerStep::UbatchSize,
+            candidate_label: "Micro-batch size: -ub 256".to_owned(),
+            config: exact_light_cfg,
+            measurement: Some(exact_light_meas),
+            outcome: TrialOutcome::Accepted,
+            tg_delta_percent: Some(0.0),
+            pp_delta_percent: Some(0.0),
+            note: None,
+        });
+
+        let profiles_measured = generate_three_profiles(
+            &hw,
+            &model,
+            None,
+            Some("13091"),
+            &fast_cfg,
+            &fast_meas,
+            &trials_measured,
+        );
+        let light_meas_p = profiles_measured
+            .iter()
+            .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            .expect("lightweight measured");
+        assert!(
+            !light_meas_p.estimated_only,
+            "directly measured Lightweight config must have estimated_only = false"
+        );
+        let light_meas_br = light_meas_p
+            .profile
+            .bench_result
+            .as_ref()
+            .expect("measured light bench result");
+        assert!(!light_meas_br.is_estimated);
+        assert!((light_meas_br.tg_tokens_per_sec - 17.2).abs() < 1e-6);
+        assert!((light_meas_br.pp_tokens_per_sec - 98.5).abs() < 1e-6);
     }
 }

@@ -71,6 +71,9 @@ pub struct BenchResult {
     pub repetitions: u32,
     pub power_state: Option<PowerState>,
     pub engine_version: Option<String>,
+    /// True when speeds were estimated/derived rather than directly measured with this config (D12).
+    #[serde(default)]
+    pub is_estimated: bool,
 }
 
 /// Named configuration profile (built-in heuristic or user-saved JSON preset).

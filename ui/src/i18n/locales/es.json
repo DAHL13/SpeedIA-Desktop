@@ -440,7 +440,7 @@
     "improvedVsDefaultsBadge": "{{delta}} frente a llama.cpp por defecto",
     "heuristicAlreadyBest": "La heurística ya era la mejor",
     "improvedBadge": "{{delta}} frente a heurística",
-    "generatedProfilesHeading": "Perfiles medidos",
+    "generatedProfilesHeading": "Perfiles generados",
     "miniProfileSpeed": "{{tg}} tok/s · lectura {{pp}}",
     "alternativesHeading": "Alternativas y estimaciones",
     "altLabels": {

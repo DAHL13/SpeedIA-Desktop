@@ -382,6 +382,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
                 repetitions: 3,
                 power_state: "ac",
                 engine_version: "b13091",
+                is_estimated: false,
               },
             },
             recommended_priority: "above_normal",
@@ -403,6 +404,52 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
                 compute_buffers_bytes: 5e8,
                 os_reserve_bytes: 2e9,
                 required_bytes: 5e9,
+                fits: true,
+              },
+              vram: null,
+              recommendations: {
+                suggested_mmap: true,
+                suggested_mlock: false,
+                suggested_gpu_layers: null,
+                suggested_cpu_moe: false,
+              },
+              alternatives: [],
+              warnings: [],
+            },
+          },
+          {
+            profile: {
+              ...SAMPLE_PROFILES.profiles[2].profile,
+              bench_result: {
+                schema: "speedia.bench_result.v1",
+                config: SAMPLE_CONFIG,
+                pp_tokens_per_sec: 190,
+                tg_tokens_per_sec: 34,
+                repetitions: 3,
+                power_state: "ac",
+                engine_version: "b13091",
+                is_estimated: true,
+              },
+            },
+            recommended_priority: "normal",
+            estimated_only: true,
+            plan: {
+              schema: "speedia.memory_plan.v1",
+              fits: true,
+              status: "fits",
+              target_ctx: 2048,
+              max_context_tokens: 8192,
+              kv_cache_type: "f16",
+              kv_is_upper_bound: true,
+              ram: {
+                total_bytes: 32e9,
+                available_bytes: 20e9,
+                budget_bytes: 18e9,
+                model_weights_bytes: 4e9,
+                kv_cache_bytes: 2e8,
+                compute_buffers_bytes: 5e8,
+                os_reserve_bytes: 2e9,
+                required_bytes: 4.7e9,
                 fits: true,
               },
               vram: null,
@@ -483,7 +530,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       screen.getByRole("heading", { level: 2, name: /Optimización automática/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { level: 3, name: /Perfiles medidos/i }),
+      screen.getByRole("heading", { level: 3, name: /Perfiles generados/i }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("heading", {
@@ -495,6 +542,9 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(screen.getByText(/presupuesto de tiempo \(120 s\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Solo CPU \(-ngl 0\)/i)).toBeInTheDocument();
     expect(screen.getByText(/40\.0 tok\/s · lectura 250/i)).toBeInTheDocument();
+    expect(screen.getByText(/~34\.0 tok\/s · lectura ~190/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/^Medido$/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/^Estimado$/i).length).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(screen.getByRole("button", { name: /Ver detalle de pruebas/i }));
     const wrap = container.querySelector(".diff-table-wrap");
@@ -521,7 +571,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       screen.getByRole("heading", { level: 3, name: /Optimización automática/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { level: 4, name: /Perfiles medidos/i }),
+      screen.getByRole("heading", { level: 4, name: /Perfiles generados/i }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("heading", {

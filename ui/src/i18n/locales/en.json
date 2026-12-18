@@ -440,7 +440,7 @@
     "improvedVsDefaultsBadge": "{{delta}} vs llama.cpp defaults",
     "heuristicAlreadyBest": "Heuristic was already optimal",
     "improvedBadge": "{{delta}} vs heuristic",
-    "generatedProfilesHeading": "Measured Profiles",
+    "generatedProfilesHeading": "Generated Profiles",
     "miniProfileSpeed": "{{tg}} tok/s · pp {{pp}}",
     "alternativesHeading": "Alternatives & Projections",
     "altLabels": {
