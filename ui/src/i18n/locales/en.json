@@ -618,7 +618,8 @@
     "vramUsedOnly": "Dedicated VRAM: {{used}}",
     "temperature": "Temperature",
     "gpuTempLabel": "GPU",
-    "systemTempLabel": "System (ACPI)",
+    "systemTempLabel": "System thermal zone temperature",
+    "systemTempNote": "ACPI system thermal zone reading; not a dedicated CPU or GPU sensor.",
     "notAvailable": "Not available",
     "notAvailableOnDevice": "Not available on this device",
     "unavailableReasons": {

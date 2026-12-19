@@ -322,12 +322,17 @@ export function TelemetryPanel({
                   </span>
                   {latest.hardware.system_temperature_celsius.status ===
                   "known" ? (
-                    <strong>
-                      {latest.hardware.system_temperature_celsius.value.toFixed(
-                        1,
-                      )}{" "}
-                      °C
-                    </strong>
+                    <>
+                      <strong>
+                        {latest.hardware.system_temperature_celsius.value.toFixed(
+                          1,
+                        )}{" "}
+                        °C
+                      </strong>
+                      <div className="note-muted">
+                        {t("telemetry.systemTempNote")}
+                      </div>
+                    </>
                   ) : (
                     <span className="muted-inline">
                       {t("telemetry.notAvailableOnDevice")}

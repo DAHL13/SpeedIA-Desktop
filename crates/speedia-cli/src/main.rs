@@ -786,6 +786,63 @@ fn handle_models_command(action: ModelsCommand) -> ExitCode {
     }
 }
 
+fn format_telemetry_sample_text(sample: &speedia_engine::TelemetrySample) -> String {
+    let cpu = match &sample.system_cpu_percent {
+        Detected::Known { value } => format!("{value:.1}%"),
+        Detected::Unknown { reason } => format!("unavailable ({reason})"),
+    };
+    let ram = match (
+        &sample.system_ram_used_bytes,
+        &sample.system_ram_total_bytes,
+    ) {
+        (Detected::Known { value: used }, Detected::Known { value: total }) => {
+            format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
+        }
+        _ => "unavailable".to_owned(),
+    };
+    let gpu_util = match &sample.hardware.gpu_utilization_percent {
+        Detected::Known { value } => format!("{value:.1}%"),
+        Detected::Unknown { reason } => format!("unavailable ({reason})"),
+    };
+    let gpu_vram = match (
+        &sample.hardware.gpu_vram_used_bytes,
+        &sample.hardware.gpu_vram_total_bytes,
+    ) {
+        (Detected::Known { value: used }, Detected::Known { value: total }) => {
+            format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
+        }
+        (Detected::Known { value: used }, Detected::Unknown { .. }) => fmt_bytes(*used),
+        (Detected::Unknown { reason }, _) => format!("unavailable ({reason})"),
+    };
+    let gpu_temp = match &sample.hardware.gpu_temperature_celsius {
+        Detected::Known { value } => format!("{value:.1} C"),
+        Detected::Unknown { reason } => format!("unavailable ({reason})"),
+    };
+    let sys_temp = match &sample.hardware.system_temperature_celsius {
+        Detected::Known { value } => format!("{value:.1} C"),
+        Detected::Unknown { reason } => format!("unavailable ({reason})"),
+    };
+    let mut out = format!(
+        "CPU: {cpu}\nRAM: {ram}\nGPU ({}): util={gpu_util} | VRAM={gpu_vram} | source={}\nGPU Temp: {gpu_temp}\nSystem thermal zone temperature: {sys_temp} (source={})\n",
+        sample.hardware.gpu_name.as_deref().unwrap_or("unknown"),
+        sample.hardware.gpu_source.as_deref().unwrap_or("none"),
+        sample
+            .hardware
+            .temperature_source
+            .as_deref()
+            .unwrap_or("none")
+    );
+    if matches!(
+        sample.hardware.system_temperature_celsius,
+        Detected::Known { .. }
+    ) {
+        out.push_str(
+            "  Note: ACPI system thermal zone sensor (not a dedicated CPU or GPU sensor).\n",
+        );
+    }
+    out
+}
+
 fn handle_telemetry_command(json: bool) -> ExitCode {
     let paths = match resolve_cli_paths() {
         Ok(p) => p,
@@ -811,57 +868,7 @@ fn handle_telemetry_command(json: bool) -> ExitCode {
             }
         }
     } else {
-        let cpu = match &sample.system_cpu_percent {
-            Detected::Known { value } => format!("{value:.1}%"),
-            Detected::Unknown { reason } => format!("unavailable ({reason})"),
-        };
-        let ram = match (
-            &sample.system_ram_used_bytes,
-            &sample.system_ram_total_bytes,
-        ) {
-            (Detected::Known { value: used }, Detected::Known { value: total }) => {
-                format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
-            }
-            _ => "unavailable".to_owned(),
-        };
-        let gpu_util = match &sample.hardware.gpu_utilization_percent {
-            Detected::Known { value } => format!("{value:.1}%"),
-            Detected::Unknown { reason } => format!("unavailable ({reason})"),
-        };
-        let gpu_vram = match (
-            &sample.hardware.gpu_vram_used_bytes,
-            &sample.hardware.gpu_vram_total_bytes,
-        ) {
-            (Detected::Known { value: used }, Detected::Known { value: total }) => {
-                format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
-            }
-            (Detected::Known { value: used }, Detected::Unknown { .. }) => fmt_bytes(*used),
-            (Detected::Unknown { reason }, _) => format!("unavailable ({reason})"),
-        };
-        let gpu_temp = match &sample.hardware.gpu_temperature_celsius {
-            Detected::Known { value } => format!("{value:.1} C"),
-            Detected::Unknown { reason } => format!("unavailable ({reason})"),
-        };
-        let sys_temp = match &sample.hardware.system_temperature_celsius {
-            Detected::Known { value } => format!("{value:.1} C"),
-            Detected::Unknown { reason } => format!("unavailable ({reason})"),
-        };
-        println!("CPU: {cpu}");
-        println!("RAM: {ram}");
-        println!(
-            "GPU ({}): util={gpu_util} | VRAM={gpu_vram} | source={}",
-            sample.hardware.gpu_name.as_deref().unwrap_or("unknown"),
-            sample.hardware.gpu_source.as_deref().unwrap_or("none")
-        );
-        println!("GPU Temp: {gpu_temp}");
-        println!(
-            "System Temp: {sys_temp} (source={})",
-            sample
-                .hardware
-                .temperature_source
-                .as_deref()
-                .unwrap_or("none")
-        );
+        print!("{}", format_telemetry_sample_text(&sample));
     }
     ExitCode::SUCCESS
 }
@@ -4035,5 +4042,69 @@ fn main() {
         assert!(recovery.recovered);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e6_04_telemetry_text_labels_acpi_thermal_zone_without_cpu_or_gpu() {
+        use speedia_core::telemetry::{HardwareTelemetrySample, TelemetryUnavailableCode};
+        use speedia_engine::TelemetrySample;
+
+        let mut hw = HardwareTelemetrySample::all_unavailable(
+            "GPU temp unavailable",
+            TelemetryUnavailableCode::GpuTemperatureUnavailable,
+        );
+        hw.system_temperature_celsius = Detected::known(63.4);
+        hw.system_temperature_unavailable_code = None;
+        hw.temperature_source = Some("windows_acpi_thermal_zone".to_owned());
+
+        let sample = TelemetrySample {
+            timestamp_unix_ms: 1_700_000_000_000,
+            engine_status: EngineStatus::Stopped,
+            engine_pid: None,
+            system_cpu_percent: Detected::known(15.0),
+            system_ram_used_bytes: Detected::known(8 * 1024 * 1024 * 1024),
+            system_ram_total_bytes: Detected::known(32 * 1024 * 1024 * 1024),
+            engine_cpu_percent: None,
+            engine_ram_bytes: None,
+            tokens_per_sec: Detected::unknown("stopped"),
+            prompt_tokens_per_sec: Detected::unknown("stopped"),
+            tokens_unavailable_code: Some(TelemetryUnavailableCode::EngineNotRunning),
+            requests_processing: None,
+            hardware: hw,
+        };
+
+        let text = format_telemetry_sample_text(&sample);
+        let sensor_line = text
+            .lines()
+            .find(|line| line.contains("63.4 C"))
+            .expect("expected thermal zone reading line");
+        let label = sensor_line.split(':').next().unwrap_or("");
+        assert_eq!(label, "System thermal zone temperature");
+        assert!(
+            !label.to_ascii_uppercase().contains("CPU")
+                && !label.to_ascii_uppercase().contains("GPU"),
+            "thermal zone sensor label must not contain CPU or GPU: '{label}'"
+        );
+        assert!(
+            text.contains("not a dedicated CPU or GPU sensor"),
+            "expected brief explanation under thermal zone reading:\n{text}"
+        );
+
+        // When unavailable, show unavailable with reason and omit live-reading note.
+        let mut unavailable_sample = sample;
+        unavailable_sample.hardware.system_temperature_celsius =
+            Detected::unknown("no reliable thermal zone");
+        unavailable_sample.hardware.temperature_source = None;
+        let unavailable_text = format_telemetry_sample_text(&unavailable_sample);
+        assert!(
+            unavailable_text.contains(
+                "System thermal zone temperature: unavailable (no reliable thermal zone)"
+            ),
+            "expected unavailable reason:\n{unavailable_text}"
+        );
+        assert!(
+            !unavailable_text.contains("not a dedicated CPU or GPU sensor"),
+            "live-reading note should not appear when sensor is unavailable:\n{unavailable_text}"
+        );
     }
 }

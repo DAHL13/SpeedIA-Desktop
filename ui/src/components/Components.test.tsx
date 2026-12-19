@@ -1257,4 +1257,98 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       screen.getByRole("img", { name: /Gráfica de telemetría reciente/i }),
     ).toBeInTheDocument();
   });
+
+  it("TelemetryPanel labels ACPI thermal zone without CPU/GPU and shows explanation (E6-04)", async () => {
+    const sample: TelemetrySample = {
+      timestamp_unix_ms: 1700000000000,
+      engine_status: { state: "stopped" },
+      engine_pid: null,
+      system_cpu_percent: { status: "known", value: 12.0 },
+      system_ram_used_bytes: { status: "known", value: 8 * 1024 ** 3 },
+      system_ram_total_bytes: { status: "known", value: 32 * 1024 ** 3 },
+      engine_cpu_percent: null,
+      engine_ram_bytes: null,
+      tokens_per_sec: { status: "unknown", reason: "Engine stopped" },
+      prompt_tokens_per_sec: { status: "unknown", reason: "Engine stopped" },
+      tokens_unavailable_code: "engine_not_running",
+      requests_processing: null,
+      hardware: {
+        gpu_name: "AMD Radeon (TM) Graphics",
+        gpu_utilization_percent: { status: "known", value: 4.0 },
+        gpu_vram_used_bytes: { status: "known", value: 512 * 1024 ** 2 },
+        gpu_vram_total_bytes: { status: "known", value: 2 * 1024 ** 3 },
+        gpu_temperature_celsius: {
+          status: "unknown",
+          reason: "Requires NVML",
+        },
+        gpu_temperature_unavailable_code: "gpu_temperature_unavailable",
+        system_temperature_celsius: { status: "known", value: 62.5 },
+        gpu_source: "windows_pdh",
+        temperature_source: "windows_acpi_thermal_zone",
+      },
+    };
+
+    await i18n.changeLanguage("es");
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible={true}
+          onToggleVisible={vi.fn()}
+          engineActive={false}
+          snapshot={null}
+          samples={[sample]}
+        />
+      </I18nextProvider>,
+    );
+
+    const esLabel = screen.getByText(/Temperatura de zona térmica del sistema/i);
+    expect(esLabel.textContent).not.toMatch(/\b(CPU|GPU)\b/i);
+    expect(screen.getByText(/no es la de la CPU ni la de la GPU|no corresponde a un sensor dedicado de CPU ni GPU/i)).toBeInTheDocument();
+
+    await i18n.changeLanguage("en");
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible={true}
+          onToggleVisible={vi.fn()}
+          engineActive={false}
+          snapshot={null}
+          samples={[sample]}
+        />
+      </I18nextProvider>,
+    );
+
+    const enLabel = screen.getByText(/System thermal zone temperature/i);
+    expect(enLabel.textContent).not.toMatch(/\b(CPU|GPU)\b/i);
+    expect(screen.getByText(/not a dedicated CPU or GPU sensor/i)).toBeInTheDocument();
+
+    // Unavailable system thermal zone still reports "Not available on this device" with reason.
+    const unavailableSample: TelemetrySample = {
+      ...sample,
+      hardware: {
+        ...sample.hardware,
+        system_temperature_celsius: {
+          status: "unknown",
+          reason: "No ACPI thermal zone exposed",
+        },
+        system_temperature_unavailable_code: "system_temperature_unavailable",
+        temperature_source: null,
+      },
+    };
+    await i18n.changeLanguage("es");
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible={true}
+          onToggleVisible={vi.fn()}
+          engineActive={false}
+          snapshot={null}
+          samples={[unavailableSample]}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/Los sensores térmicos del sistema no están disponibles/i),
+    ).toBeInTheDocument();
+  });
 });
