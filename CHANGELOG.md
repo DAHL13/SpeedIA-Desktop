@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
+### Added
+- **Catalog-Driven `--no-op-offload` Candidate (`T-07`):**
+  - Added `no_op_offload` (`risk: "advanced"`, `benchmarked: true`; 18 total / 16 Advanced catalog parameters) to `crates/speedia-core/data/param_catalog.json`, `EngineConfig`, `build_command`, and `build_llama_bench_args`, supporting both `llama-bench`'s numeric `-nopo, --no-op-offload <0|1>` and `llama-server`'s boolean `--no-op-offload` (verified on `b13091-vulkan`).
+  - Probes `--no-op-offload` as step 2b only when `-ngl 0` wins on a GPU backend, adopting it only if generation (`tg`) or prompt processing (`pp`) improves by `>= 3%` without regressing `tg`; skips with a warning when the binary does not advertise the flag.
+- **Autotuner Defaults Baseline & Schema `v2` (`T-01`):**
+  - Added `TunerStep::Defaults` to measure `llama.cpp` defaults (no tuning flags) in the same session alongside the SpeedIA heuristic baseline, reporting dual deltas (`vs defaults` and `vs heuristic`) across `TunerReport`, CLI, and UI, and recommending minimal flags when defaults win or gains fall below the 3% noise threshold.
+  - Migrated autotuner schemas to `speedia.bench_cache.v2`, `speedia.tuner_checkpoint.v2`, and `speedia.tuner_report.v2` with `baseline_reference` in `BenchCacheKey` and invalidation notices for legacy `v1` entries.
+
+### Changed
+- **Pre-Estimation Warning, Adaptive Budget & Focused Search (`T-03`):**
+  - Estimates total tuning duration after the first trial (`steps × trial_time`), emitting an immediate warning with a `--budget-secs` suggestion when the estimate exceeds the budget.
+  - Adapts the default time budget to `clamp(ceil(estimated × 1.2), 600, 1800)` s (always deferring to explicit `--budget-secs` or user-edited UI values), narrows thread candidates to at most 3 focused values around the heuristic (`phys/2`, heuristic, `logical`), and enables early stopping after 2 consecutive non-improving candidates (`MAX_CONSECUTIVE_NON_IMPROVING = 2`) while keeping full `-r` repetitions and the 3% noise threshold.
+
+### Fixed
+- **CLI Built-In Profile Hydration (`a0242ca`):**
+  - Extracted shared cache-lookup and hydration helpers (`resolve_builtin_profiles_with_cache`, `find_cached_tuner_report_for_paths`, `resolve_bench_cache_identity`, `BuiltinProfileResolution`, `CachedReportLookupResult`) into `speedia-engine::bench` so `speedia-cli` (`profile list`, `profile suggest`, `run`) hydrates built-in profiles from `bench_cache.json` identically to the Tauri desktop app instead of silently falling back to heuristics.
+- **Phase 5 Audit Residuals (`W-01`, `W-02`, `W-03`):** *(Finalized right before `v0.1.1` and briefly cited there; documented in full here for completeness.)*
+  - `W-01`: Converted unexpected Windows data-directory ownership into a non-fatal warning reporting the path and owner SID (preserving `SE_DACL_PROTECTED` when ownership matches), added `verify_dir_writable`, native Win32 `MessageBoxW` fatal startup error dialogs (`show_fatal_startup_error`), `DirectoryPermissionsBanner` in `App.tsx`, and details in `SystemSafetyPanel.tsx`.
+  - `W-02`: Exposed `TunerCheckpointOptions` on `TunerCheckpointSummary`, validated `cp.binary_path` in `checkpoint_matches_runtime_env`, inherited checkpoint options on resume (`resolve_tuner_options_for_start`), locked options in `TunerPanel.tsx` while a resumable checkpoint exists, and required explicit discard confirmation.
+  - `W-03`: Removed the duplicate `ensure_dirs()` call during Tauri startup by passing directory warnings obtained once in `prepare_startup_state_with_hooks` directly to `AppEngineState::with_platform_and_dir_warnings`.
+- **Phase 6 Real-World Testing Fixes (`T-02`, `T-04`, `T-05`, `T-06`, `T-08`):**
+  - **Partial Cache Entries & Missing-Cache Notices (`T-02`):** Persists the best measured partial result to `bench_cache.json` with `complete: false` and `steps_done`/`steps_total` (defaulting to `true` for compatibility) on budget exhaustion; complete entries replace partial ones and partial entries never overwrite complete ones. `profile list`, `run`, and Tauri hydrate from partial entries with a `bench --resume` notice (`PartialCacheNotice`) and warn explicitly when no cached autotune exists; `bench` always reports whether it saved a complete or partial entry and how to continue.
+  - **Measured vs. Estimated Profile Labels (`T-04`):** Added `is_estimated` (`#[serde(default)]`) to `BenchResult` and propagated it through hydration; `generate_three_profiles` requires a `>= 3%` `pp` gain before changing the `LongContext` base and scales unmeasured derived profiles instead of copying raw `Fast` speeds. Shows explicit `[measured]`/`[estimated]` labels in CLI and localized `Measured`/`Estimated` (`Medido`/`Estimado`) labels in `TunerPanel` and `SimpleModePanel`.
+  - **Clean CLI Flag Formatting (`T-05`):** Replaced Rust `Option` debug formatting (`Some(..)`/`None`) with clean flag formatters across `bench`, `profile list`, `profile suggest`, and `system status`.
+  - **Dynamic Step Denominator & Progress Deduplication (`T-06`):** Added `ProgressPlan` in `speedia-core::tuner` to recalculate remaining steps when candidates are skipped, capped by OOM, or cut short by early stopping so progress finishes at `N/N` (`100%`), and added `format_tuner_progress_line` in CLI to omit duplicate consecutive progress lines.
+  - **Dry-Run Warnings, Wording & CLI `Ctrl+C` Hardening (`T-08`):** Suppressed repeated "unexpected shutdown" warnings in `--dry-run` when `restore.json` was not modified, replaced `"PID 0"` wording with `"the engine process"` (`"el proceso del motor"` in Spanish UI), and registered the CLI `Ctrl+C` handler before `manager.start()` to harden shutdown before `restore_all()`. (Live ConPTY reproduction with `Llama-3.2-3B-Instruct-Q4_K_M.gguf` closed cleanly with `Pending journal entries: 0`.)
+- **Release Workflow Fix (`61d29b7`):** Passed `GH_REPO` and `--verify-tag` to `gh release` commands in `.github/workflows/release.yml`'s `publish-release` job (which runs without `actions/checkout`).
+
 ## [0.1.1] - 2026-12-10
 
 ### Added
