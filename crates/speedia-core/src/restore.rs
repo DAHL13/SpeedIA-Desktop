@@ -273,11 +273,31 @@ impl RestoreJournal {
     }
 
     /// Loads and validates `restore.json` from `path`, returning an empty journal if absent.
+    /// Returns [`CoreError::NewerSchema`] without touching the file if a newer schema is detected (D18).
     pub fn load_from_path(path: &Path) -> Result<Self, CoreError> {
         match fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(err) => return Err(err.into()),
+        }
+        if let crate::StateFileSchemaStatus::Newer { found_schema, .. } =
+            crate::inspect_state_file_schema(
+                path,
+                MAX_RESTORE_JOURNAL_BYTES,
+                "restore_journal",
+                1,
+                None,
+            )
+        {
+            return Err(CoreError::NewerSchema {
+                file_name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("restore.json")
+                    .to_owned(),
+                expected: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+                found: found_schema,
+            });
         }
         let raw = crate::read_bounded_utf8_file(path, MAX_RESTORE_JOURNAL_BYTES)?;
         let journal: Self = serde_json::from_str(&raw)?;
@@ -286,7 +306,9 @@ impl RestoreJournal {
     }
 
     /// Atomically persists the journal to `path` via a unique temp file, or deletes `path` when empty.
+    /// Refuses to overwrite or delete newer-schema files (D18).
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        crate::ensure_writable_schema(path, MAX_RESTORE_JOURNAL_BYTES, "restore_journal", 1)?;
         if self.entries.is_empty() {
             remove_if_exists(path)?;
             return Ok(());
@@ -597,6 +619,29 @@ mod tests {
             ),
             "oversized journal must fail with CoreError::Validation"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e6_01_newer_schema_restore_journal_is_not_overwritten_or_deleted() {
+        let (dir, path) = temp_journal_path("e6_01_newer");
+        let v99_bytes = br#"{"schema":"speedia.restore_journal.v99","future_actions":[1]}"#;
+        fs::write(&path, v99_bytes).expect("write v99 journal");
+
+        assert!(matches!(
+            RestoreJournal::load_from_path(&path),
+            Err(CoreError::NewerSchema { .. })
+        ));
+        assert_eq!(fs::read(&path).expect("v99 intact after load"), v99_bytes);
+
+        // Saving an empty journal must NOT delete a newer-schema file.
+        let empty = RestoreJournal::new();
+        assert!(matches!(
+            empty.save_to_path(&path),
+            Err(CoreError::NewerSchema { .. })
+        ));
+        assert_eq!(fs::read(&path).expect("v99 intact after save"), v99_bytes);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

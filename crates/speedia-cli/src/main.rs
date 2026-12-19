@@ -672,7 +672,7 @@ fn handle_models_command(action: ModelsCommand) -> ExitCode {
             }
             let (mut scan_cache, scan_warn) =
                 ModelScanCacheStore::load_or_quarantine(&paths.model_scan_cache_path());
-            if let Some(warn) = scan_warn {
+            if let Some(warn) = &scan_warn {
                 eprintln!("Warning: {warn}");
             }
             let cancel = AtomicBool::new(false);
@@ -691,6 +691,8 @@ fn handle_models_command(action: ModelsCommand) -> ExitCode {
             );
             if !result.cancelled
                 && let Err(err) = scan_cache.save_to_path(&paths.model_scan_cache_path())
+                && (!matches!(err, speedia_core::CoreError::NewerSchema { .. })
+                    || scan_warn.is_none())
             {
                 eprintln!("Warning: could not persist model_scan_cache.json: {err}");
             }

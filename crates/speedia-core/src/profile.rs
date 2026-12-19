@@ -12,8 +12,9 @@ use crate::heuristics::{HeuristicNote, suggest_config};
 use crate::planner::MemoryPlan;
 use crate::restore::now_unix_ms;
 use crate::{
-    CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
-    write_atomic_unique,
+    CoreError, OptimizationGoal, StateFileSchemaStatus, backup_legacy_schema_file,
+    ensure_writable_schema, format_newer_schema_notice, inspect_state_file_schema,
+    quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
 };
 
 /// Maximum size permitted when importing a standalone profile JSON file (256 KiB).
@@ -260,20 +261,41 @@ impl ProfileStore {
         Ok(store)
     }
 
-    /// Loads `profiles.json`, or quarantines a corrupt file to `<path>.corrupt.*.bak`
-    /// and returns a fresh store + warning so built-in profiles remain usable.
+    /// Loads `profiles.json`, preserving newer-schema files untouched (D18), backing up
+    /// older-schema stores to `.vN.bak`, or quarantining corrupt files to `<path>.corrupt.*.bak`
+    /// so built-in profiles remain usable.
     pub fn load_or_quarantine(path: &Path) -> (Self, Option<(PathBuf, String)>) {
-        match Self::load_from_path(path) {
-            Ok(store) => (store, None),
-            Err(err) => {
-                let backup = quarantine_corrupt_file(path);
+        match inspect_state_file_schema(
+            path,
+            MAX_PROFILE_STORE_BYTES,
+            "profile_store",
+            1,
+            Some("custom_profiles"),
+        ) {
+            StateFileSchemaStatus::Newer { found_schema, .. } => (
+                Self::new(),
+                Some((
+                    path.to_path_buf(),
+                    format_newer_schema_notice(
+                        "profiles.json",
+                        &found_schema,
+                        PROFILE_STORE_SCHEMA_V1,
+                    ),
+                )),
+            ),
+            StateFileSchemaStatus::Older {
+                found_schema,
+                found_version,
+                ..
+            } => {
+                let backup = backup_legacy_schema_file(path, found_version);
                 let msg = match &backup {
                     Some(bak) => format!(
-                        "profiles.json was unreadable or invalid ({err}); backed up to '{}' and reset to built-in profiles.",
+                        "profiles.json uses legacy schema '{found_schema}'; backed up legacy file to '{}' and reset to built-in profiles.",
                         bak.display()
                     ),
                     None => format!(
-                        "profiles.json was unreadable or invalid ({err}); continuing with built-in profiles."
+                        "profiles.json uses legacy schema '{found_schema}'; continuing with built-in profiles."
                     ),
                 };
                 (
@@ -281,11 +303,33 @@ impl ProfileStore {
                     Some((backup.unwrap_or_else(|| path.to_path_buf()), msg)),
                 )
             }
+            StateFileSchemaStatus::Missing
+            | StateFileSchemaStatus::Current
+            | StateFileSchemaStatus::CorruptOrInvalid => match Self::load_from_path(path) {
+                Ok(store) => (store, None),
+                Err(err) => {
+                    let backup = quarantine_corrupt_file(path);
+                    let msg = match &backup {
+                        Some(bak) => format!(
+                            "profiles.json was unreadable or invalid ({err}); backed up to '{}' and reset to built-in profiles.",
+                            bak.display()
+                        ),
+                        None => format!(
+                            "profiles.json was unreadable or invalid ({err}); continuing with built-in profiles."
+                        ),
+                    };
+                    (
+                        Self::new(),
+                        Some((backup.unwrap_or_else(|| path.to_path_buf()), msg)),
+                    )
+                }
+            },
         }
     }
 
-    /// Atomically persists `profiles.json` to `path`.
+    /// Atomically persists `profiles.json` to `path`, refusing to overwrite newer-schema files (D18).
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        ensure_writable_schema(path, MAX_PROFILE_STORE_BYTES, "profile_store", 1)?;
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
         write_atomic_unique(path, payload.as_bytes())
@@ -788,6 +832,65 @@ mod tests {
         assert!(
             leftover_unique_tmps.is_empty(),
             "leftover unique temp files found: {leftover_unique_tmps:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e6_01_newer_schema_profiles_stay_untouched_legacy_backed_up_and_corrupt_quarantined() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_e6_01_profiles_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // 1. Newer schema (v99) stays byte-for-byte intact on load and save attempt.
+        let v99_path = dir.join("profiles_v99.json");
+        let v99_bytes = br#"{"schema":"speedia.profile_store.v99","future_profiles":"opaque"}"#;
+        fs::write(&v99_path, v99_bytes).expect("write v99 profiles");
+        let (store, warn) = ProfileStore::load_or_quarantine(&v99_path);
+        assert!(store.custom_profiles.is_empty());
+        let (_, warn_msg) = warn.expect("expected newer-schema warning");
+        assert!(
+            warn_msg.contains("newer version") && warn_msg.contains("speedia.profile_store.v99"),
+            "unexpected warning: {warn_msg}"
+        );
+        assert_eq!(fs::read(&v99_path).expect("read v99"), v99_bytes);
+        assert!(matches!(
+            store.save_to_path(&v99_path),
+            Err(CoreError::NewerSchema { .. })
+        ));
+        assert_eq!(
+            fs::read(&v99_path).expect("read v99 after save attempt"),
+            v99_bytes
+        );
+
+        // 2. Older schema (v0) preserved as *.v0.bak.
+        let v0_path = dir.join("profiles_v0.json");
+        let v0_bytes = br#"{"schema":"speedia.profile_store.v0","custom_profiles":[]}"#;
+        fs::write(&v0_path, v0_bytes).expect("write v0 profiles");
+        let (_, v0_warn) = ProfileStore::load_or_quarantine(&v0_path);
+        assert!(v0_warn.is_some());
+        let v0_bak = dir.join("profiles_v0.json.v0.bak");
+        assert!(v0_bak.is_file());
+        assert_eq!(fs::read(&v0_bak).expect("read v0 bak"), v0_bytes);
+
+        // 3. Invalid JSON quarantined to *.corrupt.*.bak.
+        let bad_path = dir.join("profiles_bad.json");
+        fs::write(&bad_path, "{broken json").expect("write bad profiles");
+        let (_, bad_warn) = ProfileStore::load_or_quarantine(&bad_path);
+        assert!(bad_warn.is_some());
+        assert!(!bad_path.exists());
+        let files: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files
+                .iter()
+                .any(|n| n.starts_with("profiles_bad.json.corrupt.") && n.ends_with(".bak")),
+            "expected corrupt quarantine backup: {files:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

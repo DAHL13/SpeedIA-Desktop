@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use speedia_core::models::{MAX_MODEL_FOLDERS, MAX_MODEL_PATH_LEN};
 use speedia_core::restore::ProcessPriority;
 use speedia_core::{
-    quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
+    CoreError, StateFileSchemaStatus, backup_legacy_schema_file, ensure_writable_schema,
+    format_newer_schema_notice, inspect_state_file_schema, quarantine_corrupt_file,
+    read_bounded_utf8_file, validate_schema, write_atomic_unique,
 };
 
 use crate::EngineError;
@@ -208,33 +210,77 @@ pub fn load_settings(paths: &SpeediaPaths) -> Result<EngineSettings, EngineError
     Ok(settings)
 }
 
-/// Loads [`EngineSettings`], or quarantines a corrupt `engine.json` to `engine.json.corrupt.*.bak`
+/// Loads [`EngineSettings`], preserving newer-schema files untouched (D18), backing up
+/// older-schema files to `.vN.bak`, or quarantining corrupt `engine.json` to `engine.json.corrupt.*.bak`
 /// with a visible warning message instead of silently discarding user preferences.
 pub fn load_settings_or_quarantine(paths: &SpeediaPaths) -> (EngineSettings, Option<String>) {
-    match load_settings(paths) {
-        Ok(settings) => (settings, None),
-        Err(err) => {
-            let path = paths.engine_settings_path();
-            let warning = match quarantine_corrupt_file(&path) {
+    let path = paths.engine_settings_path();
+    match inspect_state_file_schema(&path, MAX_ENGINE_SETTINGS_BYTES, "engine_settings", 1, None) {
+        StateFileSchemaStatus::Newer { found_schema, .. } => {
+            let warning =
+                format_newer_schema_notice("engine.json", &found_schema, ENGINE_SETTINGS_SCHEMA_V1);
+            tracing::warn!("{warning}");
+            (EngineSettings::default(), Some(warning))
+        }
+        StateFileSchemaStatus::Older {
+            found_schema,
+            found_version,
+            ..
+        } => {
+            let warning = match backup_legacy_schema_file(&path, found_version) {
                 Some(bak) => format!(
-                    "engine.json was unreadable or invalid ({err}); backed up to '{}' and restored defaults.",
+                    "engine.json uses legacy schema '{found_schema}'; backed up legacy file to '{}' and restored defaults.",
                     bak.display()
                 ),
                 None => format!(
-                    "engine.json was unreadable or invalid ({err}); using default engine settings."
+                    "engine.json uses legacy schema '{found_schema}'; using default engine settings."
                 ),
             };
             tracing::warn!("{warning}");
             (EngineSettings::default(), Some(warning))
         }
+        StateFileSchemaStatus::Missing
+        | StateFileSchemaStatus::Current
+        | StateFileSchemaStatus::CorruptOrInvalid => match load_settings(paths) {
+            Ok(settings) => (settings, None),
+            Err(err) => {
+                let warning = match quarantine_corrupt_file(&path) {
+                    Some(bak) => format!(
+                        "engine.json was unreadable or invalid ({err}); backed up to '{}' and restored defaults.",
+                        bak.display()
+                    ),
+                    None => format!(
+                        "engine.json was unreadable or invalid ({err}); using default engine settings."
+                    ),
+                };
+                tracing::warn!("{warning}");
+                (EngineSettings::default(), Some(warning))
+            }
+        },
     }
 }
 
-/// Validates and atomically saves [`EngineSettings`] to `<config_dir>/engine.json`.
+/// Validates and atomically saves [`EngineSettings`] to `<config_dir>/engine.json`,
+/// refusing to overwrite newer-schema files (D18).
 pub fn save_settings(paths: &SpeediaPaths, settings: &EngineSettings) -> Result<(), EngineError> {
     settings.validate()?;
     paths.ensure_dirs()?;
     let path = paths.engine_settings_path();
+    if let Err(err) = ensure_writable_schema(&path, MAX_ENGINE_SETTINGS_BYTES, "engine_settings", 1)
+    {
+        return Err(match err {
+            CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            } => EngineError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            },
+            other => EngineError::Runtime(other.to_string()),
+        });
+    }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|err| EngineError::Runtime(format!("failed to serialize settings: {err}")))?;
     write_atomic_unique(&path, json.as_bytes()).map_err(|err| {
@@ -792,6 +838,68 @@ mod tests {
                 .expect("worker thread panicked")
                 .expect("atomic save_settings/load_settings must not fail or truncate");
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e6_01_newer_schema_engine_settings_stays_untouched_legacy_backed_up_and_corrupt_quarantined()
+    {
+        let root =
+            std::env::temp_dir().join(format!("speedia_e6_01_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        // 1. Newer schema (v99) stays byte-for-byte intact on load and save_settings.
+        let settings_path = paths.engine_settings_path();
+        let v99_bytes = br#"{"schema":"speedia.engine_settings.v99","future_setting":"enabled"}"#;
+        std::fs::write(&settings_path, v99_bytes).expect("write v99 settings");
+        let (loaded, warn) = load_settings_or_quarantine(&paths);
+        assert_eq!(loaded, EngineSettings::default());
+        let warn_msg = warn.expect("expected newer-schema warning");
+        assert!(
+            warn_msg.contains("newer version") && warn_msg.contains("speedia.engine_settings.v99"),
+            "unexpected warning: {warn_msg}"
+        );
+        assert_eq!(
+            std::fs::read(&settings_path).expect("v99 must remain on disk"),
+            v99_bytes
+        );
+        assert!(matches!(
+            save_settings(&paths, &loaded),
+            Err(EngineError::NewerSchema { .. })
+        ));
+        assert_eq!(
+            std::fs::read(&settings_path).expect("v99 must remain after save attempt"),
+            v99_bytes
+        );
+
+        // 2. Older schema (v0) preserved as engine.json.v0.bak.
+        let v0_bytes = br#"{"schema":"speedia.engine_settings.v0","port":9999}"#;
+        std::fs::write(&settings_path, v0_bytes).expect("write v0 settings");
+        let (_, v0_warn) = load_settings_or_quarantine(&paths);
+        assert!(v0_warn.is_some());
+        let v0_bak = paths.config_dir.join("engine.json.v0.bak");
+        assert!(v0_bak.is_file());
+        assert_eq!(std::fs::read(&v0_bak).expect("read v0 bak"), v0_bytes);
+
+        // 3. Invalid JSON quarantined to engine.json.corrupt.*.bak.
+        std::fs::write(&settings_path, "{broken settings").expect("write bad settings");
+        let (_, bad_warn) = load_settings_or_quarantine(&paths);
+        assert!(bad_warn.is_some());
+        assert!(!settings_path.exists());
+        let files: Vec<String> = std::fs::read_dir(&paths.config_dir)
+            .expect("read config dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files
+                .iter()
+                .any(|n| n.starts_with("engine.json.corrupt.") && n.ends_with(".bak")),
+            "expected corrupt quarantine backup: {files:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

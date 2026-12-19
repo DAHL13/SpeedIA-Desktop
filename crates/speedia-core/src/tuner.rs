@@ -28,8 +28,9 @@ use crate::profile::{
 };
 use crate::restore::{ProcessPriority, now_unix_ms};
 use crate::{
-    CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
-    write_atomic_unique,
+    CoreError, OptimizationGoal, StateFileSchemaStatus, backup_legacy_schema_file,
+    ensure_writable_schema, format_newer_schema_notice, inspect_state_file_schema,
+    quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
 };
 
 /// Maximum size permitted when loading `bench_cache.json` (8 MiB).
@@ -1148,41 +1149,65 @@ impl BenchCacheStore {
         Ok(store)
     }
 
-    /// Loads `bench_cache.json`, invalidating legacy v1 caches with an upgrade notice and
-    /// quarantining corrupt files to `.corrupt.*.bak` with a warning.
+    /// Loads `bench_cache.json`, preserving newer-schema files untouched (D18), backing up
+    /// older-schema caches to `.vN.bak` with an upgrade notice, and quarantining corrupt files
+    /// to `.corrupt.*.bak` with a warning.
     pub fn load_or_quarantine(path: &Path) -> (Self, Option<String>) {
-        if let Some(legacy_count) = detect_legacy_v1_schema_file(
+        match inspect_state_file_schema(
             path,
             MAX_BENCH_CACHE_BYTES,
-            BENCH_CACHE_SCHEMA_V1,
+            "bench_cache",
+            2,
             Some("entries"),
         ) {
-            return (
+            StateFileSchemaStatus::Newer { found_schema, .. } => (
                 Self::new(),
-                Some(format!(
-                    "bench_cache.json uses legacy schema '{BENCH_CACHE_SCHEMA_V1}' without llama.cpp defaults baseline; invalidated {legacy_count} old entry(ies) and started a clean '{BENCH_CACHE_SCHEMA_V2}' cache."
+                Some(format_newer_schema_notice(
+                    "bench_cache.json",
+                    &found_schema,
+                    BENCH_CACHE_SCHEMA_V2,
                 )),
-            );
-        }
-        match Self::load_from_path(path) {
-            Ok(store) => (store, None),
-            Err(err) => {
-                let warning = match quarantine_corrupt_file(path) {
-                    Some(bak) => format!(
-                        "bench_cache.json was unreadable or invalid ({err}); backed up to '{}' and started a clean cache.",
-                        bak.display()
-                    ),
-                    None => format!(
-                        "bench_cache.json was unreadable or invalid ({err}); starting a clean cache."
-                    ),
+            ),
+            StateFileSchemaStatus::Older {
+                found_schema,
+                found_version,
+                item_count,
+            } => {
+                let legacy_count = item_count.unwrap_or(1);
+                let backup_note = match backup_legacy_schema_file(path, found_version) {
+                    Some(bak) => format!(" Backed up legacy file to '{}'.", bak.display()),
+                    None => String::new(),
                 };
-                (Self::new(), Some(warning))
+                (
+                    Self::new(),
+                    Some(format!(
+                        "bench_cache.json uses legacy schema '{found_schema}' without llama.cpp defaults baseline; invalidated {legacy_count} old entry(ies) and started a clean '{BENCH_CACHE_SCHEMA_V2}' cache.{backup_note}"
+                    )),
+                )
             }
+            StateFileSchemaStatus::Missing
+            | StateFileSchemaStatus::Current
+            | StateFileSchemaStatus::CorruptOrInvalid => match Self::load_from_path(path) {
+                Ok(store) => (store, None),
+                Err(err) => {
+                    let warning = match quarantine_corrupt_file(path) {
+                        Some(bak) => format!(
+                            "bench_cache.json was unreadable or invalid ({err}); backed up to '{}' and started a clean cache.",
+                            bak.display()
+                        ),
+                        None => format!(
+                            "bench_cache.json was unreadable or invalid ({err}); starting a clean cache."
+                        ),
+                    };
+                    (Self::new(), Some(warning))
+                }
+            },
         }
     }
 
-    /// Atomically persists `bench_cache.json` to `path`.
+    /// Atomically persists `bench_cache.json` to `path`, refusing to overwrite newer-schema files (D18).
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        ensure_writable_schema(path, MAX_BENCH_CACHE_BYTES, "bench_cache", 2)?;
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
         write_atomic_unique(path, payload.as_bytes())
@@ -1465,48 +1490,70 @@ impl TunerCheckpoint {
         Ok(Some(cp))
     }
 
-    /// Loads `tuner_checkpoint.json`, ignoring legacy v1 checkpoints with an upgrade notice
-    /// and quarantining corrupt files to `.corrupt.*.bak`.
+    /// Loads `tuner_checkpoint.json`, preserving newer-schema files untouched (D18), backing up
+    /// older-schema checkpoints to `.vN.bak` with an upgrade notice, and quarantining corrupt files
+    /// to `.corrupt.*.bak`.
     pub fn load_or_quarantine(path: &Path) -> (Option<Self>, Option<String>) {
-        if detect_legacy_v1_schema_file(
+        match inspect_state_file_schema(
             path,
             MAX_TUNER_CHECKPOINT_BYTES,
-            TUNER_CHECKPOINT_SCHEMA_V1,
+            "tuner_checkpoint",
+            2,
             None,
-        )
-        .is_some()
-        {
-            return (
+        ) {
+            StateFileSchemaStatus::Newer { found_schema, .. } => (
                 None,
-                Some(format!(
-                    "tuner_checkpoint.json uses legacy schema '{TUNER_CHECKPOINT_SCHEMA_V1}' without llama.cpp defaults baseline; ignored so a fresh run can measure llama.cpp defaults."
+                Some(format_newer_schema_notice(
+                    "tuner_checkpoint.json",
+                    &found_schema,
+                    TUNER_CHECKPOINT_SCHEMA_V2,
                 )),
-            );
-        }
-        match Self::load_from_path(path) {
-            Ok(cp) => (cp, None),
-            Err(err) => {
-                let warning = match quarantine_corrupt_file(path) {
-                    Some(bak) => format!(
-                        "tuner_checkpoint.json was unreadable or invalid ({err}); backed up to '{}'.",
-                        bak.display()
-                    ),
-                    None => format!("tuner_checkpoint.json was unreadable or invalid ({err})."),
+            ),
+            StateFileSchemaStatus::Older {
+                found_schema,
+                found_version,
+                ..
+            } => {
+                let backup_note = match backup_legacy_schema_file(path, found_version) {
+                    Some(bak) => format!(" Backed up legacy file to '{}'.", bak.display()),
+                    None => String::new(),
                 };
-                (None, Some(warning))
+                (
+                    None,
+                    Some(format!(
+                        "tuner_checkpoint.json uses legacy schema '{found_schema}' without llama.cpp defaults baseline; ignored so a fresh run can measure llama.cpp defaults.{backup_note}"
+                    )),
+                )
             }
+            StateFileSchemaStatus::Missing
+            | StateFileSchemaStatus::Current
+            | StateFileSchemaStatus::CorruptOrInvalid => match Self::load_from_path(path) {
+                Ok(cp) => (cp, None),
+                Err(err) => {
+                    let warning = match quarantine_corrupt_file(path) {
+                        Some(bak) => format!(
+                            "tuner_checkpoint.json was unreadable or invalid ({err}); backed up to '{}'.",
+                            bak.display()
+                        ),
+                        None => format!("tuner_checkpoint.json was unreadable or invalid ({err})."),
+                    };
+                    (None, Some(warning))
+                }
+            },
         }
     }
 
-    /// Atomically persists the checkpoint to `path`.
+    /// Atomically persists the checkpoint to `path`, refusing to overwrite newer-schema files (D18).
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        ensure_writable_schema(path, MAX_TUNER_CHECKPOINT_BYTES, "tuner_checkpoint", 2)?;
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
         write_atomic_unique(path, payload.as_bytes())
     }
 
-    /// Removes the checkpoint file if it exists.
+    /// Removes the checkpoint file if it exists, refusing to delete newer-schema files (D18).
     pub fn remove_file(path: &Path) -> Result<(), CoreError> {
+        ensure_writable_schema(path, MAX_TUNER_CHECKPOINT_BYTES, "tuner_checkpoint", 2)?;
         if path.is_file() {
             fs::remove_file(path)?;
         }
@@ -1977,10 +2024,17 @@ where
         if let Some(path) = input.checkpoint_path.as_deref()
             && let Err(err) = with_optional_io_lock(bench_io_lock, || cp.save_to_path(path))
         {
-            let msg = format!(
-                "Failed to persist tuner checkpoint '{}': {err}",
-                path.display()
-            );
+            let msg = match err {
+                CoreError::NewerSchema {
+                    file_name,
+                    expected,
+                    found,
+                } => format_newer_schema_notice(&file_name, &found, &expected),
+                other => format!(
+                    "Failed to persist tuner checkpoint '{}': {other}",
+                    path.display()
+                ),
+            };
             if !cp.warnings.iter().any(|w| w == &msg) {
                 cp.warnings.push(msg);
             }
@@ -3656,7 +3710,9 @@ where
     if let Some(cache_path) = input.cache_path.as_deref() {
         with_optional_io_lock(bench_io_lock, || -> Result<(), CoreError> {
             let (mut store, quarantine_warn) = BenchCacheStore::load_or_quarantine(cache_path);
-            if let Some(warn) = quarantine_warn {
+            if let Some(warn) = quarantine_warn
+                && !report.warnings.iter().any(|w| w == &warn)
+            {
                 report.warnings.push(warn);
             }
             let mut to_store = report.clone();
@@ -3664,7 +3720,22 @@ where
             let saved = store.upsert(cache_key, to_store);
             report.saved_to_cache = saved;
             if saved {
-                store.save_to_path(cache_path)
+                match store.save_to_path(cache_path) {
+                    Ok(()) => Ok(()),
+                    Err(CoreError::NewerSchema {
+                        file_name,
+                        expected,
+                        found,
+                    }) => {
+                        report.saved_to_cache = false;
+                        let notice = format_newer_schema_notice(&file_name, &found, &expected);
+                        if !report.warnings.iter().any(|w| w == &notice) {
+                            report.warnings.push(notice);
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             } else {
                 report.warnings.push(
                     "Kept existing complete bench cache entry instead of overwriting it with this partial result."
@@ -4245,27 +4316,6 @@ pub fn is_llama_defaults_config(cfg: &EngineConfig) -> bool {
         && !cfg.cpu_moe
         && cfg.n_cpu_moe.is_none()
         && cfg.override_tensors.is_empty()
-}
-
-fn detect_legacy_v1_schema_file(
-    path: &Path,
-    max_bytes: u64,
-    legacy_schema: &str,
-    count_array_field: Option<&str>,
-) -> Option<usize> {
-    if !path.is_file() {
-        return None;
-    }
-    let raw = read_bounded_utf8_file(path, max_bytes).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    if parsed.get("schema").and_then(serde_json::Value::as_str) != Some(legacy_schema) {
-        return None;
-    }
-    let count = count_array_field
-        .and_then(|field| parsed.get(field))
-        .and_then(serde_json::Value::as_array)
-        .map_or(1, Vec::len);
-    Some(count)
 }
 
 fn validate_tuner_report(report: &TunerReport) -> Result<(), CoreError> {
@@ -7213,5 +7263,113 @@ usage: llama-bench.exe [options]
             !rep_gpu.trials.iter().any(|t| t.config.no_op_offload),
             "must NOT probe --no-op-offload when -ngl 0 did not win"
         );
+    }
+
+    #[test]
+    fn e6_01_newer_schema_bench_cache_and_checkpoint_stay_untouched_and_legacy_preserved() {
+        let dir = std::env::temp_dir().join(format!("speedia_e6_01_tuner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // 1. Newer schema (v99) with unknown future fields must stay byte-for-byte intact on load & save.
+        let cache_v99_path = dir.join("bench_cache_v99.json");
+        let cache_v99_bytes =
+            br#"{"schema":"speedia.bench_cache.v99","future_only":{"k":123},"entries":["opaque"]}"#;
+        fs::write(&cache_v99_path, cache_v99_bytes).expect("write v99 cache");
+
+        let (loaded, warn) = BenchCacheStore::load_or_quarantine(&cache_v99_path);
+        assert!(loaded.entries.is_empty());
+        let warn_msg = warn.expect("expected newer schema warning for bench_cache v99");
+        assert!(
+            warn_msg.contains("newer version") && warn_msg.contains("speedia.bench_cache.v99"),
+            "unexpected newer-schema warning: {warn_msg}"
+        );
+        assert_eq!(
+            fs::read(&cache_v99_path).expect("v99 cache must remain on disk"),
+            cache_v99_bytes,
+            "v99 bench_cache.json must remain byte-for-byte intact after load"
+        );
+        assert!(
+            loaded.save_to_path(&cache_v99_path).is_err(),
+            "save_to_path must refuse to overwrite a newer-schema bench_cache.json"
+        );
+        assert_eq!(
+            fs::read(&cache_v99_path).expect("v99 cache must remain after save attempt"),
+            cache_v99_bytes,
+            "v99 bench_cache.json must remain byte-for-byte intact after save attempt"
+        );
+
+        // 2. Older schema (v1) must be preserved as *.v1.bak instead of destroyed on next write.
+        let cache_v1_path = dir.join("bench_cache_v1.json");
+        let cache_v1_bytes = br#"{"schema":"speedia.bench_cache.v1","entries":[{"id":"old"}]}"#;
+        fs::write(&cache_v1_path, cache_v1_bytes).expect("write v1 cache");
+        let (v1_loaded, v1_warn) = BenchCacheStore::load_or_quarantine(&cache_v1_path);
+        assert!(v1_loaded.entries.is_empty());
+        assert!(v1_warn.is_some());
+        let v1_bak = dir.join("bench_cache_v1.json.v1.bak");
+        assert!(
+            v1_bak.is_file(),
+            "legacy v1 cache must be backed up to *.v1.bak"
+        );
+        assert_eq!(fs::read(&v1_bak).expect("read v1 bak"), cache_v1_bytes);
+
+        // 3. Invalid JSON must still be quarantined to *.corrupt.*.bak.
+        let cache_bad_path = dir.join("bench_cache_bad.json");
+        fs::write(&cache_bad_path, "{ not valid json").expect("write bad cache");
+        let (_, bad_warn) = BenchCacheStore::load_or_quarantine(&cache_bad_path);
+        assert!(bad_warn.is_some());
+        assert!(!cache_bad_path.exists());
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.starts_with("bench_cache_bad.json.corrupt.") && n.ends_with(".bak")),
+            "corrupt bench_cache must be quarantined: {entries:?}"
+        );
+
+        // 4. Newer schema checkpoint (v99) stays untouched on load, save, AND remove_file.
+        let cp_v99_path = dir.join("tuner_checkpoint_v99.json");
+        let cp_v99_bytes = br#"{"schema":"speedia.tuner_checkpoint.v99","future":true}"#;
+        fs::write(&cp_v99_path, cp_v99_bytes).expect("write v99 cp");
+        let (cp_loaded, cp_warn) = TunerCheckpoint::load_or_quarantine(&cp_v99_path);
+        assert!(cp_loaded.is_none());
+        let cp_warn_msg = cp_warn.expect("expected newer schema warning for checkpoint v99");
+        assert!(
+            cp_warn_msg.contains("newer version")
+                && cp_warn_msg.contains("speedia.tuner_checkpoint.v99"),
+            "unexpected checkpoint newer-schema warning: {cp_warn_msg}"
+        );
+        assert_eq!(
+            fs::read(&cp_v99_path).expect("v99 cp must stay on disk"),
+            cp_v99_bytes
+        );
+        assert!(
+            TunerCheckpoint::remove_file(&cp_v99_path).is_err(),
+            "remove_file must refuse to delete a newer-schema checkpoint"
+        );
+        assert_eq!(
+            fs::read(&cp_v99_path).expect("v99 cp must remain after remove attempt"),
+            cp_v99_bytes
+        );
+
+        // 5. Legacy v1 checkpoint preserved as *.v1.bak.
+        let cp_v1_path = dir.join("tuner_checkpoint_v1.json");
+        let cp_v1_bytes = br#"{"schema":"speedia.tuner_checkpoint.v1"}"#;
+        fs::write(&cp_v1_path, cp_v1_bytes).expect("write v1 cp");
+        let (cp_v1, cp_v1_warn) = TunerCheckpoint::load_or_quarantine(&cp_v1_path);
+        assert!(cp_v1.is_none());
+        assert!(cp_v1_warn.is_some());
+        let cp_v1_bak = dir.join("tuner_checkpoint_v1.json.v1.bak");
+        assert!(
+            cp_v1_bak.is_file(),
+            "legacy v1 checkpoint must be backed up to *.v1.bak"
+        );
+        assert_eq!(fs::read(&cp_v1_bak).expect("read cp v1 bak"), cp_v1_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

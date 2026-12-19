@@ -22,8 +22,9 @@ use crate::planner::{FitStatus, PlanRequest, plan_memory};
 use crate::restore::now_unix_ms;
 use crate::tuner::{BenchCacheKey, BenchCacheStore};
 use crate::{
-    CoreError, OptimizationGoal, quarantine_corrupt_file, read_bounded_utf8_file, validate_schema,
-    write_atomic_unique,
+    CoreError, OptimizationGoal, StateFileSchemaStatus, backup_legacy_schema_file,
+    ensure_writable_schema, format_newer_schema_notice, inspect_state_file_schema,
+    quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
 };
 
 /// Versioned schema identifier for persisted [`ModelScanCacheStore`] (`model_scan_cache.json`).
@@ -319,27 +320,64 @@ impl ModelScanCacheStore {
         Ok(store)
     }
 
-    /// Loads `model_scan_cache.json`, quarantining corrupt files to `.corrupt.*.bak`.
+    /// Loads `model_scan_cache.json`, preserving newer-schema files untouched (D18), backing up
+    /// older-schema caches to `.vN.bak`, and quarantining corrupt files to `.corrupt.*.bak`.
     pub fn load_or_quarantine(path: &Path) -> (Self, Option<String>) {
-        match Self::load_from_path(path) {
-            Ok(store) => (store, None),
-            Err(err) => {
-                let warning = match quarantine_corrupt_file(path) {
-                    Some(bak) => format!(
-                        "model_scan_cache.json was unreadable or invalid ({err}); backed up to '{}' and started a clean scan cache.",
-                        bak.display()
-                    ),
-                    None => format!(
-                        "model_scan_cache.json was unreadable or invalid ({err}); starting a clean scan cache."
-                    ),
+        match inspect_state_file_schema(
+            path,
+            MAX_SCAN_CACHE_BYTES,
+            "model_scan_cache",
+            1,
+            Some("entries"),
+        ) {
+            StateFileSchemaStatus::Newer { found_schema, .. } => (
+                Self::new(),
+                Some(format_newer_schema_notice(
+                    "model_scan_cache.json",
+                    &found_schema,
+                    MODEL_SCAN_CACHE_SCHEMA_V1,
+                )),
+            ),
+            StateFileSchemaStatus::Older {
+                found_schema,
+                found_version,
+                item_count,
+            } => {
+                let legacy_count = item_count.unwrap_or(0);
+                let backup_note = match backup_legacy_schema_file(path, found_version) {
+                    Some(bak) => format!(" Backed up legacy file to '{}'.", bak.display()),
+                    None => String::new(),
                 };
-                (Self::new(), Some(warning))
+                (
+                    Self::new(),
+                    Some(format!(
+                        "model_scan_cache.json uses legacy schema '{found_schema}'; invalidated {legacy_count} old entry(ies) and started a clean '{MODEL_SCAN_CACHE_SCHEMA_V1}' cache.{backup_note}"
+                    )),
+                )
             }
+            StateFileSchemaStatus::Missing
+            | StateFileSchemaStatus::Current
+            | StateFileSchemaStatus::CorruptOrInvalid => match Self::load_from_path(path) {
+                Ok(store) => (store, None),
+                Err(err) => {
+                    let warning = match quarantine_corrupt_file(path) {
+                        Some(bak) => format!(
+                            "model_scan_cache.json was unreadable or invalid ({err}); backed up to '{}' and started a clean scan cache.",
+                            bak.display()
+                        ),
+                        None => format!(
+                            "model_scan_cache.json was unreadable or invalid ({err}); starting a clean scan cache."
+                        ),
+                    };
+                    (Self::new(), Some(warning))
+                }
+            },
         }
     }
 
-    /// Atomically persists `model_scan_cache.json` to `path`.
+    /// Atomically persists `model_scan_cache.json` to `path`, refusing to overwrite newer-schema files (D18).
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreError> {
+        ensure_writable_schema(path, MAX_SCAN_CACHE_BYTES, "model_scan_cache", 1)?;
         self.validate()?;
         let payload = serde_json::to_string_pretty(self)?;
         write_atomic_unique(path, payload.as_bytes())
@@ -1705,5 +1743,65 @@ mod tests {
         assert!(result.models.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e6_01_newer_schema_scan_cache_stays_untouched_legacy_backed_up_and_corrupt_quarantined() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_e6_01_scan_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        // 1. Newer schema (v99) stays byte-for-byte intact on load and save attempt.
+        let v99_path = dir.join("model_scan_cache_v99.json");
+        let v99_bytes = br#"{"schema":"speedia.model_scan_cache.v99","future_field":[1,2,3]}"#;
+        fs::write(&v99_path, v99_bytes).expect("write v99 scan cache");
+        let (store, warn) = ModelScanCacheStore::load_or_quarantine(&v99_path);
+        assert!(store.entries.is_empty());
+        let warn_msg = warn.expect("expected newer-schema warning");
+        assert!(
+            warn_msg.contains("newer version") && warn_msg.contains("speedia.model_scan_cache.v99"),
+            "unexpected warning: {warn_msg}"
+        );
+        assert_eq!(fs::read(&v99_path).expect("read v99"), v99_bytes);
+        assert!(matches!(
+            store.save_to_path(&v99_path),
+            Err(CoreError::NewerSchema { .. })
+        ));
+        assert_eq!(
+            fs::read(&v99_path).expect("read v99 after save attempt"),
+            v99_bytes
+        );
+
+        // 2. Older schema (v0) preserved as *.v0.bak.
+        let v0_path = dir.join("model_scan_cache_v0.json");
+        let v0_bytes = br#"{"schema":"speedia.model_scan_cache.v0","entries":[{}]}"#;
+        fs::write(&v0_path, v0_bytes).expect("write v0 scan cache");
+        let (v0_store, v0_warn) = ModelScanCacheStore::load_or_quarantine(&v0_path);
+        assert!(v0_store.entries.is_empty());
+        assert!(v0_warn.is_some());
+        let v0_bak = dir.join("model_scan_cache_v0.json.v0.bak");
+        assert!(v0_bak.is_file());
+        assert_eq!(fs::read(&v0_bak).expect("read v0 bak"), v0_bytes);
+
+        // 3. Invalid JSON quarantined to *.corrupt.*.bak.
+        let bad_path = dir.join("model_scan_cache_bad.json");
+        fs::write(&bad_path, "{broken json").expect("write bad scan cache");
+        let (_, bad_warn) = ModelScanCacheStore::load_or_quarantine(&bad_path);
+        assert!(bad_warn.is_some());
+        assert!(!bad_path.exists());
+        let files: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            files
+                .iter()
+                .any(|n| n.starts_with("model_scan_cache_bad.json.corrupt.") && n.ends_with(".bak")),
+            "expected corrupt quarantine backup: {files:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

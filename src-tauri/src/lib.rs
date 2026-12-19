@@ -16,30 +16,34 @@ use speedia_core::engine_config::{
 use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::HardwareFingerprint;
 use speedia_core::models::{
-    MAX_MODEL_FOLDERS, MAX_MODEL_PATH_LEN, ModelScanCacheStore, ModelScanOptions, ModelScanResult,
-    is_symlink_or_junction, scan_model_folders, validate_local_scan_path,
+    MAX_MODEL_FOLDERS, MAX_MODEL_PATH_LEN, MAX_SCAN_CACHE_BYTES, ModelScanCacheStore,
+    ModelScanOptions, ModelScanResult, is_symlink_or_junction, scan_model_folders,
+    validate_local_scan_path,
 };
 use speedia_core::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
 use speedia_core::profile::{
-    BUILTIN_PROFILE_LIGHTWEIGHT_ID, PROFILE_SCHEMA_V1, Profile, ProfileStore, ResolvedProfile,
-    builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id,
+    BUILTIN_PROFILE_LIGHTWEIGHT_ID, MAX_PROFILE_STORE_BYTES, PROFILE_SCHEMA_V1, Profile,
+    ProfileStore, ResolvedProfile, builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id,
 };
 use speedia_core::restore::{
     ProcessPriority, SafetyWarning, SafetyWarningCode, SystemTuningOptions, now_unix_ms,
 };
 use speedia_core::tuner::{
-    BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS,
-    MIN_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions, TunerOutcome, TunerProgressEvent,
-    TunerReport,
+    BenchCacheKey, BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, MAX_BENCH_CACHE_BYTES,
+    MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS, TunerCheckpoint, TunerOptions, TunerOutcome,
+    TunerProgressEvent, TunerReport,
 };
-use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
+use speedia_core::{
+    APP_NAME, APP_VERSION, CoreError, OptimizationGoal, format_newer_schema_notice,
+    is_newer_schema_file,
+};
 use speedia_engine::{
     AutoRestartConfig, BenchBinaryProbe, BenchCacheIdentity, BenchCacheQuery,
     BuiltinProfileResolutionRequest, DiscoveredEngine, EngineError, EngineManager,
     EngineProbeResult, EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry,
-    LifecycleOptions, LogSnapshot, PartialCacheNotice, ReleaseAssetOption, ReleaseCatalog,
-    SpeediaPaths, TargetArch, TargetOs, TelemetrySampler, TelemetrySnapshot,
-    accept_installed_engine, discover_engines, discover_llama_binary,
+    LifecycleOptions, LogSnapshot, MAX_ENGINE_SETTINGS_BYTES, PartialCacheNotice,
+    ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler,
+    TelemetrySnapshot, accept_installed_engine, discover_engines, discover_llama_binary,
     discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
     find_cached_tuner_report_for_paths, is_engine_status_active, load_settings_or_quarantine,
     probe_engine_devices, probe_engine_devices_for_paths, probe_llama_bench_approved,
@@ -87,6 +91,10 @@ pub struct AppEngineState {
     pub quarantine_notices: Arc<Mutex<Vec<String>>>,
     pub app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     bench_probe_cache: Arc<Mutex<Option<CachedBenchProbe>>>,
+    in_memory_settings: Arc<Mutex<Option<EngineSettings>>>,
+    in_memory_profiles: Arc<Mutex<Option<ProfileStore>>>,
+    in_memory_bench_cache: Arc<Mutex<Option<BenchCacheStore>>>,
+    in_memory_scan_cache: Arc<Mutex<Option<ModelScanCacheStore>>>,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -114,7 +122,18 @@ impl AppEngineState {
         platform: Arc<dyn Platform>,
         dir_warnings: Vec<String>,
     ) -> Self {
+        let settings_is_newer = is_newer_schema_file(
+            &paths.engine_settings_path(),
+            MAX_ENGINE_SETTINGS_BYTES,
+            "engine_settings",
+            1,
+        );
         let (settings, settings_warning) = load_settings_or_quarantine(&paths);
+        let initial_in_memory_settings = if settings_is_newer {
+            Some(settings.clone())
+        } else {
+            None
+        };
         let system_guard = Arc::new(SystemGuard::new(
             paths.restore_journal_path(),
             Arc::clone(&platform),
@@ -161,6 +180,10 @@ impl AppEngineState {
             quarantine_notices: Arc::new(Mutex::new(settings_warning.into_iter().collect())),
             app_handle: Arc::new(Mutex::new(None)),
             bench_probe_cache: Arc::new(Mutex::new(None)),
+            in_memory_settings: Arc::new(Mutex::new(initial_in_memory_settings)),
+            in_memory_profiles: Arc::new(Mutex::new(None)),
+            in_memory_bench_cache: Arc::new(Mutex::new(None)),
+            in_memory_scan_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -189,15 +212,61 @@ impl AppEngineState {
     }
 
     fn load_settings_checked(&self) -> EngineSettings {
+        if let Some(mem) = lock_unpoisoned(&self.in_memory_settings).clone() {
+            return mem;
+        }
+        let is_newer = is_newer_schema_file(
+            &self.paths.engine_settings_path(),
+            MAX_ENGINE_SETTINGS_BYTES,
+            "engine_settings",
+            1,
+        );
         let (settings, warning) = load_settings_or_quarantine(&self.paths);
+        if is_newer {
+            *lock_unpoisoned(&self.in_memory_settings) = Some(settings.clone());
+        }
         if let Some(msg) = warning {
             self.record_quarantine_notice(msg);
         }
         settings
     }
 
+    fn save_settings_checked(&self, settings: &EngineSettings) -> Result<(), String> {
+        settings.validate().map_err(|err| err.to_string())?;
+        match save_settings(&self.paths, settings) {
+            Ok(()) => {
+                *lock_unpoisoned(&self.in_memory_settings) = None;
+                Ok(())
+            }
+            Err(EngineError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            }) => {
+                *lock_unpoisoned(&self.in_memory_settings) = Some(settings.clone());
+                self.record_quarantine_notice(format_newer_schema_notice(
+                    &file_name, &found, &expected,
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     fn load_profiles_checked(&self) -> ProfileStore {
+        if let Some(mem) = lock_unpoisoned(&self.in_memory_profiles).clone() {
+            return mem;
+        }
+        let is_newer = is_newer_schema_file(
+            &self.paths.profiles_path(),
+            MAX_PROFILE_STORE_BYTES,
+            "profile_store",
+            1,
+        );
         let (store, warning) = ProfileStore::load_or_quarantine(&self.paths.profiles_path());
+        if is_newer {
+            *lock_unpoisoned(&self.in_memory_profiles) = Some(store.clone());
+        }
         if let Some((_, msg)) = warning {
             tracing::warn!("{msg}");
             self.record_quarantine_notice(msg);
@@ -205,13 +274,69 @@ impl AppEngineState {
         store
     }
 
+    fn save_profiles_checked(&self, store: &ProfileStore) -> Result<(), String> {
+        store.validate().map_err(|err| err.to_string())?;
+        match store.save_to_path(&self.paths.profiles_path()) {
+            Ok(()) => {
+                *lock_unpoisoned(&self.in_memory_profiles) = None;
+                Ok(())
+            }
+            Err(CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            }) => {
+                *lock_unpoisoned(&self.in_memory_profiles) = Some(store.clone());
+                self.record_quarantine_notice(format_newer_schema_notice(
+                    &file_name, &found, &expected,
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     fn load_bench_cache_checked(&self) -> BenchCacheStore {
+        if let Some(mem) = lock_unpoisoned(&self.in_memory_bench_cache).clone() {
+            return mem;
+        }
+        let is_newer = is_newer_schema_file(
+            &self.paths.bench_cache_path(),
+            MAX_BENCH_CACHE_BYTES,
+            "bench_cache",
+            2,
+        );
         let (store, warning) = BenchCacheStore::load_or_quarantine(&self.paths.bench_cache_path());
+        if is_newer {
+            *lock_unpoisoned(&self.in_memory_bench_cache) = Some(store.clone());
+        }
         if let Some(msg) = warning {
             tracing::warn!("{msg}");
             self.record_quarantine_notice(msg);
         }
         store
+    }
+
+    fn save_bench_cache_checked(&self, store: &BenchCacheStore) -> Result<(), String> {
+        store.validate().map_err(|err| err.to_string())?;
+        match store.save_to_path(&self.paths.bench_cache_path()) {
+            Ok(()) => {
+                *lock_unpoisoned(&self.in_memory_bench_cache) = None;
+                Ok(())
+            }
+            Err(CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            }) => {
+                *lock_unpoisoned(&self.in_memory_bench_cache) = Some(store.clone());
+                self.record_quarantine_notice(format_newer_schema_notice(
+                    &file_name, &found, &expected,
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     fn load_checkpoint_checked(&self) -> Option<TunerCheckpoint> {
@@ -225,13 +350,47 @@ impl AppEngineState {
     }
 
     fn load_model_scan_cache_checked(&self) -> ModelScanCacheStore {
+        if let Some(mem) = lock_unpoisoned(&self.in_memory_scan_cache).clone() {
+            return mem;
+        }
+        let is_newer = is_newer_schema_file(
+            &self.paths.model_scan_cache_path(),
+            MAX_SCAN_CACHE_BYTES,
+            "model_scan_cache",
+            1,
+        );
         let (store, warning) =
             ModelScanCacheStore::load_or_quarantine(&self.paths.model_scan_cache_path());
+        if is_newer {
+            *lock_unpoisoned(&self.in_memory_scan_cache) = Some(store.clone());
+        }
         if let Some(msg) = warning {
             tracing::warn!("{msg}");
             self.record_quarantine_notice(msg);
         }
         store
+    }
+
+    fn save_model_scan_cache_checked(&self, store: &ModelScanCacheStore) -> Result<(), String> {
+        store.validate().map_err(|err| err.to_string())?;
+        match store.save_to_path(&self.paths.model_scan_cache_path()) {
+            Ok(()) => {
+                *lock_unpoisoned(&self.in_memory_scan_cache) = None;
+                Ok(())
+            }
+            Err(CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            }) => {
+                *lock_unpoisoned(&self.in_memory_scan_cache) = Some(store.clone());
+                self.record_quarantine_notice(format_newer_schema_notice(
+                    &file_name, &found, &expected,
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     /// Probes and caches `llama-bench` metadata keyed by path, file size, and modification time.
@@ -1013,7 +1172,7 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
             return;
         };
         store.active_profile_id = canonical.clone();
-        if let Err(err) = store.save_to_path(&state.paths.profiles_path()) {
+        if let Err(err) = state.save_profiles_checked(&store) {
             tracing::warn!("Failed to persist active profile from tray: {err}");
             return;
         }
@@ -1173,7 +1332,7 @@ async fn select_engine(
             }
         }
         settings.selected_engine_id = trimmed_id;
-        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        temp_state.save_settings_checked(&settings)?;
         let engines = discover_engines(&temp_state.paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
@@ -1215,7 +1374,7 @@ async fn pick_custom_engine_binary(
         let mut settings = temp_state.load_settings_checked();
         settings.custom_binary_path = Some(resolved);
         settings.selected_engine_id = Some("custom:user".to_owned());
-        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        temp_state.save_settings_checked(&settings)?;
         let engines = discover_engines(&temp_state.paths, &settings);
         Ok(Some(EngineListResponse { engines, settings }))
     })
@@ -1235,7 +1394,7 @@ async fn clear_custom_engine_path(
         if settings.selected_engine_id.as_deref() == Some("custom:user") {
             settings.selected_engine_id = None;
         }
-        save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+        temp_state.save_settings_checked(&settings)?;
         let engines = discover_engines(&temp_state.paths, &settings);
         Ok(EngineListResponse { engines, settings })
     })
@@ -1326,7 +1485,7 @@ async fn download_llama_release(
             let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
             let mut settings = temp_state.load_settings_checked();
             settings.selected_engine_id = Some(entry.id.clone());
-            if let Err(err) = save_settings(&temp_state.paths, &settings) {
+            if let Err(err) = temp_state.save_settings_checked(&settings) {
                 tracing::warn!(
                     "Failed to persist selected downloaded engine in engine.json: {err}"
                 );
@@ -1429,7 +1588,7 @@ fn start_engine_blocking(
         if !config.model_path.trim().is_empty() {
             settings.last_model_path = Some(PathBuf::from(&config.model_path));
         }
-        if let Err(err) = save_settings(&state.paths, &settings) {
+        if let Err(err) = state.save_settings_checked(&settings) {
             tracing::warn!("Failed to persist engine settings before launch: {err}");
         }
         settings
@@ -1560,7 +1719,7 @@ async fn update_system_safety_settings(
             settings.switch_power_plan_on_battery = allow_on_battery;
             settings.process_priority = process_priority;
             settings.system_dry_run = dry_run;
-            save_settings(&temp_state.paths, &settings).map_err(|err| err.to_string())?;
+            temp_state.save_settings_checked(&settings)?;
             allow_on_battery
         };
         temp_state.system_guard.set_preferences(
@@ -1689,9 +1848,7 @@ async fn set_active_profile(
             };
 
             store.active_profile_id = canonical.clone();
-            store
-                .save_to_path(&temp_state.paths.profiles_path())
-                .map_err(|err| err.to_string())?;
+            temp_state.save_profiles_checked(&store)?;
             (store, canonical)
         };
         sync_tray_from_state(&temp_state, &store);
@@ -1764,9 +1921,7 @@ async fn save_custom_profile(
                 .upsert_custom(profile)
                 .map_err(|err| err.to_string())?;
             store.active_profile_id = saved_id.clone();
-            store
-                .save_to_path(&temp_state.paths.profiles_path())
-                .map_err(|err| err.to_string())?;
+            temp_state.save_profiles_checked(&store)?;
             (store, saved_id)
         };
         sync_tray_from_state(&temp_state, &store);
@@ -1799,9 +1954,7 @@ async fn delete_custom_profile(
             store
                 .delete_custom(&profile_id)
                 .map_err(|err| err.to_string())?;
-            store
-                .save_to_path(&temp_state.paths.profiles_path())
-                .map_err(|err| err.to_string())?;
+            temp_state.save_profiles_checked(&store)?;
             store
         };
         sync_tray_from_state(&temp_state, &store);
@@ -1899,9 +2052,7 @@ async fn import_profile_json(
                 .import_profile(imported)
                 .map_err(|err| err.to_string())?;
             store.active_profile_id = assigned_id.clone();
-            store
-                .save_to_path(&temp_state.paths.profiles_path())
-                .map_err(|err| err.to_string())?;
+            temp_state.save_profiles_checked(&store)?;
             (store, assigned_id)
         };
         sync_tray_from_state(&temp_state, &store);
@@ -1948,7 +2099,7 @@ async fn launch_with_profile(
                 profile_id.clone()
             };
             store.active_profile_id = canonical.clone();
-            if let Err(err) = store.save_to_path(&temp_state.paths.profiles_path()) {
+            if let Err(err) = temp_state.save_profiles_checked(&store) {
                 tracing::warn!("Failed to persist active profile before launch: {err}");
             }
             (store, canonical)
@@ -2391,7 +2542,7 @@ async fn start_autotune(
                             active
                         };
                         store.active_profile_id = next_id.clone();
-                        if let Err(err) = store.save_to_path(&temp_state.paths.profiles_path()) {
+                        if let Err(err) = temp_state.save_profiles_checked(&store) {
                             tracing::warn!(
                                 "Failed to persist active profile after autotune: {err}"
                             );
@@ -2477,8 +2628,20 @@ fn clear_tuner_checkpoint_for_state(
 ) -> Result<TunerRuntimeSnapshot, String> {
     {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
-        if let Err(err) = TunerCheckpoint::remove_file(&state.paths.tuner_checkpoint_path()) {
-            tracing::warn!("Failed to remove tuner checkpoint: {err}");
+        match TunerCheckpoint::remove_file(&state.paths.tuner_checkpoint_path()) {
+            Ok(()) => {}
+            Err(CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            }) => {
+                state.record_quarantine_notice(format_newer_schema_notice(
+                    &file_name, &found, &expected,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!("Failed to remove tuner checkpoint: {err}");
+            }
         }
     }
     if let Ok(mut guard) = state.tuner.snapshot.lock() {
@@ -2500,10 +2663,9 @@ fn clear_tuner_checkpoint(
 fn clear_bench_cache_for_state(state: &AppEngineState) -> Result<TunerRuntimeSnapshot, String> {
     {
         let _guard = lock_unpoisoned(&state.bench_io_lock);
-        let cache_path = state.paths.bench_cache_path();
         let mut store = state.load_bench_cache_checked();
         store.clear();
-        store.save_to_path(&cache_path).map_err(|e| e.to_string())?;
+        state.save_bench_cache_checked(&store)?;
     }
     if let Ok(mut guard) = state.tuner.snapshot.lock() {
         guard.cached_report_available = false;
@@ -2571,7 +2733,7 @@ pub fn add_model_folder_for_state(
                 ));
             }
             settings.model_folders.push(validated);
-            save_settings(&state.paths, &settings).map_err(|err| err.to_string())?;
+            state.save_settings_checked(&settings)?;
         }
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2600,7 +2762,7 @@ pub fn remove_model_folder_for_state(
             .model_folders
             .retain(|existing| normalize_folder_compare_key(existing) != target_key);
         if settings.model_folders.len() != before {
-            save_settings(&state.paths, &settings).map_err(|err| err.to_string())?;
+            state.save_settings_checked(&settings)?;
         }
     }
     let cancel = Arc::new(AtomicBool::new(false));
@@ -2655,7 +2817,7 @@ pub fn scan_models_for_state(
 
     if !result.cancelled {
         let _guard = lock_unpoisoned(&state.models_io_lock);
-        if let Err(err) = scan_cache.save_to_path(&state.paths.model_scan_cache_path()) {
+        if let Err(err) = state.save_model_scan_cache_checked(&scan_cache) {
             tracing::warn!("Failed to persist model_scan_cache.json: {err}");
         }
     }
@@ -5056,6 +5218,117 @@ fn main() {
 
         // Telemetry sampler must have performed zero polls while panel closed & engine stopped
         assert_eq!(state.telemetry.sample_count(), 0);
+        state.telemetry.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e6_01_newer_schema_state_files_stay_untouched_and_operate_in_memory_with_notices() {
+        let root = std::env::temp_dir().join(format!("speedia_e6_01_tauri_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let engine_v99 = br#"{"schema":"speedia.engine_settings.v99","future":true}"#;
+        let profiles_v99 = br#"{"schema":"speedia.profile_store.v99","future":true}"#;
+        let bench_v99 = br#"{"schema":"speedia.bench_cache.v99","future":true}"#;
+        let cp_v99 = br#"{"schema":"speedia.tuner_checkpoint.v99","future":true}"#;
+        let scan_v99 = br#"{"schema":"speedia.model_scan_cache.v99","future":true}"#;
+
+        std::fs::write(paths.engine_settings_path(), engine_v99).expect("write engine v99");
+        std::fs::write(paths.profiles_path(), profiles_v99).expect("write profiles v99");
+        std::fs::write(paths.bench_cache_path(), bench_v99).expect("write bench v99");
+        std::fs::write(paths.tuner_checkpoint_path(), cp_v99).expect("write cp v99");
+        std::fs::write(paths.model_scan_cache_path(), scan_v99).expect("write scan v99");
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        // Trigger loads & in-memory writes across all five stores.
+        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures");
+        let scan = add_model_folder_for_state(&state, &fixtures_dir)
+            .expect("adding folder must work in memory when engine.json/scan cache are v99");
+        assert_eq!(scan.folders.len(), 1);
+        assert!(scan.models.len() >= 4);
+
+        let catalog = build_profile_catalog_for_state(&state, None, None)
+            .expect("built-in profiles must still load when profiles.json is v99");
+        assert_eq!(catalog.profiles.len(), 3);
+        let mut mem_profiles = state.load_profiles_checked();
+        mem_profiles.active_profile_id =
+            speedia_core::profile::BUILTIN_PROFILE_LIGHTWEIGHT_ID.to_owned();
+        state
+            .save_profiles_checked(&mem_profiles)
+            .expect("in-memory profile save succeeds without overwriting v99");
+        assert_eq!(
+            state.load_profiles_checked().active_profile_id,
+            speedia_core::profile::BUILTIN_PROFILE_LIGHTWEIGHT_ID
+        );
+
+        let _tuner_snap = build_tuner_status_snapshot(&state, None, None);
+        let _ = clear_bench_cache_for_state(&state).expect("in-memory cache clear succeeds");
+        let _ =
+            clear_tuner_checkpoint_for_state(&state).expect("checkpoint clear must not delete v99");
+
+        // All five files on disk MUST remain byte-for-byte intact and unquarantined.
+        assert_eq!(
+            std::fs::read(paths.engine_settings_path()).expect("read engine v99"),
+            engine_v99
+        );
+        assert_eq!(
+            std::fs::read(paths.profiles_path()).expect("read profiles v99"),
+            profiles_v99
+        );
+        assert_eq!(
+            std::fs::read(paths.bench_cache_path()).expect("read bench v99"),
+            bench_v99
+        );
+        assert_eq!(
+            std::fs::read(paths.tuner_checkpoint_path()).expect("read cp v99"),
+            cp_v99
+        );
+        assert_eq!(
+            std::fs::read(paths.model_scan_cache_path()).expect("read scan v99"),
+            scan_v99
+        );
+
+        // Notices were recorded for all five stores.
+        let notices = state.quarantine_notices();
+        for expected_file in [
+            "engine.json",
+            "profiles.json",
+            "bench_cache.json",
+            "tuner_checkpoint.json",
+            "model_scan_cache.json",
+        ] {
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| n.contains(expected_file) && n.contains("newer version")),
+                "expected newer-schema notice for {expected_file}, got: {notices:?}"
+            );
+        }
+
+        // No *.corrupt.*.bak files were created.
+        for dir in [&paths.config_dir, &paths.cache_dir] {
+            let corrupt: Vec<String> = std::fs::read_dir(dir)
+                .expect("read dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".corrupt."))
+                .collect();
+            assert!(
+                corrupt.is_empty(),
+                "must never quarantine newer-schema files in {}: {corrupt:?}",
+                dir.display()
+            );
+        }
+
         state.telemetry.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

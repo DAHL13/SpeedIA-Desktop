@@ -7,6 +7,16 @@ pub enum CoreError {
     #[error("invalid schema: expected '{expected}', found '{found}'")]
     InvalidSchema { expected: String, found: String },
 
+    /// Persisted state file uses a newer schema created by a newer SpeedIA version (Decision D18).
+    #[error(
+        "state file '{file_name}' was created by a newer version of SpeedIA (found schema '{found}', expected '{expected}'); leaving it untouched"
+    )]
+    NewerSchema {
+        file_name: String,
+        expected: String,
+        found: String,
+    },
+
     /// Domain validation failed.
     #[error("validation error: {0}")]
     Validation(String),

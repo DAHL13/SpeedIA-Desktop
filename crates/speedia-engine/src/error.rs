@@ -37,4 +37,14 @@ pub enum EngineError {
     /// Attempted to execute a downloaded binary without explicit user acceptance.
     #[error("downloaded engine '{path}' must be accepted by the user before execution")]
     NotAccepted { path: String },
+
+    /// Persisted state file uses a newer schema created by a newer SpeedIA version (Decision D18).
+    #[error(
+        "state file '{file_name}' was created by a newer version of SpeedIA (found schema '{found}', expected '{expected}'); leaving it untouched"
+    )]
+    NewerSchema {
+        file_name: String,
+        expected: String,
+        found: String,
+    },
 }

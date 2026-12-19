@@ -1243,28 +1243,42 @@ function App() {
         />
       )}
 
-      {quarantineNotices.length > 0 && (
-        <section className="warning-banner" role="alert">
-          <div className="recovery-banner-header">
-            <strong>{t("recovery.quarantineTitle")}</strong>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void handleDismissQuarantine()}
-            >
-              {t("recovery.dismiss")}
-            </button>
-          </div>
-          <p className="recovery-banner-body">
-            {t("recovery.quarantineMessage")}
-          </p>
-          <ul className="warning-list">
-            {quarantineNotices.map((notice, idx) => (
-              <li key={`q-${idx}`}>{sanitizeDisplayText(notice)}</li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {quarantineNotices.length > 0 && (() => {
+        const isNewerNotice = (n: string) =>
+          n.includes("created by a newer version of SpeedIA");
+        const allNewer = quarantineNotices.every(isNewerNotice);
+        const someNewer = quarantineNotices.some(isNewerNotice);
+        const titleKey = allNewer
+          ? "recovery.newerSchemaTitle"
+          : someNewer
+            ? "recovery.stateNoticesTitle"
+            : "recovery.quarantineTitle";
+        const messageKey = allNewer
+          ? "recovery.newerSchemaMessage"
+          : someNewer
+            ? "recovery.stateNoticesMessage"
+            : "recovery.quarantineMessage";
+        return (
+          <section className="warning-banner" role="alert">
+            <div className="recovery-banner-header">
+              <strong>{t(titleKey)}</strong>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleDismissQuarantine()}
+              >
+                {t("recovery.dismiss")}
+              </button>
+            </div>
+            <p className="recovery-banner-body">{t(messageKey)}</p>
+            <ul className="warning-list">
+              {quarantineNotices.map((notice, idx) => (
+                <li key={`q-${idx}`}>{sanitizeDisplayText(notice)}</li>
+              ))}
+            </ul>
+          </section>
+        );
+      })()}
 
       {backend.kind === "loading" && (
         <section className="card">

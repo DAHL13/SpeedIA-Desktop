@@ -227,6 +227,32 @@ pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
     Some(backup)
 }
 
+/// Preserves an older-schema state file aside as `<path>.v<version>.bak` (or with a unique
+/// timestamp/pid/counter suffix if `.v<version>.bak` already exists) so legacy data is never
+/// destroyed during invalidation or migration (Decision D18).
+pub fn backup_legacy_schema_file(path: &Path, found_version: u32) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let mut primary_name = path.as_os_str().to_os_string();
+    primary_name.push(format!(".v{found_version}.bak"));
+    let primary_backup = PathBuf::from(primary_name);
+    let backup = if !primary_backup.exists() {
+        primary_backup
+    } else {
+        let ts = restore::now_unix_ms();
+        let seq = QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut unique_name = path.as_os_str().to_os_string();
+        unique_name.push(format!(
+            ".v{found_version}.{ts}.{}.{seq}.bak",
+            std::process::id()
+        ));
+        PathBuf::from(unique_name)
+    };
+    rename_with_windows_retry(path, &backup).ok()?;
+    Some(backup)
+}
+
 /// Application display name.
 pub const APP_NAME: &str = "SpeedIA";
 
@@ -239,6 +265,141 @@ pub const SCHEMA_PREFIX: &str = "speedia";
 /// Builds a versioned schema identifier in the form `speedia.<kind>.v<version>`.
 pub fn schema_id(kind: &str, version: u32) -> String {
     format!("{SCHEMA_PREFIX}.{kind}.v{version}")
+}
+
+/// Parses the numeric version from a `speedia.<expected_kind>.v<N>` schema identifier.
+pub fn parse_schema_version(actual: &str, expected_kind: &str) -> Option<u32> {
+    let prefix = format!("{SCHEMA_PREFIX}.{expected_kind}.v");
+    let ver_str = actual.strip_prefix(&prefix)?;
+    if ver_str.is_empty() || !ver_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if ver_str.len() > 1 && ver_str.starts_with('0') {
+        return None;
+    }
+    ver_str.parse::<u32>().ok()
+}
+
+/// Classification of an on-disk state file's `"schema"` field relative to the version known
+/// by this SpeedIA binary (Decision D18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateFileSchemaStatus {
+    /// File does not exist yet.
+    Missing,
+    /// File's `"schema"` matches `speedia.<kind>.v<expected_version>`.
+    Current,
+    /// File is valid JSON with `schema = "speedia.<kind>.v<version>"` where `version < expected_version`.
+    Older {
+        found_schema: String,
+        found_version: u32,
+        /// Optional length of a top-level JSON array field (e.g., `"entries"`).
+        item_count: Option<usize>,
+    },
+    /// File is valid JSON with `schema = "speedia.<kind>.v<version>"` where `version > expected_version`.
+    Newer {
+        found_schema: String,
+        found_version: u32,
+    },
+    /// File cannot be read, exceeds `max_bytes`, is not valid JSON, or lacks a matching `"schema"` kind.
+    CorruptOrInvalid,
+}
+
+/// Inspects only the top-level `"schema"` field of a persisted JSON state file without
+/// requiring the rest of the document to deserialize into the current struct (Decision D18).
+pub fn inspect_state_file_schema(
+    path: &Path,
+    max_bytes: u64,
+    expected_kind: &str,
+    expected_version: u32,
+    count_array_field: Option<&str>,
+) -> StateFileSchemaStatus {
+    if !path.exists() {
+        return StateFileSchemaStatus::Missing;
+    }
+    if !path.is_file() {
+        return StateFileSchemaStatus::CorruptOrInvalid;
+    }
+    let Ok(raw) = read_bounded_utf8_file(path, max_bytes) else {
+        return StateFileSchemaStatus::CorruptOrInvalid;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return StateFileSchemaStatus::CorruptOrInvalid;
+    };
+    let Some(schema) = parsed.get("schema").and_then(serde_json::Value::as_str) else {
+        return StateFileSchemaStatus::CorruptOrInvalid;
+    };
+    let Some(found_version) = parse_schema_version(schema, expected_kind) else {
+        return StateFileSchemaStatus::CorruptOrInvalid;
+    };
+    match found_version.cmp(&expected_version) {
+        std::cmp::Ordering::Equal => StateFileSchemaStatus::Current,
+        std::cmp::Ordering::Less => {
+            let item_count = count_array_field
+                .and_then(|field| parsed.get(field))
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len);
+            StateFileSchemaStatus::Older {
+                found_schema: schema.to_owned(),
+                found_version,
+                item_count,
+            }
+        }
+        std::cmp::Ordering::Greater => StateFileSchemaStatus::Newer {
+            found_schema: schema.to_owned(),
+            found_version,
+        },
+    }
+}
+
+/// Returns `true` if `path` on disk currently contains a state file with a newer schema version
+/// than `expected_version` for `expected_kind` (Decision D18).
+pub fn is_newer_schema_file(
+    path: &Path,
+    max_bytes: u64,
+    expected_kind: &str,
+    expected_version: u32,
+) -> bool {
+    matches!(
+        inspect_state_file_schema(path, max_bytes, expected_kind, expected_version, None),
+        StateFileSchemaStatus::Newer { .. }
+    )
+}
+
+/// Ensures `path` on disk does not contain a newer-schema state file before overwriting or
+/// deleting it (Decision D18). Returns [`CoreError::NewerSchema`] if a newer schema is present.
+pub fn ensure_writable_schema(
+    path: &Path,
+    max_bytes: u64,
+    expected_kind: &str,
+    expected_version: u32,
+) -> Result<(), CoreError> {
+    if let StateFileSchemaStatus::Newer { found_schema, .. } =
+        inspect_state_file_schema(path, max_bytes, expected_kind, expected_version, None)
+    {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state file")
+            .to_owned();
+        return Err(CoreError::NewerSchema {
+            file_name,
+            expected: schema_id(expected_kind, expected_version),
+            found: found_schema,
+        });
+    }
+    Ok(())
+}
+
+/// Formats a consistent, non-destructive warning message when a state file was created by
+/// a newer version of SpeedIA (Decision D18).
+pub fn format_newer_schema_notice(
+    file_name: &str,
+    found_schema: &str,
+    expected_schema: &str,
+) -> String {
+    format!(
+        "{file_name} was created by a newer version of SpeedIA (schema '{found_schema}', expected '{expected_schema}'); leaving the file untouched and using in-memory defaults for this session without writing to disk."
+    )
 }
 
 /// Validates that an incoming schema string matches the expected schema identifier.

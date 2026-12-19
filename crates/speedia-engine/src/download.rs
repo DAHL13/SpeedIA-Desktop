@@ -15,7 +15,8 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use speedia_core::{
-    APP_NAME, APP_VERSION, read_bounded_utf8_file, validate_schema, write_atomic_unique,
+    APP_NAME, APP_VERSION, CoreError, ensure_writable_schema, read_bounded_utf8_file,
+    validate_schema, write_atomic_unique,
 };
 use tar::Archive;
 use zip::ZipArchive;
@@ -892,12 +893,29 @@ pub fn load_installed_manifest(
 }
 
 /// Saves the SpeedIA-managed installed-engines manifest atomically via unique temp file, `sync_all`, and `rename`.
+/// Refuses to overwrite newer-schema files (D18).
 pub fn save_installed_manifest(
     paths: &SpeediaPaths,
     manifest: &InstalledEngineManifest,
 ) -> Result<(), EngineError> {
     paths.ensure_dirs()?;
     let path = paths.installed_manifest_path();
+    if let Err(err) =
+        ensure_writable_schema(&path, MAX_INSTALLED_MANIFEST_BYTES, "installed_engines", 1)
+    {
+        return Err(match err {
+            CoreError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            } => EngineError::NewerSchema {
+                file_name,
+                expected,
+                found,
+            },
+            other => EngineError::Runtime(other.to_string()),
+        });
+    }
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|err| EngineError::Runtime(format!("failed to serialize manifest: {err}")))?;
     write_atomic_unique(&path, json.as_bytes()).map_err(|err| {
