@@ -20,6 +20,7 @@ export interface ModelFilterState {
 export function getPerformanceTgSpeed(perf: ModelPerformance): number | null {
   switch (perf.source) {
     case "measured":
+    case "measured_other_power_state":
     case "partial":
     case "estimated":
       return Number.isFinite(perf.tg_tokens_per_sec)
@@ -55,11 +56,15 @@ export function filterModels(
     ) {
       return false;
     }
-    if (
-      filters.performance !== "all" &&
-      model.performance.source !== filters.performance
-    ) {
-      return false;
+    if (filters.performance !== "all") {
+      const matchesPerf =
+        filters.performance === "measured"
+          ? model.performance.source === "measured" ||
+            model.performance.source === "measured_other_power_state"
+          : model.performance.source === filters.performance;
+      if (!matchesPerf) {
+        return false;
+      }
     }
     if (query.length > 0) {
       const haystack = [

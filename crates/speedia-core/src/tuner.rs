@@ -1031,12 +1031,19 @@ impl BenchCacheKey {
     /// Returns `true` when the environment, backends, model, baseline reference, and KV policy match
     /// (allowing profile hydration across goals/workloads while preventing backend or KV-policy bleed).
     pub fn matches_environment(&self, other: &Self) -> bool {
+        self.matches_environment_ignoring_power_state(other)
+            && self.power_state == other.power_state
+    }
+
+    /// Returns `true` when the model, quantization, engine version/backends, hardware hash,
+    /// baseline reference, and KV policy match, ignoring `power_state` (used for display-only
+    /// lookup in Decision D19, never for profile hydration).
+    pub fn matches_environment_ignoring_power_state(&self, other: &Self) -> bool {
         self.model_fast_hash == other.model_fast_hash
             && self.quantization == other.quantization
             && self.engine_version == other.engine_version
             && self.engine_backends == other.engine_backends
             && self.hardware_hash == other.hardware_hash
-            && self.power_state == other.power_state
             && self.allow_kv_quality_loss == other.allow_kv_quality_loss
             && self.baseline_reference == other.baseline_reference
     }
@@ -1233,6 +1240,26 @@ impl BenchCacheStore {
                 let is_exact = e.key_digest == exact_digest && &e.key == key;
                 (e.complete, is_exact, e.created_at_unix_ms)
             })
+    }
+
+    /// Finds the most recent **complete** entry matching the same environment under a **different**
+    /// power state, returning the entry alongside its recorded `power_state` string (Decision D19).
+    ///
+    /// Intended solely for display in the Model Explorer; profile hydration for launching MUST
+    /// continue using [`Self::find_for_environment`] (exact `power_state` match).
+    pub fn find_for_environment_any_power_state(
+        &self,
+        key: &BenchCacheKey,
+    ) -> Option<(&BenchCacheEntry, &str)> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.complete
+                    && e.key.matches_environment_ignoring_power_state(key)
+                    && e.key.power_state != key.power_state
+            })
+            .max_by_key(|e| e.created_at_unix_ms)
+            .map(|e| (e, e.key.power_state.as_str()))
     }
 
     /// Inserts or updates a cache entry for `report`, evicting oldest entries beyond [`MAX_BENCH_CACHE_ENTRIES`].

@@ -573,6 +573,9 @@
     "perfUnavailable": "No se puede estimar",
     "perfBadge": {
       "measured": "Medido",
+      "measuredBattery": "Medido con batería",
+      "measuredAc": "Medido con corriente",
+      "measuredOtherPower": "Medido ({{power}})",
       "partial": "Parcial ({{done}}/{{total}})",
       "estimated": "Estimado"
     },

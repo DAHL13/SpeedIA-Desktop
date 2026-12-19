@@ -729,6 +729,21 @@ fn handle_models_command(action: ModelsCommand) -> ExitCode {
                         ModelPerformance::Measured {
                             tg_tokens_per_sec, ..
                         } => format!("{tg_tokens_per_sec:.1} tok/s [measured]"),
+                        ModelPerformance::MeasuredOtherPowerState {
+                            tg_tokens_per_sec,
+                            power_state,
+                            ..
+                        } => match power_state.as_str() {
+                            "battery" => {
+                                format!("{tg_tokens_per_sec:.1} tok/s [measured on battery]")
+                            }
+                            "ac" => {
+                                format!("{tg_tokens_per_sec:.1} tok/s [measured on AC power]")
+                            }
+                            other => {
+                                format!("{tg_tokens_per_sec:.1} tok/s [measured: {other}]")
+                            }
+                        },
                         ModelPerformance::Partial {
                             tg_tokens_per_sec,
                             steps_done,

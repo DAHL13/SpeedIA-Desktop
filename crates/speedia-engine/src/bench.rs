@@ -1345,6 +1345,49 @@ mod tests {
             BuiltinProfileSource::Heuristic
         );
 
+        // 5. E6-03 / D19: profile hydration for launching MUST NOT use a complete battery cache
+        //    entry when the host is currently on AC power.
+        let mut battery_only_store = BenchCacheStore::new();
+        let mut hw_battery = hw_ac.clone();
+        hw_battery.power =
+            speedia_core::hardware::Detected::known(speedia_core::hardware::PowerState::Battery);
+        let battery_key = BenchCacheKey::build_full(
+            &model,
+            version_identity.engine_version.as_deref(),
+            &version_identity.engine_backends,
+            &hw_battery,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        battery_only_store.upsert(
+            battery_key.clone(),
+            build_cached_report_fixture(&battery_key, &hw_battery, &model, Some(0)),
+        );
+        battery_only_store
+            .save_to_path(&paths.bench_cache_path())
+            .expect("save battery-only cache");
+        let power_mismatch =
+            resolve_builtin_profiles_with_cache(&BuiltinProfileResolutionRequest {
+                paths: &paths,
+                hardware: &hw_ac,
+                model: Some(&model),
+                supported_flags: None,
+                cache_identity: &version_identity,
+                host: "127.0.0.1",
+                port: 8095,
+                allow_kv_quality_loss: false,
+                bench_io_lock: None,
+            });
+        assert!(
+            power_mismatch.hydrated_goals.is_empty(),
+            "D19: profile hydration on AC must never silently apply a battery-tuned cache entry"
+        );
+        assert_eq!(
+            power_mismatch.source_for_goal(OptimizationGoal::Fast),
+            BuiltinProfileSource::Heuristic
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

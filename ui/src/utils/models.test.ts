@@ -125,4 +125,28 @@ describe("models utils", () => {
     ]);
     expect(getPerformanceTgSpeed(models[2].performance)).toBeNull();
   });
+
+  it("treats measured_other_power_state as measured in filters and sorting (E6-03)", () => {
+    const batteryMeasured = makeModel({
+      name: "Battery Bench 3B",
+      performance: {
+        source: "measured_other_power_state",
+        tg_tokens_per_sec: 19.9,
+        pp_tokens_per_sec: 120.0,
+        goal: "fast",
+        power_state: "battery",
+      },
+    });
+    expect(getPerformanceTgSpeed(batteryMeasured.performance)).toBe(19.9);
+    const filtered = filterModels([batteryMeasured, ...models], {
+      search: "",
+      fit: "all",
+      quantization: "all",
+      performance: "measured",
+    });
+    expect(filtered.map((m) => m.name)).toEqual([
+      "Battery Bench 3B",
+      "Llama 3.2 3B Instruct",
+    ]);
+  });
 });

@@ -49,6 +49,7 @@ function performanceBadgeClass(perf: ModelPerformance): string {
   switch (perf.source) {
     case "measured":
       return "badge badge-ok";
+    case "measured_other_power_state":
     case "partial":
       return "badge badge-warn";
     case "estimated":
@@ -124,6 +125,26 @@ export function ModelExplorerPanel({
             </span>
           </div>
         );
+      case "measured_other_power_state": {
+        const badgeKey =
+          perf.power_state === "battery"
+            ? "models.perfBadge.measuredBattery"
+            : perf.power_state === "ac"
+              ? "models.perfBadge.measuredAc"
+              : "models.perfBadge.measuredOtherPower";
+        return (
+          <div className="model-perf-cell">
+            <strong>
+              {t("models.perfMeasuredValue", {
+                tg: perf.tg_tokens_per_sec.toFixed(1),
+              })}
+            </strong>
+            <span className={performanceBadgeClass(perf)}>
+              {t(badgeKey, { power: sanitizeDisplayText(perf.power_state) })}
+            </span>
+          </div>
+        );
+      }
       case "partial":
         return (
           <div className="model-perf-cell">

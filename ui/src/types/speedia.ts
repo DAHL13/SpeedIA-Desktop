@@ -862,6 +862,13 @@ export type ModelPerformance =
       is_estimated?: boolean;
     }
   | {
+      source: "measured_other_power_state";
+      tg_tokens_per_sec: number;
+      pp_tokens_per_sec: number;
+      goal: OptimizationGoal;
+      power_state: string;
+    }
+  | {
       source: "partial";
       tg_tokens_per_sec: number;
       pp_tokens_per_sec: number;

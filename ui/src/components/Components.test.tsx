@@ -1067,6 +1067,122 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     ).toBeInTheDocument();
   });
 
+  it("ModelExplorerPanel labels measured_other_power_state in Spanish and English (E6-03)", async () => {
+    const scanResult: ModelScanResult = {
+      folders: ["C:\\Modelos"],
+      models: [
+        {
+          path: "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          folder: "C:\\Modelos",
+          name: "Llama 3.2 3B Instruct",
+          file_name: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          total_size_bytes: 2_019_377_696,
+          fast_hash: "hash3b",
+          architecture: "llama",
+          quantization: "q4_k_m",
+          quantization_label: "Q4_K_M",
+          parameter_label: "3B",
+          architecture_kind: { kind: "dense" },
+          max_context_tokens: 131072,
+          fit_max_context_tokens: 96967,
+          multipart: { status: "single_file" },
+          fit_status: "fits",
+          fits: true,
+          performance: {
+            source: "measured_other_power_state",
+            tg_tokens_per_sec: 19.9,
+            pp_tokens_per_sec: 121.0,
+            goal: "fast",
+            power_state: "battery",
+          },
+          modified_unix_secs: 1700000000,
+        },
+        {
+          path: "C:\\Modelos\\gpt-oss-20b-MXFP4.gguf",
+          folder: "C:\\Modelos",
+          name: "gpt-oss-20b",
+          file_name: "gpt-oss-20b-MXFP4.gguf",
+          total_size_bytes: 12_109_566_624,
+          fast_hash: "hash20b",
+          architecture: "gpt-oss",
+          quantization: "mxfp4_moe",
+          quantization_label: "MXFP4_MOE",
+          parameter_label: "32x2.4B",
+          architecture_kind: {
+            kind: "moe",
+            expert_count: 32,
+            expert_used_count: 4,
+          },
+          max_context_tokens: 131072,
+          fit_max_context_tokens: 21118,
+          multipart: { status: "single_file" },
+          fit_status: "fits_tight",
+          fits: true,
+          performance: {
+            source: "measured_other_power_state",
+            tg_tokens_per_sec: 13.5,
+            pp_tokens_per_sec: 80.6,
+            goal: "fast",
+            power_state: "ac",
+          },
+          modified_unix_secs: 1700000000,
+        },
+      ],
+      folder_errors: [],
+      warnings: [],
+      scanned_files: 2,
+      cancelled: false,
+      timed_out: false,
+      truncated_file_limit: false,
+      scanned_at_unix_ms: 1700000000000,
+    };
+
+    await i18n.changeLanguage("es");
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={scanResult}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText("19.9 tok/s")).toBeInTheDocument();
+    expect(screen.getByText("Medido con batería")).toBeInTheDocument();
+    expect(screen.getByText("Medido con corriente")).toBeInTheDocument();
+
+    await i18n.changeLanguage("en");
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={scanResult}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText("Measured on battery")).toBeInTheDocument();
+    expect(screen.getByText("Measured on AC power")).toBeInTheDocument();
+  });
+
   it("TelemetryPanel displays available metrics, unavailable reasons, chart, and idle badge", async () => {
     await i18n.changeLanguage("es");
     const onToggle = vi.fn();

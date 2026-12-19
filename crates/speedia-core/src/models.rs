@@ -131,17 +131,25 @@ pub enum EstimateUnavailableReason {
     DedicatedGpuOffload,
 }
 
-/// Performance figure and provenance for a model entry (Decision D15).
+/// Performance figure and provenance for a model entry (Decisions D15 & D19).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ModelPerformance {
-    /// Complete benchmark entry matching the current environment in `bench_cache.json`.
+    /// Complete benchmark entry matching the current environment and power state in `bench_cache.json`.
     Measured {
         tg_tokens_per_sec: f64,
         pp_tokens_per_sec: f64,
         goal: OptimizationGoal,
         #[serde(default)]
         is_estimated: bool,
+    },
+    /// Complete benchmark entry matching the current environment under a different power state
+    /// (Decision D19, display-only in the Model Explorer; never used to silently hydrate launch profiles).
+    MeasuredOtherPowerState {
+        tg_tokens_per_sec: f64,
+        pp_tokens_per_sec: f64,
+        goal: OptimizationGoal,
+        power_state: String,
     },
     /// Partial benchmark entry (time budget exhausted) matching the current environment.
     Partial {
@@ -170,6 +178,9 @@ impl ModelPerformance {
     pub fn tg_tokens_per_sec(&self) -> Option<f64> {
         match self {
             Self::Measured {
+                tg_tokens_per_sec, ..
+            }
+            | Self::MeasuredOtherPowerState {
                 tg_tokens_per_sec, ..
             }
             | Self::Partial {
@@ -640,7 +651,7 @@ pub fn resolve_model_performance_for_plan(
         None,
     );
 
-    let matched = match (
+    let same_power_matched = match (
         bench_cache.find_for_environment(&lossless_key),
         bench_cache.find_for_environment(&lossy_key),
     ) {
@@ -656,15 +667,45 @@ pub fn resolve_model_performance_for_plan(
         (None, None) => None,
     };
 
-    if let Some(entry) = matched {
-        if entry.complete {
-            return ModelPerformance::Measured {
-                tg_tokens_per_sec: entry.report.chosen_tg_tps,
-                pp_tokens_per_sec: entry.report.chosen_pp_tps,
-                goal: entry.report.selected_goal,
-                is_estimated: false,
-            };
+    // D19 Priority 1: complete benchmark matching the current power state.
+    if let Some(entry) = same_power_matched
+        && entry.complete
+    {
+        return ModelPerformance::Measured {
+            tg_tokens_per_sec: entry.report.chosen_tg_tps,
+            pp_tokens_per_sec: entry.report.chosen_pp_tps,
+            goal: entry.report.selected_goal,
+            is_estimated: false,
+        };
+    }
+
+    // D19 Priority 2: complete benchmark from another power state (explicitly labeled, display-only).
+    let other_power_matched = match (
+        bench_cache.find_for_environment_any_power_state(&lossless_key),
+        bench_cache.find_for_environment_any_power_state(&lossy_key),
+    ) {
+        (Some(a), Some(b)) => {
+            if a.0.created_at_unix_ms >= b.0.created_at_unix_ms {
+                Some(a)
+            } else {
+                Some(b)
+            }
         }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some((entry, power_state)) = other_power_matched {
+        return ModelPerformance::MeasuredOtherPowerState {
+            tg_tokens_per_sec: entry.report.chosen_tg_tps,
+            pp_tokens_per_sec: entry.report.chosen_pp_tps,
+            goal: entry.report.selected_goal,
+            power_state: power_state.to_owned(),
+        };
+    }
+
+    // D19 Priority 3: partial benchmark matching the current power state.
+    if let Some(entry) = same_power_matched {
         let done = entry
             .steps_done
             .or(entry.report.steps_done)
@@ -683,6 +724,7 @@ pub fn resolve_model_performance_for_plan(
         };
     }
 
+    // D19 Priority 4 / D20: indicative RAM-bandwidth estimate (or Unavailable).
     match plan {
         Some(p) => estimate_model_speed_for_plan(hardware, model, p),
         None => estimate_model_speed(hardware, model),
@@ -1754,6 +1796,126 @@ mod tests {
                 ..
             } if (tg_tokens_per_sec - 20.4).abs() < 0.01
         ));
+    }
+
+    #[test]
+    fn e6_03_cross_power_state_measured_takes_precedence_over_partial_and_estimated() {
+        let hw_ac = test_hardware(Some(3200), Some(2));
+        let mut hw_battery = test_hardware(Some(3200), Some(2));
+        hw_battery.power = Detected::known(PowerState::Battery);
+
+        let model = make_synthetic_model(
+            "Llama 3.2 3B",
+            2_019_377_696,
+            QuantizationType::Q4KM,
+            None,
+            None,
+        );
+        let backends = vec!["vulkan".to_owned()];
+        let ver = Some("1.1.1-dev (build 13091)");
+
+        let mut cache = BenchCacheStore::new();
+        let battery_key = BenchCacheKey::build_full(
+            &model,
+            ver,
+            &backends,
+            &hw_battery,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let battery_rep =
+            make_report_for_model(&hw_battery, &model, &battery_key, 19.9, 121.0, true);
+        cache.upsert(battery_key, battery_rep);
+
+        // 1. Query on AC power with only a complete battery measurement -> MeasuredOtherPowerState("battery").
+        let perf_on_ac = resolve_model_performance(&hw_ac, &model, &cache, ver, &backends);
+        assert!(
+            matches!(
+                &perf_on_ac,
+                ModelPerformance::MeasuredOtherPowerState {
+                    tg_tokens_per_sec,
+                    power_state,
+                    ..
+                } if (*tg_tokens_per_sec - 19.9).abs() < 0.01 && power_state == "battery"
+            ),
+            "complete battery benchmark must resolve as MeasuredOtherPowerState(battery) on AC, got: {perf_on_ac:?}"
+        );
+        assert_eq!(perf_on_ac.tg_tokens_per_sec(), Some(19.9));
+        assert!(!perf_on_ac.is_estimated());
+
+        // Exact lookup (used for profile hydration) MUST NOT return the battery entry when on AC.
+        let ac_key = BenchCacheKey::build_full(
+            &model,
+            ver,
+            &backends,
+            &hw_ac,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        assert!(
+            cache.find_for_environment(&ac_key).is_none(),
+            "exact find_for_environment must still require matching power_state for profile hydration"
+        );
+
+        // 2. Adding a partial entry in AC still prefers the complete battery measurement (D19 order).
+        let partial_ac_rep = make_report_for_model(&hw_ac, &model, &ac_key, 18.5, 110.0, false);
+        cache.upsert(ac_key.clone(), partial_ac_rep);
+        let perf_with_partial_ac =
+            resolve_model_performance(&hw_ac, &model, &cache, ver, &backends);
+        assert!(
+            matches!(
+                &perf_with_partial_ac,
+                ModelPerformance::MeasuredOtherPowerState {
+                    power_state,
+                    ..
+                } if power_state == "battery"
+            ),
+            "D19: complete other-power-state measurement must beat partial same-power-state, got: {perf_with_partial_ac:?}"
+        );
+
+        // 3. Adding a complete entry in AC prefers the exact same-power-state Measured entry.
+        let complete_ac_rep = make_report_for_model(&hw_ac, &model, &ac_key, 21.4, 130.0, true);
+        cache.upsert(ac_key, complete_ac_rep);
+        let perf_exact_ac = resolve_model_performance(&hw_ac, &model, &cache, ver, &backends);
+        assert!(
+            matches!(
+                &perf_exact_ac,
+                ModelPerformance::Measured {
+                    tg_tokens_per_sec,
+                    ..
+                } if (*tg_tokens_per_sec - 21.4).abs() < 0.01
+            ),
+            "exact complete AC entry must beat battery entry on AC, got: {perf_exact_ac:?}"
+        );
+
+        // 4. A partial-only entry in another power state is NOT returned by find_for_environment_any_power_state.
+        let mut partial_only_cache = BenchCacheStore::new();
+        let battery_partial_key = BenchCacheKey::build_full(
+            &model,
+            ver,
+            &backends,
+            &hw_battery,
+            false,
+            Some(OptimizationGoal::Fast),
+            None,
+        );
+        let battery_partial_rep = make_report_for_model(
+            &hw_battery,
+            &model,
+            &battery_partial_key,
+            17.0,
+            100.0,
+            false,
+        );
+        partial_only_cache.upsert(battery_partial_key, battery_partial_rep);
+        let perf_ignore_other_partial =
+            resolve_model_performance(&hw_ac, &model, &partial_only_cache, ver, &backends);
+        assert!(
+            perf_ignore_other_partial.is_estimated(),
+            "partial other-power-state entry must not be promoted as complete, got: {perf_ignore_other_partial:?}"
+        );
     }
 
     #[test]
