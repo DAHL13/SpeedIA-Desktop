@@ -12,7 +12,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 3 — Integración con Windows y seguridad | Completada |
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Completada |
 | 5 — Autoajuste | Completada |
-| 6 — Explorador de modelos y telemetría | Pendiente |
+| 6 — Explorador de modelos y telemetría | Completada |
 | 7 — Experiencia, panel web y documentación (release v0.2.0) | Pendiente |
 | 8 — Multiplataforma y Ollama | Pendiente |
 | 9 — Comunidad (posterior) | Pendiente |
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 5 — Autoajuste (2026-12-09).
+Etapa 6 — Explorador de modelos y telemetría (2026-12-18).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -53,6 +53,8 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- system {status|recover}` (acepta `--dry-run`, `--json`)
      - `cargo run -p speedia-cli -- profile {list|suggest|use|export|import}`
      - `cargo run -p speedia-cli -- bench <modelo.gguf>` (acepta `--goal fast|long-context|lightweight`, `--bench-bin <ruta>`, `--budget-secs <N>`, `--allow-kv-quality-loss`, `--no-cache`, `--resume`, `--extended-thermal`, `--repetitions`, `--n-prompt`, `--n-gen`, `--json`)
+     - `cargo run -p speedia-cli -- models scan [carpetas...]` (acepta `--json`; escanea carpetas configuradas o pasadas por argumento)
+     - `cargo run -p speedia-cli -- telemetry` (acepta `--json`; muestra una instantánea bajo demanda de CPU, RAM, GPU y temperatura)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
    - Empaquetado Windows (instaladores NSIS/MSI, `.zip` portable y `SHA256SUMS.txt`): `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`
 
@@ -163,6 +165,12 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **Empaquetado Windows con NSIS (`currentUser`, selector EN/ES), MSI (WiX) y ZIP portable con `portable.flag`** · cubre tanto instalación guiada sin privilegios de administrador como ejecución portable sin instalador · Etapa 4.
 - **Autoajuste (`llama-bench` driver + caché y checkpoint atómicos en `cache_dir`)** · `bench_cache.json` (`speedia.bench_cache.v1`) indexado por `model_fast_hash + quantization + engine_version + hardware_hash (sin RAM/VRAM volátiles) + power_state` y `tuner_checkpoint.json` (`speedia.tuner_checkpoint.v1`) preservado en cancelación y cortes por presupuesto de tiempo; detección nativa de `--no-warmup` y respaldo `-r 1` en builds antiguas · Etapa 5.
 - **Uso compartido de `probe_cached` de `llama-server` para hidratar perfiles desde `bench_cache.json`** · verificado en vivo que `llama-bench.exe --version` y `llama-server.exe --version` devuelven la misma cadena en `b13091`, evitando subprocesos extra al listar o lanzar perfiles · Etapa 5.
+- **Carpetas de modelos persistidas en `engine.json` (`model_folders`, tope 32) y seleccionadas exclusivamente vía diálogo nativo en Rust (D13)** · reutiliza la validación de rutas locales, bloqueo UNC/symlinks/junctions y escritura atómica ya auditadas; el frontend nunca envía rutas libres · Etapa 6.
+- **Caché de escaneo `model_scan_cache.json` (`speedia.model_scan_cache.v1`, 8 MiB / 4000 entradas, cuarentena `.corrupt.*.bak`)** · evita releer cabeceras GGUF cuando `(ruta, tamaño, fecha de modificación)` no cambian, manteniendo el escaneo bajo los límites de D14 (`depth <= 3`, `<= 2000` archivos, `<= 20,000` entradas visitadas, timeout `30 s`, sin seguir enlaces simbólicos ni junctions NTFS) · Etapa 6.
+- **Estimación de velocidad calibrada (`0.79` eficiencia RAM, `0.15` fracción compartida MoE) con jerarquía estricta D15 (`Measured` > `Partial` > `Estimated` > `Unavailable`)** · calibra modelos densos y MoE dentro del ~5 % sobre datos reales de `docs/pruebas/` y etiqueta siempre `[estimated]`/`[partial X/Y]`/`[measured]` sin mezclar cifras · Etapa 6.
+- **Flag `--metrics` integrado en `param_catalog.json` (`category: "internal"`, `visible_in_advanced: false`) y `TelemetrySampler` de hilo único dormido por `Condvar::wait` en reposo (D16/D17)** · habilita `/metrics` solo en builds que anuncian `--metrics` en `--help`, refresca únicamente CPU/RAM/PID del motor en `sysinfo` cada `1.5 s` con historial acotado a 300 puntos y garantiza cero sondeo con panel cerrado y motor detenido · Etapa 6.
+- **Telemetría GPU/temperatura de mejor esfuerzo detrás de `Platform` (NVML dinámico desde `System32` con `LOAD_LIBRARY_SEARCH_SYSTEM32` + contadores PDH ingleses de Windows sin administrador)** · evita DLL planting y ofrece utilización GPU, VRAM dedicada y zona térmica ACPI válida (filtrando zonas dummy `>= 100 °C`) incluso en APUs AMD sin pedir elevación, reportando `Detected::unknown` con motivo explícito cuando un sensor no existe · Etapa 6.
+- **Indicador de telemetría en tooltip de la bandeja limitado a `>= 5 s` y `<= 120` caracteres solo con el motor activo** · evita tráfico innecesario al hilo UI de Windows y conserva intactos los avisos de estado del motor y plan de energía · Etapa 6.
 
 ## Correcciones de auditoría
 
@@ -250,6 +258,35 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`, `cargo test --workspace` (**231/231**: `speedia-core` 93 unit + 2 `gguf_fixtures`, `speedia-engine` 37 unit + 6 `bench_integration` + 15 `lifecycle`, `speedia-platform` 37, `speedia-app` 30, `speedia-cli` 10 unit + 1 `cli_e2e`) y `cargo build --workspace` en verde.
 - **Estado global de auditoría:** Completadas las **6 fases** (`H-01`..`H3-15`, `V-01`..`V-15`, `W-01`..`W-03` y `T-01`..`T-08`) y documentadas en `docs/audit/CORRECCIONES_ESTADO.md`; los elementos diferidos fuera del alcance permanecen en `docs/audit/BACKLOG_AUDITORIA.md`.
 
+### Etapa 6
+- **Verificación real del endpoint `/metrics` en `llama-server.exe` (`b13091-vulkan`):**
+  - Flag verificado en `--help`: `--metrics` (`enable prometheus compatible metrics endpoint (default: disabled)`). Incorporado al catálogo único (`crates/speedia-core/data/param_catalog.json`, 19 parámetros totales / 16 visibles en Avanzado, `category: "internal"`, `visible_in_advanced: false`, `benchmarked: false`) y pasado automáticamente por `EngineManager` solo cuando `--help` anuncia `--metrics`.
+  - Ruta y nombres reales de métricas verificados tras una inferencia `/completion` de 16 tokens sobre `Llama-3.2-3B-Instruct-Q4_K_M.gguf` en `127.0.0.1`: `GET /metrics` (formato texto Prometheus) expone los contadores `llamacpp:prompt_tokens_total`, `llamacpp:prompt_tokens_cached_total`, `llamacpp:prompt_seconds_total`, `llamacpp:tokens_predicted_total`, `llamacpp:tokens_predicted_seconds_total`, `llamacpp:n_decode_total`, `llamacpp:n_tokens_max`, y los gauges `llamacpp:prompt_tokens_seconds`, `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_processing`, `llamacpp:requests_deferred`, `llamacpp:n_busy_slots_per_decode`.
+- **Verificación real de telemetría de GPU y temperatura en este equipo (`Windows 11 Pro`, `AMD Ryzen 5 7530U`, `AMD Radeon (TM) Graphics` integrada, sin privilegios de administrador):**
+  - `nvml.dll` no existe en `System32` (equipo sin GPU NVIDIA); se carga solo dinámicamente desde `System32` con `LOAD_LIBRARY_SEARCH_SYSTEM32` cuando está presente.
+  - WMI `MSAcpi_ThermalZoneTemperature` (`root/wmi`) requiere privilegios de administrador (no disponible en modo estándar).
+  - Contadores PDH en inglés de Windows (`PdhAddEnglishCounterW`, independientes del idioma español del SO y sin elevación) verificados en vivo (`speedia-cli telemetry --json`):
+    - `\GPU Engine(*)\Utilization Percentage` -> utilización de GPU en vivo (`67.0 %–89.8 %`, `gpu_source = "windows_pdh"`), agregada por `(luid, engtype)` tomando el pico por motor.
+    - `\GPU Adapter Memory(*)\Dedicated Usage` -> VRAM dedicada en uso (`1.53–1.55 GiB` sobre `1.98 GiB` DXGI totales).
+    - `\Thermal Zone Information(*)\High Precision Temperature` -> expone `\_TZ.TZS1` en vivo (`61.1–65.1 °C`, `temperature_source = "windows_acpi_thermal_zone"`) y `\_TZ.TZS0` estático/ficticio (`3742` décimas de K = `101.05 °C`), filtrado automáticamente por el rango plausible `5.0..=99.5 °C` en `parse_acpi_kelvin_to_celsius`.
+    - **Temperatura de GPU:** reportada explícitamente como `Unknown` (`gpu_temperature_unavailable`: *"GPU temperature is not available without NVIDIA NVML or elevated vendor telemetry."* / *"No disponible en este equipo"* en la UI).
+- **Calibración de la fórmula de estimación de velocidad (`crates/speedia-core/src/models.rs`):**
+  - Datos de hardware del host (`DDR4-3200`, 2 canales -> ancho de banda teórico `3200e6 × 8 B × 2 = 51.2 GB/s`) calibrados contra las mediciones reales de `docs/pruebas/` (`Llama 3.2 3B Q4_K_M`: `~19.9–20.4 tok/s`; `gpt-oss-20b MXFP4` MoE `4/32` con `-ngl 0`: `~12.31–13.54 tok/s`).
+  - Constantes fijadas: `RAM_BANDWIDTH_EFFICIENCY = 0.79` (ancho de banda efectivo `40.45 GB/s`) y `MOE_SHARED_WEIGHT_FRACTION = 0.15` (embeddings, `lm_head`, normas y atención compartidos en MoE: `active_fraction = 0.15 + 0.85 × (expertos_activos / expertos_totales)`).
+  - Predicciones verificadas en `C:\Modelos`:
+    - `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`2,019,377,696 B`, `3B`, denso): `~20.0 tok/s [estimated]` frente a `19.9–20.4 tok/s` medidos.
+    - `gpt-oss-20b-MXFP4.gguf` (`12,109,566,624 B`, `32x2.4B`, MoE `4/32` -> `active_fraction = 0.25625`, `3.103 GB/tok`): `~13.0 tok/s [estimated]` frente a `12.31–13.54 tok/s` medidos.
+- **Verificación real sobre `C:\Modelos` y `bench_cache.json`:**
+  - `speedia-cli models scan "C:\Modelos"` leyó únicamente cabeceras/metadatos GGUF (incluido `general.size_label`), generó `model_scan_cache.json` (`speedia.model_scan_cache.v1`) y clasificó `gpt-oss-20b` (`fit=FitsTight`) y `Llama 3.2 3B Instruct` (`fit=Fits`).
+  - Hallazgo en el equipo: `%LOCALAPPDATA%\SpeedIA\SpeedIA\cache\bench_cache.json` había sido puesto en cuarentena previamente (`bench_cache.json.corrupt.1797643916399.4552.1.bak`, `2026-12-18 19:31:56`, antes de iniciar la Etapa 6, con `gpt-oss-20b` medido en `ac` a `13.54 tok/s` y `Llama 3.2 3B` medido en `battery` a `19.90 tok/s`). En una verificación aislada en modo portable con caché `v2` íntegra para `ac`: ambos modelos mostraron `[measured]` (`gpt-oss-20b`: `13.5 tok/s [measured] | fit=FitsTight`; `Llama 3.2 3B Instruct`: `19.9 tok/s [measured] | fit=Fits`); con una entrada parcial y otra ausente mostraron `19.9 tok/s [partial 7/12]` y `~13.0 tok/s [estimated]`.
+- **Diferencias de API verificadas en crates locales:**
+  - `sysinfo 0.40.5`: `CpuRefreshKind::nothing().with_usage()` (no `.with_cpu_usage()`).
+  - `windows 0.62.2`: activadas las features existentes `Win32_System_LibraryLoader` y `Win32_System_Performance` sin incorporar nuevas dependencias externas a `Cargo.lock` (solo se vinculó el crate `sysinfo` ya presente en el workspace a `speedia-engine`).
+- **Resultados locales verificados (Etapa 6):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (**36/36** en 10 archivos: `format.test.ts` 4, `profiles.test.ts` 2, `tuner.test.ts` 3, `safety.test.ts` 3, `a11y.test.ts` 4, `i18n/index.test.ts` 3, `localize.test.ts` 3, `models.test.ts` 3, `telemetry.test.ts` 2, `Components.test.tsx` 9), `npm run build` limpio, `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+  - Rust y suministros: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`, `cargo test --workspace` (**249/249**: `speedia-core` 104 unit + 2 `gguf_fixtures`, `speedia-engine` 39 unit + 6 `bench_integration` + 16 `lifecycle`, `speedia-platform` 39, `speedia-app` 32, `speedia-cli` 10 unit + 1 `cli_e2e`), `cargo build --workspace`, `cargo audit --no-fetch` (0 vulnerabilidades) y `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`) en verde.
+  - App de escritorio `target\debug\speedia.exe`: `Title=SpeedIA — Local AI Tuner & Launcher | Responding=True | ExitedCleanly=True`.
+
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
@@ -274,3 +311,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-10 — Auditoría Fase 4:** Completada la Fase 4 de remanentes de verificación (`V-01`..`V-15`, 15/15 corregidos). Batería completa en verde (202/202 Rust, 27/27 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build`, `cargo audit`, `cargo deny check` y `npm audit` sin vulnerabilidades).
 - **2026-12-10 — Auditoría Fase 5:** Completada la Fase 5 de residuales de la segunda verificación (`W-01`, `W-02`, `W-03` — 3/3 corregidos; decisión D9 aplicada y residual `H3-04` anotado en `BACKLOG_AUDITORIA.md`). Batería completa en verde (208/208 Rust, 29/29 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build`).
 - **2026-12-18 — Auditoría Fase 6:** Completada la Fase 6 de hallazgos de pruebas reales (`T-01`..`T-08` — 8/8 corregidos; decisiones D10, D11 y D12 aplicadas; verificado `--no-op-offload` en `b13091-vulkan` y reproducción en vivo `Ctrl+C` vía ConPTY). Batería completa en verde (231/231 Rust, 29/29 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build`).
+- **2026-12-18 — Etapa 6:** Explorador de modelos (`speedia-core::models`, `model_scan_cache.v1`, D13–D15), estimador de velocidad calibrado con datos de `docs/pruebas/` (`0.79` eficiencia RAM, `0.15` fracción compartida MoE), telemetría en vivo (`speedia-core::telemetry`, `Platform::hardware_telemetry` con NVML seguro en `System32` + PDH Windows sin admin, `speedia-engine::telemetry::TelemetrySampler` de hilo único con cero sondeo en reposo y lectura `/metrics` en `127.0.0.1` vía flag `--metrics` del catálogo), mini indicador en tooltip de bandeja (`<= 120` chars, `>= 5 s`), subcomandos `models scan` y `telemetry` en CLI, 6 comandos IPC validados y paneles localizados (`en`/`es`) `ModelExplorerPanel` y `TelemetryPanel` (gráfica SVG acotada de 300 puntos sin estilos inline). Batería completa en verde (249/249 Rust, 36/36 UI, `cargo audit`, `cargo deny`, `npm audit` y humo de app de escritorio).

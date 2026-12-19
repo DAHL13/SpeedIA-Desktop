@@ -168,3 +168,41 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
 2. Select a local `.gguf` model and target goal (`Fast`, `Long Context`, or `Lightweight`).
 3. Click **Optimize** / **Optimizar**, watch the live progress bar and current candidate, and optionally test **Cancel** -> **Resume**.
 4. Upon completion, confirm the plain-language speed result (`Your PC reaches ~N tokens/s with this model` / `Tu equipo da ~N tokens/s con este modelo`), measured tok/s badges on the three built-in profile cards, estimated alternatives, and instant cache hit when repeating.
+
+---
+
+## Stage 6 — Model Explorer & Live Telemetry
+
+### 1. Model Folder Scan & Performance Labels (CLI)
+1. Scan a folder containing local `.gguf` models (for example `C:\Modelos`):
+   ```powershell
+   .\target\debug\speedia-cli.exe models scan "C:\Modelos"
+   ```
+   Verify that each model reports its file size, quantization, parameter label, Dense vs. MoE active experts, context length, fit status (`Fits` / `FitsTight` / `DoesNotFit`), and a labeled performance value:
+   - `[measured]` when a complete compatible entry exists in `bench_cache.json`.
+   - `[partial X/Y]` when only a partial benchmark exists.
+   - `~N tok/s [estimated]` when no compatible benchmark exists.
+2. Verify JSON output for scripting/inspection:
+   ```powershell
+   .\target\debug\speedia-cli.exe models scan "C:\Modelos" --json
+   ```
+3. Confirm that `mmproj*.gguf` files, 0-byte `.gguf` files, symlinks/junctions, UNC paths, and corrupt `.gguf` files are skipped or surfaced as warnings without aborting the scan, and that multipart shards (`*-00001-of-00002.gguf`, etc.) appear as a single entry.
+
+### 2. Hardware Telemetry Snapshot (CLI)
+1. Capture an on-demand telemetry snapshot:
+   ```powershell
+   .\target\debug\speedia-cli.exe telemetry
+   .\target\debug\speedia-cli.exe telemetry --json
+   ```
+   Confirm CPU, RAM, and best-effort GPU/temperature values appear, and any unavailable sensor (such as GPU temperature on non-NVIDIA hardware without admin privileges) explicitly displays `"unavailable"` with a clear reason.
+
+### 3. Desktop UI (Model Explorer, Telemetry Panel, Idle Zero-Polling & Tray Tooltip)
+1. Launch the desktop app (`cd ui; npm run tauri dev`).
+2. In **Model Explorer** / **Explorador de modelos**:
+   - Click **Add Folder** / **Añadir carpeta** (native folder picker), select `C:\Modelos`, and verify models appear with size, quantization, Dense/MoE badge, fit badge, and labeled performance (`Measured` / `Partial` / `[estimated]`).
+   - Test search, fit/quantization/performance filters, sorting, **Select** / **Optimize** / **Launch**, and **Rescan** / **Remove**.
+3. In **Live Telemetry** / **Telemetría en vivo**:
+   - Confirm the panel starts collapsed (`Idle — no polling` / `En reposo — sin sondeo`) while the engine is stopped.
+   - Expand **Show Telemetry** / **Mostrar telemetría** and confirm live CPU, RAM, GPU, and temperature cards update every ~1.5 s alongside the bounded 300-point chart, with explicit `"Not available on this device"` / `"No disponible en este equipo"` messages and reasons for unsupported sensors.
+   - Start `llama-server` on a local model, send a prompt to `http://127.0.0.1:8080/completion`, and confirm live generation/prompt `tok/s` appear in both the panel and the system tray tooltip (truncated <= 120 chars, updated at most every 5 s, disappearing once the engine stops).
+   - Collapse the telemetry panel and stop the engine to return to zero background polling.
