@@ -1,4 +1,5 @@
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+use speedia_core::telemetry::{HardwareTelemetrySample, TelemetryUnavailableCode};
 
 use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 
@@ -279,6 +280,71 @@ impl Platform for WindowsPlatform {
                 operation: "system_gpus",
             })
         }
+    }
+
+    fn hardware_telemetry(&self) -> HardwareTelemetrySample {
+        #[cfg(target_os = "windows")]
+        {
+            win32_impl::query_hardware_telemetry()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            HardwareTelemetrySample::all_unavailable(
+                "Windows telemetry sensors are only available on Windows hosts.",
+                TelemetryUnavailableCode::PlatformUnsupported,
+            )
+        }
+    }
+}
+
+/// Aggregates Windows PDH `\GPU Engine(*)\Utilization Percentage` instance values into a
+/// Task-Manager-equivalent overall GPU utilization percentage (`0.0..=100.0`).
+///
+/// Groups instances by `(luid, engtype)` so concurrent processes sharing the same engine type
+/// add together while distinct engine classes (e.g. `3D`, `Compute`, `Copy`) take the max.
+pub fn aggregate_pdh_gpu_engine_utilization(items: &[(String, f64)]) -> Option<f32> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut by_engine_group: std::collections::HashMap<(String, String), f64> =
+        std::collections::HashMap::new();
+    let mut valid_count = 0_usize;
+
+    for (name, val) in items {
+        if !val.is_finite() || *val < 0.0 {
+            continue;
+        }
+        valid_count = valid_count.saturating_add(1);
+        let lower = name.to_ascii_lowercase();
+        let luid = extract_pdh_token(&lower, "luid_").unwrap_or_else(|| "default".to_owned());
+        let engtype = extract_pdh_token(&lower, "engtype_").unwrap_or_else(|| "other".to_owned());
+        let entry = by_engine_group.entry((luid, engtype)).or_insert(0.0);
+        *entry += *val;
+    }
+
+    if valid_count == 0 {
+        return None;
+    }
+    let peak = by_engine_group
+        .values()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 100.0);
+    Some(((peak * 10.0).round() / 10.0) as f32)
+}
+
+fn extract_pdh_token(lower_name: &str, marker: &str) -> Option<String> {
+    let start = lower_name.find(marker)? + marker.len();
+    let rest = &lower_name[start..];
+    if marker == "luid_" {
+        // Format: luid_0x00000000_0x00013527_phys_0...
+        let end = rest.find("_phys_").unwrap_or(rest.len());
+        let tok = &rest[..end];
+        (!tok.is_empty()).then(|| tok.to_owned())
+    } else {
+        // Format: ..._engtype_3d (runs to end of instance name)
+        let tok = rest.trim();
+        (!tok.is_empty()).then(|| tok.to_owned())
     }
 }
 
@@ -972,6 +1038,572 @@ mod win32_impl {
             _ => None,
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Stage 6 Hardware Telemetry: Optional dynamic NVML + non-admin Windows PDH
+    // -------------------------------------------------------------------------
+
+    use std::ffi::{CStr, OsStr, c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::{Mutex, OnceLock};
+
+    use speedia_core::hardware::Detected;
+    use speedia_core::telemetry::parse_acpi_kelvin_to_celsius;
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW,
+    };
+    use windows::core::{PCSTR, PCWSTR};
+
+    const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+    const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+    const MAX_PDH_ARRAY_BUFFER_BYTES: usize = 1024 * 1024;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlUtilization {
+        gpu: u32,
+        memory: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+
+    type NvmlInitV2Fn = unsafe extern "C" fn() -> i32;
+    type NvmlShutdownFn = unsafe extern "C" fn() -> i32;
+    type NvmlDeviceGetCountV2Fn = unsafe extern "C" fn(*mut u32) -> i32;
+    type NvmlDeviceGetHandleByIndexV2Fn = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type NvmlDeviceGetNameFn = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
+    type NvmlDeviceGetUtilizationRatesFn =
+        unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+    type NvmlDeviceGetMemoryInfoFn = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+    type NvmlDeviceGetTemperatureFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+    struct NvmlLibrary {
+        module: HMODULE,
+        shutdown: Option<NvmlShutdownFn>,
+        device_get_count: NvmlDeviceGetCountV2Fn,
+        device_get_handle: NvmlDeviceGetHandleByIndexV2Fn,
+        device_get_name: NvmlDeviceGetNameFn,
+        device_get_utilization: NvmlDeviceGetUtilizationRatesFn,
+        device_get_memory: NvmlDeviceGetMemoryInfoFn,
+        device_get_temperature: NvmlDeviceGetTemperatureFn,
+    }
+
+    // SAFETY: NVML library handles and C function pointers are process-wide and synchronized
+    // behind a `Mutex` in `NVML_INSTANCE`.
+    unsafe impl Send for NvmlLibrary {}
+
+    impl Drop for NvmlLibrary {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown {
+                // SAFETY: `nvmlInit_v2` succeeded during construction.
+                let _ = unsafe { shutdown() };
+            }
+            if !self.module.is_invalid() {
+                // SAFETY: `module` was loaded via `LoadLibraryExW` and is freed once here.
+                let _ = unsafe { FreeLibrary(self.module) };
+            }
+        }
+    }
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    unsafe fn load_nvml_symbol<T: Copy>(module: HMODULE, name: &'static [u8]) -> Option<T> {
+        // SAFETY: `name` is a static NUL-terminated ASCII symbol name and `module` is a loaded DLL.
+        let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
+        if std::mem::size_of::<T>() != std::mem::size_of::<usize>() {
+            return None;
+        }
+        // SAFETY: `proc` is a valid non-null function pointer returned by `GetProcAddress`,
+        // transmuted to the exact documented NVML C ABI function pointer type `T`.
+        Some(unsafe { std::mem::transmute_copy(&proc) })
+    }
+
+    impl NvmlLibrary {
+        fn try_load() -> Option<Self> {
+            let dll_name = wide_nul("nvml.dll");
+            // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts search strictly to System32,
+            // preventing CWD DLL planting.
+            let module = unsafe {
+                LoadLibraryExW(
+                    PCWSTR(dll_name.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }
+            .ok()?;
+
+            let loaded = (|| {
+                // SAFETY: All symbol names are static NUL-terminated ASCII NVML v2 exports.
+                unsafe {
+                    let init: NvmlInitV2Fn = load_nvml_symbol(module, b"nvmlInit_v2\0")?;
+                    let shutdown: Option<NvmlShutdownFn> =
+                        load_nvml_symbol(module, b"nvmlShutdown\0");
+                    let device_get_count: NvmlDeviceGetCountV2Fn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetCount_v2\0")?;
+                    let device_get_handle: NvmlDeviceGetHandleByIndexV2Fn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetHandleByIndex_v2\0")?;
+                    let device_get_name: NvmlDeviceGetNameFn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetName\0")?;
+                    let device_get_utilization: NvmlDeviceGetUtilizationRatesFn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetUtilizationRates\0")?;
+                    let device_get_memory: NvmlDeviceGetMemoryInfoFn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetMemoryInfo\0")?;
+                    let device_get_temperature: NvmlDeviceGetTemperatureFn =
+                        load_nvml_symbol(module, b"nvmlDeviceGetTemperature\0")?;
+
+                    if init() != 0 {
+                        return None;
+                    }
+                    Some(Self {
+                        module,
+                        shutdown,
+                        device_get_count,
+                        device_get_handle,
+                        device_get_name,
+                        device_get_utilization,
+                        device_get_memory,
+                        device_get_temperature,
+                    })
+                }
+            })();
+
+            if loaded.is_none() {
+                // SAFETY: `module` was loaded above and initialization failed; release it.
+                let _ = unsafe { FreeLibrary(module) };
+            }
+            loaded
+        }
+
+        fn query_primary_gpu(&self) -> Option<NvmlGpuReading> {
+            let mut count: u32 = 0;
+            // SAFETY: `count` is stack-allocated and NVML was initialized.
+            if unsafe { (self.device_get_count)(&mut count) } != 0 || count == 0 {
+                return None;
+            }
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            // SAFETY: Index 0 is strictly `< count`.
+            if unsafe { (self.device_get_handle)(0, &mut handle) } != 0 || handle.is_null() {
+                return None;
+            }
+
+            let mut name_buf = [0_i8; 96];
+            // SAFETY: `name_buf` has 96 bytes and NVML writes a NUL-terminated ASCII/UTF-8 string.
+            let name = if unsafe {
+                (self.device_get_name)(handle, name_buf.as_mut_ptr(), name_buf.len() as u32)
+            } == 0
+            {
+                name_buf[95] = 0;
+                // SAFETY: Guaranteed NUL-terminated within `name_buf`.
+                unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                    .to_str()
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            let mut util = NvmlUtilization::default();
+            // SAFETY: `util` is a valid `NvmlUtilization` struct.
+            let gpu_util = if unsafe { (self.device_get_utilization)(handle, &mut util) } == 0 {
+                Some((util.gpu as f32).clamp(0.0, 100.0))
+            } else {
+                None
+            };
+
+            let mut mem = NvmlMemory::default();
+            // SAFETY: `mem` is a valid `NvmlMemory` struct.
+            let (vram_used, vram_total) =
+                if unsafe { (self.device_get_memory)(handle, &mut mem) } == 0 {
+                    (Some(mem.used), Some(mem.total))
+                } else {
+                    (None, None)
+                };
+
+            let mut temp_c: u32 = 0;
+            const NVML_TEMPERATURE_GPU: u32 = 0;
+            // SAFETY: `temp_c` is stack-allocated and sensor `0` is `NVML_TEMPERATURE_GPU`.
+            let gpu_temp = if unsafe {
+                (self.device_get_temperature)(handle, NVML_TEMPERATURE_GPU, &mut temp_c)
+            } == 0
+            {
+                Some(temp_c as f32)
+            } else {
+                None
+            };
+
+            Some(NvmlGpuReading {
+                name,
+                gpu_util,
+                vram_used,
+                vram_total,
+                gpu_temp,
+            })
+        }
+    }
+
+    struct NvmlGpuReading {
+        name: Option<String>,
+        gpu_util: Option<f32>,
+        vram_used: Option<u64>,
+        vram_total: Option<u64>,
+        gpu_temp: Option<f32>,
+    }
+
+    static NVML_INSTANCE: OnceLock<Option<Mutex<NvmlLibrary>>> = OnceLock::new();
+
+    fn query_nvml_gpu() -> Option<NvmlGpuReading> {
+        let cell = NVML_INSTANCE.get_or_init(|| NvmlLibrary::try_load().map(Mutex::new));
+        let mutex = cell.as_ref()?;
+        let guard = mutex.lock().ok()?;
+        guard.query_primary_gpu()
+    }
+
+    struct PdhQueryGuard(PDH_HQUERY);
+
+    // SAFETY: Synchronized inside `PDH_SAMPLER` mutex.
+    unsafe impl Send for PdhQueryGuard {}
+
+    impl Drop for PdhQueryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` was opened via `PdhOpenQueryW` and is closed once on drop.
+                let _ = unsafe { PdhCloseQuery(self.0) };
+            }
+        }
+    }
+
+    struct WindowsPdhSampler {
+        query: PdhQueryGuard,
+        gpu_engine_counter: Option<PDH_HCOUNTER>,
+        gpu_mem_counter: Option<PDH_HCOUNTER>,
+        thermal_hp_counter: Option<PDH_HCOUNTER>,
+        thermal_std_counter: Option<PDH_HCOUNTER>,
+    }
+
+    // SAFETY: `WindowsPdhSampler` is only accessed while holding `PDH_SAMPLER` mutex.
+    unsafe impl Send for WindowsPdhSampler {}
+
+    impl WindowsPdhSampler {
+        fn try_new() -> Option<Self> {
+            let mut raw_query = PDH_HQUERY::default();
+            // SAFETY: Opening a live local PDH query with null data source.
+            if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut raw_query) } != 0
+                || raw_query.is_invalid()
+            {
+                return None;
+            }
+            let query = PdhQueryGuard(raw_query);
+
+            let add_counter = |path: &str| -> Option<PDH_HCOUNTER> {
+                let wide = wide_nul(path);
+                let mut counter = PDH_HCOUNTER::default();
+                // SAFETY: `query.0` is open and `wide` is NUL-terminated UTF-16.
+                let status = unsafe {
+                    PdhAddEnglishCounterW(query.0, PCWSTR(wide.as_ptr()), 0, &mut counter)
+                };
+                (status == 0 && !counter.is_invalid()).then_some(counter)
+            };
+
+            let gpu_engine_counter = add_counter(r"\GPU Engine(*)\Utilization Percentage");
+            let gpu_mem_counter = add_counter(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            let thermal_hp_counter =
+                add_counter(r"\Thermal Zone Information(*)\High Precision Temperature");
+            let thermal_std_counter = add_counter(r"\Thermal Zone Information(*)\Temperature");
+
+            // Take an initial baseline collection so rate counters like GPU Engine Utilization
+            // can return live percentages starting from the very first query after a brief delay.
+            // SAFETY: `query.0` is a valid open PDH query handle.
+            let _ = unsafe { PdhCollectQueryData(query.0) };
+            if gpu_engine_counter.is_some() {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+
+            Some(Self {
+                query,
+                gpu_engine_counter,
+                gpu_mem_counter,
+                thermal_hp_counter,
+                thermal_std_counter,
+            })
+        }
+
+        fn read_counter_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            // SAFETY: Querying required buffer size with `None` buffer is the documented PDH pattern.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    None,
+                )
+            };
+            if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+                return Vec::new();
+            }
+            let buf_bytes = buf_size as usize;
+            if buf_bytes > MAX_PDH_ARRAY_BUFFER_BYTES {
+                return Vec::new();
+            }
+
+            let align = std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(8);
+            let words = buf_bytes.div_ceil(align);
+            let mut backing = vec![0_u64; words * (align / 8).max(1)];
+            let ptr = backing.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let mut actual_buf_size = buf_size;
+            let mut actual_count = 0_u32;
+
+            // SAFETY: `backing` is at least `buf_size` bytes and properly aligned for `PDH_FMT_COUNTERVALUE_ITEM_W`.
+            let status = unsafe {
+                PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut actual_buf_size,
+                    &mut actual_count,
+                    Some(ptr),
+                )
+            };
+            if status != 0 || actual_count == 0 {
+                return Vec::new();
+            }
+
+            let max_items = buf_bytes / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
+            let count = (actual_count as usize).min(max_items);
+            // SAFETY: PDH initialized `count` elements in `backing` starting at `ptr`.
+            let slice = unsafe { std::slice::from_raw_parts(ptr, count) };
+
+            let mut out = Vec::with_capacity(count);
+            for item in slice {
+                if item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA
+                    && item.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA
+                {
+                    continue;
+                }
+                let name = if item.szName.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: `item.szName` points into `backing` initialized by PDH as NUL-terminated UTF-16.
+                    unsafe { item.szName.to_string() }.unwrap_or_default()
+                };
+                // SAFETY: Requested `PDH_FMT_DOUBLE` format and verified `CStatus` is valid.
+                let val = unsafe { item.FmtValue.Anonymous.doubleValue };
+                if val.is_finite() {
+                    out.push((name, val));
+                }
+            }
+            out
+        }
+
+        fn sample(&mut self) -> PdhReading {
+            // SAFETY: `self.query.0` is open and synchronized under `PDH_SAMPLER`.
+            if unsafe { PdhCollectQueryData(self.query.0) } != 0 {
+                return PdhReading::default();
+            }
+
+            let gpu_util = self
+                .gpu_engine_counter
+                .and_then(|c| aggregate_pdh_gpu_engine_utilization(&Self::read_counter_array(c)));
+
+            let gpu_vram_used = self.gpu_mem_counter.and_then(|c| {
+                let items = Self::read_counter_array(c);
+                items
+                    .into_iter()
+                    .filter(|(_, v)| v.is_finite() && *v >= 0.0)
+                    .map(|(_, v)| v.round().clamp(0.0, u64::MAX as f64) as u64)
+                    .max()
+            });
+
+            let mut system_temp_c = self.thermal_hp_counter.and_then(|c| {
+                Self::read_counter_array(c)
+                    .into_iter()
+                    .filter_map(|(_, v)| parse_acpi_kelvin_to_celsius(v))
+                    .reduce(f32::min)
+            });
+            if system_temp_c.is_none() {
+                system_temp_c = self.thermal_std_counter.and_then(|c| {
+                    Self::read_counter_array(c)
+                        .into_iter()
+                        .filter_map(|(_, v)| parse_acpi_kelvin_to_celsius(v))
+                        .reduce(f32::min)
+                });
+            }
+
+            PdhReading {
+                gpu_util,
+                gpu_vram_used,
+                system_temp_c,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PdhReading {
+        gpu_util: Option<f32>,
+        gpu_vram_used: Option<u64>,
+        system_temp_c: Option<f32>,
+    }
+
+    static PDH_SAMPLER: Mutex<Option<Option<WindowsPdhSampler>>> = Mutex::new(None);
+    static PRIMARY_DXGI_GPU: OnceLock<Option<(String, Option<u64>)>> = OnceLock::new();
+
+    fn cached_primary_dxgi_gpu() -> Option<(String, Option<u64>)> {
+        PRIMARY_DXGI_GPU
+            .get_or_init(|| {
+                query_system_gpus()
+                    .ok()
+                    .and_then(|gpus| gpus.into_iter().next())
+                    .map(|g| (g.name, g.dedicated_vram_bytes))
+            })
+            .clone()
+    }
+
+    fn query_pdh_reading() -> PdhReading {
+        let Ok(mut guard) = PDH_SAMPLER.lock() else {
+            return PdhReading::default();
+        };
+        let slot = guard.get_or_insert_with(WindowsPdhSampler::try_new);
+        match slot.as_mut() {
+            Some(sampler) => sampler.sample(),
+            None => PdhReading::default(),
+        }
+    }
+
+    pub fn query_hardware_telemetry() -> HardwareTelemetrySample {
+        let pdh = query_pdh_reading();
+
+        let (system_temperature_celsius, system_temperature_unavailable_code, acpi_temp_source) =
+            match pdh.system_temp_c {
+                Some(c) => (
+                    Detected::known(c),
+                    None,
+                    Some("windows_acpi_thermal_zone".to_owned()),
+                ),
+                None => (
+                    Detected::unknown(
+                        "System thermal zone sensor not exposed without elevated permissions.",
+                    ),
+                    Some(TelemetryUnavailableCode::SystemTemperatureUnavailable),
+                    None,
+                ),
+            };
+
+        if let Some(nvml) = query_nvml_gpu() {
+            let (gpu_util, gpu_util_code) = match nvml.gpu_util {
+                Some(u) => (Detected::known(u), None),
+                None => (
+                    Detected::unknown("NVML did not report GPU utilization."),
+                    Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+                ),
+            };
+            let (vram_used, vram_total, vram_code) = match (nvml.vram_used, nvml.vram_total) {
+                (Some(used), Some(total)) => (Detected::known(used), Detected::known(total), None),
+                _ => (
+                    Detected::unknown("NVML did not report VRAM usage."),
+                    Detected::unknown("NVML did not report total VRAM."),
+                    Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+                ),
+            };
+            let (gpu_temp, gpu_temp_code, temp_source) = match nvml.gpu_temp {
+                Some(c) => (Detected::known(c), None, Some("nvml".to_owned())),
+                None => (
+                    Detected::unknown("NVML did not report GPU temperature."),
+                    Some(TelemetryUnavailableCode::GpuTemperatureUnavailable),
+                    acpi_temp_source,
+                ),
+            };
+            return HardwareTelemetrySample {
+                gpu_name: nvml.name,
+                gpu_utilization_percent: gpu_util,
+                gpu_utilization_unavailable_code: gpu_util_code,
+                gpu_vram_used_bytes: vram_used,
+                gpu_vram_total_bytes: vram_total,
+                gpu_vram_unavailable_code: vram_code,
+                gpu_temperature_celsius: gpu_temp,
+                gpu_temperature_unavailable_code: gpu_temp_code,
+                system_temperature_celsius,
+                system_temperature_unavailable_code,
+                gpu_source: Some("nvml".to_owned()),
+                temperature_source: temp_source,
+            };
+        }
+
+        let dxgi = cached_primary_dxgi_gpu();
+        let gpu_name = dxgi.as_ref().map(|(name, _)| name.clone());
+        let dxgi_vram_total = dxgi.and_then(|(_, total)| total);
+
+        let (gpu_utilization_percent, gpu_utilization_unavailable_code) = match pdh.gpu_util {
+            Some(u) => (Detected::known(u), None),
+            None => (
+                Detected::unknown(
+                    "GPU utilization counter is not available on this adapter without driver telemetry.",
+                ),
+                Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+            ),
+        };
+        let (gpu_vram_used_bytes, gpu_vram_total_bytes, gpu_vram_unavailable_code) =
+            match (pdh.gpu_vram_used, dxgi_vram_total) {
+                (Some(used), Some(total)) => (Detected::known(used), Detected::known(total), None),
+                (Some(used), None) => (
+                    Detected::known(used),
+                    Detected::unknown("Total dedicated VRAM size not reported by DXGI."),
+                    None,
+                ),
+                _ => (
+                    Detected::unknown(
+                        "GPU dedicated memory counter is not available on this device.",
+                    ),
+                    dxgi_vram_total.map(Detected::known).unwrap_or_else(|| {
+                        Detected::unknown("Total dedicated VRAM size not reported by DXGI.")
+                    }),
+                    Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+                ),
+            };
+
+        let gpu_source = if gpu_utilization_percent.is_known() || gpu_vram_used_bytes.is_known() {
+            Some("windows_pdh".to_owned())
+        } else {
+            None
+        };
+
+        HardwareTelemetrySample {
+            gpu_name,
+            gpu_utilization_percent,
+            gpu_utilization_unavailable_code,
+            gpu_vram_used_bytes,
+            gpu_vram_total_bytes,
+            gpu_vram_unavailable_code,
+            gpu_temperature_celsius: Detected::unknown(
+                "GPU temperature is not available without NVIDIA NVML or elevated vendor telemetry.",
+            ),
+            gpu_temperature_unavailable_code: Some(
+                TelemetryUnavailableCode::GpuTemperatureUnavailable,
+            ),
+            system_temperature_celsius,
+            system_temperature_unavailable_code,
+            gpu_source,
+            temperature_source: acpi_temp_source,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1347,5 +1979,42 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
             .expect("cached Ok details must be returned");
         assert_eq!(third, expected);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn aggregate_pdh_gpu_engine_utilization_sums_same_engine_and_picks_peak_type() {
+        let items = vec![
+            (
+                "pid_100_luid_0x00000000_0x00013527_phys_0_eng_0_engtype_3D".to_owned(),
+                18.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x00013527_phys_0_eng_0_engtype_3D".to_owned(),
+                12.3,
+            ),
+            (
+                "pid_100_luid_0x00000000_0x00013527_phys_0_eng_1_engtype_Copy".to_owned(),
+                5.0,
+            ),
+            ("invalid".to_owned(), f64::NAN),
+        ];
+        assert_eq!(aggregate_pdh_gpu_engine_utilization(&items), Some(30.8));
+        assert_eq!(aggregate_pdh_gpu_engine_utilization(&[]), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hardware_telemetry_returns_structured_detected_values_without_panic() {
+        let sample = WindowsPlatform::new().hardware_telemetry();
+        // Never fails or panics; every unavailable field carries a non-empty reason.
+        if let Some(reason) = sample.gpu_temperature_celsius.reason() {
+            assert!(!reason.is_empty());
+        }
+        if let Some(util) = sample.gpu_utilization_percent.as_option() {
+            assert!((0.0..=100.0).contains(util));
+        }
+        if let Some(temp) = sample.system_temperature_celsius.as_option() {
+            assert!((5.0..=99.5).contains(temp));
+        }
     }
 }

@@ -12,6 +12,10 @@ use speedia_core::engine_config::{
 use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::{Detected, GpuKind, HardwareFingerprint, PowerState};
 use speedia_core::heuristics::{HeuristicResult, suggest_config};
+use speedia_core::models::{
+    ModelArchitectureKind, ModelPerformance, ModelScanCacheStore, ModelScanOptions,
+    MultipartStatus, scan_model_folders,
+};
 use speedia_core::planner::{
     FitStatus, KvCacheType, KvValidationComparison, MemoryPlan, PlanRequest, compare_kv_estimate,
     parse_llama_kv_cache_log, plan_memory,
@@ -19,20 +23,20 @@ use speedia_core::planner::{
 use speedia_core::profile::{Profile, ProfileStore, ResolvedProfile, builtin_goal_for_id};
 use speedia_core::restore::{ProcessPriority, SystemTuningOptions};
 use speedia_core::tuner::{
-    DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS, TunerOptions,
-    TunerOutcome, TunerReport, TunerStep,
+    BenchCacheStore, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS,
+    TunerOptions, TunerOutcome, TunerReport, TunerStep,
 };
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     ApprovedEngineBinary, AutoRestartConfig, BenchCacheIdentity, BuiltinProfileResolution,
     BuiltinProfileResolutionRequest, BuiltinProfileSource, DEFAULT_HOST, DEFAULT_PORT,
     EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions,
-    PartialCacheNotice, SpeediaPaths, TargetArch, TargetOs, accept_installed_engine,
-    discover_engines, discover_llama_binary_for_paths, download_and_install_asset,
-    fetch_llama_release_catalog, load_settings_or_quarantine, probe_engine_devices_approved,
-    probe_fit_capability_approved, probe_llama_server_for_paths, resolve_active_server_binary,
-    resolve_bench_cache_identity, resolve_builtin_profiles_with_cache, run_autotune_with_engine,
-    select_asset_for_backend,
+    PartialCacheNotice, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler,
+    accept_installed_engine, discover_engines, discover_llama_binary_for_paths,
+    download_and_install_asset, fetch_llama_release_catalog, load_settings_or_quarantine,
+    probe_engine_devices_approved, probe_fit_capability_approved, probe_llama_server_for_paths,
+    resolve_active_server_binary, resolve_bench_cache_identity,
+    resolve_builtin_profiles_with_cache, run_autotune_with_engine, select_asset_for_backend,
 };
 use speedia_platform::{
     InstanceLock, RecoveryReport, SystemGuard, current_platform, detect_hardware,
@@ -363,6 +367,18 @@ struct RunArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    /// Scan configured (or explicitly passed) local folders for GGUF models under D14 limits.
+    Scan {
+        /// Optional folders to scan instead of configured model_folders in engine.json.
+        dirs: Vec<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Inspect application version and active platform adapter.
     Info,
@@ -413,6 +429,17 @@ enum Command {
     Profile {
         #[command(subcommand)]
         action: ProfileCommand,
+    },
+    /// Scan local GGUF model folders and show fit + measured/estimated throughput.
+    Models {
+        #[command(subcommand)]
+        action: ModelsCommand,
+    },
+    /// Sample local CPU, RAM, GPU, and temperature telemetry once.
+    Telemetry {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -610,7 +637,216 @@ fn run_command(cli: Cli) -> ExitCode {
         Command::Run(args) => handle_run_command(args),
         Command::System { action } => handle_system_command(action),
         Command::Profile { action } => handle_profile_command(action),
+        Command::Models { action } => handle_models_command(action),
+        Command::Telemetry { json } => handle_telemetry_command(json),
     }
+}
+
+fn handle_models_command(action: ModelsCommand) -> ExitCode {
+    match action {
+        ModelsCommand::Scan { dirs, json } => {
+            let paths = match resolve_cli_paths() {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            let (settings, settings_warn) = load_settings_or_quarantine(&paths);
+            if let Some(warn) = settings_warn {
+                eprintln!("Warning: {warn}");
+            }
+            let folders = if dirs.is_empty() {
+                settings.model_folders
+            } else {
+                dirs
+            };
+            let hardware = gather_hardware_for_paths(&paths, None);
+            let server_bin = resolve_active_server_binary(&paths, None).ok();
+            let server_probe = server_bin
+                .as_deref()
+                .and_then(|b| probe_llama_server_for_paths(&paths, b).ok());
+            let cache_identity =
+                resolve_bench_cache_identity(&paths, server_bin.as_deref(), server_probe.as_ref());
+            let (bench_cache, bench_warn) =
+                BenchCacheStore::load_or_quarantine(&paths.bench_cache_path());
+            if let Some(warn) = bench_warn {
+                eprintln!("Warning: {warn}");
+            }
+            let (mut scan_cache, scan_warn) =
+                ModelScanCacheStore::load_or_quarantine(&paths.model_scan_cache_path());
+            if let Some(warn) = scan_warn {
+                eprintln!("Warning: {warn}");
+            }
+            let cancel = AtomicBool::new(false);
+            let options = ModelScanOptions {
+                engine_version: cache_identity.engine_version,
+                engine_backends: cache_identity.engine_backends,
+                ..ModelScanOptions::default()
+            };
+            let result = scan_model_folders(
+                &folders,
+                &hardware,
+                &bench_cache,
+                &mut scan_cache,
+                &options,
+                &cancel,
+            );
+            if !result.cancelled
+                && let Err(err) = scan_cache.save_to_path(&paths.model_scan_cache_path())
+            {
+                eprintln!("Warning: could not persist model_scan_cache.json: {err}");
+            }
+            if json {
+                match serde_json::to_string_pretty(&result) {
+                    Ok(s) => println!("{s}"),
+                    Err(err) => {
+                        eprintln!("Failed to serialize model scan result: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!(
+                    "Scanned {} file(s) across {} folder(s) -> {} model(s)",
+                    result.scanned_files,
+                    result.folders.len(),
+                    result.models.len()
+                );
+                for err in &result.folder_errors {
+                    eprintln!("Folder error [{}]: {}", err.folder, err.message);
+                }
+                for m in &result.models {
+                    let kind = match m.architecture_kind {
+                        ModelArchitectureKind::Dense => "dense".to_owned(),
+                        ModelArchitectureKind::Moe {
+                            expert_count,
+                            expert_used_count,
+                        } => match expert_used_count {
+                            Some(u) => format!("MoE {u}/{expert_count}"),
+                            None => format!("MoE ?/{expert_count}"),
+                        },
+                    };
+                    let perf = match &m.performance {
+                        ModelPerformance::Measured {
+                            tg_tokens_per_sec, ..
+                        } => format!("{tg_tokens_per_sec:.1} tok/s [measured]"),
+                        ModelPerformance::Partial {
+                            tg_tokens_per_sec,
+                            steps_done,
+                            steps_total,
+                            ..
+                        } => format!(
+                            "{tg_tokens_per_sec:.1} tok/s [partial {steps_done}/{steps_total}]"
+                        ),
+                        ModelPerformance::Estimated {
+                            tg_tokens_per_sec, ..
+                        } => format!("~{tg_tokens_per_sec:.1} tok/s [estimated]"),
+                        ModelPerformance::Unavailable { reason, .. } => {
+                            format!("unavailable ({reason})")
+                        }
+                    };
+                    let split_tag = match m.multipart {
+                        MultipartStatus::SingleFile => String::new(),
+                        MultipartStatus::Complete { shards } => format!(" | {shards} shards"),
+                        MultipartStatus::Incomplete {
+                            found, expected, ..
+                        } => format!(" | incomplete {found}/{expected}"),
+                    };
+                    let params = m.parameter_label.as_deref().unwrap_or("-");
+                    println!(
+                        "  - {} ({}, {}, {}, {}, ctx {}){} | fit={:?} | {}",
+                        m.name,
+                        fmt_bytes(m.total_size_bytes),
+                        m.quantization_label,
+                        params,
+                        kind,
+                        m.max_context_tokens,
+                        split_tag,
+                        m.fit_status,
+                        perf
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn handle_telemetry_command(json: bool) -> ExitCode {
+    let paths = match resolve_cli_paths() {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let platform: Arc<dyn speedia_platform::Platform> = Arc::from(current_platform());
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        Arc::clone(&platform),
+        true,
+    ));
+    let manager = Arc::new(EngineManager::with_system_guard(paths, guard));
+    let sampler = TelemetrySampler::new(manager, platform);
+    let sample = sampler.sample_once_now();
+    sampler.shutdown();
+
+    if json {
+        match serde_json::to_string_pretty(&sample) {
+            Ok(s) => println!("{s}"),
+            Err(err) => {
+                eprintln!("Failed to serialize telemetry sample: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let cpu = match &sample.system_cpu_percent {
+            Detected::Known { value } => format!("{value:.1}%"),
+            Detected::Unknown { reason } => format!("unavailable ({reason})"),
+        };
+        let ram = match (
+            &sample.system_ram_used_bytes,
+            &sample.system_ram_total_bytes,
+        ) {
+            (Detected::Known { value: used }, Detected::Known { value: total }) => {
+                format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
+            }
+            _ => "unavailable".to_owned(),
+        };
+        let gpu_util = match &sample.hardware.gpu_utilization_percent {
+            Detected::Known { value } => format!("{value:.1}%"),
+            Detected::Unknown { reason } => format!("unavailable ({reason})"),
+        };
+        let gpu_vram = match (
+            &sample.hardware.gpu_vram_used_bytes,
+            &sample.hardware.gpu_vram_total_bytes,
+        ) {
+            (Detected::Known { value: used }, Detected::Known { value: total }) => {
+                format!("{} / {}", fmt_bytes(*used), fmt_bytes(*total))
+            }
+            (Detected::Known { value: used }, Detected::Unknown { .. }) => fmt_bytes(*used),
+            (Detected::Unknown { reason }, _) => format!("unavailable ({reason})"),
+        };
+        let gpu_temp = match &sample.hardware.gpu_temperature_celsius {
+            Detected::Known { value } => format!("{value:.1} C"),
+            Detected::Unknown { reason } => format!("unavailable ({reason})"),
+        };
+        let sys_temp = match &sample.hardware.system_temperature_celsius {
+            Detected::Known { value } => format!("{value:.1} C"),
+            Detected::Unknown { reason } => format!("unavailable ({reason})"),
+        };
+        println!("CPU: {cpu}");
+        println!("RAM: {ram}");
+        println!(
+            "GPU ({}): util={gpu_util} | VRAM={gpu_vram} | source={}",
+            sample.hardware.gpu_name.as_deref().unwrap_or("unknown"),
+            sample.hardware.gpu_source.as_deref().unwrap_or("none")
+        );
+        println!("GPU Temp: {gpu_temp}");
+        println!(
+            "System Temp: {sys_temp} (source={})",
+            sample
+                .hardware
+                .temperature_source
+                .as_deref()
+                .unwrap_or("none")
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -2702,6 +2938,8 @@ mod tests {
                 metadata_kv_count: 20,
                 architecture: "gpt-oss".to_owned(),
                 name: Some("gpt-oss-20b".to_owned()),
+                size_label: Some("32x2.4B".to_owned()),
+                general_type: Some("model".to_owned()),
                 file_type: Some(15),
                 quantization: QuantizationType::Q4KM,
                 quantization_version: Some(2),
@@ -3248,6 +3486,8 @@ fn main() {
                 metadata_kv_count: 20,
                 architecture: "llama".to_owned(),
                 name: Some("Llama-3.2-3B".to_owned()),
+                size_label: Some("3B".to_owned()),
+                general_type: Some("model".to_owned()),
                 file_type: Some(15),
                 quantization: speedia_core::gguf::QuantizationType::Q4KM,
                 quantization_version: Some(2),
@@ -3495,6 +3735,8 @@ fn main() {
                 metadata_kv_count: 20,
                 architecture: "llama".to_owned(),
                 name: Some("Llama-3.2-3B".to_owned()),
+                size_label: Some("3B".to_owned()),
+                general_type: Some("model".to_owned()),
                 file_type: Some(15),
                 quantization: speedia_core::gguf::QuantizationType::Q4KM,
                 quantization_version: Some(2),

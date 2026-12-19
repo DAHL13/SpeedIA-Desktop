@@ -1003,6 +1003,8 @@ mod tests {
                 metadata_kv_count: 32,
                 architecture: "gpt-oss".to_owned(),
                 name: Some("gpt-oss-20b".to_owned()),
+                size_label: Some("32x2.4B".to_owned()),
+                general_type: Some("model".to_owned()),
                 file_type: Some(15),
                 quantization: QuantizationType::Q4KM,
                 quantization_version: Some(2),

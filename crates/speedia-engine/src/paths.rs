@@ -162,6 +162,11 @@ impl SpeediaPaths {
         self.cache_dir.join("bench_cache.json")
     }
 
+    /// Path to persisted model explorer metadata scan cache (`model_scan_cache.json`).
+    pub fn model_scan_cache_path(&self) -> PathBuf {
+        self.cache_dir.join("model_scan_cache.json")
+    }
+
     /// Path to resumable autotuner checkpoint (`tuner_checkpoint.json`).
     pub fn tuner_checkpoint_path(&self) -> PathBuf {
         self.cache_dir.join("tuner_checkpoint.json")

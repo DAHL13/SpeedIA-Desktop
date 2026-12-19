@@ -7,8 +7,10 @@ import "./App.css";
 import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
 import { DirectoryPermissionsBanner } from "./components/DirectoryPermissionsBanner";
 import { EnginePanel } from "./components/EnginePanel";
+import { ModelExplorerPanel } from "./components/ModelExplorerPanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
+import { TelemetryPanel } from "./components/TelemetryPanel";
 import { TunerPanel } from "./components/TunerPanel";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
@@ -26,6 +28,7 @@ import type {
   KvCacheType,
   LogEntry,
   LogSnapshot,
+  ModelScanResult,
   OptimizationGoal,
   ParamCatalog,
   PlanModelResponse,
@@ -33,6 +36,8 @@ import type {
   ProfileChangedEvent,
   ReleaseCatalog,
   SystemSafetySnapshot,
+  TelemetrySample,
+  TelemetrySnapshot,
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "./types/speedia";
@@ -49,6 +54,7 @@ import {
   formatRestoredActionSummary,
 } from "./utils/localize";
 import { getActiveModifiedPowerPlan } from "./utils/safety";
+import { appendTelemetrySample } from "./utils/telemetry";
 
 type AppMode = "simple" | "advanced";
 
@@ -157,6 +163,20 @@ function App() {
   const [tunerSnapshot, setTunerSnapshot] =
     useState<TunerRuntimeSnapshot | null>(null);
 
+  const [modelScan, setModelScan] = useState<ModelScanResult | null>(null);
+  const [modelsScanning, setModelsScanning] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+
+  const [telemetryPanelOpen, setTelemetryPanelOpen] = useState(false);
+  const [documentHidden, setDocumentHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
+  const [telemetrySnapshot, setTelemetrySnapshot] =
+    useState<TelemetrySnapshot | null>(null);
+  const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>(
+    [],
+  );
+
   const initialModelAppliedRef = useRef(false);
   const modelPathRef = useRef(modelPath);
   modelPathRef.current = modelPath;
@@ -182,6 +202,21 @@ function App() {
       setSafety(snap);
     } catch {
       // Ignore outside Tauri runtime.
+    }
+  }, []);
+
+  const loadModels = useCallback(async (forceScan = false) => {
+    setModelsScanning(true);
+    setModelsError(null);
+    try {
+      const res = await invoke<ModelScanResult>(
+        forceScan ? "scan_models" : "list_models",
+      );
+      setModelScan(res);
+    } catch (err) {
+      setModelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelsScanning(false);
     }
   }, []);
 
@@ -308,6 +343,7 @@ function App() {
           void loadHardware();
           void loadSafety();
           void loadEnginesAndStatus();
+          void loadModels(false);
           void invoke<ParamCatalog>("get_param_catalog")
             .then((cat) => {
               if (!cancelled) setParamCatalog(cat);
@@ -333,7 +369,63 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [loadHardware, loadSafety, loadEnginesAndStatus, currentLang]);
+  }, [loadHardware, loadSafety, loadEnginesAndStatus, loadModels, currentLang]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      setDocumentHidden(document.hidden);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, []);
+
+  const effectiveTelemetryVisible =
+    backend.kind === "ready" && telemetryPanelOpen && !documentHidden;
+
+  useEffect(() => {
+    if (!effectiveTelemetryVisible) {
+      return;
+    }
+    let cancelled = false;
+    let unlistenTelemetry: (() => void) | undefined;
+
+    void invoke<TelemetrySnapshot>("set_telemetry_panel_visible", {
+      visible: true,
+    })
+      .then((snap) => {
+        if (!cancelled) {
+          setTelemetrySnapshot(snap);
+          setTelemetrySamples(snap.history.slice(-300));
+        }
+      })
+      .catch(() => {});
+
+    void listen<TelemetrySample>("telemetry://sample", (event) => {
+      if (!cancelled) {
+        setTelemetrySamples((prev) =>
+          appendTelemetrySample(prev, event.payload, 300),
+        );
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenTelemetry = fn;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlistenTelemetry) {
+        unlistenTelemetry();
+      }
+      void invoke("set_telemetry_panel_visible", { visible: false }).catch(
+        () => {},
+      );
+    };
+  }, [effectiveTelemetryVisible]);
 
   const loadTunerStatus = useCallback(async (targetModelPath: string) => {
     try {
@@ -450,6 +542,7 @@ function App() {
       setTunerSnapshot(event.payload);
       if (event.payload.state === "completed") {
         void loadProfiles(modelPathRef.current, true);
+        void loadModels(false);
       }
     }).then((fn) => {
       unlistenTunerFinished = fn;
@@ -471,7 +564,7 @@ function App() {
       if (unlistenTunerFinished) unlistenTunerFinished();
       if (unlistenQuarantine) unlistenQuarantine();
     };
-  }, [loadProfiles]);
+  }, [loadProfiles, loadModels]);
 
   const handleLanguageChange = (lang: SupportedLanguage) => {
     void i18n.changeLanguage(lang);
@@ -875,8 +968,81 @@ function App() {
       const snap = await invoke<TunerRuntimeSnapshot>("clear_bench_cache");
       setTunerSnapshot(snap);
       await loadProfiles(modelPath, true);
+      await loadModels(false);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAddModelFolder = async () => {
+    setModelsScanning(true);
+    setModelsError(null);
+    try {
+      const res = await invoke<ModelScanResult | null>("add_model_folder");
+      if (res) {
+        setModelScan(res);
+      }
+    } catch (err) {
+      setModelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelsScanning(false);
+    }
+  };
+
+  const handleRemoveModelFolder = async (folder: string) => {
+    setModelsScanning(true);
+    setModelsError(null);
+    try {
+      const res = await invoke<ModelScanResult>("remove_model_folder", {
+        folder,
+      });
+      setModelScan(res);
+    } catch (err) {
+      setModelsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelsScanning(false);
+    }
+  };
+
+  const handleSelectExploredModel = (path: string) => {
+    setModelPath(path);
+    setDraftDirty(false);
+  };
+
+  const handleOptimizeExploredModel = async (path: string) => {
+    setModelPath(path);
+    setDraftDirty(false);
+    setEngineError(null);
+    try {
+      const snap = await invoke<TunerRuntimeSnapshot>("start_autotune", {
+        modelPath: path.trim(),
+        goal: activeGoal,
+        options: {},
+      });
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLaunchExploredModel = async (path: string) => {
+    setModelPath(path);
+    setDraftDirty(false);
+    setBusyAction(true);
+    setEngineError(null);
+    try {
+      const snap = await invoke<EngineRuntimeSnapshot>("launch_with_profile", {
+        profileId: activeProfileId,
+        modelPath: path.trim(),
+        configOverride: null,
+        options: buildLifecycleOptions(),
+      });
+      setSnapshot(snap);
+      await loadSafety();
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -1110,6 +1276,33 @@ function App() {
         <section className="card">
           <p className="card-muted">{t("status.previewOnly")}</p>
         </section>
+      )}
+
+      {backend.kind === "ready" && (
+        <>
+          <ModelExplorerPanel
+            scanResult={modelScan}
+            scanning={modelsScanning}
+            errorMsg={modelsError}
+            selectedModelPath={modelPath}
+            busyAction={busyAction}
+            tunerRunning={tunerSnapshot?.state === "running"}
+            onAddFolder={handleAddModelFolder}
+            onRemoveFolder={handleRemoveModelFolder}
+            onRescan={() => loadModels(true)}
+            onSelectModel={handleSelectExploredModel}
+            onOptimizeModel={handleOptimizeExploredModel}
+            onLaunchModel={handleLaunchExploredModel}
+          />
+
+          <TelemetryPanel
+            visible={telemetryPanelOpen}
+            onToggleVisible={() => setTelemetryPanelOpen((prev) => !prev)}
+            engineActive={engineActive}
+            snapshot={telemetrySnapshot}
+            samples={telemetrySamples}
+          />
+        </>
       )}
 
       {backend.kind === "ready" && mode === "simple" && (

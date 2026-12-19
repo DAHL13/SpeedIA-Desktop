@@ -24,6 +24,8 @@ const MAX_KV_COUNT: u64 = 100_000;
 const MAX_KEY_LEN: u64 = 4096;
 const MAX_ARCH_LEN: u64 = 256;
 const MAX_NAME_LEN: u64 = 4096;
+const MAX_SIZE_LABEL_LEN: u64 = 128;
+const MAX_GENERAL_TYPE_LEN: u64 = 64;
 const MAX_STRING_LEN: u64 = 16 * 1024 * 1024;
 const MAX_ARRAY_LEN: u64 = 2_000_000;
 const MAX_ARRAY_DEPTH: usize = 8;
@@ -298,6 +300,10 @@ pub struct GgufMetadata {
     pub metadata_kv_count: u64,
     pub architecture: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub size_label: Option<String>,
+    #[serde(default)]
+    pub general_type: Option<String>,
     pub file_type: Option<u32>,
     pub quantization: QuantizationType,
     pub quantization_version: Option<u32>,
@@ -469,6 +475,8 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
 
     let mut architecture: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut size_label: Option<String> = None;
+    let mut general_type: Option<String> = None;
     let mut file_type: Option<u32> = None;
     let mut quantization_version: Option<u32> = None;
     let mut split_count: Option<u32> = None;
@@ -495,6 +503,22 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
                 "general.name" => {
                     if let ExtractedValue::String(ref s) = value {
                         name = Some(s.clone());
+                    }
+                }
+                "general.size_label" => {
+                    if let ExtractedValue::String(ref s) = value {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            size_label = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+                "general.type" => {
+                    if let ExtractedValue::String(ref s) = value {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            general_type = Some(trimmed.to_owned());
+                        }
                     }
                 }
                 "general.file_type" => {
@@ -681,6 +705,8 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
         metadata_kv_count,
         architecture: arch,
         name,
+        size_label,
+        general_type,
         file_type,
         quantization,
         quantization_version,
@@ -763,15 +789,16 @@ pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
     })
 }
 
-struct SplitFilenameParts<'a> {
-    prefix: &'a str,
-    width: usize,
-    total_str: &'a str,
-    total: u32,
-    ext: &'a str,
+pub(crate) struct SplitFilenameParts<'a> {
+    pub(crate) prefix: &'a str,
+    pub(crate) width: usize,
+    pub(crate) index: u32,
+    pub(crate) total_str: &'a str,
+    pub(crate) total: u32,
+    pub(crate) ext: &'a str,
 }
 
-fn parse_split_gguf_filename(file_name: &str) -> Option<SplitFilenameParts<'_>> {
+pub(crate) fn parse_split_gguf_filename(file_name: &str) -> Option<SplitFilenameParts<'_>> {
     // Match `<prefix>-<NNNNN>-of-<MMMMM>.gguf` (case-insensitive `-of-` and `.gguf`).
     let lower = file_name.to_ascii_lowercase();
     if !lower.ends_with(".gguf") {
@@ -806,13 +833,14 @@ fn parse_split_gguf_filename(file_name: &str) -> Option<SplitFilenameParts<'_>> 
     Some(SplitFilenameParts {
         prefix,
         width: index_str.len(),
+        index: idx,
         total_str,
         total,
         ext,
     })
 }
 
-fn aggregate_split_gguf_sizes(
+pub(crate) fn aggregate_split_gguf_sizes(
     path: &Path,
     single_file_size: u64,
     expected_count: u32,
@@ -903,6 +931,14 @@ fn retain_kind_for_key(key: &str, architecture: Option<&str>) -> RetainKind {
         "general.name" => RetainKind::String {
             max_len: MAX_NAME_LEN,
             label: "name string",
+        },
+        "general.size_label" => RetainKind::String {
+            max_len: MAX_SIZE_LABEL_LEN,
+            label: "size label string",
+        },
+        "general.type" => RetainKind::String {
+            max_len: MAX_GENERAL_TYPE_LEN,
+            label: "general type string",
         },
         "general.file_type" | "general.quantization_version" | "split.count" | "split.no" => {
             RetainKind::Numeric
@@ -1904,5 +1940,29 @@ mod tests {
                 "filename hint mismatch for {name}"
             );
         }
+    }
+
+    #[test]
+    fn parses_general_size_label_and_type_fields() {
+        let bytes = GgufFixtureBuilder::new()
+            .string("general.architecture", "gpt-oss")
+            .string("general.name", "gpt-oss-20b")
+            .string("general.size_label", "32x2.4B")
+            .string("general.type", "model")
+            .u32("general.file_type", 38)
+            .u32("gpt-oss.block_count", 24)
+            .u32("gpt-oss.embedding_length", 2880)
+            .u32("gpt-oss.attention.head_count", 64)
+            .u32("gpt-oss.attention.head_count_kv", 8)
+            .u32("gpt-oss.context_length", 131072)
+            .u32("gpt-oss.expert_count", 32)
+            .u32("gpt-oss.expert_used_count", 4)
+            .build();
+        let meta = parse_gguf_metadata(Cursor::new(bytes)).expect("parse gguf");
+        assert_eq!(meta.size_label.as_deref(), Some("32x2.4B"));
+        assert_eq!(meta.general_type.as_deref(), Some("model"));
+        assert!(meta.is_moe());
+        assert_eq!(meta.expert_count, Some(32));
+        assert_eq!(meta.expert_used_count, Some(4));
     }
 }

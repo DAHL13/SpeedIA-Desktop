@@ -3673,6 +3673,7 @@ dependencies = [
  "sha2",
  "speedia-core",
  "speedia-platform",
+ "sysinfo",
  "tar",
  "thiserror 2.0.21",
  "tracing",

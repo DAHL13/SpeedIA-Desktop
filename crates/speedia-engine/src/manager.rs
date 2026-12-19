@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use speedia_core::catalog::ParamCatalog;
 use speedia_core::engine_config::{
     EngineConfig, OmittedFlagWarning, SupportedFlags, build_command, format_command_line,
 };
@@ -152,6 +153,8 @@ pub struct EngineRuntimeSnapshot {
     pub log_file_path: PathBuf,
     #[serde(default)]
     pub safety_warnings: Vec<SafetyWarning>,
+    #[serde(default)]
+    pub metrics_enabled: bool,
 }
 
 type StatusListener = Arc<dyn Fn(&EngineRuntimeSnapshot) + Send + Sync>;
@@ -185,6 +188,7 @@ struct ManagerState {
     last_note: Option<String>,
     last_note_code: Option<EngineNoteCode>,
     safety_warnings: Vec<SafetyWarning>,
+    metrics_enabled: bool,
 }
 
 fn set_note(guard: &mut ManagerState, code: EngineNoteCode, note: impl Into<String>) {
@@ -260,6 +264,7 @@ impl EngineManager {
                 last_note: None,
                 last_note_code: None,
                 safety_warnings: Vec::new(),
+                metrics_enabled: false,
             })),
             wake: Arc::new(Condvar::new()),
             lifecycle_lock: Mutex::new(()),
@@ -396,8 +401,13 @@ impl EngineManager {
         };
 
         let probe = self.probe_cached(approved.as_path())?;
+        let metrics_enabled = supported_flags_support_catalog_metrics(&probe.supported_flags);
+        let mut launch_config = config;
+        if metrics_enabled {
+            launch_config.metrics = true;
+        }
         let bin_str = approved.as_path().to_string_lossy().into_owned();
-        let mut built = build_command(&bin_str, &config, Some(&probe.supported_flags))
+        let mut built = build_command(&bin_str, &launch_config, Some(&probe.supported_flags))
             .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
 
         if options.idle_timeout_secs.is_some()
@@ -407,7 +417,7 @@ impl EngineManager {
             built.args.push("--slots".to_owned());
         }
 
-        ensure_loopback_port_available(&config.host, config.port)?;
+        ensure_loopback_port_available(&launch_config.host, launch_config.port)?;
 
         for omitted in &built.omitted_flags {
             self.logs.append(
@@ -447,7 +457,7 @@ impl EngineManager {
             guard.run_start_seq = run_start_seq;
             guard.instance_lock = run_instance_lock;
             guard.active_binary = Some(binary_path.to_path_buf());
-            guard.active_config = Some(config);
+            guard.active_config = Some(launch_config);
             guard.active_supported_flags = Some(probe.supported_flags);
             guard.active_options = Some(options);
             guard.command_args = built.args;
@@ -458,6 +468,7 @@ impl EngineManager {
             guard.last_activity = Instant::now();
             clear_note(&mut guard);
             guard.safety_warnings.clear();
+            guard.metrics_enabled = metrics_enabled;
         }
 
         let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
@@ -514,6 +525,7 @@ impl EngineManager {
             guard.status = EngineStatus::Stopped;
             guard.instance_lock = None;
             guard.idle_unload_suspended = false;
+            guard.metrics_enabled = false;
             clear_note(&mut guard);
             guard.safety_warnings = restore_warnings;
         }
@@ -621,6 +633,7 @@ impl EngineManager {
                 last_note_code: None,
                 log_file_path: self.logs.log_file_path(),
                 safety_warnings: Vec::new(),
+                metrics_enabled: false,
             };
         };
         build_snapshot_from_state(&guard, self.logs.log_file_path())
@@ -1378,7 +1391,15 @@ fn build_snapshot_from_state(
         last_note_code: guard.last_note_code.clone(),
         log_file_path,
         safety_warnings: guard.safety_warnings.clone(),
+        metrics_enabled: guard.metrics_enabled,
     }
+}
+
+fn supported_flags_support_catalog_metrics(supported: &SupportedFlags) -> bool {
+    let Some(spec) = ParamCatalog::default_catalog().get("metrics") else {
+        return false;
+    };
+    supported.supports(&spec.flag) || spec.aliases.iter().any(|alias| supported.supports(alias))
 }
 
 fn log_tuning_outcome(logs: &EngineLogStore, outcome: &SystemTuningOutcome) {

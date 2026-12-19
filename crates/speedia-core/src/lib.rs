@@ -6,9 +6,11 @@ pub mod error;
 pub mod gguf;
 pub mod hardware;
 pub mod heuristics;
+pub mod models;
 pub mod planner;
 pub mod profile;
 pub mod restore;
+pub mod telemetry;
 pub mod tuner;
 
 pub use error::CoreError;

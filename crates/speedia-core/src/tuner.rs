@@ -4391,6 +4391,8 @@ usage: llama-bench.exe [options]
                 metadata_kv_count: 20,
                 architecture: "llama".to_owned(),
                 name: Some("Llama-3.2-3B".to_owned()),
+                size_label: Some("3B".to_owned()),
+                general_type: Some("model".to_owned()),
                 file_type: Some(15),
                 quantization: QuantizationType::Q4KM,
                 quantization_version: Some(2),

@@ -10,6 +10,7 @@ pub mod logs;
 pub mod manager;
 pub mod paths;
 pub mod probe;
+pub mod telemetry;
 pub mod traits;
 
 pub use bench::{
@@ -52,6 +53,10 @@ pub use probe::{
     probe_engine_devices, probe_engine_devices_approved, probe_engine_devices_for_paths,
     probe_fit_capability, probe_fit_capability_approved, probe_llama_server,
     probe_llama_server_approved, probe_llama_server_for_paths,
+};
+pub use telemetry::{
+    DEFAULT_TELEMETRY_INTERVAL, TelemetryListener, TelemetrySample, TelemetrySampler,
+    TelemetrySnapshot, build_strict_loopback_metrics_url, is_engine_status_active,
 };
 pub use traits::{
     DEFAULT_HOST, DEFAULT_PORT, Engine, EngineCapabilities, EngineKind, EngineLaunchRequest,

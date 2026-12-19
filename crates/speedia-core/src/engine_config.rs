@@ -80,6 +80,8 @@ pub struct EngineConfig {
     pub cpu_moe: bool,
     pub n_cpu_moe: Option<u32>,
     pub override_tensors: Vec<String>,
+    #[serde(default)]
+    pub metrics: bool,
 }
 
 impl Default for EngineConfig {
@@ -103,6 +105,7 @@ impl Default for EngineConfig {
             cpu_moe: false,
             n_cpu_moe: None,
             override_tensors: Vec::new(),
+            metrics: false,
         }
     }
 }
@@ -515,6 +518,10 @@ pub fn build_command(
                 supported,
             );
         }
+    }
+
+    if config.metrics {
+        push_bool_opt(&mut args, &mut omitted_flags, catalog, "metrics", supported);
     }
 
     Ok(CommandBuildResult {
@@ -1179,6 +1186,30 @@ usage: llama-server [options]
                 .any(|w| w.param == "no_op_offload"),
             "expected omitted warning for unsupported no_op_offload: {:?}",
             built_missing.omitted_flags
+        );
+    }
+
+    #[test]
+    fn build_command_resolves_metrics_from_catalog_and_omits_when_unsupported() {
+        let mut cfg = EngineConfig::new("model.gguf");
+        cfg.metrics = true;
+
+        let supported = parse_llama_help(
+            "  -m, --model FNAME\n  --host HOST\n  --port PORT\n  --metrics   enable prometheus compatible metrics endpoint\n",
+        );
+        let built = build_command("llama-server", &cfg, Some(&supported)).expect("build supported");
+        assert!(built.args.contains(&"--metrics".to_owned()));
+        assert!(built.omitted_flags.is_empty());
+
+        let unsupported = parse_llama_help("  -m, --model FNAME\n  --host HOST\n  --port PORT\n");
+        let built_missing =
+            build_command("llama-server", &cfg, Some(&unsupported)).expect("build unsupported");
+        assert!(!built_missing.args.contains(&"--metrics".to_owned()));
+        assert!(
+            built_missing
+                .omitted_flags
+                .iter()
+                .any(|w| w.param == "metrics")
         );
     }
 }

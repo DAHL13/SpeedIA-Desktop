@@ -353,6 +353,7 @@ pub fn suggest_config(
         cpu_moe,
         n_cpu_moe: None,
         override_tensors: Vec::new(),
+        metrics: false,
     };
 
     HeuristicResult {
@@ -431,6 +432,8 @@ mod tests {
                 metadata_kv_count: 20,
                 architecture: "llama".to_owned(),
                 name: Some("Demo Model".to_owned()),
+                size_label: None,
+                general_type: None,
                 file_type: Some(15),
                 quantization: QuantizationType::Q4KM,
                 quantization_version: Some(2),

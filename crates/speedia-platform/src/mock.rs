@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+use speedia_core::telemetry::{HardwareTelemetrySample, TelemetryUnavailableCode};
 
 use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 
@@ -40,6 +41,8 @@ struct MockPlatformState {
     calls: Vec<MockPlatformCall>,
     list_power_plans_calls: usize,
     high_performance_plan_id_calls: usize,
+    hardware_telemetry: HardwareTelemetrySample,
+    hardware_telemetry_calls: usize,
 }
 
 /// Thread-safe simulated [`Platform`] used to test power plans, priorities, and crash recovery.
@@ -78,6 +81,11 @@ impl MockPlatform {
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
                 high_performance_plan_id_calls: 0,
+                hardware_telemetry: HardwareTelemetrySample::all_unavailable(
+                    "Mock GPU and temperature telemetry unavailable",
+                    TelemetryUnavailableCode::GpuTelemetryUnavailable,
+                ),
+                hardware_telemetry_calls: 0,
             })),
         }
     }
@@ -107,6 +115,11 @@ impl MockPlatform {
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
                 high_performance_plan_id_calls: 0,
+                hardware_telemetry: HardwareTelemetrySample::all_unavailable(
+                    "Mock GPU and temperature telemetry unavailable",
+                    TelemetryUnavailableCode::GpuTelemetryUnavailable,
+                ),
+                hardware_telemetry_calls: 0,
             })),
         }
     }
@@ -132,6 +145,11 @@ impl MockPlatform {
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
                 high_performance_plan_id_calls: 0,
+                hardware_telemetry: HardwareTelemetrySample::all_unavailable(
+                    "Mock GPU and temperature telemetry unavailable",
+                    TelemetryUnavailableCode::GpuTelemetryUnavailable,
+                ),
+                hardware_telemetry_calls: 0,
             })),
         }
     }
@@ -248,6 +266,25 @@ impl MockPlatform {
             .lock()
             .map(|g| (g.list_power_plans_calls, g.high_performance_plan_id_calls))
             .unwrap_or((0, 0))
+    }
+
+    pub fn set_hardware_telemetry(&self, sample: HardwareTelemetrySample) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.hardware_telemetry = sample;
+        }
+    }
+
+    pub fn hardware_telemetry_call_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| g.hardware_telemetry_calls)
+            .unwrap_or(0)
+    }
+
+    pub fn reset_hardware_telemetry_call_count(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.hardware_telemetry_calls = 0;
+        }
     }
 }
 
@@ -491,5 +528,16 @@ impl Platform for MockPlatform {
 
     fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError> {
         Ok(Vec::new())
+    }
+
+    fn hardware_telemetry(&self) -> HardwareTelemetrySample {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.hardware_telemetry_calls = guard.hardware_telemetry_calls.saturating_add(1);
+            return guard.hardware_telemetry.clone();
+        }
+        HardwareTelemetrySample::all_unavailable(
+            "Mock telemetry mutex poisoned",
+            TelemetryUnavailableCode::GpuTelemetryUnavailable,
+        )
     }
 }

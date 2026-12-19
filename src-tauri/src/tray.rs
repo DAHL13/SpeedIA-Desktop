@@ -2,16 +2,64 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use speedia_core::profile::{
     BUILTIN_PROFILE_FAST_ID, BUILTIN_PROFILE_LIGHTWEIGHT_ID, BUILTIN_PROFILE_LONG_CONTEXT_ID,
 };
-use speedia_engine::EngineStatus;
+use speedia_engine::{EngineStatus, is_engine_status_active};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, Wry};
 
 use crate::AppEngineState;
+
+/// Minimum interval between telemetry-driven system tray tooltip updates (5 seconds).
+pub const TRAY_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Compact live metrics rendered in the system tray tooltip while the engine is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayTelemetrySummary {
+    pub tokens_per_sec: Option<f64>,
+    pub ram_used_bytes: Option<u64>,
+}
+
+/// Returns `true` when enough time (>= 5s) has elapsed to refresh the tray tooltip with telemetry.
+pub fn should_refresh_telemetry_tooltip(last_update: Option<Instant>, now: Instant) -> bool {
+    match last_update {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= TRAY_TELEMETRY_MIN_INTERVAL,
+    }
+}
+
+fn format_compact_ram(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else {
+        format!("{:.0} MiB", (b / MIB).max(1.0))
+    }
+}
+
+fn format_tray_telemetry_indicator(summary: TrayTelemetrySummary) -> Option<String> {
+    let tps_part = summary
+        .tokens_per_sec
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| format!("{v:.1} tok/s"));
+    let ram_part = summary
+        .ram_used_bytes
+        .filter(|&b| b > 0)
+        .map(|b| format!("RAM {}", format_compact_ram(b)));
+
+    match (tps_part, ram_part) {
+        (Some(tps), Some(ram)) => Some(format!("{tps} · {ram}")),
+        (Some(tps), None) => Some(tps),
+        (None, Some(ram)) => Some(ram),
+        (None, None) => None,
+    }
+}
 
 pub const TRAY_ICON_ID: &str = "speedia-tray";
 pub const TRAY_ID_STATUS: &str = "tray_status";
@@ -105,13 +153,34 @@ pub fn tray_labels(
     active_profile_label: &str,
     modified_power_plan: Option<&str>,
 ) -> TrayLabels {
-    let is_active = matches!(
+    tray_labels_with_telemetry(
+        lang,
         status,
-        EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
-    );
+        active_profile_label,
+        modified_power_plan,
+        None,
+    )
+}
+
+/// Computes localized tray menu labels and tooltip, optionally embedding a compact live
+/// telemetry indicator (`tokens/s` and `RAM`) **only** when the engine is active and always
+/// respecting the 120-character tooltip cap.
+pub fn tray_labels_with_telemetry(
+    lang: TrayLanguage,
+    status: &EngineStatus,
+    active_profile_label: &str,
+    modified_power_plan: Option<&str>,
+    telemetry: Option<TrayTelemetrySummary>,
+) -> TrayLabels {
+    let is_active = is_engine_status_active(status);
     let modified_plan = modified_power_plan
         .map(str::trim)
         .filter(|name| !name.is_empty());
+    let telemetry_indicator = if is_active {
+        telemetry.and_then(format_tray_telemetry_indicator)
+    } else {
+        None
+    };
 
     match lang {
         TrayLanguage::Es => {
@@ -129,7 +198,7 @@ pub fn tray_labels(
                 }
                 None => "Plan de energía: Sin cambios".to_owned(),
             };
-            let raw_tooltip = match modified_plan {
+            let mut raw_tooltip = match modified_plan {
                 Some(plan) => {
                     format!(
                         "SpeedIA — {status_text} · {active_profile_line} · Plan modificado: {plan}"
@@ -137,6 +206,10 @@ pub fn tray_labels(
                 }
                 None => format!("SpeedIA — {status_text} · {active_profile_line}"),
             };
+            if let Some(ind) = telemetry_indicator {
+                raw_tooltip.push_str(" · ");
+                raw_tooltip.push_str(&ind);
+            }
             TrayLabels {
                 tooltip: truncate_tooltip(raw_tooltip, 120),
                 status_line: status_text,
@@ -165,7 +238,7 @@ pub fn tray_labels(
                 Some(plan) => format!("Power plan: {plan} (modified — restores on stop/quit)"),
                 None => "Power plan: Unchanged".to_owned(),
             };
-            let raw_tooltip = match modified_plan {
+            let mut raw_tooltip = match modified_plan {
                 Some(plan) => {
                     format!(
                         "SpeedIA — {status_text} · {active_profile_line} · Power plan modified: {plan}"
@@ -173,6 +246,10 @@ pub fn tray_labels(
                 }
                 None => format!("SpeedIA — {status_text} · {active_profile_line}"),
             };
+            if let Some(ind) = telemetry_indicator {
+                raw_tooltip.push_str(" · ");
+                raw_tooltip.push_str(&ind);
+            }
             TrayLabels {
                 tooltip: truncate_tooltip(raw_tooltip, 120),
                 status_line: status_text,
@@ -210,6 +287,8 @@ pub struct TrayController {
     language: Arc<Mutex<TrayLanguage>>,
     active_profile_id: Arc<Mutex<String>>,
     profiles: Arc<Mutex<Vec<TrayProfileEntry>>>,
+    latest_telemetry: Arc<Mutex<Option<TrayTelemetrySummary>>>,
+    last_telemetry_update: Arc<Mutex<Option<Instant>>>,
     sync_lock: Arc<Mutex<()>>,
     exiting: Arc<AtomicBool>,
 }
@@ -291,7 +370,18 @@ impl TrayController {
             .map(|p| localized_profile_name(lang, p))
             .unwrap_or_else(|| active_id.clone());
 
-        let labels = tray_labels(lang, status, &active_label, modified_power_plan);
+        if !is_engine_status_active(status) {
+            if let Ok(mut guard) = self.latest_telemetry.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.last_telemetry_update.lock() {
+                *guard = None;
+            }
+        }
+        let telemetry = self.latest_telemetry.lock().ok().and_then(|g| *g);
+
+        let labels =
+            tray_labels_with_telemetry(lang, status, &active_label, modified_power_plan, telemetry);
 
         if self.exiting.load(Ordering::SeqCst) {
             return;
@@ -328,6 +418,71 @@ impl TrayController {
                 let _ = self.profiles_submenu.append(&item);
             }
         }
+    }
+
+    /// Updates only the tray tooltip with a compact telemetry indicator while the engine is active,
+    /// rate-limited to at most once every [`TRAY_TELEMETRY_MIN_INTERVAL`] (5 seconds).
+    /// Must be called off the main thread.
+    pub fn update_telemetry(
+        &self,
+        status: &EngineStatus,
+        summary: Option<TrayTelemetrySummary>,
+        modified_power_plan: Option<&str>,
+    ) {
+        if self.exiting.load(Ordering::SeqCst) {
+            return;
+        }
+        if !is_engine_status_active(status) {
+            if let Ok(mut guard) = self.latest_telemetry.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.last_telemetry_update.lock() {
+                *guard = None;
+            }
+            return;
+        }
+        if let Ok(mut guard) = self.latest_telemetry.lock() {
+            *guard = summary;
+        }
+
+        let now = Instant::now();
+        {
+            let Ok(mut last_guard) = self.last_telemetry_update.lock() else {
+                return;
+            };
+            if !should_refresh_telemetry_tooltip(*last_guard, now) {
+                return;
+            }
+            *last_guard = Some(now);
+        }
+
+        let Ok(_sync_guard) = self.sync_lock.lock() else {
+            return;
+        };
+        if self.exiting.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let lang = self.language.lock().map(|g| *g).unwrap_or_default();
+        let active_id = self
+            .active_profile_id
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| BUILTIN_PROFILE_FAST_ID.to_owned());
+        let profile_entries = self
+            .profiles
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_tray_profiles());
+        let active_label = profile_entries
+            .iter()
+            .find(|p| p.id == active_id)
+            .map(|p| localized_profile_name(lang, p))
+            .unwrap_or_else(|| active_id.clone());
+
+        let labels =
+            tray_labels_with_telemetry(lang, status, &active_label, modified_power_plan, summary);
+        let _ = self.tray.set_tooltip(Some(&labels.tooltip));
     }
 }
 
@@ -523,6 +678,7 @@ pub fn setup_tray(
                     state.exiting.store(true, Ordering::SeqCst);
                     tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppEngineState>();
+                        state.telemetry.shutdown();
                         state.tuner.cancel();
                         state
                             .tuner
@@ -555,6 +711,8 @@ pub fn setup_tray(
         language: Arc::new(Mutex::new(TrayLanguage::En)),
         active_profile_id: Arc::new(Mutex::new(initial_active_profile_id)),
         profiles: Arc::new(Mutex::new(profiles)),
+        latest_telemetry: Arc::new(Mutex::new(None)),
+        last_telemetry_update: Arc::new(Mutex::new(None)),
         sync_lock: Arc::new(Mutex::new(())),
         exiting,
     })
@@ -652,5 +810,55 @@ mod tests {
 
         assert_eq!(TrayLanguage::from_code("es-MX"), TrayLanguage::Es);
         assert_eq!(TrayLanguage::from_code("en-US"), TrayLanguage::En);
+    }
+
+    #[test]
+    fn tray_telemetry_indicator_shows_only_when_active_respects_120_chars_and_5s_throttle() {
+        let summary = TrayTelemetrySummary {
+            tokens_per_sec: Some(20.4),
+            ram_used_bytes: Some(4 * 1024 * 1024 * 1024),
+        };
+        let stopped = tray_labels_with_telemetry(
+            TrayLanguage::En,
+            &EngineStatus::Stopped,
+            "Fast",
+            None,
+            Some(summary),
+        );
+        assert!(
+            !stopped.tooltip.contains("tok/s") && !stopped.tooltip.contains("RAM"),
+            "stopped tooltip must not show live telemetry: {}",
+            stopped.tooltip
+        );
+
+        let running = EngineStatus::Running {
+            pid: Some(42),
+            endpoint: "http://127.0.0.1:8080".to_owned(),
+        };
+        let active_es =
+            tray_labels_with_telemetry(TrayLanguage::Es, &running, "Rápido", None, Some(summary));
+        assert!(active_es.tooltip.contains("20.4 tok/s"));
+        assert!(active_es.tooltip.contains("RAM 4.0 GiB"));
+        assert!(active_es.tooltip.chars().count() <= 120);
+
+        let long_active = tray_labels_with_telemetry(
+            TrayLanguage::En,
+            &running,
+            &"ExtremelyLongProfileName".repeat(5),
+            Some("Ultimate High Performance"),
+            Some(summary),
+        );
+        assert!(long_active.tooltip.chars().count() <= 120);
+
+        let base = Instant::now();
+        assert!(should_refresh_telemetry_tooltip(None, base));
+        assert!(!should_refresh_telemetry_tooltip(
+            Some(base),
+            base + Duration::from_secs(4)
+        ));
+        assert!(should_refresh_telemetry_tooltip(
+            Some(base),
+            base + Duration::from_secs(5)
+        ));
     }
 }

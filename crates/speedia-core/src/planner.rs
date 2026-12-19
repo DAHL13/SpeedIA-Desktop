@@ -1169,6 +1169,8 @@ mod tests {
                 metadata_kv_count: 20,
                 architecture: "llama".to_owned(),
                 name: Some(name.to_owned()),
+                size_label: None,
+                general_type: None,
                 file_type: None,
                 quantization: quant,
                 quantization_version: Some(2),

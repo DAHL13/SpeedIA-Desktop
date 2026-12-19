@@ -92,6 +92,8 @@ export interface GgufMetadata {
   metadata_kv_count: number;
   architecture: string;
   name: string | null;
+  size_label?: string | null;
+  general_type?: string | null;
   file_type: number | null;
   quantization: QuantizationType;
   quantization_version: number | null;
@@ -347,6 +349,7 @@ export interface EngineSettings {
   process_priority?: ProcessPriority;
   system_dry_run?: boolean;
   last_model_path?: string | null;
+  model_folders?: string[];
 }
 
 export interface EngineListResponse {
@@ -446,6 +449,7 @@ export interface EngineConfig {
   cpu_moe: boolean;
   n_cpu_moe: number | null;
   override_tensors: string[];
+  metrics?: boolean;
 }
 
 export type OmittedFlagReasonCode =
@@ -630,6 +634,7 @@ export interface EngineRuntimeSnapshot {
   last_note_code?: EngineNoteCode | null;
   log_file_path: string;
   safety_warnings?: SafetyWarning[];
+  metrics_enabled?: boolean;
 }
 
 export type LogStream = "stdout" | "stderr" | "system";
@@ -831,4 +836,148 @@ export interface TunerRuntimeSnapshot {
   cached_report_available: boolean;
   checkpoint: TunerCheckpointSummary | null;
   error: string | null;
+}
+
+export type ModelArchitectureKind =
+  | { kind: "dense" }
+  | { kind: "moe"; expert_count: number; expert_used_count: number | null };
+
+export type MultipartStatus =
+  | { status: "single_file" }
+  | { status: "complete"; shards: number }
+  | { status: "incomplete"; found: number; expected: number; missing: number };
+
+export type EstimateUnavailableReason =
+  | "unknown_ram_bandwidth"
+  | "unknown_moe_active_experts"
+  | "zero_model_size";
+
+export type ModelPerformance =
+  | {
+      source: "measured";
+      tg_tokens_per_sec: number;
+      pp_tokens_per_sec: number;
+      goal: OptimizationGoal;
+      is_estimated?: boolean;
+    }
+  | {
+      source: "partial";
+      tg_tokens_per_sec: number;
+      pp_tokens_per_sec: number;
+      goal: OptimizationGoal;
+      steps_done: number;
+      steps_total: number;
+    }
+  | {
+      source: "estimated";
+      tg_tokens_per_sec: number;
+      effective_bandwidth_gbps: number;
+      active_bytes_per_token: number;
+      efficiency_factor: number;
+    }
+  | {
+      source: "unavailable";
+      reason_code: EstimateUnavailableReason;
+      reason: string;
+    };
+
+export type FolderScanErrorCode =
+  | "not_found"
+  | "not_directory"
+  | "permission_denied"
+  | "symlink_rejected"
+  | "invalid_path"
+  | "read_failed";
+
+export interface FolderScanError {
+  folder: string;
+  code: FolderScanErrorCode;
+  message: string;
+}
+
+export interface ModelScanWarning {
+  path: string;
+  message: string;
+}
+
+export interface ModelEntry {
+  path: string;
+  folder: string;
+  name: string;
+  file_name: string;
+  total_size_bytes: number;
+  fast_hash: string;
+  architecture: string;
+  quantization: QuantizationType;
+  quantization_label: string;
+  parameter_label: string | null;
+  architecture_kind: ModelArchitectureKind;
+  max_context_tokens: number;
+  fit_max_context_tokens: number;
+  multipart: MultipartStatus;
+  fit_status: FitStatus;
+  fits: boolean;
+  performance: ModelPerformance;
+  modified_unix_secs: number;
+}
+
+export interface ModelScanResult {
+  folders: string[];
+  models: ModelEntry[];
+  folder_errors: FolderScanError[];
+  warnings: ModelScanWarning[];
+  scanned_files: number;
+  cancelled: boolean;
+  timed_out: boolean;
+  truncated_file_limit: boolean;
+  scanned_at_unix_ms: number;
+}
+
+export type TelemetryUnavailableCode =
+  | "engine_not_running"
+  | "metrics_unsupported_by_build"
+  | "metrics_endpoint_error"
+  | "gpu_telemetry_unavailable"
+  | "gpu_temperature_unavailable"
+  | "system_temperature_unavailable"
+  | "platform_unsupported";
+
+export interface HardwareTelemetrySample {
+  gpu_name: string | null;
+  gpu_utilization_percent: Detected<number>;
+  gpu_utilization_unavailable_code?: TelemetryUnavailableCode | null;
+  gpu_vram_used_bytes: Detected<number>;
+  gpu_vram_total_bytes: Detected<number>;
+  gpu_vram_unavailable_code?: TelemetryUnavailableCode | null;
+  gpu_temperature_celsius: Detected<number>;
+  gpu_temperature_unavailable_code?: TelemetryUnavailableCode | null;
+  system_temperature_celsius: Detected<number>;
+  system_temperature_unavailable_code?: TelemetryUnavailableCode | null;
+  gpu_source: string | null;
+  temperature_source: string | null;
+}
+
+export interface TelemetrySample {
+  timestamp_unix_ms: number;
+  engine_status: EngineStatus;
+  engine_pid: number | null;
+  system_cpu_percent: Detected<number>;
+  system_ram_used_bytes: Detected<number>;
+  system_ram_total_bytes: Detected<number>;
+  engine_cpu_percent: number | null;
+  engine_ram_bytes: number | null;
+  tokens_per_sec: Detected<number>;
+  prompt_tokens_per_sec: Detected<number>;
+  tokens_unavailable_code?: TelemetryUnavailableCode | null;
+  requests_processing: number | null;
+  hardware: HardwareTelemetrySample;
+}
+
+export interface TelemetrySnapshot {
+  sampling_active: boolean;
+  panel_visible: boolean;
+  engine_active: boolean;
+  sample_count: number;
+  history: TelemetrySample[];
+  latest: TelemetrySample | null;
 }

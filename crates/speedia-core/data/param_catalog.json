@@ -461,6 +461,28 @@
         "en": "Unified loading mode flag used by modern llama.cpp builds when --no-mmap and --mlock are replaced by -lm.",
         "es": "Flag unificado de modo de carga usado por compilaciones recientes de llama.cpp cuando -lm reemplaza a --no-mmap y --mlock."
       }
+    },
+    {
+      "id": "metrics",
+      "flag": "--metrics",
+      "aliases": ["--metrics"],
+      "param_type": "boolean",
+      "nullable": false,
+      "range": null,
+      "options": [],
+      "default": false,
+      "risk": "safe",
+      "category": "internal",
+      "benchmarked": false,
+      "visible_in_advanced": false,
+      "label": {
+        "en": "Prometheus Metrics Endpoint",
+        "es": "Endpoint de métricas Prometheus"
+      },
+      "description": {
+        "en": "Exposes local loopback /metrics telemetry on llama-server for live tokens/s monitoring when supported by the build.",
+        "es": "Expone el endpoint local /metrics en llama-server para leer tokens/s en vivo cuando la compilación lo soporta."
+      }
     }
   ]
 }

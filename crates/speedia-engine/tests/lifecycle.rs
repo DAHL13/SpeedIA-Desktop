@@ -951,3 +951,151 @@ fn previous_session_mlock_log_does_not_trigger_false_mlock_fallback_in_new_run()
     manager.stop().expect("stop session 2");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn telemetry_sampler_reads_live_fake_server_metrics_and_stops_polling_when_idle() {
+    use speedia_core::telemetry::TelemetryUnavailableCode;
+    use speedia_engine::{TelemetrySampler, is_engine_status_active};
+    use speedia_platform::MockPlatform;
+    use std::sync::Arc;
+
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&[
+        "SPEEDIA_FAKE_SRV_NO_METRICS",
+        "SPEEDIA_FAKE_SRV_PREDICTED_TPS",
+        "SPEEDIA_FAKE_SRV_PROMPT_TPS",
+    ]);
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("stage6_telemetry_live");
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    let guard = Arc::new(speedia_platform::SystemGuard::new(
+        paths.restore_journal_path(),
+        platform.clone(),
+        true,
+    ));
+    let manager = Arc::new(EngineManager::with_system_guard(paths, guard));
+    let sampler = TelemetrySampler::with_interval(
+        Arc::clone(&manager),
+        platform.clone(),
+        Duration::from_millis(40),
+    );
+
+    let sampler_for_listener = Arc::new(sampler);
+    let listener_sampler = Arc::clone(&sampler_for_listener);
+    manager.set_status_listener(Arc::new(move |snap| {
+        listener_sampler.set_engine_active(is_engine_status_active(&snap.status));
+    }));
+
+    // Idle before start -> ZERO polling
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(sampler_for_listener.sample_count(), 0);
+    assert_eq!(platform.hardware_telemetry_call_count(), 0);
+
+    // Start fake_llama_server -> --metrics detected via --help and passed automatically
+    let mut cfg = EngineConfig::new("telemetry_demo.gguf");
+    cfg.port = free_loopback_port();
+    manager
+        .start(bin, cfg, LifecycleOptions::default())
+        .expect("start fake server with metrics");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let snap = manager.snapshot();
+            matches!(snap.status, EngineStatus::Running { .. }) && snap.metrics_enabled
+        }),
+        "fake server should become Running with metrics_enabled=true: {:?}",
+        manager.snapshot()
+    );
+    assert!(
+        manager
+            .snapshot()
+            .command_args
+            .iter()
+            .any(|a| a == "--metrics"),
+        "expected --metrics flag from catalog: {:?}",
+        manager.snapshot().command_args
+    );
+
+    // Wait for sampler to read real Prometheus /metrics from 127.0.0.1
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            sampler_for_listener
+                .snapshot()
+                .latest
+                .as_ref()
+                .is_some_and(|s| s.tokens_per_sec.is_known())
+        }),
+        "telemetry sampler should capture tokens/s from /metrics: {:?}",
+        sampler_for_listener.snapshot()
+    );
+
+    let latest = sampler_for_listener
+        .snapshot()
+        .latest
+        .expect("latest sample");
+    assert_eq!(latest.tokens_per_sec.as_option(), Some(&42.5));
+    assert_eq!(latest.prompt_tokens_per_sec.as_option(), Some(&185.0));
+    assert!(latest.system_ram_used_bytes.is_known());
+    assert!(latest.system_cpu_percent.is_known());
+    assert!(latest.engine_pid.is_some());
+    assert_eq!(latest.tokens_unavailable_code, None);
+
+    // Stop engine with panel closed -> polling must halt completely
+    manager.stop().expect("stop fake server");
+    std::thread::sleep(Duration::from_millis(100));
+    let samples_after_stop = sampler_for_listener.sample_count();
+    std::thread::sleep(Duration::from_millis(160));
+    assert_eq!(
+        sampler_for_listener.sample_count(),
+        samples_after_stop,
+        "telemetry sampler must stop polling once engine stops and panel is closed"
+    );
+
+    // Test build without --metrics support (probe misses --metrics)
+    let (root2, paths2) = temp_paths("stage6_telemetry_no_metrics");
+    let guard2 = Arc::new(speedia_platform::SystemGuard::new(
+        paths2.restore_journal_path(),
+        platform.clone(),
+        true,
+    ));
+    let manager2 = Arc::new(EngineManager::with_system_guard(paths2, guard2));
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_NO_METRICS", "1") };
+    let mut cfg2 = EngineConfig::new("no_metrics_demo.gguf");
+    cfg2.port = free_loopback_port();
+    manager2
+        .start(bin, cfg2, LifecycleOptions::default())
+        .expect("start fake server without metrics");
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_NO_METRICS") };
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager2.snapshot().status, EngineStatus::Running { .. })
+    }));
+    assert!(!manager2.snapshot().metrics_enabled);
+    assert!(
+        !manager2
+            .snapshot()
+            .command_args
+            .iter()
+            .any(|a| a == "--metrics")
+    );
+
+    let sampler2 = TelemetrySampler::with_interval(
+        Arc::clone(&manager2),
+        platform.clone(),
+        Duration::from_millis(40),
+    );
+    let sample2 = sampler2.sample_once_now();
+    assert!(!sample2.tokens_per_sec.is_known());
+    assert_eq!(
+        sample2.tokens_unavailable_code,
+        Some(TelemetryUnavailableCode::MetricsUnsupportedByBuild)
+    );
+
+    sampler2.shutdown();
+    sampler_for_listener.shutdown();
+    manager2.stop().expect("stop server 2");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&root2);
+}

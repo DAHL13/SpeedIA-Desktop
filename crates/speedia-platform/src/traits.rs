@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 pub use speedia_core::restore::ProcessPriority;
+use speedia_core::telemetry::{HardwareTelemetrySample, TelemetryUnavailableCode};
 
 use crate::PlatformError;
 
@@ -141,4 +142,13 @@ pub trait Platform: Send + Sync {
 
     /// Lists GPUs reported by the OS graphics subsystem for integrated/dedicated classification.
     fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError>;
+
+    /// Reads best-effort GPU utilization, VRAM usage, and temperature telemetry without
+    /// requiring administrator permissions. Never fails; unavailable sensors return `Detected::Unknown`.
+    fn hardware_telemetry(&self) -> HardwareTelemetrySample {
+        HardwareTelemetrySample::all_unavailable(
+            "GPU and temperature telemetry is not supported on this platform yet.",
+            TelemetryUnavailableCode::PlatformUnsupported,
+        )
+    }
 }

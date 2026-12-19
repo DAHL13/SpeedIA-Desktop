@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
+use speedia_core::models::{MAX_MODEL_FOLDERS, MAX_MODEL_PATH_LEN};
 use speedia_core::restore::ProcessPriority;
 use speedia_core::{
     quarantine_corrupt_file, read_bounded_utf8_file, validate_schema, write_atomic_unique,
@@ -107,6 +108,8 @@ pub struct EngineSettings {
     pub system_dry_run: bool,
     #[serde(default)]
     pub last_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub model_folders: Vec<PathBuf>,
 }
 
 impl Default for EngineSettings {
@@ -125,6 +128,7 @@ impl Default for EngineSettings {
             process_priority: ProcessPriority::AboveNormal,
             system_dry_run: false,
             last_model_path: None,
+            model_folders: Vec::new(),
         }
     }
 }
@@ -163,6 +167,20 @@ impl EngineSettings {
         }
         if let Some(model) = &self.last_model_path {
             validate_local_path(model)?;
+        }
+        if self.model_folders.len() > MAX_MODEL_FOLDERS {
+            return Err(EngineError::InvalidConfig(format!(
+                "model_folders exceeds maximum limit of {MAX_MODEL_FOLDERS} entries"
+            )));
+        }
+        for folder in &self.model_folders {
+            let raw = folder.to_string_lossy();
+            if raw.len() > MAX_MODEL_PATH_LEN {
+                return Err(EngineError::InvalidConfig(format!(
+                    "model folder path exceeds maximum length of {MAX_MODEL_PATH_LEN} bytes"
+                )));
+            }
+            validate_local_path(folder)?;
         }
         Ok(())
     }

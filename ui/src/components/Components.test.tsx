@@ -9,16 +9,20 @@ import type {
   EngineConfig,
   EngineRuntimeSnapshot,
   HardwareFingerprint,
+  ModelScanResult,
   ParamCatalog,
   ProfileCatalogResponse,
   SystemSafetySnapshot,
+  TelemetrySample,
   TunerRuntimeSnapshot,
 } from "../types/speedia";
 import { AdvancedParamsPanel } from "./AdvancedParamsPanel";
 import { DirectoryPermissionsBanner } from "./DirectoryPermissionsBanner";
 import { EnginePanel } from "./EnginePanel";
+import { ModelExplorerPanel } from "./ModelExplorerPanel";
 import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
+import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
 
 afterEach(() => {
@@ -846,5 +850,207 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(screen.getByLabelText(/Presupuesto de tiempo/i)).toBeEnabled();
     expect(screen.getByLabelText(/Probar caché KV q8_0/i)).toBeEnabled();
     expect(screen.getByLabelText(/Prueba térmica extendida/i)).toBeEnabled();
+  });
+
+  it("ModelExplorerPanel filters, sorts, labels measured/partial/estimated models, and wires Optimize & Launch", async () => {
+    await i18n.changeLanguage("es");
+    const onOptimize = vi.fn().mockResolvedValue(undefined);
+    const onLaunch = vi.fn().mockResolvedValue(undefined);
+    const onRemoveFolder = vi.fn().mockResolvedValue(undefined);
+
+    const scanResult: ModelScanResult = {
+      folders: ["C:\\Modelos"],
+      models: [
+        {
+          path: "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          folder: "C:\\Modelos",
+          name: "Llama 3.2 3B Instruct",
+          file_name: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          total_size_bytes: 2_019_377_696,
+          fast_hash: "hash3b",
+          architecture: "llama",
+          quantization: "q4_k_m",
+          quantization_label: "Q4_K_M",
+          parameter_label: "3B",
+          architecture_kind: { kind: "dense" },
+          max_context_tokens: 131072,
+          fit_max_context_tokens: 96967,
+          multipart: { status: "single_file" },
+          fit_status: "fits",
+          fits: true,
+          performance: {
+            source: "measured",
+            tg_tokens_per_sec: 20.4,
+            pp_tokens_per_sec: 126.5,
+            goal: "fast",
+            is_estimated: false,
+          },
+          modified_unix_secs: 1700000000,
+        },
+        {
+          path: "C:\\Modelos\\gpt-oss-20b-MXFP4.gguf",
+          folder: "C:\\Modelos",
+          name: "gpt-oss-20b",
+          file_name: "gpt-oss-20b-MXFP4.gguf",
+          total_size_bytes: 12_109_566_624,
+          fast_hash: "hash20b",
+          architecture: "gpt-oss",
+          quantization: "mxfp4_moe",
+          quantization_label: "MXFP4_MOE",
+          parameter_label: "32x2.4B",
+          architecture_kind: {
+            kind: "moe",
+            expert_count: 32,
+            expert_used_count: 4,
+          },
+          max_context_tokens: 131072,
+          fit_max_context_tokens: 21118,
+          multipart: { status: "single_file" },
+          fit_status: "fits_tight",
+          fits: true,
+          performance: {
+            source: "estimated",
+            tg_tokens_per_sec: 13.0,
+            effective_bandwidth_gbps: 40.4,
+            active_bytes_per_token: 3_103_076_000,
+            efficiency_factor: 0.79,
+          },
+          modified_unix_secs: 1700000000,
+        },
+      ],
+      folder_errors: [
+        {
+          folder: "C:\\NoExiste",
+          code: "not_found",
+          message: "Not found",
+        },
+      ],
+      warnings: [],
+      scanned_files: 2,
+      cancelled: false,
+      timed_out: false,
+      truncated_file_limit: false,
+      scanned_at_unix_ms: 1700000000000,
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={scanResult}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={onRemoveFolder}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={onOptimize}
+          onLaunchModel={onLaunch}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText("Llama 3.2 3B Instruct")).toBeInTheDocument();
+    expect(screen.getByText("gpt-oss-20b")).toBeInTheDocument();
+    expect(screen.getByText("20.4 tok/s")).toBeInTheDocument();
+    expect(screen.getByText("~13.0 tok/s [estimado]")).toBeInTheDocument();
+    expect(screen.getByText(/MoE 4\/32 activos/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Carpeta no encontrada: C:\\NoExiste/i),
+    ).toBeInTheDocument();
+
+    // Filter to measured only
+    fireEvent.change(screen.getByLabelText(/Rendimiento/i), {
+      target: { value: "measured" },
+    });
+    expect(screen.getByText("Llama 3.2 3B Instruct")).toBeInTheDocument();
+    expect(screen.queryByText("gpt-oss-20b")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Optimizar$/i }));
+    expect(onOptimize).toHaveBeenCalledWith(
+      "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Lanzar$/i }));
+    expect(onLaunch).toHaveBeenCalledWith(
+      "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    );
+  });
+
+  it("TelemetryPanel displays available metrics, unavailable reasons, chart, and idle badge", async () => {
+    await i18n.changeLanguage("es");
+    const onToggle = vi.fn();
+
+    const sample: TelemetrySample = {
+      timestamp_unix_ms: 1700000000000,
+      engine_status: {
+        state: "running",
+        pid: 4242,
+        endpoint: "http://127.0.0.1:8080",
+      },
+      engine_pid: 4242,
+      system_cpu_percent: { status: "known", value: 34.5 },
+      system_ram_used_bytes: { status: "known", value: 16 * 1024 ** 3 },
+      system_ram_total_bytes: { status: "known", value: 32 * 1024 ** 3 },
+      engine_cpu_percent: 22.0,
+      engine_ram_bytes: 2 * 1024 ** 3,
+      tokens_per_sec: { status: "known", value: 20.4 },
+      prompt_tokens_per_sec: { status: "known", value: 126.5 },
+      tokens_unavailable_code: null,
+      requests_processing: 1,
+      hardware: {
+        gpu_name: "AMD Radeon (TM) Graphics",
+        gpu_utilization_percent: { status: "known", value: 15.0 },
+        gpu_vram_used_bytes: { status: "known", value: 1024 ** 3 },
+        gpu_vram_total_bytes: { status: "known", value: 2 * 1024 ** 3 },
+        gpu_temperature_celsius: {
+          status: "unknown",
+          reason: "Requires NVML",
+        },
+        gpu_temperature_unavailable_code: "gpu_temperature_unavailable",
+        system_temperature_celsius: { status: "known", value: 64.1 },
+        gpu_source: "windows_pdh",
+        temperature_source: "windows_acpi_thermal_zone",
+      },
+    };
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible={false}
+          onToggleVisible={onToggle}
+          engineActive={false}
+          snapshot={null}
+          samples={[]}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText(/En reposo \(sin sondeo\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Mostrar telemetría/i }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible={true}
+          onToggleVisible={onToggle}
+          engineActive={true}
+          snapshot={null}
+          samples={[sample]}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText("20.4 tok/s")).toBeInTheDocument();
+    expect(screen.getByText("34.5%")).toBeInTheDocument();
+    expect(screen.getByText("64.1 °C")).toBeInTheDocument();
+    expect(screen.getByText(/No disponible en este equipo/i)).toBeInTheDocument();
+    expect(screen.getByText(/requiere NVIDIA NVML/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: /Gráfica de telemetría reciente/i }),
+    ).toBeInTheDocument();
   });
 });
