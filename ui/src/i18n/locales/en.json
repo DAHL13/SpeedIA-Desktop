@@ -569,6 +569,7 @@
     "contextLabel": "Context {{ctx}}",
     "perfMeasuredValue": "{{tg}} tok/s",
     "perfEstimatedValue": "~{{tg}} tok/s [estimated]",
+    "perfEstimatedCalibrationNote": "Indicative RAM-bandwidth estimate (calibrated on one reference device)",
     "perfUnavailable": "Cannot estimate",
     "perfBadge": {
       "measured": "Measured",
@@ -578,7 +579,8 @@
     "estimateUnavailable": {
       "unknown_ram_bandwidth": "RAM speed or channel count is unknown on this device.",
       "unknown_moe_active_experts": "MoE active expert count is missing from model metadata.",
-      "zero_model_size": "Model file size is zero."
+      "zero_model_size": "Model file size is zero.",
+      "dedicated_gpu_offload": "Cannot estimate with dedicated GPU offload (run Optimize to measure real VRAM speed)."
     },
     "selectAction": "Select",
     "selectedAction": "Selected",

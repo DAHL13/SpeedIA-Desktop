@@ -569,6 +569,7 @@
     "contextLabel": "Contexto {{ctx}}",
     "perfMeasuredValue": "{{tg}} tok/s",
     "perfEstimatedValue": "~{{tg}} tok/s [estimado]",
+    "perfEstimatedCalibrationNote": "Estimación orientativa por ancho de banda de RAM (calibrada en un equipo de referencia)",
     "perfUnavailable": "No se puede estimar",
     "perfBadge": {
       "measured": "Medido",
@@ -578,7 +579,8 @@
     "estimateUnavailable": {
       "unknown_ram_bandwidth": "No se conoce la velocidad o los canales de RAM en este equipo.",
       "unknown_moe_active_experts": "Faltan los expertos activos de MoE en los metadatos del modelo.",
-      "zero_model_size": "El tamaño del archivo del modelo es cero."
+      "zero_model_size": "El tamaño del archivo del modelo es cero.",
+      "dedicated_gpu_offload": "No se puede estimar con GPU dedicada (usa Optimizar para medir la velocidad real en VRAM)."
     },
     "selectAction": "Elegir",
     "selectedAction": "Elegido",

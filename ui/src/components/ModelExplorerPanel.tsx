@@ -151,6 +151,9 @@ export function ModelExplorerPanel({
             <span className={performanceBadgeClass(perf)}>
               {t("models.perfBadge.estimated")}
             </span>
+            <span className="note-muted">
+              {t("models.perfEstimatedCalibrationNote")}
+            </span>
           </div>
         );
       case "unavailable":

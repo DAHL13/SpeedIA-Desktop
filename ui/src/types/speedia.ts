@@ -850,7 +850,8 @@ export type MultipartStatus =
 export type EstimateUnavailableReason =
   | "unknown_ram_bandwidth"
   | "unknown_moe_active_experts"
-  | "zero_model_size";
+  | "zero_model_size"
+  | "dedicated_gpu_offload";
 
 export type ModelPerformance =
   | {

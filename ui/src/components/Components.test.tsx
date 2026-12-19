@@ -956,6 +956,9 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(screen.getByText("gpt-oss-20b")).toBeInTheDocument();
     expect(screen.getByText("20.4 tok/s")).toBeInTheDocument();
     expect(screen.getByText("~13.0 tok/s [estimado]")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Estimación orientativa por ancho de banda de RAM/i),
+    ).toBeInTheDocument();
     expect(screen.getByText(/MoE 4\/32 activos/i)).toBeInTheDocument();
     expect(
       screen.getByText(/Carpeta no encontrada: C:\\NoExiste/i),
@@ -977,6 +980,91 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(onLaunch).toHaveBeenCalledWith(
       "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
     );
+  });
+
+  it("ModelExplorerPanel shows dedicated GPU unavailable reason in Spanish and English (E6-02)", async () => {
+    const scanResult: ModelScanResult = {
+      folders: ["C:\\Modelos"],
+      models: [
+        {
+          path: "C:\\Modelos\\Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          folder: "C:\\Modelos",
+          name: "Llama 3.2 3B Instruct",
+          file_name: "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+          total_size_bytes: 2_019_377_696,
+          fast_hash: "hash3b",
+          architecture: "llama",
+          quantization: "q4_k_m",
+          quantization_label: "Q4_K_M",
+          parameter_label: "3B",
+          architecture_kind: { kind: "dense" },
+          max_context_tokens: 131072,
+          fit_max_context_tokens: 96967,
+          multipart: { status: "single_file" },
+          fit_status: "fits",
+          fits: true,
+          performance: {
+            source: "unavailable",
+            reason_code: "dedicated_gpu_offload",
+            reason: "Cannot estimate with dedicated GPU offload.",
+          },
+          modified_unix_secs: 1700000000,
+        },
+      ],
+      folder_errors: [],
+      warnings: [],
+      scanned_files: 1,
+      cancelled: false,
+      timed_out: false,
+      truncated_file_limit: false,
+      scanned_at_unix_ms: 1700000000000,
+    };
+
+    await i18n.changeLanguage("es");
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={scanResult}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/No se puede estimar con GPU dedicada/i),
+    ).toBeInTheDocument();
+
+    await i18n.changeLanguage("en");
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={scanResult}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/Cannot estimate with dedicated GPU offload/i),
+    ).toBeInTheDocument();
   });
 
   it("TelemetryPanel displays available metrics, unavailable reasons, chart, and idle badge", async () => {

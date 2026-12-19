@@ -18,7 +18,7 @@ use crate::gguf::{
     read_model_info,
 };
 use crate::hardware::HardwareFingerprint;
-use crate::planner::{FitStatus, PlanRequest, plan_memory};
+use crate::planner::{FitStatus, MemoryPlan, PlanRequest, plan_memory};
 use crate::restore::now_unix_ms;
 use crate::tuner::{BenchCacheKey, BenchCacheStore};
 use crate::{
@@ -63,17 +63,35 @@ pub const DDR_BYTES_PER_CHANNEL: f64 = 8.0;
 
 /// Calibrated effective memory-bandwidth utilization factor for CPU/unified-RAM token decode.
 ///
-/// Calibrated against real measurements in `docs/pruebas/` on dual-channel DDR4-3200
-/// (`51.2 GB/s` theoretical peak -> `40.45 GB/s` effective):
+/// **Single-device calibration warning (Decision D20):**
+/// Both this constant and [`MOE_SHARED_WEIGHT_FRACTION`] were calibrated from two real
+/// measurements on a **single reference machine** (AMD Ryzen 5 7530U, dual-channel DDR4-3200,
+/// `51.2 GB/s` theoretical peak -> `40.45 GB/s` effective, integrated Radeon GPU, Windows 11,
+/// `llama.cpp b13091`, recorded in `docs/pruebas/`):
 /// - `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (`2.019 GB`, dense): predicts `20.0 tok/s` vs `~20.0-20.4 tok/s` measured.
 /// - `gpt-oss-20b-MXFP4.gguf` (`12.110 GB`, MoE `4/32` with [`MOE_SHARED_WEIGHT_FRACTION`]):
 ///   predicts `13.0 tok/s` vs `~12.3-13.5 tok/s` measured (`-ngl 0`).
+///
+/// The estimate is therefore indicative only and applies exclusively when weights are read from
+/// system RAM (CPU-only or integrated GPU with shared memory), never when layers are offloaded
+/// to a dedicated GPU.
+///
+/// **How to recalibrate:**
+/// 1. Measure at least two dense models and two MoE models with `-ngl 0` across additional
+///    DDR4/DDR5/LPDDR hosts whose RAM speed and channel count are known.
+/// 2. For dense models, compute `efficiency = (tg_measured * model_size_bytes) / theoretical_ram_bw_bps`
+///    and set `RAM_BANDWIDTH_EFFICIENCY` to the median across hosts.
+/// 3. For MoE models, solve `active_fraction = (effective_bw_bps / tg_measured) / model_size_bytes`
+///    and fit `MOE_SHARED_WEIGHT_FRACTION = (active_fraction - r) / (1.0 - r)` where
+///    `r = expert_used_count / expert_count`.
+/// 4. Update the calibration constants and verify the tolerance tests in `models::tests`.
 pub const RAM_BANDWIDTH_EFFICIENCY: f64 = 0.79;
 
 /// Approximate fraction of total GGUF bytes occupied by always-active non-expert weights
 /// (token embeddings, output head, attention projections, and layer norms) in MoE models.
 ///
-/// Active bytes read per generated token are modeled as:
+/// Calibrated alongside [`RAM_BANDWIDTH_EFFICIENCY`] on a single reference host (see its doc
+/// comment for scope and recalibration steps). Active bytes read per generated token are modeled as:
 /// `file_size * (MOE_SHARED_WEIGHT_FRACTION + (1 - MOE_SHARED_WEIGHT_FRACTION) * (used / total))`.
 pub const MOE_SHARED_WEIGHT_FRACTION: f64 = 0.15;
 
@@ -110,6 +128,7 @@ pub enum EstimateUnavailableReason {
     UnknownRamBandwidth,
     UnknownMoeActiveExperts,
     ZeroModelSize,
+    DedicatedGpuOffload,
 }
 
 /// Performance figure and provenance for a model entry (Decision D15).
@@ -442,11 +461,58 @@ impl ModelScanCacheStore {
     }
 }
 
-/// Computes a bandwidth-based rough speed estimate (`tokens/s ≈ effective_bw / bytes_per_token`).
+/// Returns `true` when `plan` offloads one or more model layers onto a dedicated GPU,
+/// where VRAM bandwidth rather than system RAM bandwidth governs decode speed (Decision D20).
+fn plan_offloads_to_dedicated_gpu(hardware: &HardwareFingerprint, plan: &MemoryPlan) -> bool {
+    if hardware.best_dedicated_gpu().is_none() {
+        return false;
+    }
+    let vram_offloaded = plan.vram.as_ref().is_some_and(|v| v.layers_offloaded > 0);
+    let suggested_offloaded = plan
+        .recommendations
+        .suggested_gpu_layers
+        .is_some_and(|n| n > 0);
+    vram_offloaded || suggested_offloaded
+}
+
+/// Computes a bandwidth-based rough speed estimate (`tokens/s ≈ effective_bw / bytes_per_token`)
+/// using the default memory plan for `hardware` and `model` (Decision D20).
+///
+/// Returns [`ModelPerformance::Unavailable`] with [`EstimateUnavailableReason::DedicatedGpuOffload`]
+/// whenever the memory plan offloads layers onto a dedicated GPU. CPU-only and integrated-GPU
+/// (shared memory) systems continue to receive the indicative RAM-bandwidth estimate.
+pub fn estimate_model_speed(hardware: &HardwareFingerprint, model: &ModelInfo) -> ModelPerformance {
+    if hardware.best_dedicated_gpu().is_some() {
+        let plan = plan_memory(hardware, model, &PlanRequest::default());
+        return estimate_model_speed_for_plan(hardware, model, &plan);
+    }
+    estimate_ram_bandwidth_speed(hardware, model)
+}
+
+/// Computes a bandwidth-based rough speed estimate given a precomputed [`MemoryPlan`]
+/// (Decision D20).
 ///
 /// Always returns [`ModelPerformance::Estimated`] or [`ModelPerformance::Unavailable`] so an
 /// estimate is never confused with a benchmarked measurement.
-pub fn estimate_model_speed(hardware: &HardwareFingerprint, model: &ModelInfo) -> ModelPerformance {
+pub fn estimate_model_speed_for_plan(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    plan: &MemoryPlan,
+) -> ModelPerformance {
+    if plan_offloads_to_dedicated_gpu(hardware, plan) {
+        return ModelPerformance::Unavailable {
+            reason_code: EstimateUnavailableReason::DedicatedGpuOffload,
+            reason: "Cannot estimate with dedicated GPU offload; VRAM bandwidth differs from system RAM (run Optimize to measure real speed)."
+                .to_owned(),
+        };
+    }
+    estimate_ram_bandwidth_speed(hardware, model)
+}
+
+fn estimate_ram_bandwidth_speed(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+) -> ModelPerformance {
     if model.file_size_bytes == 0 {
         return ModelPerformance::Unavailable {
             reason_code: EstimateUnavailableReason::ZeroModelSize,
@@ -525,13 +591,32 @@ pub fn estimate_model_speed(hardware: &HardwareFingerprint, model: &ModelInfo) -
     }
 }
 
-/// Resolves performance for `model` following Decision D15:
+/// Resolves performance for `model` following Decisions D15 and D20:
 /// 1. Complete benchmark from `bench_cache` via `find_for_environment` -> `Measured`
 /// 2. Partial benchmark from `bench_cache` via `find_for_environment` -> `Partial`
-/// 3. Bandwidth formula -> `Estimated` (or `Unavailable`)
+/// 3. Bandwidth formula -> `Estimated` (or `Unavailable`, including `DedicatedGpuOffload`)
 pub fn resolve_model_performance(
     hardware: &HardwareFingerprint,
     model: &ModelInfo,
+    bench_cache: &BenchCacheStore,
+    engine_version: Option<&str>,
+    engine_backends: &[String],
+) -> ModelPerformance {
+    resolve_model_performance_for_plan(
+        hardware,
+        model,
+        None,
+        bench_cache,
+        engine_version,
+        engine_backends,
+    )
+}
+
+/// Resolves performance for `model` using an optional precomputed [`MemoryPlan`] (Decision D20).
+pub fn resolve_model_performance_for_plan(
+    hardware: &HardwareFingerprint,
+    model: &ModelInfo,
+    plan: Option<&MemoryPlan>,
     bench_cache: &BenchCacheStore,
     engine_version: Option<&str>,
     engine_backends: &[String],
@@ -598,7 +683,10 @@ pub fn resolve_model_performance(
         };
     }
 
-    estimate_model_speed(hardware, model)
+    match plan {
+        Some(p) => estimate_model_speed_for_plan(hardware, model, p),
+        None => estimate_model_speed(hardware, model),
+    }
 }
 
 /// Validates a folder path for local scanning: rejects empty, too-long, control/BiDi,
@@ -1123,9 +1211,10 @@ fn build_model_entry(
     engine_backends: &[String],
 ) -> ModelEntry {
     let plan = plan_memory(hardware, model, &PlanRequest::default());
-    let performance = resolve_model_performance(
+    let performance = resolve_model_performance_for_plan(
         hardware,
         model,
+        Some(&plan),
         bench_cache,
         engine_version,
         engine_backends,
@@ -1499,6 +1588,116 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn e6_02_dedicated_gpu_offload_returns_unavailable_while_cpu_and_igpu_estimate() {
+        let mut dedicated_hw = test_hardware(Some(3200), Some(2));
+        dedicated_hw.gpus = vec![GpuInfo {
+            name: "NVIDIA GeForce RTX 4070".to_owned(),
+            vendor: Some("NVIDIA".to_owned()),
+            kind: GpuKind::Dedicated,
+            vram_total_bytes: Detected::known(12 * 1024 * 1024 * 1024),
+            vram_free_bytes: Detected::known(11 * 1024 * 1024 * 1024),
+            shared_memory_bytes: Detected::unknown("dedicated"),
+            backend: Detected::known("cuda".to_owned()),
+            engine_device_id: Some("CUDA0".to_owned()),
+            source: GpuSource::Merged,
+        }];
+        let llama_3b = make_synthetic_model(
+            "Llama 3.2 3B",
+            2_019_377_696,
+            QuantizationType::Q4KM,
+            None,
+            None,
+        );
+        let plan = plan_memory(&dedicated_hw, &llama_3b, &PlanRequest::default());
+        assert!(
+            plan.vram.as_ref().is_some_and(|v| v.layers_offloaded > 0),
+            "test fixture must offload layers to dedicated GPU"
+        );
+        let perf = estimate_model_speed(&dedicated_hw, &llama_3b);
+        assert!(
+            matches!(
+                perf,
+                ModelPerformance::Unavailable {
+                    reason_code: EstimateUnavailableReason::DedicatedGpuOffload,
+                    ..
+                }
+            ),
+            "dedicated GPU offload must return Unavailable(DedicatedGpuOffload), got: {perf:?}"
+        );
+        let perf_for_plan = estimate_model_speed_for_plan(&dedicated_hw, &llama_3b, &plan);
+        assert!(matches!(
+            perf_for_plan,
+            ModelPerformance::Unavailable {
+                reason_code: EstimateUnavailableReason::DedicatedGpuOffload,
+                ..
+            }
+        ));
+
+        // When forced to CPU-only (-ngl 0) even on a dedicated GPU host, weights stay in RAM -> estimates.
+        let cpu_only_plan = crate::planner::plan_memory_with_overrides(
+            &dedicated_hw,
+            &llama_3b,
+            &PlanRequest::default(),
+            Some(0),
+            None,
+        );
+        assert!(
+            estimate_model_speed_for_plan(&dedicated_hw, &llama_3b, &cpu_only_plan).is_estimated(),
+            "zero offloaded layers on dedicated GPU host still reads weights from RAM"
+        );
+
+        // Integrated GPU (shared memory) keeps calibrated ~20 tok/s (3B) and ~13 tok/s (20B MoE).
+        let igpu_hw = test_hardware(Some(3200), Some(2));
+        let gpt_oss = make_synthetic_model(
+            "gpt-oss-20b",
+            12_109_566_624,
+            QuantizationType::Mxfp4Moe,
+            Some(32),
+            Some(4),
+        );
+        match estimate_model_speed(&igpu_hw, &llama_3b) {
+            ModelPerformance::Estimated {
+                tg_tokens_per_sec, ..
+            } => assert!(
+                (tg_tokens_per_sec - 20.0).abs() <= 1.5,
+                "iGPU 3B estimate drifted: {tg_tokens_per_sec}"
+            ),
+            other => panic!("expected Estimated for iGPU 3B, got {other:?}"),
+        }
+        match estimate_model_speed(&igpu_hw, &gpt_oss) {
+            ModelPerformance::Estimated {
+                tg_tokens_per_sec, ..
+            } => assert!(
+                (tg_tokens_per_sec - 13.0).abs() <= 1.5,
+                "iGPU 20B MoE estimate drifted: {tg_tokens_per_sec}"
+            ),
+            other => panic!("expected Estimated for iGPU 20B MoE, got {other:?}"),
+        }
+
+        // CPU-only host (no GPUs) keeps the exact same calibrated estimates.
+        let mut cpu_hw = test_hardware(Some(3200), Some(2));
+        cpu_hw.gpus.clear();
+        match estimate_model_speed(&cpu_hw, &llama_3b) {
+            ModelPerformance::Estimated {
+                tg_tokens_per_sec, ..
+            } => assert!(
+                (tg_tokens_per_sec - 20.0).abs() <= 1.5,
+                "CPU-only 3B estimate drifted: {tg_tokens_per_sec}"
+            ),
+            other => panic!("expected Estimated for CPU-only 3B, got {other:?}"),
+        }
+        match estimate_model_speed(&cpu_hw, &gpt_oss) {
+            ModelPerformance::Estimated {
+                tg_tokens_per_sec, ..
+            } => assert!(
+                (tg_tokens_per_sec - 13.0).abs() <= 1.5,
+                "CPU-only 20B MoE estimate drifted: {tg_tokens_per_sec}"
+            ),
+            other => panic!("expected Estimated for CPU-only 20B MoE, got {other:?}"),
+        }
     }
 
     #[test]
