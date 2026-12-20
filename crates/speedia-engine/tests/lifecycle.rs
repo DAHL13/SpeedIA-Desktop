@@ -400,6 +400,38 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
     ));
     let manager = EngineManager::with_system_guard(paths.clone(), guard);
 
+    // Observe the respawn snapshot synchronously from the supervisor thread right after
+    // `SystemGuard::update_engine_process` updates `restore.json` and reapplies priority,
+    // before the respawned fake server can exit and trigger final cleanup.
+    #[derive(Clone)]
+    struct RespawnObservation {
+        pid: u32,
+        journal: RestoreJournal,
+        priority: Option<ProcessPriority>,
+    }
+    let respawn_observation: Arc<std::sync::Mutex<Option<RespawnObservation>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let obs_clone = Arc::clone(&respawn_observation);
+    let journal_path = paths.restore_journal_path();
+    let platform_clone = Arc::clone(&platform);
+    manager.set_status_listener(Arc::new(move |snap| {
+        if snap.restart_attempts == 1
+            && let Some(new_pid) = snap.pid
+        {
+            let mut slot = obs_clone.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                let journal =
+                    RestoreJournal::load_from_path(&journal_path).expect("load journal at respawn");
+                let priority = platform_clone.recorded_priority(new_pid);
+                *slot = Some(RespawnObservation {
+                    pid: new_pid,
+                    journal,
+                    priority,
+                });
+            }
+        }
+    }));
+
     let mut cfg = EngineConfig::new("restart_safety.gguf");
     cfg.port = free_loopback_port();
     // SAFETY: Protected by `ENV_LOCK.write()`.
@@ -424,28 +456,35 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
     let first_snap = manager.start(bin, cfg, options).expect("start");
     let first_pid = first_snap.pid.expect("first pid");
 
-    assert!(wait_until(Duration::from_secs(5), || {
-        let s = manager.snapshot();
-        s.restart_attempts == 1 && s.pid.is_some() && s.pid != Some(first_pid)
-    }));
-
-    let journal =
-        RestoreJournal::load_from_path(&paths.restore_journal_path()).expect("load journal");
-    let second_pid = manager.snapshot().pid.expect("second pid");
     assert!(
-        journal
+        wait_until(Duration::from_secs(8), || {
+            matches!(manager.snapshot().status, EngineStatus::Failed { .. })
+        }),
+        "engine did not reach Failed after exhausting auto-restart: {:?}",
+        manager.snapshot()
+    );
+
+    let obs = respawn_observation
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .expect("supervisor must emit a respawn snapshot with restart_attempts == 1 and new pid");
+    assert_ne!(obs.pid, first_pid);
+    assert!(
+        !obs.journal.entries.is_empty(),
+        "restore journal must retain active entries across auto-restart"
+    );
+    assert!(
+        obs.journal
             .entries
             .iter()
-            .all(|e| e.engine_pid == Some(second_pid))
+            .all(|e| e.engine_pid == Some(obs.pid)),
+        "all journal entries must reference respawned PID {}: {:?}",
+        obs.pid,
+        obs.journal.entries
     );
-    assert_eq!(
-        platform.recorded_priority(second_pid),
-        Some(ProcessPriority::AboveNormal)
-    );
+    assert_eq!(obs.priority, Some(ProcessPriority::AboveNormal));
 
-    assert!(wait_until(Duration::from_secs(6), || {
-        matches!(manager.snapshot().status, EngineStatus::Failed { .. })
-    }));
     assert_eq!(
         platform.active_plan().map(|p| p.id).as_deref(),
         Some("381b4222-f694-41f0-9685-ff5bb260df2e")
