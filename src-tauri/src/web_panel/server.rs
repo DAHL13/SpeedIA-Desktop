@@ -19,7 +19,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use speedia_engine::{EngineRuntimeSnapshot, LogEntry, TelemetrySample};
+use speedia_core::restore::SafetyWarning;
+use speedia_engine::{EngineRuntimeSnapshot, EngineStatus, LogEntry, TelemetrySample};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -34,9 +35,10 @@ use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
     MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, WEB_PANEL_BIND_HOST,
-    apply_security_headers, derive_opaque_id, extract_query_token, extract_session_cookie,
-    format_session_set_cookie, is_valid_opaque_id, validate_bind_host, validate_host_header,
-    validate_json_content_type, validate_mutating_headers,
+    apply_security_headers, collect_redaction_roots, derive_opaque_id, extract_query_token,
+    extract_session_cookie, format_session_set_cookie, is_valid_opaque_id, redact_local_paths,
+    validate_bind_host, validate_host_header, validate_json_content_type,
+    validate_mutating_headers,
 };
 use crate::{
     AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
@@ -208,6 +210,7 @@ pub(crate) struct SharedServerState {
     pub app_state: AppEngineState,
     pub port: u16,
     pub body_read_timeout: Duration,
+    redaction_roots: Vec<PathBuf>,
     sessions: Mutex<SessionStore>,
     opaque_ids: Mutex<OpaqueIdRegistry>,
     sse_clients: AtomicUsize,
@@ -264,6 +267,19 @@ impl SharedServerState {
         });
     }
 
+    pub fn sanitize_text(&self, text: &str) -> String {
+        redact_local_paths(text, &self.redaction_roots)
+    }
+
+    pub fn sanitize_log_entry(&self, entry: &LogEntry) -> LogEntry {
+        LogEntry {
+            seq: entry.seq,
+            timestamp_unix_ms: entry.timestamp_unix_ms,
+            stream: entry.stream,
+            line: self.sanitize_text(&entry.line),
+        }
+    }
+
     pub fn sanitize_status(&self, snap: &EngineRuntimeSnapshot) -> WebStatusResponse {
         let active_model_name = snap
             .active_model
@@ -285,8 +301,28 @@ impl SharedServerState {
             Some(reg.register_profile(&active_profile_real))
         };
 
+        let status = match &snap.status {
+            EngineStatus::Unhealthy { reason } => EngineStatus::Unhealthy {
+                reason: self.sanitize_text(reason),
+            },
+            EngineStatus::Failed { reason } => EngineStatus::Failed {
+                reason: self.sanitize_text(reason),
+            },
+            other => other.clone(),
+        };
+
+        let last_note = snap.last_note.as_deref().map(|s| self.sanitize_text(s));
+        let safety_warnings = snap
+            .safety_warnings
+            .iter()
+            .map(|w| SafetyWarning {
+                code: w.code,
+                message: self.sanitize_text(&w.message),
+            })
+            .collect();
+
         WebStatusResponse {
-            status: snap.status.clone(),
+            status,
             endpoint: snap.endpoint.clone(),
             pid: snap.pid,
             active_model_name,
@@ -297,9 +333,9 @@ impl SharedServerState {
             auto_restart_enabled: snap.auto_restart_enabled,
             idle_timeout_secs: snap.idle_timeout_secs,
             idle_remaining_secs: snap.idle_remaining_secs,
-            last_note: snap.last_note.clone(),
+            last_note,
             last_note_code: snap.last_note_code.clone(),
-            safety_warnings: snap.safety_warnings.clone(),
+            safety_warnings,
             metrics_enabled: snap.metrics_enabled,
             tuner_running: self.app_state.tuner.is_running(),
         }
@@ -328,7 +364,8 @@ impl SharedServerState {
         if self.sse_clients.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if let Ok(json) = serde_json::to_string(entry) {
+        let sanitized = self.sanitize_log_entry(entry);
+        if let Ok(json) = serde_json::to_string(&sanitized) {
             self.broadcast_event("engine_log", json);
         }
     }
@@ -518,10 +555,12 @@ impl RunningWebPanel {
         let (generation_tx, _) = watch::channel(0u64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+        let redaction_roots = collect_redaction_roots(&app_state.paths);
         let shared = Arc::new(SharedServerState {
             app_state,
             port: actual_port,
             body_read_timeout: config.body_read_timeout,
+            redaction_roots,
             sessions: Mutex::new(SessionStore::new(
                 access_token,
                 config.auth_max_failures,
@@ -803,8 +842,13 @@ async fn handle_request(
                 return method_not_allowed("GET");
             }
             let snap = shared.app_state.manager.logs_since(None, MAX_WEB_LOG_LINES);
+            let lines = snap
+                .lines
+                .iter()
+                .map(|entry| shared.sanitize_log_entry(entry))
+                .collect();
             json_ok_response(&WebLogsResponse {
-                lines: snap.lines,
+                lines,
                 next_seq: snap.next_seq,
             })
         }

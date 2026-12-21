@@ -830,17 +830,50 @@ fn live_web_panel_lists_opaque_models_profiles_streams_sse_and_starts_stops_fake
     assert!(status_resp.body.contains("\"running\""));
     assert!(!status_resp.body.contains(root.to_string_lossy().as_ref()));
 
-    // Verify GET /api/logs omits log_file_path and does not leak local paths.
+    // Verify GET /api/logs omits log_file_path and does not leak local paths (checked both raw and JSON-decoded
+    // so Windows backslash JSON escaping cannot hide path leaks).
     let logs_resp = send_raw_http(
         port,
         &format!("GET /api/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
     )
     .expect("get logs");
     assert_eq!(logs_resp.status, 200);
+    let root_str = root.to_string_lossy().into_owned();
+    let root_json_escaped = serde_json::to_string(&root_str)
+        .expect("escape root")
+        .trim_matches('"')
+        .to_owned();
+    let fixtures_json_escaped = serde_json::to_string(&fixtures_dir_str)
+        .expect("escape fixtures dir")
+        .trim_matches('"')
+        .to_owned();
     assert!(
         !logs_resp.body.contains("log_file_path")
-            && !logs_resp.body.contains(root.to_string_lossy().as_ref()),
-        "GET /api/logs must never expose log_file_path or local root: {}",
+            && !logs_resp.body.contains(&root_str)
+            && !logs_resp.body.contains(&root_json_escaped)
+            && !logs_resp.body.contains(&fixtures_dir_str)
+            && !logs_resp.body.contains(&fixtures_json_escaped),
+        "GET /api/logs must never expose log_file_path or local paths: {}",
+        logs_resp.body
+    );
+    let logs_json: serde_json::Value =
+        serde_json::from_str(&logs_resp.body).expect("parse logs json");
+    let log_lines = logs_json["lines"].as_array().expect("log lines array");
+    assert!(!log_lines.is_empty(), "expected non-empty engine logs");
+    let mut saw_healthy_url = false;
+    for entry in log_lines {
+        let line = entry["line"].as_str().expect("log line string");
+        assert!(
+            !line.contains(&root_str) && !line.contains(&fixtures_dir_str),
+            "decoded log line leaked local filesystem path: {line}"
+        );
+        if line.contains(&format!("http://127.0.0.1:{srv_port}")) {
+            saw_healthy_url = true;
+        }
+    }
+    assert!(
+        saw_healthy_url,
+        "sanitized logs should still preserve loopback health endpoint URL: {}",
         logs_resp.body
     );
 

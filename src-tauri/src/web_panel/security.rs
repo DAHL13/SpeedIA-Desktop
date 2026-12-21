@@ -4,10 +4,12 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
+use speedia_engine::SpeediaPaths;
 use subtle::ConstantTimeEq;
 
 /// Strictly allowed bind host for the local web panel (Decision D24, aligned with D3).
@@ -395,5 +397,427 @@ impl Default for AuthRateLimiter {
             AUTH_FAILURE_WINDOW,
             AUTH_LOCKOUT_DURATION,
         )
+    }
+}
+
+const REDACTED_PATH_PREFIX: &str = "[redacted]";
+
+const UNIX_FS_ROOT_PREFIXES: &[&str] = &[
+    "/home/",
+    "/Users/",
+    "/root/",
+    "/tmp/",
+    "/var/",
+    "/private/",
+    "/etc/",
+    "/opt/",
+    "/usr/",
+    "/mnt/",
+    "/media/",
+    "/Volumes/",
+    "/Library/",
+    "/Applications/",
+    "/System/",
+    "/run/",
+    "/srv/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/nix/",
+    "/snap/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/data/",
+    "/storage/",
+    "/workspace/",
+    "/runner/",
+];
+
+const LOCAL_FILE_EXTENSIONS: &[&str] = &[
+    ".gguf",
+    ".bin",
+    ".exe",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".json",
+    ".log",
+    ".txt",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".sh",
+    ".bat",
+    ".ps1",
+    ".rs",
+    ".modelfile",
+    ".lock",
+    ".tmp",
+];
+
+/// Collects normalized local directory roots (including canonicalized forms where available)
+/// that must never be leaked verbatim across the local web panel HTTP boundary (Decisions D21 & D23).
+pub fn collect_redaction_roots(paths: &SpeediaPaths) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let base_dirs = [
+        &paths.config_dir,
+        &paths.cache_dir,
+        &paths.logs_dir,
+        &paths.engines_dir,
+    ];
+    for dir in base_dirs {
+        push_root_and_canonical(&mut candidates, dir);
+        if let Some(parent) = dir.parent() {
+            push_root_and_canonical(&mut candidates, parent);
+        }
+    }
+    push_root_and_canonical(&mut candidates, &std::env::temp_dir());
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            push_root_and_canonical(&mut candidates, Path::new(&val));
+        }
+    }
+    candidates
+}
+
+fn push_root_and_canonical(out: &mut Vec<PathBuf>, path: &Path) {
+    if !path.as_os_str().is_empty() {
+        out.push(path.to_path_buf());
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            out.push(canon);
+        }
+    }
+}
+
+/// Redacts local filesystem paths from free-form text (engine logs, status notes, warnings)
+/// before returning them over the web panel HTTP/SSE boundary (Decisions D21 & D23).
+///
+/// Preserves filenames as `[redacted]/<basename>` where useful while leaving loopback URLs,
+/// HTTP routes (e.g. `POST /v1/chat/completions`), and CLI switches (e.g. `/setactive`) intact.
+pub fn redact_local_paths(text: &str, known_roots: &[PathBuf]) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let after_roots = replace_known_roots(text, known_roots);
+    redact_path_tokens(&after_roots)
+}
+
+fn replace_known_roots(text: &str, known_roots: &[PathBuf]) -> String {
+    let mut needles: Vec<String> = Vec::new();
+    for root in known_roots {
+        let raw = root.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.len() < 3 {
+            continue;
+        }
+        push_unique(&mut needles, trimmed.to_owned());
+        if trimmed.contains('\\') {
+            push_unique(&mut needles, trimmed.replace('\\', "/"));
+        }
+        if trimmed.contains('/') {
+            push_unique(&mut needles, trimmed.replace('/', "\\"));
+        }
+    }
+    // Longest roots first so e.g. `/tmp/speedia_123` wins over `/tmp`.
+    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut current = text.to_owned();
+    for needle in &needles {
+        current = replace_root_needle(&current, needle);
+    }
+    current
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.iter().any(|existing| existing == &item) {
+        list.push(item);
+    }
+}
+
+fn replace_root_needle(text: &str, needle: &str) -> String {
+    let needle_len = needle.len();
+    if needle_len == 0 || text.len() < needle_len {
+        return text.to_owned();
+    }
+    let case_insensitive = cfg!(windows) || starts_with_windows_drive(needle);
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < text.len() {
+        let end = i + needle_len;
+        let matched = if end <= text.len() && text.is_char_boundary(end) {
+            let slice = &text[i..end];
+            let eq = if case_insensitive {
+                slice.eq_ignore_ascii_case(needle)
+            } else {
+                slice == needle
+            };
+            eq && is_root_prev_boundary(&text[..i]) && is_root_next_boundary(&text[end..])
+        } else {
+            false
+        };
+
+        if matched {
+            out.push_str(REDACTED_PATH_PREFIX);
+            i = end;
+        } else if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_root_prev_boundary(prefix: &str) -> bool {
+    match prefix.chars().next_back() {
+        None => true,
+        Some(ch) => matches!(
+            ch,
+            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '=' | '(' | '[' | '{' | '<' | ',' | ';' | ':'
+        ),
+    }
+}
+
+fn is_root_next_boundary(suffix: &str) -> bool {
+    match suffix.chars().next() {
+        None => true,
+        Some(ch) => matches!(
+            ch,
+            '/' | '\\'
+                | ' '
+                | '\t'
+                | '\r'
+                | '\n'
+                | '\''
+                | '"'
+                | ')'
+                | ']'
+                | '}'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '.'
+        ),
+    }
+}
+
+fn redact_path_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+
+    while i < text.len() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+
+        // Handle quoted paths (which may contain spaces, e.g. `"C:\Program Files\...\llama-server.exe"`).
+        if matches!(ch, '"' | '\'') {
+            let inner_start = i + ch.len_utf8();
+            if let Some(rel_close) = find_quote_on_same_line(&text[inner_start..], ch) {
+                let inner = &text[inner_start..inner_start + rel_close];
+                if is_local_filesystem_path(inner) {
+                    out.push(ch);
+                    out.push_str(&collapse_to_redacted_basename(inner));
+                    out.push(ch);
+                    i = inner_start + rel_close + ch.len_utf8();
+                    continue;
+                }
+            }
+            out.push(ch);
+            i = inner_start;
+            continue;
+        }
+
+        // Handle unquoted path tokens starting at a token boundary.
+        if is_token_prev_boundary(&text[..i]) {
+            let token_end = find_unquoted_token_end(&text[i..]);
+            let raw_token = &text[i..i + token_end];
+            let token = raw_token.trim_end_matches(':');
+            if !token.is_empty() && is_local_filesystem_path(token) {
+                out.push_str(&collapse_to_redacted_basename(token));
+                i += token.len();
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn find_quote_on_same_line(rest: &str, quote: char) -> Option<usize> {
+    for (idx, ch) in rest.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            return None;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn is_token_prev_boundary(prefix: &str) -> bool {
+    match prefix.chars().next_back() {
+        None => true,
+        Some(ch) => matches!(
+            ch,
+            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '=' | '(' | '[' | '{' | '<' | ',' | ';' | ':'
+        ),
+    }
+}
+
+fn find_unquoted_token_end(rest: &str) -> usize {
+    let start = if rest.starts_with(REDACTED_PATH_PREFIX) {
+        REDACTED_PATH_PREFIX.len()
+    } else {
+        0
+    };
+    for (rel_idx, ch) in rest[start..].char_indices() {
+        if matches!(
+            ch,
+            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | ')' | ']' | '}' | '>' | ',' | ';'
+        ) {
+            return start + rel_idx;
+        }
+    }
+    rest.len()
+}
+
+fn starts_with_windows_drive(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn is_windows_unc_path(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("\\\\") else {
+        return false;
+    };
+    !rest.is_empty() && rest.contains('\\')
+}
+
+fn is_local_filesystem_path(s: &str) -> bool {
+    if s.is_empty() || s.contains("://") {
+        return false;
+    }
+    if s.starts_with("[redacted]/") || s.starts_with("[redacted]\\") {
+        return true;
+    }
+    if starts_with_windows_drive(s) || is_windows_unc_path(s) {
+        return true;
+    }
+    if s.starts_with('/') && !s.starts_with("//") {
+        // Must have at least two slashes (so `/setactive` or `/health` are never touched).
+        if !s[1..].contains('/') {
+            return false;
+        }
+        if UNIX_FS_ROOT_PREFIXES
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+        {
+            return true;
+        }
+        if s.contains("/../") || s.ends_with("/..") {
+            return true;
+        }
+        let lower_tail = s
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if LOCAL_FILE_EXTENSIONS
+            .iter()
+            .any(|ext| lower_tail.ends_with(ext))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collapse_to_redacted_basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or_default();
+    if last.is_empty()
+        || last == "."
+        || last == ".."
+        || last == REDACTED_PATH_PREFIX
+        || (last.len() == 2
+            && last.as_bytes()[0].is_ascii_alphabetic()
+            && last.as_bytes()[1] == b':')
+    {
+        REDACTED_PATH_PREFIX.to_owned()
+    } else {
+        format!("{REDACTED_PATH_PREFIX}/{last}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_local_paths_strips_unix_windows_unc_and_known_roots_without_mangling_urls() {
+        let roots = vec![
+            PathBuf::from("/tmp/speedia_web_panel_live_flow_5582_4"),
+            PathBuf::from(r"C:\Users\Alice Smith\AppData\Local\Temp\speedia_123"),
+        ];
+
+        let linux_line = "Started llama-server (PID 5653): /tmp/speedia_web_panel_live_flow_5582_4/bin/llama-server -m /home/runner/work/SpeedIA/src-tauri/../tests/fixtures/gemma_sliding_q8_0.gguf --host 127.0.0.1 --port 37749";
+        let redacted_linux = redact_local_paths(linux_line, &roots);
+        assert_eq!(
+            redacted_linux,
+            "Started llama-server (PID 5653): [redacted]/llama-server -m [redacted]/gemma_sliding_q8_0.gguf --host 127.0.0.1 --port 37749"
+        );
+
+        let macos_line = "srv load_model: loading model '/Users/runner/work/SpeedIA/src-tauri/../tests/fixtures/gemma_sliding_q8_0.gguf'";
+        assert_eq!(
+            redact_local_paths(macos_line, &roots),
+            "srv load_model: loading model '[redacted]/gemma_sliding_q8_0.gguf'"
+        );
+
+        let win_quoted = r#"Started llama-server (PID 99): "C:\Program Files\llama.cpp\llama-server.exe" -m "C:\Users\Alice Smith\Models\my model.gguf""#;
+        assert_eq!(
+            redact_local_paths(win_quoted, &roots),
+            r#"Started llama-server (PID 99): "[redacted]/llama-server.exe" -m "[redacted]/my model.gguf""#
+        );
+
+        let win_unquoted_space =
+            r"Log file: C:\Users\Alice Smith\AppData\Local\Temp\speedia_123\logs\engine.log";
+        let redacted_win_space = redact_local_paths(win_unquoted_space, &roots);
+        assert!(!redacted_win_space.contains("Alice Smith"));
+        assert!(!redacted_win_space.contains("speedia_123"));
+        assert_eq!(redacted_win_space, "Log file: [redacted]/engine.log");
+
+        let unc_line = r"Rejected \\fileserver\models\secret.gguf for safety";
+        assert_eq!(
+            redact_local_paths(unc_line, &roots),
+            "Rejected [redacted]/secret.gguf for safety"
+        );
+
+        let untouched = "Engine healthy at http://127.0.0.1:37749; POST /v1/chat/completions; run powercfg /setactive 8c5e7fda-e8bf";
+        assert_eq!(redact_local_paths(untouched, &roots), untouched);
+    }
+
+    #[test]
+    fn redact_local_paths_is_utf8_safe_and_handles_bare_root_and_env_assignments() {
+        let roots = vec![PathBuf::from("/custom_mount/velocidad_datos")];
+        let line = "Español: OLLAMA_MODELS=/custom_mount/velocidad_datos/modelos raíz=/custom_mount/velocidad_datos";
+        let out = redact_local_paths(line, &roots);
+        assert!(!out.contains("velocidad_datos"));
+        assert_eq!(
+            out,
+            "Español: OLLAMA_MODELS=[redacted]/modelos raíz=[redacted]"
+        );
     }
 }
