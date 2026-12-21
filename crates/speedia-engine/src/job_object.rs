@@ -3,8 +3,9 @@
 //! - **Windows:** Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached atomically via
 //!   `CREATE_SUSPENDED` -> `AssignProcessToJobObject` -> `ResumeThread`.
 //! - **Unix (Linux & macOS):** Isolated process group via `setpgid(0, 0)` in `pre_exec`, plus
-//!   `PR_SET_PDEATHSIG(SIGTERM)` + parent-PID race guard on Linux, and process-group termination
-//!   (`kill(-pgid, SIGTERM)` with bounded `SIGKILL` escalation) on [`Drop`].
+//!   `PR_SET_PDEATHSIG(SIGTERM)` + parent-PID race guard on Linux (executed from a dedicated
+//!   process-lifetime spawner thread so ephemeral worker-thread exits never kill live children),
+//!   and process-group termination (`kill(-pgid, SIGTERM)` with bounded `SIGKILL` escalation) on [`Drop`].
 
 use std::process::{Child, Command};
 
@@ -119,11 +120,74 @@ mod unix_impl {
             });
         }
 
+        #[cfg(target_os = "linux")]
+        let child = spawn_via_process_lifetime_thread(cmd)?;
+
+        #[cfg(not(target_os = "linux"))]
         let child = cmd
             .spawn()
             .map_err(|err| EngineError::Runtime(format!("failed to spawn child process: {err}")))?;
+
         let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
         Ok((child, ProcessJobGuard { pgid }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_via_process_lifetime_thread(cmd: &mut Command) -> Result<Child, EngineError> {
+        use std::sync::{Mutex, OnceLock, mpsc};
+
+        struct SpawnRequest {
+            cmd: Command,
+            reply: mpsc::SyncSender<(Command, std::io::Result<Child>)>,
+        }
+
+        static SPAWNER: OnceLock<Mutex<mpsc::Sender<SpawnRequest>>> = OnceLock::new();
+        let tx_mutex = SPAWNER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SpawnRequest>();
+            let _ = std::thread::Builder::new()
+                .name("speedia-linux-pdeathsig-spawner".to_owned())
+                .spawn(move || {
+                    // On Linux, `PR_SET_PDEATHSIG` fires when the *spawning OS thread* exits, not
+                    // when the whole process exits. Keeping this single thread alive for the entire
+                    // process lifetime guarantees worker-thread exits never terminate live engines,
+                    // while process crashes/SIGKILL still deliver SIGTERM to all contained children.
+                    while let Ok(mut req) = rx.recv() {
+                        let res = req.cmd.spawn();
+                        let _ = req.reply.send((req.cmd, res));
+                    }
+                });
+            Mutex::new(tx)
+        });
+
+        let owned_cmd = std::mem::replace(cmd, Command::new(""));
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = {
+            let guard = tx_mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.send(SpawnRequest {
+                cmd: owned_cmd,
+                reply: reply_tx,
+            })
+        };
+        if let Err(err) = send_res {
+            *cmd = err.0.cmd;
+            return Err(EngineError::Runtime(
+                "Linux process spawner thread is unavailable".to_owned(),
+            ));
+        }
+
+        match reply_rx.recv() {
+            Ok((returned_cmd, res)) => {
+                *cmd = returned_cmd;
+                res.map_err(|err| {
+                    EngineError::Runtime(format!("failed to spawn child process: {err}"))
+                })
+            }
+            Err(_) => Err(EngineError::Runtime(
+                "Linux process spawner thread exited unexpectedly".to_owned(),
+            )),
+        }
     }
 
     pub(super) fn terminate_process_group(pgid: i32) {
@@ -374,5 +438,48 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).contains("speedia-resumed"),
             "suspended child did not execute after resume"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn spawn_attached_from_ephemeral_thread_survives_thread_exit_and_terminates_on_drop() {
+        let (mut child, guard) = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            ProcessJobGuard::spawn_attached(&mut cmd).expect("spawn sleep in process group")
+        })
+        .join()
+        .expect("spawner thread did not panic");
+
+        // Give the kernel time to deliver any spurious thread-exit PDEATHSIG.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "child must remain alive after ephemeral spawning thread exits"
+        );
+
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if child.try_wait().expect("try_wait after drop").is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child process survived ProcessJobGuard drop"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
