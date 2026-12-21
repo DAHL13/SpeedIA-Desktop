@@ -194,6 +194,27 @@ export interface PlanModelResponse {
 }
 
 export type EngineSource = "user_path" | "managed_download" | "system_path";
+export type EngineKind = "llama_cpp" | "ollama";
+export type OllamaModelSource = "live_api" | "local_manifest";
+
+export interface OllamaModelInfo {
+  name: string;
+  size_bytes: number | null;
+  family: string | null;
+  parameter_size: string | null;
+  quantization_level: string | null;
+  source: OllamaModelSource;
+}
+
+export interface OllamaDiscoveryInfo {
+  installed: boolean;
+  binary_path: string | null;
+  version: string | null;
+  models: OllamaModelInfo[];
+  port: number;
+  selected_model: string | null;
+  server_running: boolean;
+}
 export type EngineBackend =
   | "vulkan"
   | "metal"
@@ -337,8 +358,12 @@ export interface SystemSafetySnapshot {
 
 export interface EngineSettings {
   schema: string;
+  active_engine_kind?: EngineKind;
   custom_binary_path: string | null;
   selected_engine_id: string | null;
+  ollama_binary_path?: string | null;
+  ollama_port?: number;
+  ollama_model?: string | null;
   host: string;
   port: number;
   idle_timeout_secs: number | null;
@@ -358,6 +383,7 @@ export interface EngineSettings {
 export interface EngineListResponse {
   engines: DiscoveredEngine[];
   settings: EngineSettings;
+  ollama?: OllamaDiscoveryInfo;
 }
 
 export interface CompanionAsset {
@@ -475,6 +501,7 @@ export interface CommandPreviewResponse {
   args: string[];
   command_line: string;
   omitted_flags: OmittedFlagWarning[];
+  env_vars?: [string, string][];
 }
 
 export type OptimizationGoal = "fast" | "long_context" | "lightweight";
@@ -621,12 +648,14 @@ export type EngineNoteCode =
 
 export interface EngineRuntimeSnapshot {
   status: EngineStatus;
+  engine_kind?: EngineKind;
   binary_path: string | null;
   active_model: string | null;
   endpoint: string | null;
   pid: number | null;
   command_args: string[];
   command_line: string | null;
+  env_vars?: [string, string][];
   omitted_flags: OmittedFlagWarning[];
   restart_attempts: number;
   max_restart_attempts: number;

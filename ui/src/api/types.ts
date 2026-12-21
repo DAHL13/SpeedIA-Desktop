@@ -2,6 +2,7 @@ import type {
   AppInfo,
   CommandPreviewResponse,
   EngineConfig,
+  EngineKind,
   EngineListResponse,
   EngineNoteCode,
   EngineProbeResult,
@@ -18,6 +19,7 @@ import type {
   ModelPerformance,
   ModelScanResult,
   MultipartStatus,
+  OllamaDiscoveryInfo,
   OptimizationGoal,
   ParamCatalog,
   PlanModelResponse,
@@ -159,6 +161,10 @@ export interface DesktopTransport {
   ): Promise<PlanModelResponse>;
   pickModelFile(): Promise<string | null>;
   listEngines(): Promise<EngineListResponse>;
+  setEngineKind(kind: EngineKind): Promise<EngineListResponse>;
+  getOllamaStatus(): Promise<OllamaDiscoveryInfo>;
+  pickOllamaBinary(): Promise<EngineListResponse | null>;
+  clearOllamaBinary(): Promise<EngineListResponse>;
   selectEngine(selectedId: string): Promise<EngineListResponse>;
   pickCustomEngineBinary(): Promise<EngineListResponse | null>;
   clearCustomEnginePath(): Promise<EngineListResponse>;
@@ -170,6 +176,16 @@ export interface DesktopTransport {
   acceptManagedEngine(id: string): Promise<InstalledEngineEntry>;
   probeEngine(): Promise<EngineProbeResult>;
   previewEngineCommand(config: EngineConfig): Promise<CommandPreviewResponse>;
+  previewOllamaCommand(
+    config: EngineConfig,
+    modelName: string | null,
+    idleTimeoutSecs: number | null,
+  ): Promise<CommandPreviewResponse>;
+  startOllamaEngine(
+    config: EngineConfig,
+    modelName: string | null,
+    options: LifecycleOptions,
+  ): Promise<EngineRuntimeSnapshot>;
   launchWithProfile(
     profileId: string,
     modelPath: string,

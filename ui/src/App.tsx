@@ -27,6 +27,7 @@ import type {
   Detected,
   DiscoveredEngine,
   EngineConfig,
+  EngineKind,
   EngineProbeResult,
   EngineRuntimeSnapshot,
   FitStatus,
@@ -35,6 +36,7 @@ import type {
   KvCacheType,
   LogEntry,
   ModelScanResult,
+  OllamaDiscoveryInfo,
   OptimizationGoal,
   ParamCatalog,
   PlanModelResponse,
@@ -150,6 +152,13 @@ function App() {
   const [dirWarningsDismissed, setDirWarningsDismissed] = useState(false);
 
   const [engines, setEngines] = useState<DiscoveredEngine[]>([]);
+  const [engineKind, setEngineKind] = useState<EngineKind>("llama_cpp");
+  const [ollamaInfo, setOllamaInfo] = useState<OllamaDiscoveryInfo | null>(
+    null,
+  );
+  const [ollamaPort, setOllamaPort] = useState("11434");
+  const [ollamaModel, setOllamaModel] = useState("");
+  const [refreshingOllama, setRefreshingOllama] = useState(false);
   const [selectedEngineId, setSelectedEngineId] = useState("");
   const [customPathInput, setCustomPathInput] = useState("");
   const [probe, setProbe] = useState<EngineProbeResult | null>(null);
@@ -281,6 +290,14 @@ function App() {
         desktop.getEngineLogs(null, 300),
       ]);
       setEngines(listRes.engines);
+      setEngineKind(listRes.settings.active_engine_kind ?? "llama_cpp");
+      if (listRes.ollama) {
+        setOllamaInfo(listRes.ollama);
+        setOllamaPort(String(listRes.ollama.port || 11434));
+        if (listRes.ollama.selected_model) {
+          setOllamaModel(listRes.ollama.selected_model);
+        }
+      }
       setCustomPathInput(listRes.settings.custom_binary_path ?? "");
       if (listRes.settings.selected_engine_id) {
         setSelectedEngineId(listRes.settings.selected_engine_id);
@@ -542,28 +559,64 @@ function App() {
   useEffect(() => {
     if (backend.kind !== "ready") return;
     const desktop = backend.desktop;
-    const effectiveConfig: EngineConfig = {
-      ...draftConfig,
-      model_path: modelPath.trim() || draftConfig.model_path || "model.gguf",
-    };
     let cancelled = false;
-    desktop
-      .previewEngineCommand(effectiveConfig)
-      .then((res) => {
-        if (!cancelled) {
-          setPreview(res);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setPreview(null);
-        }
-      });
+    if (engineKind === "ollama") {
+      const parsedPort = Number.parseInt(ollamaPort, 10);
+      const effectivePort =
+        Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+          ? parsedPort
+          : 11434;
+      const idleMins = Number.parseInt(idleMinutes, 10) || 0;
+      const idleSecs = idleMins > 0 ? idleMins * 60 : null;
+      const effectiveConfig: EngineConfig = {
+        ...draftConfig,
+        model_path: ollamaModel.trim(),
+        host: "127.0.0.1",
+        port: effectivePort,
+      };
+      desktop
+        .previewOllamaCommand(
+          effectiveConfig,
+          ollamaModel.trim() || null,
+          idleSecs,
+        )
+        .then((res) => {
+          if (!cancelled) {
+            setPreview(res);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setPreview(null);
+          }
+        });
+    } else {
+      const effectiveConfig: EngineConfig = {
+        ...draftConfig,
+        model_path: modelPath.trim() || draftConfig.model_path || "model.gguf",
+      };
+      desktop
+        .previewEngineCommand(effectiveConfig)
+        .then((res) => {
+          if (!cancelled) {
+            setPreview(res);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setPreview(null);
+          }
+        });
+    }
     return () => {
       cancelled = true;
     };
   }, [
     backend,
+    engineKind,
+    ollamaPort,
+    ollamaModel,
+    idleMinutes,
     selectedEngine?.id,
     selectedEngine?.accepted,
     draftConfig,
@@ -746,6 +799,76 @@ function App() {
     try {
       const res = await desktop.selectEngine(id);
       setEngines(res.engines);
+      if (res.ollama) setOllamaInfo(res.ollama);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleEngineKindChange = async (kind: EngineKind) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setEngineKind(kind);
+    setEngineError(null);
+    try {
+      const res = await desktop.setEngineKind(kind);
+      setEngines(res.engines);
+      setEngineKind(res.settings.active_engine_kind ?? kind);
+      if (res.ollama) {
+        setOllamaInfo(res.ollama);
+        setOllamaPort(String(res.ollama.port || 11434));
+        if (res.ollama.selected_model && !ollamaModel) {
+          setOllamaModel(res.ollama.selected_model);
+        }
+      }
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRefreshOllama = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setRefreshingOllama(true);
+    setEngineError(null);
+    try {
+      const info = await desktop.getOllamaStatus();
+      setOllamaInfo(info);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingOllama(false);
+    }
+  };
+
+  const handleBrowseOllamaBinary = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setEngineError(null);
+    try {
+      const res = await desktop.pickOllamaBinary();
+      if (res) {
+        setEngines(res.engines);
+        setEngineKind(res.settings.active_engine_kind ?? "ollama");
+        if (res.ollama) {
+          setOllamaInfo(res.ollama);
+        }
+      }
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearOllamaBinary = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setEngineError(null);
+    try {
+      const res = await desktop.clearOllamaBinary();
+      setEngines(res.engines);
+      if (res.ollama) {
+        setOllamaInfo(res.ollama);
+      }
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
@@ -989,6 +1112,41 @@ function App() {
   const handleLaunch = async (useDraftOverride: boolean) => {
     const desktop = desktopRef.current;
     if (!desktop) return;
+    if (engineKind === "ollama") {
+      setBusyAction(true);
+      setEngineError(null);
+      try {
+        const parsedPort = Number.parseInt(ollamaPort, 10);
+        const effectivePort =
+          Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+            ? parsedPort
+            : 11434;
+        const baseProfile = profilesResponse?.profiles.find(
+          (p) => p.profile.id === activeProfileId,
+        )?.profile.config;
+        const baseCfg = useDraftOverride
+          ? draftConfig
+          : (baseProfile ?? draftConfig);
+        const ollamaConfig: EngineConfig = {
+          ...baseCfg,
+          model_path: ollamaModel.trim(),
+          host: "127.0.0.1",
+          port: effectivePort,
+        };
+        const snap = await desktop.startOllamaEngine(
+          ollamaConfig,
+          ollamaModel.trim() || null,
+          buildLifecycleOptions(),
+        );
+        setSnapshot(snap);
+        await loadSafety();
+      } catch (err) {
+        setEngineError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
     if (!modelPath.trim()) {
       setEngineError(t("engine.errors.modelRequired"));
       return;
@@ -1587,6 +1745,16 @@ function App() {
               onOptimizeModel: handleOptimizeExploredModel,
               onLaunchModel: handleLaunchExploredModel,
             }}
+            engineKind={engineKind}
+            onEngineKindChange={handleEngineKindChange}
+            ollamaInfo={ollamaInfo}
+            ollamaPort={ollamaPort}
+            onOllamaPortChange={setOllamaPort}
+            ollamaModel={ollamaModel}
+            onOllamaModelChange={setOllamaModel}
+            refreshingOllama={refreshingOllama}
+            onRefreshOllama={handleRefreshOllama}
+            onBrowseOllamaBinary={handleBrowseOllamaBinary}
           />
 
           <TelemetryPanel
@@ -2261,8 +2429,13 @@ function App() {
             preview={preview}
             snapshot={snapshot}
             busyAction={busyAction}
-            hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+            hasAcceptedEngine={
+              engineKind === "ollama"
+                ? Boolean(ollamaInfo?.installed)
+                : Boolean(selectedEngine?.accepted)
+            }
             modelPath={modelPath}
+            engineKind={engineKind}
             onDraftChange={(next) => {
               setDraftConfig(next);
               setDraftDirty(true);
@@ -2303,6 +2476,17 @@ function App() {
             onRefreshLogs={handleRefreshLogs}
             onClearLogs={handleClearLogs}
             errorMsg={engineError}
+            engineKind={engineKind}
+            onEngineKindChange={handleEngineKindChange}
+            ollamaInfo={ollamaInfo}
+            ollamaPort={ollamaPort}
+            onOllamaPortChange={setOllamaPort}
+            ollamaModel={ollamaModel}
+            onOllamaModelChange={setOllamaModel}
+            refreshingOllama={refreshingOllama}
+            onRefreshOllama={handleRefreshOllama}
+            onBrowseOllamaBinary={handleBrowseOllamaBinary}
+            onClearOllamaBinary={handleClearOllamaBinary}
           />
 
           <WebPanelSettingsPanel

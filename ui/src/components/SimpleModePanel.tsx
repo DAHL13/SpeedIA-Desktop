@@ -4,12 +4,14 @@ import { useTranslation } from "react-i18next";
 import type {
   CommandPreviewResponse,
   DiscoveredEngine,
+  EngineKind,
   EngineRuntimeSnapshot,
   EngineStatus,
   FitStatus,
   InstalledEngineEntry,
   LogEntry,
   ModelScanResult,
+  OllamaDiscoveryInfo,
   OptimizationGoal,
   PlanModelResponse,
   ProfileCatalogResponse,
@@ -84,6 +86,16 @@ interface SimpleModePanelProps {
   onDiscardCheckpoint: () => Promise<void>;
   onClearBenchCache: () => Promise<void>;
   modelExplorer?: SimpleModelExplorerProps;
+  engineKind?: EngineKind;
+  onEngineKindChange?: (kind: EngineKind) => Promise<void>;
+  ollamaInfo?: OllamaDiscoveryInfo | null;
+  ollamaPort?: string;
+  onOllamaPortChange?: (port: string) => void;
+  ollamaModel?: string;
+  onOllamaModelChange?: (model: string) => void;
+  refreshingOllama?: boolean;
+  onRefreshOllama?: () => Promise<void>;
+  onBrowseOllamaBinary?: () => Promise<void>;
 }
 
 function statusBadgeClass(status: EngineStatus): string {
@@ -143,6 +155,16 @@ export function SimpleModePanel({
   onDiscardCheckpoint,
   onClearBenchCache,
   modelExplorer,
+  engineKind = "llama_cpp",
+  onEngineKindChange,
+  ollamaInfo = null,
+  ollamaPort = "11434",
+  onOllamaPortChange,
+  ollamaModel = "",
+  onOllamaModelChange,
+  refreshingOllama = false,
+  onRefreshOllama,
+  onBrowseOllamaBinary,
 }: SimpleModePanelProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -162,6 +184,8 @@ export function SimpleModePanel({
   const [showLogs, setShowLogs] = useState(false);
   const profileRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
+  const isOllama = engineKind === "ollama";
+  const ollamaReady = Boolean(ollamaInfo?.installed);
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
   const isActive =
     currentStatus.state === "running" ||
@@ -275,29 +299,106 @@ export function SimpleModePanel({
               {t("simple.engineReadyHeading")}
             </h2>
             <p className="card-muted">
-              {selectedEngine
-                ? sanitizeDisplayText(selectedEngine.label)
-                : t("simple.engineMissingDescription")}
+              {isOllama
+                ? ollamaReady
+                  ? ollamaInfo?.version
+                    ? t("ollama.readyDescription", {
+                        version: sanitizeDisplayText(ollamaInfo.version),
+                        count: ollamaInfo.models.length,
+                        port: ollamaPort || String(ollamaInfo.port),
+                      })
+                    : t("ollama.readyUnknownVersion", {
+                        count: ollamaInfo?.models.length ?? 0,
+                        port: ollamaPort || String(ollamaInfo?.port ?? 11434),
+                      })
+                  : t("ollama.missingDescription")
+                : selectedEngine
+                  ? sanitizeDisplayText(selectedEngine.label)
+                  : t("simple.engineMissingDescription")}
             </p>
           </div>
-          <span
-            className={
-              selectedEngine?.accepted
-                ? "badge badge-ok"
-                : selectedEngine
-                  ? "badge badge-warn"
-                  : "badge badge-err"
-            }
-          >
-            {selectedEngine?.accepted
-              ? t("simple.engineReadyBadge")
-              : selectedEngine
-                ? t("simple.engineNeedsAcceptBadge")
-                : t("simple.engineMissingBadge")}
-          </span>
+          <div className="badge-row">
+            {onEngineKindChange && (
+              <div
+                className="lang-switcher"
+                role="group"
+                aria-label={t("engine.backendSwitcherLabel")}
+              >
+                <button
+                  type="button"
+                  className={!isOllama ? "lang-btn active" : "lang-btn"}
+                  aria-pressed={!isOllama}
+                  disabled={busyAction || isActive}
+                  onClick={() => void onEngineKindChange("llama_cpp")}
+                >
+                  {t("engine.backendLlamaCpp")}
+                </button>
+                <button
+                  type="button"
+                  className={isOllama ? "lang-btn active" : "lang-btn"}
+                  aria-pressed={isOllama}
+                  disabled={busyAction || isActive}
+                  onClick={() => void onEngineKindChange("ollama")}
+                >
+                  {t("engine.backendOllama")}
+                </button>
+              </div>
+            )}
+            <span
+              className={
+                isOllama
+                  ? ollamaReady
+                    ? "badge badge-ok"
+                    : "badge badge-err"
+                  : selectedEngine?.accepted
+                    ? "badge badge-ok"
+                    : selectedEngine
+                      ? "badge badge-warn"
+                      : "badge badge-err"
+              }
+            >
+              {isOllama
+                ? ollamaReady
+                  ? t("simple.engineReadyBadge")
+                  : t("simple.engineMissingBadge")
+                : selectedEngine?.accepted
+                  ? t("simple.engineReadyBadge")
+                  : selectedEngine
+                    ? t("simple.engineNeedsAcceptBadge")
+                    : t("simple.engineMissingBadge")}
+            </span>
+          </div>
         </div>
 
-        {selectedEngine && !selectedEngine.accepted && (
+        {isOllama && (
+          <div className="stack-sm engine-onboarding-box">
+            <div className="engine-actions-bar">
+              {onBrowseOllamaBinary && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void onBrowseOllamaBinary()}
+                >
+                  {t("ollama.browseBinaryAction")}
+                </button>
+              )}
+              {onRefreshOllama && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={refreshingOllama}
+                  onClick={() => void onRefreshOllama()}
+                >
+                  {refreshingOllama
+                    ? t("ollama.refreshingStatus")
+                    : t("ollama.refreshStatusAction")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {!isOllama && selectedEngine && !selectedEngine.accepted && (
           <div className="stack-sm engine-onboarding-box">
             <p className="note-muted mono-text">
               {t("engine.acceptDetails", {
@@ -336,7 +437,7 @@ export function SimpleModePanel({
           </div>
         )}
 
-        {!selectedEngine && (
+        {!isOllama && !selectedEngine && (
           <div className="stack-sm engine-onboarding-box">
             <div className="engine-actions-bar">
               <button
@@ -440,7 +541,85 @@ export function SimpleModePanel({
       </section>
 
       {/* Step 1: Choose Model */}
-      <section className="card" aria-labelledby="simple-step1-heading">
+      {isOllama ? (
+        <section className="card" aria-labelledby="simple-step1-heading">
+          <div className="card-header-row">
+            <div>
+              <h2 id="simple-step1-heading" className="card-title">
+                {t("ollama.step1Heading")}
+              </h2>
+              <p className="card-muted">{t("ollama.step1Description")}</p>
+            </div>
+            {ollamaInfo?.server_running && (
+              <span className="badge badge-ok">
+                {t("ollama.serverRunningBadge")}
+              </span>
+            )}
+          </div>
+
+          <div className="controls-row">
+            <div className="control-field control-grow">
+              <label className="field-label" htmlFor="simple-ollama-model-select">
+                {t("ollama.modelSelectLabel")}
+              </label>
+              <select
+                id="simple-ollama-model-select"
+                className="select-input"
+                value={
+                  ollamaInfo?.models.some((m) => m.name === ollamaModel)
+                    ? ollamaModel
+                    : ""
+                }
+                onChange={(e) => onOllamaModelChange?.(e.target.value)}
+              >
+                <option value="">{t("ollama.modelNoneOption")}</option>
+                {(ollamaInfo?.models ?? []).map((model) => (
+                  <option key={model.name} value={model.name}>
+                    {sanitizeDisplayText(model.name)}
+                    {model.size_bytes
+                      ? ` (${formatBytes(model.size_bytes)})`
+                      : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="control-field">
+              <label className="field-label" htmlFor="simple-ollama-port">
+                {t("ollama.portLabel")}
+              </label>
+              <input
+                id="simple-ollama-port"
+                type="number"
+                min={1}
+                max={65535}
+                className="text-input"
+                value={ollamaPort}
+                onChange={(e) => onOllamaPortChange?.(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <label className="field-label" htmlFor="simple-ollama-model-input">
+              {t("ollama.modelCustomLabel")}
+            </label>
+            <input
+              id="simple-ollama-model-input"
+              type="text"
+              className="text-input"
+              value={ollamaModel}
+              placeholder={t("ollama.modelCustomPlaceholder")}
+              onChange={(e) => onOllamaModelChange?.(e.target.value)}
+            />
+          </div>
+
+          {(!ollamaInfo || ollamaInfo.models.length === 0) && (
+            <p className="note-muted">{t("ollama.noLocalModelsHint")}</p>
+          )}
+        </section>
+      ) : (
+        <section className="card" aria-labelledby="simple-step1-heading">
         <div className="card-header-row">
           <div>
             <h2 id="simple-step1-heading" className="card-title">
@@ -599,6 +778,7 @@ export function SimpleModePanel({
           </div>
         )}
       </section>
+      )}
 
       {/* Step 2: Choose Profile */}
       <section className="card" aria-labelledby="simple-step2-heading">
@@ -765,18 +945,22 @@ export function SimpleModePanel({
           </ul>
         )}
 
-        <TunerPanel
-          compact
-          modelPath={modelPath}
-          hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
-          goal={activeGoal}
-          snapshot={tunerSnapshot}
-          onStartOptimize={onStartOptimize}
-          onCancelOptimize={onCancelOptimize}
-          onDiscardCheckpoint={onDiscardCheckpoint}
-          onClearCache={onClearBenchCache}
-          onSelectProfile={onSelectProfile}
-        />
+        {isOllama ? (
+          <p className="note-muted">{t("ollama.autotuneNote")}</p>
+        ) : (
+          <TunerPanel
+            compact
+            modelPath={modelPath}
+            hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+            goal={activeGoal}
+            snapshot={tunerSnapshot}
+            onStartOptimize={onStartOptimize}
+            onCancelOptimize={onCancelOptimize}
+            onDiscardCheckpoint={onDiscardCheckpoint}
+            onClearCache={onClearBenchCache}
+            onSelectProfile={onSelectProfile}
+          />
+        )}
       </section>
 
       {/* Step 3: Launch & Command Transparency */}
@@ -786,7 +970,11 @@ export function SimpleModePanel({
             <h2 id="simple-step3-heading" className="card-title">
               {t("simple.step3Heading")}
             </h2>
-            <p className="card-muted">{t("simple.step3Description")}</p>
+            <p className="card-muted">
+              {isOllama
+                ? t("ollama.step3Description")
+                : t("simple.step3Description")}
+            </p>
           </div>
           <span className={statusBadgeClass(currentStatus)}>
             {t(`engine.status.${currentStatus.state}`)}
@@ -806,9 +994,11 @@ export function SimpleModePanel({
             disabled={
               busyAction ||
               isActive ||
-              !selectedEngine ||
-              !selectedEngine.accepted ||
-              modelPath.trim().length === 0
+              (isOllama
+                ? !ollamaReady
+                : !selectedEngine ||
+                  !selectedEngine.accepted ||
+                  modelPath.trim().length === 0)
             }
             onClick={() => void onLaunch()}
           >
@@ -869,15 +1059,18 @@ export function SimpleModePanel({
           )}
         </div>
 
-        {!selectedEngine && (
+        {isOllama && !ollamaReady && (
+          <p className="note-muted">{t("ollama.launchDisabledNoBinary")}</p>
+        )}
+        {!isOllama && !selectedEngine && (
           <p className="note-muted">{t("simple.launchDisabledNoEngine")}</p>
         )}
-        {selectedEngine && !selectedEngine.accepted && (
+        {!isOllama && selectedEngine && !selectedEngine.accepted && (
           <p className="note-muted">
             {t("simple.launchDisabledUnacceptedEngine")}
           </p>
         )}
-        {selectedEngine?.accepted && modelPath.trim().length === 0 && (
+        {!isOllama && selectedEngine?.accepted && modelPath.trim().length === 0 && (
           <p className="note-muted">{t("simple.launchDisabledNoModel")}</p>
         )}
         {isActive && (

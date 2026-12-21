@@ -165,8 +165,11 @@
     }
   },
   "engine": {
-    "heading": "Motor de inferencia (llama.cpp)",
-    "description": "Descubre o descarga llama.cpp, inspecciona flags soportados y controla el servidor local en loopback.",
+    "heading": "Motor de inferencia",
+    "description": "Descubre o descarga llama.cpp o conecta una instalación local de Ollama, inspecciona opciones soportadas y controla el servidor en loopback.",
+    "backendSwitcherLabel": "Motor de inferencia",
+    "backendLlamaCpp": "llama.cpp",
+    "backendOllama": "Ollama",
     "status": {
       "stopped": "Detenido",
       "starting": "Iniciando",
@@ -244,6 +247,34 @@
     "errors": {
       "modelRequired": "Indica o selecciona un archivo de modelo .gguf antes de iniciar el motor."
     }
+  },
+  "ollama": {
+    "readyDescription": "Ollama v{{version}} detectado ({{count}} modelo(s) locales) — loopback 127.0.0.1:{{port}}.",
+    "readyUnknownVersion": "Ollama detectado ({{count}} modelo(s) locales) — loopback 127.0.0.1:{{port}}.",
+    "missingDescription": "No se encontró el ejecutable de Ollama en PATH ni en carpetas estándar. Instala Ollama o selecciona su binario.",
+    "browseBinaryAction": "Seleccionar ejecutable ollama",
+    "clearBinaryAction": "Limpiar",
+    "refreshStatusAction": "Actualizar Ollama",
+    "refreshingStatus": "Consultando Ollama...",
+    "binaryPathLabel": "Ruta del ejecutable de Ollama",
+    "binaryPathPlaceholder": "Detectado automáticamente desde PATH o carpeta de instalación",
+    "step1Heading": "1. Elegir modelo y puerto de Ollama",
+    "step1Description": "Elige un modelo local de Ollama (opcional — déjalo vacío para iniciar el servidor sin precargar) y el puerto loopback en 127.0.0.1.",
+    "modelSelectLabel": "Modelos locales de Ollama",
+    "modelNoneOption": "Iniciar servidor sin precargar un modelo",
+    "modelCustomLabel": "Nombre o etiqueta del modelo (opcional)",
+    "modelCustomPlaceholder": "qwen2.5:3b",
+    "portLabel": "Puerto loopback (127.0.0.1)",
+    "noLocalModelsHint": "Aún no se detectaron modelos locales de Ollama. Descarga uno con `ollama pull <modelo>` o escribe su etiqueta manualmente.",
+    "autotuneNote": "La optimización automática (llama-bench) aplica a modelos GGUF con llama.cpp. Con Ollama, SpeedIA aplica contexto, Flash Attention, caché KV y keep-alive del perfil elegido mediante variables de entorno OLLAMA_*.",
+    "step3Description": "Inicia `ollama serve` estrictamente en 127.0.0.1 con variables de entorno OLLAMA_* verificadas e inspecciona la configuración exacta.",
+    "launchDisabledNoBinary": "Lanzar está deshabilitado porque no se encontró ningún ejecutable de Ollama. Instálalo o selecciónalo arriba en Estado del motor.",
+    "panelHeading": "Motor Ollama (127.0.0.1)",
+    "statusInstalled": "Instalado (v{{version}})",
+    "statusInstalledUnknown": "Instalado",
+    "statusMissing": "No encontrado",
+    "serverRunningBadge": "API accesible",
+    "modelsCountLabel": "Modelos locales: {{count}}"
   },
   "recovery": {
     "title": "Ajustes del sistema restaurados tras un cierre inesperado",

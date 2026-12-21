@@ -165,8 +165,11 @@
     }
   },
   "engine": {
-    "heading": "Inference Engine (llama.cpp)",
-    "description": "Discover or download llama.cpp, inspect supported flags, and manage the local loopback server.",
+    "heading": "Inference Engine",
+    "description": "Discover or download llama.cpp or connect a local Ollama installation, inspect supported options, and manage the loopback server.",
+    "backendSwitcherLabel": "Inference engine backend",
+    "backendLlamaCpp": "llama.cpp",
+    "backendOllama": "Ollama",
     "status": {
       "stopped": "Stopped",
       "starting": "Starting",
@@ -244,6 +247,34 @@
     "errors": {
       "modelRequired": "Please enter or select a .gguf model file before starting the engine."
     }
+  },
+  "ollama": {
+    "readyDescription": "Ollama v{{version}} detected ({{count}} local model(s)) — loopback 127.0.0.1:{{port}}.",
+    "readyUnknownVersion": "Ollama detected ({{count}} local model(s)) — loopback 127.0.0.1:{{port}}.",
+    "missingDescription": "No Ollama executable was found on PATH or standard install directories. Install Ollama or browse to its binary.",
+    "browseBinaryAction": "Browse ollama executable",
+    "clearBinaryAction": "Clear",
+    "refreshStatusAction": "Refresh Ollama",
+    "refreshingStatus": "Checking Ollama...",
+    "binaryPathLabel": "Ollama executable path",
+    "binaryPathPlaceholder": "Auto-detected from PATH or install folder",
+    "step1Heading": "1. Choose Ollama Model & Port",
+    "step1Description": "Pick a locally installed Ollama model (optional — leave empty to start the server without preloading) and loopback port on 127.0.0.1.",
+    "modelSelectLabel": "Local Ollama models",
+    "modelNoneOption": "Start server without preloading a model",
+    "modelCustomLabel": "Model name or tag (optional)",
+    "modelCustomPlaceholder": "qwen2.5:3b",
+    "portLabel": "Loopback port (127.0.0.1)",
+    "noLocalModelsHint": "No local Ollama models detected yet. Pull a model with `ollama pull <model>` or enter a model tag manually.",
+    "autotuneNote": "Automatic benchmarking (llama-bench) applies to llama.cpp GGUF models. With Ollama, SpeedIA applies your selected profile's context, Flash Attention, KV cache, and keep-alive settings via OLLAMA_* environment variables.",
+    "step3Description": "Launch `ollama serve` strictly on 127.0.0.1 using verified OLLAMA_* environment variables and inspect the exact launch configuration.",
+    "launchDisabledNoBinary": "Launch is disabled because no Ollama executable was found. Install Ollama or select its binary in the Engine Status card above.",
+    "panelHeading": "Ollama Backend (127.0.0.1)",
+    "statusInstalled": "Installed (v{{version}})",
+    "statusInstalledUnknown": "Installed",
+    "statusMissing": "Not found",
+    "serverRunningBadge": "API reachable",
+    "modelsCountLabel": "Local models: {{count}}"
   },
   "recovery": {
     "title": "Recovered system settings after unexpected shutdown",

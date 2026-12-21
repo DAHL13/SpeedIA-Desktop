@@ -29,14 +29,16 @@ use speedia_core::tuner::{
 use speedia_core::{APP_NAME, APP_VERSION, OptimizationGoal};
 use speedia_engine::{
     ApprovedEngineBinary, AutoRestartConfig, BenchCacheIdentity, BuiltinProfileResolution,
-    BuiltinProfileResolutionRequest, BuiltinProfileSource, DEFAULT_HOST, DEFAULT_PORT,
-    EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions,
-    PartialCacheNotice, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler,
-    accept_installed_engine, discover_engines, discover_llama_binary_for_paths,
-    download_and_install_asset, fetch_llama_release_catalog, load_settings_or_quarantine,
+    BuiltinProfileResolutionRequest, BuiltinProfileSource, DEFAULT_HOST, DEFAULT_OLLAMA_PORT,
+    DEFAULT_PORT, EngineBackend, EngineManager, EngineProbeResult, EngineStatus, LifecycleOptions,
+    OllamaModelInfo, PartialCacheNotice, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler,
+    accept_installed_engine, build_ollama_env, discover_engines, discover_llama_binary_for_paths,
+    discover_local_ollama_models, discover_ollama_binary, download_and_install_asset,
+    fetch_llama_release_catalog, fetch_ollama_models, load_settings_or_quarantine, ollama_exe_name,
     probe_engine_devices_approved, probe_fit_capability_approved, probe_llama_server_for_paths,
-    resolve_active_server_binary, resolve_bench_cache_identity,
+    probe_ollama_binary, resolve_active_server_binary, resolve_bench_cache_identity,
     resolve_builtin_profiles_with_cache, run_autotune_with_engine, select_asset_for_backend,
+    validate_ollama_model_name,
 };
 use speedia_platform::{
     InstanceLock, RecoveryReport, SystemGuard, current_platform, detect_hardware,
@@ -132,6 +134,12 @@ enum CliGoal {
     Fast,
     LongContext,
     Lightweight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliEngineKind {
+    LlamaCpp,
+    Ollama,
 }
 
 impl From<CliGoal> for OptimizationGoal {
@@ -280,9 +288,12 @@ enum EngineCommand {
         /// Managed engine ID (e.g., managed:b13090-vulkan).
         id: String,
     },
-    /// Probe version, supported flags (--help), and devices of a llama-server binary.
+    /// Probe version, supported flags (--help), and devices of an engine binary.
     Probe {
-        /// Optional path to llama-server binary or directory.
+        /// Engine backend to probe (llama-cpp or ollama).
+        #[arg(long, value_enum, default_value = "llama-cpp")]
+        engine: CliEngineKind,
+        /// Optional path to llama-server or ollama binary (or containing directory).
         #[arg(long)]
         engine_bin: Option<PathBuf>,
         /// Output machine-readable JSON.
@@ -293,9 +304,12 @@ enum EngineCommand {
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// Path to the local GGUF model file.
-    model: PathBuf,
-    /// Path to llama-server binary or directory.
+    /// Local GGUF model path (required for llama-cpp) or Ollama model name/tag (optional for ollama).
+    model: Option<PathBuf>,
+    /// Inference engine backend to launch (llama-cpp or ollama).
+    #[arg(long, value_enum, default_value = "llama-cpp")]
+    engine: CliEngineKind,
+    /// Path to llama-server or ollama binary (or containing directory).
     #[arg(long)]
     engine_bin: Option<PathBuf>,
     /// Optional profile ID or built-in shorthand (fast, long_context, lightweight).
@@ -1437,21 +1451,39 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
-            } else if engines.is_empty() {
-                println!("No llama-server binaries discovered.");
-                println!(
-                    "Run `speedia-cli engine releases`, `speedia-cli engine download --backend vulkan`, and `speedia-cli engine accept <id>` to install one."
-                );
             } else {
-                println!("Discovered llama.cpp engines ({}):", engines.len());
-                for eng in engines {
+                if engines.is_empty() {
+                    println!("No llama-server binaries discovered.");
                     println!(
-                        "  [{}] {} | accepted={} | {}",
-                        eng.id,
-                        eng.label,
-                        eng.accepted,
-                        eng.binary_path.display()
+                        "Run `speedia-cli engine releases`, `speedia-cli engine download --backend vulkan`, and `speedia-cli engine accept <id>` to install one."
                     );
+                } else {
+                    println!("Discovered llama.cpp engines ({}):", engines.len());
+                    for eng in engines {
+                        println!(
+                            "  [{}] {} | accepted={} | {}",
+                            eng.id,
+                            eng.label,
+                            eng.accepted,
+                            eng.binary_path.display()
+                        );
+                    }
+                }
+                if let Some(ollama_bin) =
+                    discover_ollama_binary(settings.ollama_binary_path.as_deref())
+                {
+                    let version = probe_ollama_binary(&ollama_bin)
+                        .ok()
+                        .and_then(|p| p.version)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    let local_models = discover_local_ollama_models(None);
+                    println!(
+                        "Ollama engine: detected (v{version}, {} local model(s)) | {}",
+                        local_models.len(),
+                        ollama_bin.display()
+                    );
+                } else {
+                    println!("Ollama engine: not found on PATH or standard install directories.");
                 }
             }
             ExitCode::SUCCESS
@@ -1580,7 +1612,14 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        EngineCommand::Probe { engine_bin, json } => {
+        EngineCommand::Probe {
+            engine,
+            engine_bin,
+            json,
+        } => {
+            if engine == CliEngineKind::Ollama {
+                return handle_ollama_probe_command(&paths, engine_bin.as_deref(), json);
+            }
             let binary = match resolve_active_server_binary(&paths, engine_bin.as_deref()) {
                 Ok(bin) => bin,
                 Err(err) => {
@@ -1642,8 +1681,383 @@ fn handle_engine_command(action: EngineCommand) -> ExitCode {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct OllamaProbeJsonOutput {
+    binary_path: PathBuf,
+    version: Option<String>,
+    host: String,
+    port: u16,
+    server_running: bool,
+    models: Vec<OllamaModelInfo>,
+}
+
+fn handle_ollama_probe_command(
+    paths: &SpeediaPaths,
+    engine_bin: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let settings = load_cli_settings(paths);
+    let explicit = engine_bin.or(settings.ollama_binary_path.as_deref());
+    let Some(binary) = discover_ollama_binary(explicit) else {
+        eprintln!(
+            "Could not locate '{}' binary on PATH or standard install locations.",
+            ollama_exe_name()
+        );
+        return ExitCode::FAILURE;
+    };
+    let probed = match probe_ollama_binary(&binary) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Ollama probe failed for '{}': {err}", binary.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let port = if settings.ollama_port == 0 {
+        DEFAULT_OLLAMA_PORT
+    } else {
+        settings.ollama_port
+    };
+    let (server_running, models) =
+        match fetch_ollama_models(DEFAULT_HOST, port, Duration::from_secs(2)) {
+            Ok(live) => (true, live),
+            Err(_) => (false, discover_local_ollama_models(None)),
+        };
+
+    if json {
+        let output = OllamaProbeJsonOutput {
+            binary_path: probed.binary_path,
+            version: probed.version,
+            host: DEFAULT_HOST.to_owned(),
+            port,
+            server_running,
+            models,
+        };
+        match serde_json::to_string_pretty(&output) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("Failed to serialize Ollama probe result: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("Engine: ollama");
+        println!("Binary: {}", probed.binary_path.display());
+        println!(
+            "Version: {}",
+            probed.version.as_deref().unwrap_or("unknown")
+        );
+        println!("Endpoint: http://{DEFAULT_HOST}:{port} (running: {server_running})");
+        if models.is_empty() {
+            println!("Local models: none discovered");
+        } else {
+            println!("Local models ({}):", models.len());
+            for model in &models {
+                let size = model
+                    .size_bytes
+                    .map(fmt_bytes)
+                    .unwrap_or_else(|| "unknown size".to_owned());
+                println!("  - {} ({size})", model.name);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> ExitCode {
+    let settings = load_cli_settings(&paths);
+    let explicit_bin = args
+        .engine_bin
+        .as_deref()
+        .or(settings.ollama_binary_path.as_deref());
+    let discovered_bin = discover_ollama_binary(explicit_bin);
+    let binary = match discovered_bin {
+        Some(bin) => bin,
+        None if args.dry_run && args.engine_bin.is_none() => PathBuf::from(ollama_exe_name()),
+        None => {
+            eprintln!(
+                "Cannot launch Ollama: '{}' binary was not found. Install Ollama or pass --engine-bin <path>.",
+                ollama_exe_name()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let model_name = args
+        .model
+        .as_ref()
+        .map(|p| p.to_string_lossy().trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(ref name) = model_name
+        && let Err(err) = validate_ollama_model_name(name)
+    {
+        eprintln!("Invalid Ollama model name '{name}': {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let default_port = if settings.ollama_port == 0 {
+        DEFAULT_OLLAMA_PORT
+    } else {
+        settings.ollama_port
+    };
+    let kv = args.kv_type.map(KvCacheType::from);
+    let mut resolved_profile_info: Option<(String, CliProfileSource, Option<PartialCacheNotice>)> =
+        None;
+    let mut config = if let Some(ref profile_id) = args.profile {
+        let store = load_cli_profiles(&paths);
+        let hardware = gather_hardware_for_paths(&paths, None);
+        let cache_identity = BenchCacheIdentity::default();
+        let resolution_ctx = CliProfileResolutionContext {
+            paths: &paths,
+            hardware: &hardware,
+            model: None,
+            server_probe: None,
+            cache_identity: &cache_identity,
+            host: args.host.as_deref().unwrap_or(DEFAULT_HOST),
+            port: args.port.unwrap_or(default_port),
+        };
+        let resolved = match resolve_profile_by_id(&store, profile_id, &resolution_ctx) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Cannot resolve profile '{profile_id}': {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        resolved_profile_info = Some((
+            resolved.profile.id.clone(),
+            resolved.source,
+            resolved.partial_cache.clone(),
+        ));
+        let mut cfg = resolved
+            .profile
+            .config_for_model(model_name.as_deref().unwrap_or_default());
+        cfg.host = DEFAULT_HOST.to_owned();
+        cfg.port = default_port;
+        cfg
+    } else {
+        EngineConfig {
+            model_path: model_name.clone().unwrap_or_default(),
+            host: DEFAULT_HOST.to_owned(),
+            port: default_port,
+            ..EngineConfig::default()
+        }
+    };
+
+    if let Some(host) = args.host {
+        config.host = host;
+    }
+    if let Some(port) = args.port {
+        config.port = port;
+    }
+    if let Some(ctx) = args.ctx {
+        config.ctx_size = Some(ctx);
+    }
+    if let Some(threads) = args.threads {
+        config.threads = Some(threads);
+    }
+    if let Some(ngl) = args.ngl {
+        config.gpu_layers = Some(ngl);
+    }
+    if let Some(batch) = args.batch {
+        config.batch_size = Some(batch);
+    }
+    if let Some(ubatch) = args.ubatch {
+        config.ubatch_size = Some(ubatch);
+    }
+    if let Some(fa) = args.flash_attn {
+        config.flash_attn = Some(fa.into());
+    }
+    if let Some(kv_val) = kv {
+        config.cache_type_k = Some(kv_val);
+        config.cache_type_v = Some(kv_val);
+    }
+    if args.no_mmap {
+        config.no_mmap = true;
+    }
+    if args.mlock {
+        config.mlock = true;
+    }
+    if args.cpu_moe {
+        config.cpu_moe = true;
+    }
+    if let Some(n_cpu_moe) = args.n_cpu_moe {
+        config.n_cpu_moe = Some(n_cpu_moe);
+    }
+
+    let built = match build_ollama_env(
+        &binary.to_string_lossy(),
+        &config,
+        model_name.as_deref(),
+        args.idle_timeout,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("Invalid Ollama configuration: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let instance_lock = if args.dry_run {
+        None
+    } else {
+        match InstanceLock::try_acquire(&paths.config_dir) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                eprintln!("Cannot start engine: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let tuning = SystemTuningOptions {
+        switch_power_plan: !args.no_power_plan,
+        switch_power_plan_on_battery: args.allow_power_plan_on_battery,
+        process_priority: args.priority.into(),
+        dry_run: args.dry_run || args.system_dry_run,
+    };
+    let guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        Arc::from(current_platform()),
+        tuning.dry_run,
+    ));
+
+    if let Some(recovery) = run_startup_recovery_if_applicable(&guard, tuning.dry_run) {
+        eprintln!(
+            "Notice: detected pending restore journal entries from a previous unexpected shutdown."
+        );
+        print_recovery_report(&recovery);
+    }
+
+    let manager = EngineManager::with_system_guard(paths, Arc::clone(&guard));
+    if let Some(lock) = instance_lock {
+        manager.adopt_instance_lock(lock);
+    }
+
+    println!("Engine: ollama");
+    if let Some(ref name) = model_name {
+        println!("Model: {name}");
+    }
+    if let Some((profile_id, source, _)) = &resolved_profile_info {
+        println!("Profile: {profile_id} (source: {})", source.as_label());
+    }
+    println!("Environment:");
+    for (k, v) in &built.env_vars {
+        println!("  {k}={v}");
+    }
+    println!("Command: {}", format_command_line(&built.args));
+    for omitted in &built.omitted_flags {
+        eprintln!(
+            "Warning: omitted unsupported flag '{}' ({}): {}",
+            omitted.flag, omitted.param, omitted.reason
+        );
+    }
+
+    if args.dry_run {
+        print!("{}", format_dry_run_safety_output(&guard, &tuning));
+        return ExitCode::SUCCESS;
+    }
+
+    let ctrl_c_pressed = Arc::new(AtomicBool::new(false));
+    let ctrl_c_flag = Arc::clone(&ctrl_c_pressed);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async move {
+                let first = tokio::signal::ctrl_c();
+                tokio::pin!(first);
+                let _ = ready_tx.send(());
+                let _ = first.await;
+                ctrl_c_flag.store(true, Ordering::SeqCst);
+                while tokio::signal::ctrl_c().await.is_ok() {
+                    ctrl_c_flag.store(true, Ordering::SeqCst);
+                }
+            });
+        } else {
+            let _ = ready_tx.send(());
+        }
+    });
+    let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+
+    let options = LifecycleOptions {
+        idle_timeout_secs: args.idle_timeout,
+        auto_restart: AutoRestartConfig {
+            enabled: args.auto_restart,
+            max_attempts: args.max_restarts,
+            backoff_ms: 500,
+        },
+        startup_timeout_secs: 120,
+        system_tuning: tuning,
+    };
+
+    if let Err(err) = manager.start_ollama(&binary, config, model_name, options) {
+        eprintln!("Failed to start Ollama: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut next_seq = 1_u64;
+    let mut announced_running = false;
+    let mut exit_code = ExitCode::SUCCESS;
+
+    loop {
+        let log_snap = manager.logs_since(Some(next_seq), 200);
+        next_seq = log_snap.next_seq;
+        for entry in log_snap.lines {
+            println!("[{:?}] {}", entry.stream, entry.line);
+        }
+
+        let snap = manager.snapshot();
+        match &snap.status {
+            EngineStatus::Running { pid, endpoint } if !announced_running => {
+                announced_running = true;
+                println!(
+                    "Ollama ready at {endpoint} (PID: {}). Press Ctrl+C to stop.",
+                    pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
+                );
+            }
+            EngineStatus::Stopped => {
+                if let Some(note) = &snap.last_note {
+                    println!("Engine stopped: {note}");
+                }
+                break;
+            }
+            EngineStatus::Failed { reason } => {
+                eprintln!("Engine failed: {reason}");
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+            _ => {}
+        }
+
+        if ctrl_c_pressed.load(Ordering::SeqCst) {
+            println!("Stopping Ollama...");
+            let _ = manager.stop();
+            break;
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let final_logs = manager.logs_since(Some(next_seq), 200);
+    for entry in final_logs.lines {
+        println!("[{:?}] {}", entry.stream, entry.line);
+    }
+
+    exit_code
+}
+
 fn handle_run_command(args: RunArgs) -> ExitCode {
     let Ok(paths) = resolve_cli_paths() else {
+        return ExitCode::FAILURE;
+    };
+    if args.engine == CliEngineKind::Ollama {
+        return handle_run_ollama_command(args, paths);
+    }
+    let Some(model_path) = args.model.clone() else {
+        eprintln!(
+            "Missing required GGUF model path. Pass a local .gguf file or use `--engine ollama`."
+        );
         return ExitCode::FAILURE;
     };
     let binary = match resolve_active_server_binary(&paths, args.engine_bin.as_deref()) {
@@ -1659,10 +2073,10 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         None;
     let mut config = if let Some(ref profile_id) = args.profile {
         let store = load_cli_profiles(&paths);
-        let model_info = match read_model_info(&args.model) {
+        let model_info = match read_model_info(&model_path) {
             Ok(m) => m,
             Err(err) => {
-                eprintln!("Error reading model '{}': {err}", args.model.display());
+                eprintln!("Error reading model '{}': {err}", model_path.display());
                 return ExitCode::FAILURE;
             }
         };
@@ -1694,9 +2108,9 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         ));
         resolved
             .profile
-            .config_for_model(&args.model.to_string_lossy())
+            .config_for_model(&model_path.to_string_lossy())
     } else {
-        let mut base = EngineConfig::new(args.model.to_string_lossy().into_owned());
+        let mut base = EngineConfig::new(model_path.to_string_lossy().into_owned());
         base.host = DEFAULT_HOST.to_owned();
         base.port = DEFAULT_PORT;
         base
@@ -4145,5 +4559,58 @@ fn main() {
             !unavailable_text.contains("not a dedicated CPU or GPU sensor"),
             "live-reading note should not appear when sensor is unavailable:\n{unavailable_text}"
         );
+    }
+
+    #[test]
+    fn stage8_cli_parses_ollama_run_and_probe_flags() {
+        let parsed_run = Cli::try_parse_from([
+            "speedia-cli",
+            "run",
+            "--engine",
+            "ollama",
+            "qwen2.5:3b",
+            "--port",
+            "11435",
+            "--ctx",
+            "8192",
+            "--flash-attn",
+            "on",
+            "--kv-type",
+            "q8-0",
+            "--dry-run",
+        ])
+        .expect("parse ollama run args");
+        match parsed_run.command {
+            Command::Run(args) => {
+                assert_eq!(args.engine, CliEngineKind::Ollama);
+                assert_eq!(
+                    args.model.as_deref().and_then(|p| p.to_str()),
+                    Some("qwen2.5:3b")
+                );
+                assert_eq!(args.port, Some(11435));
+                assert_eq!(args.ctx, Some(8192));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+
+        let parsed_probe = Cli::try_parse_from([
+            "speedia-cli",
+            "engine",
+            "probe",
+            "--engine",
+            "ollama",
+            "--json",
+        ])
+        .expect("parse ollama probe args");
+        match parsed_probe.command {
+            Command::Engine {
+                action: EngineCommand::Probe { engine, json, .. },
+            } => {
+                assert_eq!(engine, CliEngineKind::Ollama);
+                assert!(json);
+            }
+            other => panic!("expected Engine Probe command, got {other:?}"),
+        }
     }
 }

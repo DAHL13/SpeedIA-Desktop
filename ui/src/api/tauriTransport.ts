@@ -11,6 +11,7 @@ import type {
   InstalledEngineEntry,
   LogSnapshot,
   ModelScanResult,
+  OllamaDiscoveryInfo,
   ParamCatalog,
   PlanModelResponse,
   ProfileCatalogResponse,
@@ -33,6 +34,12 @@ export function createTauriTransport(): DesktopTransport {
       }),
     pickModelFile: () => invoke<string | null>("pick_model_file"),
     listEngines: () => invoke<EngineListResponse>("list_engines"),
+    setEngineKind: (kind) =>
+      invoke<EngineListResponse>("set_engine_kind", { kind }),
+    getOllamaStatus: () => invoke<OllamaDiscoveryInfo>("get_ollama_status"),
+    pickOllamaBinary: () =>
+      invoke<EngineListResponse | null>("pick_ollama_binary"),
+    clearOllamaBinary: () => invoke<EngineListResponse>("clear_ollama_binary"),
     selectEngine: (selectedId) =>
       invoke<EngineListResponse>("select_engine", { selectedId }),
     pickCustomEngineBinary: () =>
@@ -50,6 +57,18 @@ export function createTauriTransport(): DesktopTransport {
     probeEngine: () => invoke<EngineProbeResult>("probe_engine"),
     previewEngineCommand: (config) =>
       invoke<CommandPreviewResponse>("preview_engine_command", { config }),
+    previewOllamaCommand: (config, modelName, idleTimeoutSecs) =>
+      invoke<CommandPreviewResponse>("preview_ollama_command", {
+        config,
+        modelName,
+        idleTimeoutSecs,
+      }),
+    startOllamaEngine: (config, modelName, options) =>
+      invoke<EngineRuntimeSnapshot>("start_ollama_engine", {
+        config,
+        modelName,
+        options,
+      }),
     launchWithProfile: (profileId, modelPath, configOverride, options) =>
       invoke<EngineRuntimeSnapshot>("launch_with_profile", {
         profileId,

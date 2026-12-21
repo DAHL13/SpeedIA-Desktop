@@ -5,6 +5,7 @@ import type { SupportedLanguage } from "../i18n";
 import type {
   CommandPreviewResponse,
   EngineConfig,
+  EngineKind,
   EngineRuntimeSnapshot,
   EngineStatus,
   OptimizationGoal,
@@ -36,6 +37,7 @@ interface AdvancedParamsPanelProps {
   busyAction: boolean;
   hasAcceptedEngine: boolean;
   modelPath: string;
+  engineKind?: EngineKind;
   onDraftChange: (next: EngineConfig) => void;
   onSelectProfile: (profileId: string) => Promise<void>;
   onResetToProfile: () => void;
@@ -85,6 +87,7 @@ export function AdvancedParamsPanel({
   busyAction,
   hasAcceptedEngine,
   modelPath,
+  engineKind = "llama_cpp",
   onDraftChange,
   onSelectProfile,
   onResetToProfile,
@@ -636,7 +639,7 @@ export function AdvancedParamsPanel({
               busyAction ||
               isActive ||
               !hasAcceptedEngine ||
-              modelPath.trim().length === 0
+              (engineKind !== "ollama" && modelPath.trim().length === 0)
             }
             onClick={() => void onLaunch()}
           >

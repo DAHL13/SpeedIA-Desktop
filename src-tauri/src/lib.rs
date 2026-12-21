@@ -40,18 +40,20 @@ use speedia_core::{
 };
 use speedia_engine::{
     AutoRestartConfig, BenchBinaryProbe, BenchCacheIdentity, BenchCacheQuery,
-    BuiltinProfileResolutionRequest, DiscoveredEngine, EngineError, EngineManager,
-    EngineProbeResult, EngineRuntimeSnapshot, EngineSettings, EngineStatus, InstalledEngineEntry,
-    LifecycleOptions, LogSnapshot, MAX_ENGINE_SETTINGS_BYTES, PartialCacheNotice,
-    ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler,
-    TelemetrySnapshot, accept_installed_engine, discover_engines, discover_llama_binary,
-    discover_llama_binary_for_paths, download_and_install_asset, fetch_llama_release_catalog,
+    BuiltinProfileResolutionRequest, DEFAULT_HOST, DEFAULT_OLLAMA_PORT, DiscoveredEngine,
+    EngineError, EngineKind, EngineManager, EngineProbeResult, EngineRuntimeSnapshot,
+    EngineSettings, EngineStatus, InstalledEngineEntry, LifecycleOptions, LogSnapshot,
+    MAX_ENGINE_SETTINGS_BYTES, OllamaModelInfo, PartialCacheNotice, ReleaseAssetOption,
+    ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs, TelemetrySampler, TelemetrySnapshot,
+    accept_installed_engine, build_ollama_env, discover_engines, discover_llama_binary,
+    discover_llama_binary_for_paths, discover_local_ollama_models, discover_ollama_binary,
+    download_and_install_asset, fetch_llama_release_catalog, fetch_ollama_models,
     find_cached_tuner_report_for_paths, is_engine_status_active, load_settings_or_quarantine,
-    probe_engine_devices, probe_engine_devices_for_paths, probe_llama_bench_approved,
-    resolve_active_server_binary, resolve_approved_bench_binary,
-    resolve_builtin_profiles_with_cache, resolve_server_binary,
-    run_autotune_with_engine_and_io_lock, save_settings, server_exe_name, validate_asset_name,
-    validate_local_path, validate_release_tag,
+    ollama_exe_name, probe_engine_devices, probe_engine_devices_for_paths,
+    probe_llama_bench_approved, probe_ollama_binary, resolve_active_server_binary,
+    resolve_approved_bench_binary, resolve_builtin_profiles_with_cache, resolve_ollama_binary,
+    resolve_server_binary, run_autotune_with_engine_and_io_lock, save_settings, server_exe_name,
+    validate_asset_name, validate_local_path, validate_ollama_model_name, validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -728,11 +730,24 @@ pub struct PlanModelResponse {
     pub plan: MemoryPlan,
 }
 
+/// Discovery and local-model status for the optional Ollama engine backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OllamaDiscoveryInfo {
+    pub installed: bool,
+    pub binary_path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub models: Vec<OllamaModelInfo>,
+    pub port: u16,
+    pub selected_model: Option<String>,
+    pub server_running: bool,
+}
+
 /// Discovered engines and persisted engine preferences returned to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EngineListResponse {
     pub engines: Vec<DiscoveredEngine>,
     pub settings: EngineSettings,
+    pub ollama: OllamaDiscoveryInfo,
 }
 
 /// Command preview payload pairing raw arguments with the canonical formatted command line.
@@ -741,6 +756,8 @@ pub struct CommandPreviewResponse {
     pub args: Vec<String>,
     pub command_line: String,
     pub omitted_flags: Vec<OmittedFlagWarning>,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
 }
 
 impl From<CommandBuildResult> for CommandPreviewResponse {
@@ -750,6 +767,7 @@ impl From<CommandBuildResult> for CommandPreviewResponse {
             args: built.args,
             command_line,
             omitted_flags: built.omitted_flags,
+            env_vars: Vec::new(),
         }
     }
 }
@@ -1165,6 +1183,145 @@ pub(crate) fn lifecycle_options_from_settings(
     }
 }
 
+/// Collects installation status, version, and local models for the Ollama backend.
+pub fn build_ollama_discovery_info(
+    settings: &EngineSettings,
+    probe_live_api: bool,
+) -> OllamaDiscoveryInfo {
+    let port = if settings.ollama_port == 0 {
+        DEFAULT_OLLAMA_PORT
+    } else {
+        settings.ollama_port
+    };
+    let binary_path = discover_ollama_binary(settings.ollama_binary_path.as_deref());
+    let version = binary_path
+        .as_deref()
+        .and_then(|bin| probe_ollama_binary(bin).ok())
+        .and_then(|p| p.version);
+    let (server_running, models) = if probe_live_api {
+        match fetch_ollama_models(DEFAULT_HOST, port, Duration::from_millis(600)) {
+            Ok(live) => (true, live),
+            Err(_) => (false, discover_local_ollama_models(None)),
+        }
+    } else {
+        (false, discover_local_ollama_models(None))
+    };
+    OllamaDiscoveryInfo {
+        installed: binary_path.is_some(),
+        binary_path,
+        version,
+        models,
+        port,
+        selected_model: settings.ollama_model.clone(),
+        server_running,
+    }
+}
+
+fn build_engine_list_response(
+    state: &AppEngineState,
+    settings: EngineSettings,
+    probe_live_ollama: bool,
+) -> EngineListResponse {
+    let engines = discover_engines(&state.paths, &settings);
+    let ollama = build_ollama_discovery_info(&settings, probe_live_ollama);
+    EngineListResponse {
+        engines,
+        settings,
+        ollama,
+    }
+}
+
+/// Persists the preferred inference engine backend (`llama_cpp` or `ollama`).
+pub fn set_engine_kind_for_state(
+    state: &AppEngineState,
+    kind: EngineKind,
+) -> Result<EngineListResponse, String> {
+    let settings = {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.active_engine_kind = kind;
+        state.save_settings_checked(&settings)?;
+        settings
+    };
+    Ok(build_engine_list_response(
+        state,
+        settings,
+        kind == EngineKind::Ollama,
+    ))
+}
+
+/// Previews the exact `ollama serve` command and `OLLAMA_*` environment variables for `config`.
+pub fn preview_ollama_command_for_state(
+    state: &AppEngineState,
+    config: &EngineConfig,
+    model_name: Option<&str>,
+    idle_timeout_secs: Option<u64>,
+) -> Result<CommandPreviewResponse, String> {
+    let settings = state.load_settings_checked();
+    let binary = discover_ollama_binary(settings.ollama_binary_path.as_deref())
+        .unwrap_or_else(|| PathBuf::from(ollama_exe_name()));
+    let trimmed_model = model_name.map(str::trim).filter(|s| !s.is_empty());
+    let built = build_ollama_env(
+        &binary.to_string_lossy(),
+        config,
+        trimmed_model,
+        idle_timeout_secs,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(CommandPreviewResponse {
+        args: built.args,
+        command_line: built.command_line,
+        omitted_flags: built.omitted_flags,
+        env_vars: built.env_vars,
+    })
+}
+
+fn resolve_profile_ollama_config(
+    state: &AppEngineState,
+    profile_id: &str,
+    model_name: Option<&str>,
+) -> Result<EngineConfig, String> {
+    let store = state.load_profiles_checked();
+    let settings = state.load_settings_checked();
+    let port = if settings.ollama_port == 0 {
+        DEFAULT_OLLAMA_PORT
+    } else {
+        settings.ollama_port
+    };
+    let canonical_id = if let Some(goal) = builtin_goal_for_id(profile_id) {
+        builtin_id_for_goal(goal).to_owned()
+    } else {
+        profile_id.to_owned()
+    };
+
+    if let Some(goal) = builtin_goal_for_id(&canonical_id) {
+        let hardware = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
+        let suggested = speedia_core::heuristics::suggest_config(
+            &hardware,
+            None,
+            goal,
+            None,
+            DEFAULT_HOST,
+            port,
+        );
+        let mut cfg = suggested.config;
+        cfg.model_path = model_name.unwrap_or_default().to_owned();
+        cfg.host = DEFAULT_HOST.to_owned();
+        cfg.port = port;
+        return Ok(cfg);
+    }
+
+    let custom = store
+        .custom_profiles
+        .iter()
+        .find(|p| p.id == canonical_id)
+        .ok_or_else(|| format!("profile '{profile_id}' not found"))?;
+    let mut cfg = custom.config_for_model(model_name.unwrap_or_default());
+    cfg.host = DEFAULT_HOST.to_owned();
+    cfg.port = port;
+    Ok(cfg)
+}
+
 /// Switches the active profile from the system tray menu, restarting an active engine if running.
 pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profile_id: &str) {
     let state = app_handle.state::<AppEngineState>();
@@ -1192,15 +1349,30 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
         EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
     );
     let mut restarted = false;
-    if is_active
-        && !state.tuner.is_running()
-        && let (Some(bin), Some(model)) =
-            (snap.binary_path.as_deref(), snap.active_model.as_deref())
-        && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
-    {
+    if is_active && !state.tuner.is_running() {
         let settings = state.load_settings_checked();
         let options = lifecycle_options_from_settings(&settings, &state.system_guard);
-        if state.manager.start(bin, cfg, options).is_ok() {
+        if snap.engine_kind == EngineKind::Ollama {
+            let model_name = snap
+                .active_model
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            if let Some(bin) = snap.binary_path.as_deref()
+                && let Ok(cfg) =
+                    resolve_profile_ollama_config(&state, &canonical, model_name.as_deref())
+                && state
+                    .manager
+                    .start_ollama(bin, cfg, model_name, options)
+                    .is_ok()
+            {
+                restarted = true;
+            }
+        } else if let (Some(bin), Some(model)) =
+            (snap.binary_path.as_deref(), snap.active_model.as_deref())
+            && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
+            && state.manager.start(bin, cfg, options).is_ok()
+        {
             restarted = true;
         }
     }
@@ -1237,18 +1409,34 @@ pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>
         return false;
     }
     let settings = state.load_settings_checked();
+    let store = state.load_profiles_checked();
+    let active_id = store.resolve_active_profile_id();
+    let options = lifecycle_options_from_settings(&settings, &state.system_guard);
+
+    if settings.active_engine_kind == EngineKind::Ollama {
+        let Some(bin) = discover_ollama_binary(settings.ollama_binary_path.as_deref()) else {
+            return false;
+        };
+        let model_name = settings.ollama_model.clone();
+        let Ok(cfg) = resolve_profile_ollama_config(&state, &active_id, model_name.as_deref())
+        else {
+            return false;
+        };
+        return state
+            .manager
+            .start_ollama(&bin, cfg, model_name, options)
+            .is_ok();
+    }
+
     let Some(model_path) = settings.last_model_path.as_ref().filter(|p| p.is_file()) else {
         return false;
     };
     let Ok(bin) = resolve_active_server_binary(&state.paths, None) else {
         return false;
     };
-    let store = state.load_profiles_checked();
-    let active_id = store.resolve_active_profile_id();
     let Ok(cfg) = resolve_profile_launch_config(&state, &active_id, model_path, &bin) else {
         return false;
     };
-    let options = lifecycle_options_from_settings(&settings, &state.system_guard);
     state.manager.start(&bin, cfg, options).is_ok()
 }
 
@@ -1285,11 +1473,107 @@ async fn list_engines(
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let settings = temp_state.load_settings_checked();
-        let engines = discover_engines(&temp_state.paths, &settings);
-        Ok(EngineListResponse { engines, settings })
+        let probe_live = settings.active_engine_kind == EngineKind::Ollama
+            || temp_state.manager.snapshot().engine_kind == EngineKind::Ollama;
+        Ok(build_engine_list_response(
+            &temp_state,
+            settings,
+            probe_live,
+        ))
     })
     .await
     .map_err(|err| format!("Engine listing task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn set_engine_kind(
+    state: tauri::State<'_, AppEngineState>,
+    kind: EngineKind,
+) -> Result<EngineListResponse, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || set_engine_kind_for_state(&temp_state, kind))
+        .await
+        .map_err(|err| format!("Switching engine backend failed: {err}"))?
+}
+
+#[tauri::command]
+async fn get_ollama_status(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<OllamaDiscoveryInfo, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = temp_state.load_settings_checked();
+        Ok(build_ollama_discovery_info(&settings, true))
+    })
+    .await
+    .map_err(|err| format!("Ollama status check failed: {err}"))?
+}
+
+#[tauri::command]
+async fn pick_ollama_binary(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<Option<EngineListResponse>, String> {
+    let temp_state = state.inner().clone();
+    let lang = *lock_unpoisoned(&state.ui_language);
+    let filter_name = match lang {
+        TrayLanguage::Es => "Ejecutable ollama",
+        TrayLanguage::En => "ollama executable",
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = if cfg!(target_os = "windows") {
+            app_handle.dialog().file().add_filter(filter_name, &["exe"])
+        } else {
+            app_handle.dialog().file()
+        };
+        let Some(selected) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_ipc_local_path(&path, "ollama_binary_path")?;
+        let resolved = resolve_ollama_binary(&path).ok_or_else(|| {
+            format!(
+                "Selected file must be a local '{}' executable.",
+                ollama_exe_name()
+            )
+        })?;
+        let settings = {
+            let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+            let mut settings = temp_state.load_settings_checked();
+            settings.ollama_binary_path = Some(resolved);
+            settings.active_engine_kind = EngineKind::Ollama;
+            temp_state.save_settings_checked(&settings)?;
+            settings
+        };
+        Ok(Some(build_engine_list_response(
+            &temp_state,
+            settings,
+            true,
+        )))
+    })
+    .await
+    .map_err(|err| format!("Selecting Ollama executable failed: {err}"))?
+}
+
+#[tauri::command]
+async fn clear_ollama_binary(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<EngineListResponse, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = {
+            let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+            let mut settings = temp_state.load_settings_checked();
+            settings.ollama_binary_path = None;
+            temp_state.save_settings_checked(&settings)?;
+            settings
+        };
+        Ok(build_engine_list_response(&temp_state, settings, false))
+    })
+    .await
+    .map_err(|err| format!("Clearing Ollama binary path failed: {err}"))?
 }
 
 #[tauri::command]
@@ -1343,8 +1627,7 @@ async fn select_engine(
         }
         settings.selected_engine_id = trimmed_id;
         temp_state.save_settings_checked(&settings)?;
-        let engines = discover_engines(&temp_state.paths, &settings);
-        Ok(EngineListResponse { engines, settings })
+        Ok(build_engine_list_response(&temp_state, settings, false))
     })
     .await
     .map_err(|err| format!("Saving engine selection failed: {err}"))?
@@ -1385,8 +1668,11 @@ async fn pick_custom_engine_binary(
         settings.custom_binary_path = Some(resolved);
         settings.selected_engine_id = Some("custom:user".to_owned());
         temp_state.save_settings_checked(&settings)?;
-        let engines = discover_engines(&temp_state.paths, &settings);
-        Ok(Some(EngineListResponse { engines, settings }))
+        Ok(Some(build_engine_list_response(
+            &temp_state,
+            settings,
+            false,
+        )))
     })
     .await
     .map_err(|err| format!("Selecting custom engine binary failed: {err}"))?
@@ -1405,8 +1691,7 @@ async fn clear_custom_engine_path(
             settings.selected_engine_id = None;
         }
         temp_state.save_settings_checked(&settings)?;
-        let engines = discover_engines(&temp_state.paths, &settings);
-        Ok(EngineListResponse { engines, settings })
+        Ok(build_engine_list_response(&temp_state, settings, false))
     })
     .await
     .map_err(|err| format!("Clearing custom engine path failed: {err}"))?
@@ -1558,6 +1843,115 @@ async fn preview_engine_command(
     .map_err(|err| format!("Command preview task failed: {err}"))?
 }
 
+#[tauri::command]
+async fn preview_ollama_command(
+    state: tauri::State<'_, AppEngineState>,
+    config: EngineConfig,
+    model_name: Option<String>,
+    idle_timeout_secs: Option<u64>,
+) -> Result<CommandPreviewResponse, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preview_ollama_command_for_state(
+            &temp_state,
+            &config,
+            model_name.as_deref(),
+            idle_timeout_secs,
+        )
+    })
+    .await
+    .map_err(|err| format!("Ollama command preview task failed: {err}"))?
+}
+
+fn start_ollama_engine_blocking(
+    state: &AppEngineState,
+    config: EngineConfig,
+    model_name: Option<String>,
+    mut options: LifecycleOptions,
+) -> Result<EngineRuntimeSnapshot, String> {
+    ensure_tuner_not_running(&state.tuner)?;
+    options.validate().map_err(|err| err.to_string())?;
+    let trimmed_model = model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref name) = trimmed_model {
+        validate_ollama_model_name(name).map_err(|err| err.to_string())?;
+    }
+    let current_settings = state.load_settings_checked();
+    let bin = discover_ollama_binary(current_settings.ollama_binary_path.as_deref()).ok_or_else(
+        || {
+            format!(
+                "Could not locate '{}' executable. Install Ollama or browse to its binary.",
+                ollama_exe_name()
+            )
+        },
+    )?;
+    // Validate loopback host, port, and env-var mapping before touching settings.
+    build_ollama_env(
+        &bin.to_string_lossy(),
+        &config,
+        trimmed_model.as_deref(),
+        options.idle_timeout_secs,
+    )
+    .map_err(|err| err.to_string())?;
+
+    let settings = {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.active_engine_kind = EngineKind::Ollama;
+        settings.ollama_port = config.port;
+        settings.ollama_model = trimmed_model.clone();
+        settings.idle_timeout_secs = options.idle_timeout_secs;
+        settings.auto_restart = options.auto_restart.enabled;
+        settings.max_restart_attempts = options.auto_restart.max_attempts;
+        settings.switch_power_plan = options.system_tuning.switch_power_plan;
+        settings.switch_power_plan_on_battery = options.system_tuning.switch_power_plan_on_battery;
+        settings.process_priority = options.system_tuning.process_priority;
+        settings.system_dry_run = options.system_tuning.dry_run || state.system_guard.is_dry_run();
+        if let Err(err) = state.save_settings_checked(&settings) {
+            tracing::warn!("Failed to persist Ollama settings before launch: {err}");
+        }
+        settings
+    };
+
+    state.system_guard.set_preferences(
+        settings.switch_power_plan,
+        settings.switch_power_plan_on_battery,
+        settings.process_priority,
+        settings.system_dry_run,
+    );
+    options.system_tuning = SystemTuningOptions {
+        switch_power_plan: settings.switch_power_plan,
+        switch_power_plan_on_battery: settings.switch_power_plan_on_battery,
+        process_priority: settings.process_priority,
+        dry_run: options.system_tuning.dry_run || settings.system_dry_run,
+    };
+
+    state
+        .manager
+        .start_ollama(&bin, config, trimmed_model, options)
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn start_ollama_engine(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+    config: EngineConfig,
+    model_name: Option<String>,
+    options: LifecycleOptions,
+) -> Result<EngineRuntimeSnapshot, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = &app_handle;
+        start_ollama_engine_blocking(&temp_state, config, model_name, options)
+    })
+    .await
+    .map_err(|err| format!("Ollama start task failed: {err}"))?
+}
+
 fn ensure_tuner_not_running(tuner: &TunerController) -> Result<(), String> {
     if tuner.is_running() {
         return Err(
@@ -1583,6 +1977,7 @@ fn start_engine_blocking(
     let settings = {
         let _guard = lock_unpoisoned(&state.settings_io_lock);
         let mut settings = state.load_settings_checked();
+        settings.active_engine_kind = EngineKind::LlamaCpp;
         settings.host = config.host.clone();
         settings.port = config.port;
         settings.idle_timeout_secs = options.idle_timeout_secs;
@@ -1869,20 +2264,38 @@ async fn set_active_profile(
             snap.status,
             EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
         );
-        if apply_to_running.unwrap_or(false)
-            && is_active
-            && let (Some(bin), Some(model)) =
-                (snap.binary_path.as_deref(), snap.active_model.as_deref())
-        {
+        if apply_to_running.unwrap_or(false) && is_active {
             ensure_tuner_not_running(&temp_state.tuner)?;
-            let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
             let settings = temp_state.load_settings_checked();
             let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
-            temp_state
-                .manager
-                .start(bin, cfg, options)
-                .map_err(|err| err.to_string())?;
-            restarted = true;
+            if snap.engine_kind == EngineKind::Ollama {
+                if let Some(bin) = snap.binary_path.as_deref() {
+                    let model_name = snap
+                        .active_model
+                        .as_deref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty());
+                    let cfg = resolve_profile_ollama_config(
+                        &temp_state,
+                        &canonical,
+                        model_name.as_deref(),
+                    )?;
+                    temp_state
+                        .manager
+                        .start_ollama(bin, cfg, model_name, options)
+                        .map_err(|err| err.to_string())?;
+                    restarted = true;
+                }
+            } else if let (Some(bin), Some(model)) =
+                (snap.binary_path.as_deref(), snap.active_model.as_deref())
+            {
+                let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
+                temp_state
+                    .manager
+                    .start(bin, cfg, options)
+                    .map_err(|err| err.to_string())?;
+                restarted = true;
+            }
         }
 
         temp_state
@@ -1895,8 +2308,16 @@ async fn set_active_profile(
                 restarted,
             },
         );
-        let active_model = snap.active_model.as_deref();
-        let active_bin = snap.binary_path.as_deref();
+        let active_model = if snap.engine_kind == EngineKind::Ollama {
+            None
+        } else {
+            snap.active_model.as_deref()
+        };
+        let active_bin = if snap.engine_kind == EngineKind::Ollama {
+            None
+        } else {
+            snap.binary_path.as_deref()
+        };
         build_profile_catalog_for_state(&temp_state, active_model, active_bin)
     })
     .await
@@ -3272,6 +3693,10 @@ pub fn run() {
             plan_model,
             pick_model_file,
             list_engines,
+            set_engine_kind,
+            get_ollama_status,
+            pick_ollama_binary,
+            clear_ollama_binary,
             select_engine,
             pick_custom_engine_binary,
             clear_custom_engine_path,
@@ -3280,7 +3705,9 @@ pub fn run() {
             accept_managed_engine,
             probe_engine,
             preview_engine_command,
+            preview_ollama_command,
             start_engine,
+            start_ollama_engine,
             stop_engine,
             restart_engine,
             get_engine_status,
@@ -4289,6 +4716,43 @@ mod tests {
             pkg_ps1.contains("Expected NSIS installer")
                 && pkg_ps1.contains("Expected MSI installer"),
             "package-windows.ps1 must throw when requested NSIS or MSI installer is missing"
+        );
+
+        let pkg_linux = std::fs::read_to_string(repo_root.join("scripts/package-linux.sh"))
+            .expect("read package-linux.sh");
+        assert!(
+            pkg_linux.contains("set -euo pipefail")
+                && pkg_linux.contains("rm -rf \"$STAGING_DIR\" \"$RELEASE_DIR\"")
+                && pkg_linux.contains("THIRD_PARTY_LICENSES.txt")
+                && pkg_linux.contains("Expected AppImage bundle")
+                && pkg_linux.contains("Expected DEB package"),
+            "package-linux.sh must harden shell mode, clean output dirs, bundle licenses, and fail on missing bundles"
+        );
+
+        let pkg_macos = std::fs::read_to_string(repo_root.join("scripts/package-macos.sh"))
+            .expect("read package-macos.sh");
+        assert!(
+            pkg_macos.contains("set -euo pipefail")
+                && pkg_macos.contains("rm -rf \"$STAGING_DIR\" \"$RELEASE_DIR\"")
+                && pkg_macos.contains("THIRD_PARTY_LICENSES.txt")
+                && pkg_macos.contains("Expected DMG bundle")
+                && pkg_macos.contains("Expected macOS .app bundle"),
+            "package-macos.sh must harden shell mode, clean output dirs, bundle licenses, and fail on missing bundles"
+        );
+
+        let release_yml = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+            .expect("read release.yml");
+        assert!(
+            release_yml.contains("package-linux:")
+                && release_yml.contains("package-macos:")
+                && release_yml.contains("needs: [package-windows, package-linux, package-macos]")
+                && release_yml.contains("sha256sum -c SHA256SUMS.txt"),
+            "release.yml must package Windows, Linux, and macOS and verify merged SHA256SUMS.txt"
+        );
+        assert!(
+            ci_yml.contains("cargo build --workspace")
+                && !ci_yml.contains("cargo check --workspace --all-targets"),
+            "ci.yml must run full cargo build --workspace across Windows, Linux, and macOS"
         );
     }
 
@@ -5453,6 +5917,72 @@ fn main() {
                 dir.display()
             );
         }
+
+        state.telemetry.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage8_ollama_engine_kind_and_command_preview_enforce_loopback() {
+        let root = std::env::temp_dir().join(format!(
+            "speedia_stage8_ollama_tauri_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::linux_with_performance()),
+        );
+
+        let list = set_engine_kind_for_state(&state, EngineKind::Ollama).expect("set ollama kind");
+        assert_eq!(list.settings.active_engine_kind, EngineKind::Ollama);
+        assert_eq!(list.ollama.port, DEFAULT_OLLAMA_PORT);
+
+        let cfg = EngineConfig {
+            host: DEFAULT_HOST.to_owned(),
+            port: 11435,
+            ctx_size: Some(8192),
+            flash_attn: Some(speedia_core::engine_config::FlashAttnMode::On),
+            cache_type_k: Some(KvCacheType::Q8_0),
+            cache_type_v: Some(KvCacheType::Q8_0),
+            mlock: true,
+            ..EngineConfig::default()
+        };
+        let preview = preview_ollama_command_for_state(&state, &cfg, Some("qwen2.5:3b"), Some(180))
+            .expect("preview ollama command");
+        assert!(
+            preview
+                .env_vars
+                .contains(&("OLLAMA_HOST".to_owned(), "127.0.0.1:11435".to_owned()))
+        );
+        assert!(
+            preview
+                .env_vars
+                .contains(&("OLLAMA_CONTEXT_LENGTH".to_owned(), "8192".to_owned()))
+        );
+        assert!(
+            preview
+                .env_vars
+                .contains(&("OLLAMA_KEEP_ALIVE".to_owned(), "180s".to_owned()))
+        );
+        assert!(preview.omitted_flags.iter().any(|w| w.param == "mlock"));
+        assert!(preview.command_line.contains("serve"));
+
+        // Non-loopback host must be rejected (Decision D3).
+        let bad_cfg = EngineConfig {
+            host: "0.0.0.0".to_owned(),
+            port: 11434,
+            ..EngineConfig::default()
+        };
+        assert!(preview_ollama_command_for_state(&state, &bad_cfg, None, None).is_err());
+
+        // Invalid Ollama model tag must be rejected.
+        assert!(
+            preview_ollama_command_for_state(&state, &cfg, Some("bad;rm -rf /"), None).is_err()
+        );
 
         state.telemetry.shutdown();
         let _ = std::fs::remove_dir_all(&root);

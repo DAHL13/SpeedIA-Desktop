@@ -915,4 +915,118 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
       ).toBeInTheDocument();
     });
   });
+
+  it("SimpleModePanel and EnginePanel in Ollama mode pass axe-core with zero violations", async () => {
+    await i18n.changeLanguage("es");
+    const ollamaInfo = {
+      installed: true,
+      binary_path: "/usr/local/bin/ollama",
+      version: "0.33.2",
+      port: 11434,
+      selected_model: "qwen2.5:3b",
+      server_running: true,
+      models: [
+        {
+          name: "qwen2.5:3b",
+          size_bytes: 1_900_000_000,
+          family: "qwen2",
+          parameter_size: "3B",
+          quantization_level: "Q4_K_M",
+          source: "live_api" as const,
+        },
+      ],
+    };
+
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <h1>SpeedIA</h1>
+          <SimpleModePanel
+            modelPath=""
+            onModelPathChange={vi.fn()}
+            onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+            onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+            plannerLoading={false}
+            plannerError={null}
+            plannerResult={null}
+            selectedEngine={null}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            profilesResponse={SAMPLE_PROFILES}
+            activeProfileId="builtin:fast"
+            onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+            preview={{
+              args: ["ollama", "serve"],
+              command_line: "OLLAMA_HOST=127.0.0.1:11434 ollama serve",
+              env_vars: [["OLLAMA_HOST", "127.0.0.1:11434"]],
+              omitted_flags: [],
+            }}
+            snapshot={null}
+            logs={[]}
+            busyAction={false}
+            errorMsg={null}
+            onLaunch={vi.fn().mockResolvedValue(undefined)}
+            onStop={vi.fn().mockResolvedValue(undefined)}
+            onRestart={vi.fn().mockResolvedValue(undefined)}
+            onClearLogs={vi.fn().mockResolvedValue(undefined)}
+            onSwitchToAdvanced={vi.fn()}
+            tunerSnapshot={null}
+            onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+            onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+            onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+            onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+            engineKind="ollama"
+            onEngineKindChange={vi.fn().mockResolvedValue(undefined)}
+            ollamaInfo={ollamaInfo}
+            ollamaPort="11434"
+            onOllamaPortChange={vi.fn()}
+            ollamaModel="qwen2.5:3b"
+            onOllamaModelChange={vi.fn()}
+            onRefreshOllama={vi.fn().mockResolvedValue(undefined)}
+            onBrowseOllamaBinary={vi.fn().mockResolvedValue(undefined)}
+          />
+          <EnginePanel
+            engines={[]}
+            selectedEngine={null}
+            customPathInput=""
+            onSelectEngine={vi.fn().mockResolvedValue(undefined)}
+            onClearCustomPath={vi.fn().mockResolvedValue(undefined)}
+            onBrowseBinary={vi.fn().mockResolvedValue(undefined)}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            probe={null}
+            probing={false}
+            onProbe={vi.fn().mockResolvedValue(undefined)}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            idleMinutes="5"
+            onIdleMinutesChange={vi.fn()}
+            autoRestart={false}
+            onAutoRestartChange={vi.fn()}
+            maxRestarts="2"
+            onMaxRestartsChange={vi.fn()}
+            snapshot={null}
+            logs={[]}
+            logFilePath=""
+            onRefreshLogs={vi.fn().mockResolvedValue(undefined)}
+            onClearLogs={vi.fn().mockResolvedValue(undefined)}
+            errorMsg={null}
+            engineKind="ollama"
+            onEngineKindChange={vi.fn().mockResolvedValue(undefined)}
+            ollamaInfo={ollamaInfo}
+            ollamaPort="11434"
+            onOllamaPortChange={vi.fn()}
+            ollamaModel="qwen2.5:3b"
+            onOllamaModelChange={vi.fn()}
+            onRefreshOllama={vi.fn().mockResolvedValue(undefined)}
+            onBrowseOllamaBinary={vi.fn().mockResolvedValue(undefined)}
+            onClearOllamaBinary={vi.fn().mockResolvedValue(undefined)}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+
+    await expectNoAxeViolations(container);
+  });
 });

@@ -3,11 +3,13 @@ import { useTranslation } from "react-i18next";
 
 import type {
   DiscoveredEngine,
+  EngineKind,
   EngineProbeResult,
   EngineRuntimeSnapshot,
   EngineStatus,
   InstalledEngineEntry,
   LogEntry,
+  OllamaDiscoveryInfo,
   ReleaseCatalog,
 } from "../types/speedia";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
@@ -45,6 +47,17 @@ interface EnginePanelProps {
   onRefreshLogs: () => Promise<void>;
   onClearLogs: () => Promise<void>;
   errorMsg: string | null;
+  engineKind?: EngineKind;
+  onEngineKindChange?: (kind: EngineKind) => Promise<void>;
+  ollamaInfo?: OllamaDiscoveryInfo | null;
+  ollamaPort?: string;
+  onOllamaPortChange?: (port: string) => void;
+  ollamaModel?: string;
+  onOllamaModelChange?: (model: string) => void;
+  refreshingOllama?: boolean;
+  onRefreshOllama?: () => Promise<void>;
+  onBrowseOllamaBinary?: () => Promise<void>;
+  onClearOllamaBinary?: () => Promise<void>;
 }
 
 function statusBadgeClass(status: EngineStatus): string {
@@ -86,6 +99,17 @@ export function EnginePanel({
   onRefreshLogs,
   onClearLogs,
   errorMsg,
+  engineKind = "llama_cpp",
+  onEngineKindChange,
+  ollamaInfo = null,
+  ollamaPort = "11434",
+  onOllamaPortChange,
+  ollamaModel = "",
+  onOllamaModelChange,
+  refreshingOllama = false,
+  onRefreshOllama,
+  onBrowseOllamaBinary,
+  onClearOllamaBinary,
 }: EnginePanelProps) {
   const { t } = useTranslation();
 
@@ -137,6 +161,11 @@ export function EnginePanel({
     releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
 
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
+  const isActive =
+    currentStatus.state === "running" ||
+    currentStatus.state === "starting" ||
+    currentStatus.state === "unhealthy";
+  const isOllama = engineKind === "ollama";
 
   const formattedLastNote = formatEngineNote(
     snapshot?.last_note,
@@ -154,9 +183,37 @@ export function EnginePanel({
           <p className="card-muted">{t("engine.description")}</p>
         </div>
 
-        <span className={statusBadgeClass(currentStatus)}>
-          {t(`engine.status.${currentStatus.state}`)}
-        </span>
+        <div className="badge-row">
+          {onEngineKindChange && (
+            <div
+              className="lang-switcher"
+              role="group"
+              aria-label={t("engine.backendSwitcherLabel")}
+            >
+              <button
+                type="button"
+                className={!isOllama ? "lang-btn active" : "lang-btn"}
+                aria-pressed={!isOllama}
+                disabled={isActive}
+                onClick={() => void onEngineKindChange("llama_cpp")}
+              >
+                {t("engine.backendLlamaCpp")}
+              </button>
+              <button
+                type="button"
+                className={isOllama ? "lang-btn active" : "lang-btn"}
+                aria-pressed={isOllama}
+                disabled={isActive}
+                onClick={() => void onEngineKindChange("ollama")}
+              >
+                {t("engine.backendOllama")}
+              </button>
+            </div>
+          )}
+          <span className={statusBadgeClass(currentStatus)}>
+            {t(`engine.status.${currentStatus.state}`)}
+          </span>
+        </div>
       </div>
 
       {errorMsg && (
@@ -166,6 +223,121 @@ export function EnginePanel({
       )}
 
       <div className="stack-md">
+        {(isOllama || ollamaInfo !== null) && (
+          <div className="subsection">
+            <div className="card-header-row">
+              <h3 className="subsection-title">{t("ollama.panelHeading")}</h3>
+              <div className="badge-row">
+                <span
+                  className={
+                    ollamaInfo?.installed
+                      ? "badge badge-ok"
+                      : "badge badge-neutral"
+                  }
+                >
+                  {ollamaInfo?.installed
+                    ? ollamaInfo.version
+                      ? t("ollama.statusInstalled", {
+                          version: sanitizeDisplayText(ollamaInfo.version),
+                        })
+                      : t("ollama.statusInstalledUnknown")
+                    : t("ollama.statusMissing")}
+                </span>
+                {ollamaInfo?.server_running && (
+                  <span className="badge badge-ok">
+                    {t("ollama.serverRunningBadge")}
+                  </span>
+                )}
+                {onRefreshOllama && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={refreshingOllama}
+                    onClick={() => void onRefreshOllama()}
+                  >
+                    {refreshingOllama
+                      ? t("ollama.refreshingStatus")
+                      : t("ollama.refreshStatusAction")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="form-row engine-custom-row">
+              <label className="field-label" htmlFor="ollama-binary-input">
+                {t("ollama.binaryPathLabel")}
+              </label>
+              <div className="path-input-group">
+                <input
+                  id="ollama-binary-input"
+                  type="text"
+                  readOnly
+                  className="text-input"
+                  value={ollamaInfo?.binary_path ?? ""}
+                  placeholder={t("ollama.binaryPathPlaceholder")}
+                />
+                {onBrowseOllamaBinary && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void onBrowseOllamaBinary()}
+                  >
+                    {t("engine.browse")}
+                  </button>
+                )}
+                {onClearOllamaBinary && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={!ollamaInfo?.binary_path}
+                    onClick={() => void onClearOllamaBinary()}
+                  >
+                    {t("ollama.clearBinaryAction")}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="controls-row">
+              <div className="control-field control-grow">
+                <label className="field-label" htmlFor="engine-ollama-model">
+                  {t("ollama.modelCustomLabel")}
+                </label>
+                <input
+                  id="engine-ollama-model"
+                  type="text"
+                  className="text-input"
+                  value={ollamaModel}
+                  placeholder={t("ollama.modelCustomPlaceholder")}
+                  onChange={(e) => onOllamaModelChange?.(e.target.value)}
+                />
+              </div>
+              <div className="control-field">
+                <label className="field-label" htmlFor="engine-ollama-port">
+                  {t("ollama.portLabel")}
+                </label>
+                <input
+                  id="engine-ollama-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="text-input"
+                  value={ollamaPort}
+                  onChange={(e) => onOllamaPortChange?.(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {ollamaInfo && (
+              <p className="note-muted">
+                {t("ollama.modelsCountLabel", {
+                  count: ollamaInfo.models.length,
+                })}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* 1. Engine Discovery & Custom Path */}
         <div className="subsection">
           <h3 className="subsection-title">{t("engine.selectorHeading")}</h3>

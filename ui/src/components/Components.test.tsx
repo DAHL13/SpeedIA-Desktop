@@ -1351,4 +1351,105 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       screen.getByText(/Los sensores térmicos del sistema no están disponibles/i),
     ).toBeInTheDocument();
   });
+
+  it("SimpleModePanel and EnginePanel support selecting Ollama backend, local models, loopback port, and OLLAMA_* preview", async () => {
+    await i18n.changeLanguage("en");
+    const onEngineKindChange = vi.fn().mockResolvedValue(undefined);
+    const onOllamaModelChange = vi.fn();
+    const onOllamaPortChange = vi.fn();
+    const onLaunch = vi.fn().mockResolvedValue(undefined);
+
+    const ollamaInfo = {
+      installed: true,
+      binary_path: "C:\\Users\\test\\Ollama\\ollama.exe",
+      version: "0.33.2",
+      port: 11434,
+      selected_model: "qwen2.5:3b",
+      server_running: false,
+      models: [
+        {
+          name: "qwen2.5:3b",
+          size_bytes: 1_900_000_000,
+          family: null,
+          parameter_size: null,
+          quantization_level: null,
+          source: "local_manifest" as const,
+        },
+      ],
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          modelPath=""
+          onModelPathChange={vi.fn()}
+          onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+          onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+          plannerLoading={false}
+          plannerError={null}
+          plannerResult={null}
+          selectedEngine={null}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          preview={{
+            args: ["ollama.exe", "serve"],
+            command_line:
+              "OLLAMA_HOST=127.0.0.1:11434 OLLAMA_CONTEXT_LENGTH=4096 ollama.exe serve",
+            env_vars: [
+              ["OLLAMA_HOST", "127.0.0.1:11434"],
+              ["OLLAMA_CONTEXT_LENGTH", "4096"],
+            ],
+            omitted_flags: [],
+          }}
+          snapshot={null}
+          logs={[]}
+          busyAction={false}
+          errorMsg={null}
+          onLaunch={onLaunch}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          onSwitchToAdvanced={vi.fn()}
+          tunerSnapshot={null}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+          onEngineKindChange={onEngineKindChange}
+          ollamaInfo={ollamaInfo}
+          ollamaPort="11434"
+          onOllamaPortChange={onOllamaPortChange}
+          ollamaModel="qwen2.5:3b"
+          onOllamaModelChange={onOllamaModelChange}
+          onRefreshOllama={vi.fn().mockResolvedValue(undefined)}
+          onBrowseOllamaBinary={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+
+    const ollamaBtn = screen.getByRole("button", { name: "Ollama" });
+    const llamaBtn = screen.getByRole("button", { name: "llama.cpp" });
+    expect(ollamaBtn).toHaveAttribute("aria-pressed", "true");
+    expect(llamaBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(llamaBtn);
+    expect(onEngineKindChange).toHaveBeenCalledWith("llama_cpp");
+
+    expect(screen.getByText(/Ollama v0\.33\.2 detected/i)).toBeInTheDocument();
+    expect(screen.getByText(/OLLAMA_HOST=127\.0\.0\.1:11434/)).toBeInTheDocument();
+
+    const portInput = screen.getByLabelText(/Loopback port/i);
+    fireEvent.change(portInput, { target: { value: "11435" } });
+    expect(onOllamaPortChange).toHaveBeenCalledWith("11435");
+
+    const launchBtn = screen.getByRole("button", { name: "Launch" });
+    expect(launchBtn).toBeEnabled();
+    fireEvent.click(launchBtn);
+    expect(onLaunch).toHaveBeenCalledTimes(1);
+  });
 });
