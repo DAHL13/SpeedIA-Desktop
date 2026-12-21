@@ -21,9 +21,14 @@ use crate::job_object::ProcessJobGuard;
 use crate::logs::{
     EngineLogStore, LogEntry, LogSnapshot, LogStream, PipeReaderHandles, spawn_pipe_readers,
 };
+use crate::ollama::{
+    OllamaModelOptions, build_ollama_env, check_ollama_health_with_client,
+    format_ollama_command_preview, preload_ollama_model, resolve_ollama_binary,
+    unload_ollama_model,
+};
 use crate::paths::SpeediaPaths;
 use crate::probe::{EngineProbeResult, configure_background_command, probe_llama_server_approved};
-use crate::traits::EngineStatus;
+use crate::traits::{EngineKind, EngineStatus};
 
 /// Result of polling `llama-server`'s `/health` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,12 +139,16 @@ pub enum EngineNoteCode {
 /// Serializable runtime snapshot exposed to the UI and CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineRuntimeSnapshot {
+    #[serde(default)]
+    pub engine_kind: EngineKind,
     pub status: EngineStatus,
     pub binary_path: Option<PathBuf>,
     pub active_model: Option<PathBuf>,
     pub endpoint: Option<String>,
     pub pid: Option<u32>,
     pub command_args: Vec<String>,
+    #[serde(default)]
+    pub env_vars: Vec<(String, String)>,
     pub command_line: Option<String>,
     pub omitted_flags: Vec<OmittedFlagWarning>,
     pub restart_attempts: u32,
@@ -169,6 +178,7 @@ struct CachedProbe {
 
 struct ManagerState {
     stop_requested: bool,
+    active_kind: EngineKind,
     status: EngineStatus,
     child: Option<Child>,
     job_guard: Option<ProcessJobGuard>,
@@ -179,6 +189,9 @@ struct ManagerState {
     active_config: Option<EngineConfig>,
     active_supported_flags: Option<SupportedFlags>,
     active_options: Option<LifecycleOptions>,
+    active_env_vars: Vec<(String, String)>,
+    active_ollama_model: Option<String>,
+    active_ollama_options: Option<OllamaModelOptions>,
     command_args: Vec<String>,
     omitted_flags: Vec<OmittedFlagWarning>,
     restart_attempts: u32,
@@ -245,6 +258,7 @@ impl EngineManager {
             system_guard,
             state: Arc::new(Mutex::new(ManagerState {
                 stop_requested: false,
+                active_kind: EngineKind::LlamaCpp,
                 status: EngineStatus::Stopped,
                 child: None,
                 job_guard: None,
@@ -255,6 +269,9 @@ impl EngineManager {
                 active_config: None,
                 active_supported_flags: None,
                 active_options: None,
+                active_env_vars: Vec::new(),
+                active_ollama_model: None,
+                active_ollama_options: None,
                 command_args: Vec::new(),
                 omitted_flags: Vec::new(),
                 restart_attempts: 0,
@@ -450,6 +467,7 @@ impl EngineManager {
                 .lock()
                 .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
             guard.stop_requested = false;
+            guard.active_kind = EngineKind::LlamaCpp;
             guard.status = EngineStatus::Starting;
             guard.child = Some(child);
             guard.job_guard = Some(job_guard);
@@ -460,6 +478,9 @@ impl EngineManager {
             guard.active_config = Some(launch_config);
             guard.active_supported_flags = Some(probe.supported_flags);
             guard.active_options = Some(options);
+            guard.active_env_vars.clear();
+            guard.active_ollama_model = None;
+            guard.active_ollama_options = None;
             guard.command_args = built.args;
             guard.omitted_flags = built.omitted_flags;
             guard.restart_attempts = 0;
@@ -469,6 +490,129 @@ impl EngineManager {
             clear_note(&mut guard);
             guard.safety_warnings.clear();
             guard.metrics_enabled = metrics_enabled;
+        }
+
+        let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
+        log_tuning_outcome(&self.logs, &outcome);
+        if !outcome.warnings.is_empty()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.safety_warnings = outcome.warnings;
+        }
+
+        let snap = self.snapshot();
+        self.emit_status(&snap);
+
+        self.spawn_supervisor();
+        Ok(snap)
+    }
+
+    /// Starts a managed loopback `ollama serve` instance configured via verified `OLLAMA_*`
+    /// environment variables, cleanly stopping any previously active engine first.
+    pub fn start_ollama(
+        &self,
+        binary_path: &Path,
+        config: EngineConfig,
+        model_name: Option<String>,
+        options: LifecycleOptions,
+    ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        self.start_ollama_locked(binary_path, config, model_name, options)
+    }
+
+    fn start_ollama_locked(
+        &self,
+        binary_path: &Path,
+        config: EngineConfig,
+        model_name: Option<String>,
+        options: LifecycleOptions,
+    ) -> Result<EngineRuntimeSnapshot, EngineError> {
+        options.validate()?;
+        let resolved_bin =
+            resolve_ollama_binary(binary_path).ok_or_else(|| EngineError::NotFound {
+                engine: binary_path.display().to_string(),
+            })?;
+        let bin_str = resolved_bin.to_string_lossy().into_owned();
+        let built = build_ollama_env(
+            &bin_str,
+            &config,
+            model_name.as_deref(),
+            options.idle_timeout_secs,
+        )?;
+
+        // Enforce single active engine/model at a time across both llama.cpp and Ollama.
+        let _ = self.stop_locked();
+
+        let has_session_lock = self
+            .session_lock
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let run_instance_lock = if has_session_lock {
+            None
+        } else {
+            Some(
+                InstanceLock::try_acquire(&self.paths.config_dir)
+                    .map_err(|err| EngineError::Runtime(err.to_string()))?,
+            )
+        };
+
+        ensure_loopback_port_available(&config.host, config.port)?;
+
+        for omitted in &built.omitted_flags {
+            self.logs.append(
+                LogStream::System,
+                format!(
+                    "Ollama note '{}' ({}): {}",
+                    omitted.flag, omitted.param, omitted.reason
+                ),
+            );
+        }
+
+        let run_start_seq = self.logs.next_seq();
+        let spawn_args = built.args.get(1..).unwrap_or(&[]);
+        let (child, job_guard, pipe_readers) =
+            spawn_process_with_env(&resolved_bin, spawn_args, &built.env_vars, &self.logs)?;
+        let pid = child.id();
+
+        self.logs.append(
+            LogStream::System,
+            format!("Started ollama serve (PID {pid}): {}", built.command_line),
+        );
+
+        let tuning_options = options.system_tuning;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            guard.stop_requested = false;
+            guard.active_kind = EngineKind::Ollama;
+            guard.status = EngineStatus::Starting;
+            guard.child = Some(child);
+            guard.job_guard = Some(job_guard);
+            guard.pipe_readers = Some(pipe_readers);
+            guard.run_start_seq = run_start_seq;
+            guard.instance_lock = run_instance_lock;
+            guard.active_binary = Some(resolved_bin);
+            guard.active_config = Some(config);
+            guard.active_supported_flags = None;
+            guard.active_options = Some(options);
+            guard.active_env_vars = built.env_vars;
+            guard.active_ollama_model = built.model_name;
+            guard.active_ollama_options = Some(built.request_options);
+            guard.command_args = built.args;
+            guard.omitted_flags = built.omitted_flags;
+            guard.restart_attempts = 0;
+            guard.mlock_fallback_used = false;
+            guard.idle_unload_suspended = false;
+            guard.last_activity = Instant::now();
+            clear_note(&mut guard);
+            guard.safety_warnings.clear();
+            guard.metrics_enabled = false;
         }
 
         let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
@@ -497,6 +641,28 @@ impl EngineManager {
     }
 
     fn stop_locked(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
+        let ollama_unload_target = {
+            let Ok(guard) = self.state.lock() else {
+                return Err(EngineError::Runtime(
+                    "engine manager mutex poisoned".to_owned(),
+                ));
+            };
+            if guard.active_kind == EngineKind::Ollama
+                && matches!(guard.status, EngineStatus::Running { .. })
+                && let (Some(cfg), Some(model)) = (
+                    guard.active_config.as_ref(),
+                    guard.active_ollama_model.as_ref(),
+                )
+            {
+                Some((cfg.host.clone(), cfg.port, model.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((host, port, model)) = ollama_unload_target {
+            let _ = unload_ollama_model(&host, port, &model, Duration::from_millis(400));
+        }
+
         let proc_to_kill = {
             let Ok(mut guard) = self.state.lock() else {
                 return Err(EngineError::Runtime(
@@ -542,31 +708,50 @@ impl EngineManager {
             .lifecycle_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (binary, config, mut options) = {
+        let (kind, binary, config, ollama_model, mut options) = {
             let guard = self
                 .state
                 .lock()
                 .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            let engine_label = match guard.active_kind {
+                EngineKind::LlamaCpp => "llama_cpp",
+                EngineKind::Ollama => "ollama",
+            };
             let binary = guard
                 .active_binary
                 .clone()
                 .ok_or_else(|| EngineError::NotRunning {
-                    engine: "llama_cpp".to_owned(),
+                    engine: engine_label.to_owned(),
                 })?;
             let config = guard
                 .active_config
                 .clone()
                 .ok_or_else(|| EngineError::NotRunning {
-                    engine: "llama_cpp".to_owned(),
+                    engine: engine_label.to_owned(),
                 })?;
             let options = guard.active_options.clone().unwrap_or_default();
-            (binary, config, options)
+            (
+                guard.active_kind,
+                binary,
+                config,
+                guard.active_ollama_model.clone(),
+                options,
+            )
         };
 
         options.system_tuning = self.system_guard.current_tuning_options();
-        self.logs
-            .append(LogStream::System, "Restarting llama-server...");
-        self.start_locked(&binary, config, options)
+        match kind {
+            EngineKind::LlamaCpp => {
+                self.logs
+                    .append(LogStream::System, "Restarting llama-server...");
+                self.start_locked(&binary, config, options)
+            }
+            EngineKind::Ollama => {
+                self.logs
+                    .append(LogStream::System, "Restarting ollama serve...");
+                self.start_ollama_locked(&binary, config, ollama_model, options)
+            }
+        }
     }
 
     /// Restarts the engine using the last active binary and configuration with fresh `options`.
@@ -578,29 +763,47 @@ impl EngineManager {
             .lifecycle_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (binary, config) = {
+        let (kind, binary, config, ollama_model) = {
             let guard = self
                 .state
                 .lock()
                 .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            let engine_label = match guard.active_kind {
+                EngineKind::LlamaCpp => "llama_cpp",
+                EngineKind::Ollama => "ollama",
+            };
             let binary = guard
                 .active_binary
                 .clone()
                 .ok_or_else(|| EngineError::NotRunning {
-                    engine: "llama_cpp".to_owned(),
+                    engine: engine_label.to_owned(),
                 })?;
             let config = guard
                 .active_config
                 .clone()
                 .ok_or_else(|| EngineError::NotRunning {
-                    engine: "llama_cpp".to_owned(),
+                    engine: engine_label.to_owned(),
                 })?;
-            (binary, config)
+            (
+                guard.active_kind,
+                binary,
+                config,
+                guard.active_ollama_model.clone(),
+            )
         };
 
-        self.logs
-            .append(LogStream::System, "Restarting llama-server...");
-        self.start_locked(&binary, config, options)
+        match kind {
+            EngineKind::LlamaCpp => {
+                self.logs
+                    .append(LogStream::System, "Restarting llama-server...");
+                self.start_locked(&binary, config, options)
+            }
+            EngineKind::Ollama => {
+                self.logs
+                    .append(LogStream::System, "Restarting ollama serve...");
+                self.start_ollama_locked(&binary, config, ollama_model, options)
+            }
+        }
     }
 
     /// Resets the inactivity timer (for example when inference activity is detected).
@@ -614,6 +817,7 @@ impl EngineManager {
     pub fn snapshot(&self) -> EngineRuntimeSnapshot {
         let Ok(guard) = self.state.lock() else {
             return EngineRuntimeSnapshot {
+                engine_kind: EngineKind::LlamaCpp,
                 status: EngineStatus::Failed {
                     reason: "engine manager mutex poisoned".to_owned(),
                 },
@@ -622,6 +826,7 @@ impl EngineManager {
                 endpoint: None,
                 pid: None,
                 command_args: Vec::new(),
+                env_vars: Vec::new(),
                 command_line: None,
                 omitted_flags: Vec::new(),
                 restart_attempts: 0,
@@ -725,6 +930,7 @@ fn supervisor_loop(
     loop {
         let (
             stop_requested,
+            active_kind,
             status,
             host,
             port,
@@ -754,6 +960,7 @@ fn supervisor_loop(
             let opts = guard.active_options.clone().unwrap_or_default();
             (
                 guard.stop_requested,
+                guard.active_kind,
                 guard.status.clone(),
                 host,
                 port,
@@ -770,8 +977,13 @@ fn supervisor_loop(
             return;
         }
 
+        let engine_proc_name = match active_kind {
+            EngineKind::LlamaCpp => "llama-server",
+            EngineKind::Ollama => "ollama serve",
+        };
+
         if let Some(exit_status) = child_exit {
-            let reason = format!("llama-server exited unexpectedly ({exit_status})");
+            let reason = format!("{engine_proc_name} exited unexpectedly ({exit_status})");
             logs.append(LogStream::System, &reason);
 
             let (mlock_candidate, mut pipe_readers, run_start_seq) = {
@@ -780,7 +992,8 @@ fn supervisor_loop(
                 };
                 let readers = guard.pipe_readers.take();
                 let start_seq = guard.run_start_seq;
-                let candidate = if !guard.stop_requested
+                let candidate = if active_kind == EngineKind::LlamaCpp
+                    && !guard.stop_requested
                     && !guard.mlock_fallback_used
                     && guard.active_config.as_ref().is_some_and(|c| c.mlock)
                 {
@@ -974,7 +1187,12 @@ fn supervisor_loop(
                     return;
                 }
                 match (&guard.active_binary, guard.command_args.split_first()) {
-                    (Some(bin), Some((_, args))) => Ok((bin.clone(), args.to_vec())),
+                    (Some(bin), Some((_, args))) => Ok((
+                        guard.active_kind,
+                        bin.clone(),
+                        args.to_vec(),
+                        guard.active_env_vars.clone(),
+                    )),
                     _ => Err(EngineError::Runtime(
                         "missing launch config for auto-restart".to_owned(),
                     )),
@@ -982,10 +1200,18 @@ fn supervisor_loop(
             };
 
             let respawn_start_seq = logs.next_seq();
-            let respawn_result = respawn_inputs.and_then(|(bin, args)| {
-                ApprovedEngineBinary::verify(&paths, &bin)
-                    .and_then(|approved| spawn_server_process(&approved, &args, &logs))
-            });
+            let respawn_result =
+                respawn_inputs.and_then(|(kind, bin, args, env_vars)| match kind {
+                    EngineKind::LlamaCpp => ApprovedEngineBinary::verify(&paths, &bin)
+                        .and_then(|approved| spawn_server_process(&approved, &args, &logs)),
+                    EngineKind::Ollama => resolve_ollama_binary(&bin)
+                        .ok_or_else(|| EngineError::NotFound {
+                            engine: bin.display().to_string(),
+                        })
+                        .and_then(|resolved| {
+                            spawn_process_with_env(&resolved, &args, &env_vars, &logs)
+                        }),
+                });
 
             match respawn_result {
                 Ok((mut new_child, new_job, mut new_readers)) => {
@@ -999,7 +1225,7 @@ fn supervisor_loop(
                     }
                     logs.append(
                         LogStream::System,
-                        format!("Respawned llama-server (PID {new_pid})"),
+                        format!("Respawned {engine_proc_name} (PID {new_pid})"),
                     );
                     let mut prio_warnings =
                         system_guard.update_engine_process(pid, new_pid, &system_tuning);
@@ -1056,7 +1282,7 @@ fn supervisor_loop(
             EngineStatus::Starting => {
                 if phase_started.elapsed() > Duration::from_secs(startup_timeout_secs) {
                     let reason = format!(
-                        "llama-server failed to become healthy within {startup_timeout_secs}s"
+                        "{engine_proc_name} failed to become healthy within {startup_timeout_secs}s"
                     );
                     logs.append(LogStream::System, &reason);
                     let proc_to_kill = state
@@ -1083,16 +1309,77 @@ fn supervisor_loop(
 
                 if is_poll_due(last_health_check, Duration::from_millis(150)) {
                     last_health_check = Some(Instant::now());
-                    let health = match http_client.as_ref() {
-                        Some(client) => check_llama_health_with_client(
+                    let health = match (active_kind, http_client.as_ref()) {
+                        (EngineKind::LlamaCpp, Some(client)) => check_llama_health_with_client(
                             client,
                             &host,
                             port,
                             Duration::from_millis(500),
                         ),
-                        None => check_llama_health(&host, port, Duration::from_millis(500)),
+                        (EngineKind::LlamaCpp, None) => {
+                            check_llama_health(&host, port, Duration::from_millis(500))
+                        }
+                        (EngineKind::Ollama, Some(client)) => check_ollama_health_with_client(
+                            client,
+                            &host,
+                            port,
+                            Duration::from_millis(500),
+                        ),
+                        (EngineKind::Ollama, None) => crate::ollama::check_ollama_health(
+                            &host,
+                            port,
+                            Duration::from_millis(500),
+                        ),
                     };
                     if let HealthCheckResult::Ready = health {
+                        if active_kind == EngineKind::Ollama {
+                            let preload_req = state.lock().ok().and_then(|guard| {
+                                if guard.stop_requested {
+                                    return None;
+                                }
+                                guard.active_ollama_model.clone().map(|m| {
+                                    (
+                                        m,
+                                        guard.active_ollama_options.clone().unwrap_or_default(),
+                                        guard
+                                            .active_options
+                                            .as_ref()
+                                            .and_then(|o| o.idle_timeout_secs)
+                                            .map(|s| format!("{s}s")),
+                                    )
+                                })
+                            });
+                            if let Some((model, opts, keep_alive)) = preload_req {
+                                let remaining_timeout = Duration::from_secs(startup_timeout_secs)
+                                    .saturating_sub(phase_started.elapsed())
+                                    .max(Duration::from_secs(5));
+                                logs.append(
+                                    LogStream::System,
+                                    format!("Loading Ollama model '{model}'..."),
+                                );
+                                match preload_ollama_model(
+                                    &host,
+                                    port,
+                                    &model,
+                                    &opts,
+                                    keep_alive.as_deref(),
+                                    remaining_timeout,
+                                ) {
+                                    Ok(()) => {
+                                        logs.append(
+                                            LogStream::System,
+                                            format!("Ollama model '{model}' loaded and ready."),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        logs.append(
+                                            LogStream::System,
+                                            format!("Ollama model preload warning: {err}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let ready_snap = state.lock().ok().and_then(|mut guard| {
                             if guard.stop_requested {
                                 return None;
@@ -1114,7 +1401,8 @@ fn supervisor_loop(
                 }
             }
             EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. } => {
-                if let Some(idle_secs) = idle_timeout_secs
+                if active_kind == EngineKind::LlamaCpp
+                    && let Some(idle_secs) = idle_timeout_secs
                     && !idle_unload_suspended
                 {
                     if is_poll_due(last_slots_check, Duration::from_millis(500)) {
@@ -1214,14 +1502,27 @@ fn supervisor_loop(
 
                 if is_poll_due(last_health_check, Duration::from_secs(2)) {
                     last_health_check = Some(Instant::now());
-                    let health = match http_client.as_ref() {
-                        Some(client) => check_llama_health_with_client(
+                    let health = match (active_kind, http_client.as_ref()) {
+                        (EngineKind::LlamaCpp, Some(client)) => check_llama_health_with_client(
                             client,
                             &host,
                             port,
                             Duration::from_millis(800),
                         ),
-                        None => check_llama_health(&host, port, Duration::from_millis(800)),
+                        (EngineKind::LlamaCpp, None) => {
+                            check_llama_health(&host, port, Duration::from_millis(800))
+                        }
+                        (EngineKind::Ollama, Some(client)) => check_ollama_health_with_client(
+                            client,
+                            &host,
+                            port,
+                            Duration::from_millis(800),
+                        ),
+                        (EngineKind::Ollama, None) => crate::ollama::check_ollama_health(
+                            &host,
+                            port,
+                            Duration::from_millis(800),
+                        ),
                     };
                     let changed_snap = state.lock().ok().and_then(|mut guard| {
                         if guard.stop_requested {
@@ -1288,21 +1589,34 @@ fn spawn_server_process(
     args: &[String],
     logs: &EngineLogStore,
 ) -> Result<(Child, ProcessJobGuard, PipeReaderHandles), EngineError> {
-    let binary_path = binary.as_path();
+    spawn_process_with_env(binary.as_path(), args, &[], logs)
+}
+
+fn spawn_process_with_env(
+    binary_path: &Path,
+    args: &[String],
+    env_vars: &[(String, String)],
+    logs: &EngineLogStore,
+) -> Result<(Child, ProcessJobGuard, PipeReaderHandles), EngineError> {
     let mut cmd = Command::new(binary_path);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
 
-    if let Some(parent) = binary_path.parent() {
+    if let Some(parent) = binary_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         cmd.current_dir(parent);
     }
     configure_background_command(&mut cmd);
 
     let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
         EngineError::Runtime(format!(
-            "failed to spawn '{}' inside Job Object: {err}",
+            "failed to spawn '{}' inside process containment: {err}",
             binary_path.display()
         ))
     })?;
@@ -1352,35 +1666,54 @@ fn build_snapshot_from_state(
 ) -> EngineRuntimeSnapshot {
     let opts = guard.active_options.as_ref();
     let idle_timeout_secs = opts.and_then(|o| o.idle_timeout_secs);
-    let idle_remaining_secs = if guard.idle_unload_suspended {
-        None
-    } else {
-        match (&guard.status, idle_timeout_secs) {
-            (EngineStatus::Running { .. }, Some(timeout)) => {
-                let elapsed = guard.last_activity.elapsed().as_secs();
-                Some(timeout.saturating_sub(elapsed))
+    let idle_remaining_secs =
+        if guard.active_kind == EngineKind::Ollama || guard.idle_unload_suspended {
+            None
+        } else {
+            match (&guard.status, idle_timeout_secs) {
+                (EngineStatus::Running { .. }, Some(timeout)) => {
+                    let elapsed = guard.last_activity.elapsed().as_secs();
+                    Some(timeout.saturating_sub(elapsed))
+                }
+                _ => None,
             }
-            _ => None,
-        }
-    };
+        };
 
     let endpoint = guard
         .active_config
         .as_ref()
         .map(|c| format_endpoint(&c.host, c.port));
 
-    EngineRuntimeSnapshot {
-        status: guard.status.clone(),
-        binary_path: guard.active_binary.clone(),
-        active_model: guard
+    let active_model = match guard.active_kind {
+        EngineKind::LlamaCpp => guard
             .active_config
             .as_ref()
             .map(|c| PathBuf::from(&c.model_path)),
+        EngineKind::Ollama => guard.active_ollama_model.as_ref().map(PathBuf::from),
+    };
+
+    let command_line = if guard.command_args.is_empty() {
+        None
+    } else {
+        match guard.active_kind {
+            EngineKind::LlamaCpp => Some(format_command_line(&guard.command_args)),
+            EngineKind::Ollama => Some(format_ollama_command_preview(
+                &guard.command_args,
+                &guard.active_env_vars,
+            )),
+        }
+    };
+
+    EngineRuntimeSnapshot {
+        engine_kind: guard.active_kind,
+        status: guard.status.clone(),
+        binary_path: guard.active_binary.clone(),
+        active_model,
         endpoint,
         pid: guard.child.as_ref().map(Child::id),
         command_args: guard.command_args.clone(),
-        command_line: (!guard.command_args.is_empty())
-            .then(|| format_command_line(&guard.command_args)),
+        env_vars: guard.active_env_vars.clone(),
+        command_line,
         omitted_flags: guard.omitted_flags.clone(),
         restart_attempts: guard.restart_attempts,
         max_restart_attempts: opts.map_or(0, |o| o.auto_restart.max_attempts),

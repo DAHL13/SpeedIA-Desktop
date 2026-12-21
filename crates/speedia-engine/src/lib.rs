@@ -1,4 +1,4 @@
-//! Inference engine abstraction for SpeedIA (`llama.cpp`, and later `Ollama`).
+//! Inference engine abstraction for SpeedIA (`llama.cpp` and `Ollama`).
 
 pub mod bench;
 pub mod discovery;
@@ -8,6 +8,7 @@ pub mod job_object;
 pub mod llama_cpp;
 pub mod logs;
 pub mod manager;
+pub mod ollama;
 pub mod paths;
 pub mod probe;
 pub mod telemetry;
@@ -46,6 +47,16 @@ pub use manager::{
     AutoRestartConfig, EngineManager, EngineNoteCode, EngineRuntimeSnapshot, HealthCheckResult,
     LifecycleOptions, MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS, MIN_RESTART_BACKOFF_MS,
     MIN_STARTUP_TIMEOUT_SECS, check_llama_health, check_llama_slots_busy,
+};
+pub use ollama::{
+    DEFAULT_OLLAMA_PORT, MAX_OLLAMA_API_BYTES, MAX_OLLAMA_MODEL_NAME_LEN, OllamaEngine,
+    OllamaEnvBuildResult, OllamaModelInfo, OllamaModelOptions, OllamaModelSource,
+    OllamaProbeResult, OllamaRunningModel, build_ollama_env, check_ollama_health,
+    default_ollama_models_dir, discover_local_ollama_models, discover_ollama_binary,
+    fetch_ollama_models, fetch_ollama_running_models, format_manifest_model_name,
+    format_ollama_command_preview, ollama_exe_name, parse_ollama_ps_json, parse_ollama_tags_json,
+    parse_ollama_version, preload_ollama_model, probe_ollama_binary, resolve_ollama_binary,
+    unload_ollama_model, validate_ollama_model_name,
 };
 pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
 pub use probe::{

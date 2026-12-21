@@ -558,7 +558,14 @@ fn poll_server_metrics(
 
     if !snap.metrics_enabled {
         *prev_metrics = None;
-        let reason = "Installed llama.cpp build does not support --metrics.".to_owned();
+        let reason = match snap.engine_kind {
+            crate::traits::EngineKind::Ollama => {
+                "Ollama does not expose a llama.cpp Prometheus /metrics endpoint.".to_owned()
+            }
+            crate::traits::EngineKind::LlamaCpp => {
+                "Installed llama.cpp build does not support --metrics.".to_owned()
+            }
+        };
         return (
             Detected::unknown(reason.clone()),
             Detected::unknown(reason),

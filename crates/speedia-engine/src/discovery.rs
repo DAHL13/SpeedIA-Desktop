@@ -14,8 +14,9 @@ use speedia_core::{
 
 use crate::EngineError;
 use crate::download::load_installed_manifest;
+use crate::ollama::{DEFAULT_OLLAMA_PORT, validate_ollama_model_name};
 use crate::paths::SpeediaPaths;
-use crate::traits::{DEFAULT_HOST, DEFAULT_PORT};
+use crate::traits::{DEFAULT_HOST, DEFAULT_PORT, EngineKind};
 
 /// Versioned schema identifier for [`EngineSettings`].
 pub const ENGINE_SETTINGS_SCHEMA_V1: &str = "speedia.engine_settings.v1";
@@ -89,6 +90,10 @@ const fn default_process_priority() -> ProcessPriority {
     ProcessPriority::AboveNormal
 }
 
+const fn default_ollama_port() -> u16 {
+    DEFAULT_OLLAMA_PORT
+}
+
 /// Persisted user preferences for engine selection, lifecycle defaults, and OS safety settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSettings {
@@ -121,6 +126,18 @@ pub struct EngineSettings {
     /// Whether the first-run onboarding wizard has been completed or skipped by the user.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Selected inference backend family (`llama_cpp` by default, or `ollama`).
+    #[serde(default)]
+    pub active_engine_kind: EngineKind,
+    /// Optional custom path to an `ollama(.exe)` binary.
+    #[serde(default)]
+    pub ollama_binary_path: Option<PathBuf>,
+    /// Loopback TCP port for managed `ollama serve` (`11434` by default).
+    #[serde(default = "default_ollama_port")]
+    pub ollama_port: u16,
+    /// Last selected Ollama model tag (e.g. `qwen2.5:3b`).
+    #[serde(default)]
+    pub ollama_model: Option<String>,
 }
 
 impl Default for EngineSettings {
@@ -143,6 +160,10 @@ impl Default for EngineSettings {
             web_panel_enabled: false,
             web_panel_port: None,
             onboarding_completed: false,
+            active_engine_kind: EngineKind::LlamaCpp,
+            ollama_binary_path: None,
+            ollama_port: DEFAULT_OLLAMA_PORT,
+            ollama_model: None,
         }
     }
 }
@@ -201,6 +222,19 @@ impl EngineSettings {
                 "web_panel_port must be greater than 0 when specified (use null for automatic port)"
                     .to_owned(),
             ));
+        }
+        if self.ollama_port == 0 {
+            return Err(EngineError::InvalidConfig(
+                "ollama_port must be greater than 0".to_owned(),
+            ));
+        }
+        if let Some(ollama_bin) = &self.ollama_binary_path {
+            validate_local_path(ollama_bin)?;
+        }
+        if let Some(ollama_model) = &self.ollama_model
+            && !ollama_model.trim().is_empty()
+        {
+            validate_ollama_model_name(ollama_model)?;
         }
         Ok(())
     }
