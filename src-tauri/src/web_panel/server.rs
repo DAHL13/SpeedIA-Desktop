@@ -1,0 +1,1290 @@
+//! Hardened HTTP/1.1 + SSE local web panel server built on `hyper` (Decisions D21–D30).
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body::{Body, Frame};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use speedia_engine::{EngineRuntimeSnapshot, LogEntry, TelemetrySample};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::time::Sleep;
+
+use crate::web_panel::assets::lookup_embedded_asset;
+use crate::web_panel::dto::{
+    WebErrorBody, WebLogsResponse, WebModelEntry, WebModelsResponse, WebProfileEntry,
+    WebProfilesResponse, WebSessionResponse, WebStartEngineRequest, WebStatusResponse,
+};
+use crate::web_panel::security::{
+    AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
+    MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
+    MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, WEB_PANEL_BIND_HOST,
+    apply_security_headers, derive_opaque_id, extract_query_token, extract_session_cookie,
+    format_session_set_cookie, is_valid_opaque_id, validate_bind_host, validate_host_header,
+    validate_json_content_type, validate_mutating_headers,
+};
+use crate::{
+    AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
+    lifecycle_options_from_settings, scan_models_for_state,
+};
+
+const MAX_WEB_LOG_LINES: usize = 200;
+const SSE_CHANNEL_CAPACITY: usize = 32;
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Runtime configuration for launching [`WebPanelServer`].
+#[derive(Debug, Clone)]
+pub struct WebPanelConfig {
+    pub bind_host: String,
+    pub port: Option<u16>,
+    pub header_read_timeout: Duration,
+    pub body_read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub max_concurrent_connections: usize,
+    pub auth_max_failures: usize,
+    pub auth_window: Duration,
+    pub auth_lockout: Duration,
+}
+
+impl Default for WebPanelConfig {
+    fn default() -> Self {
+        Self {
+            bind_host: WEB_PANEL_BIND_HOST.to_owned(),
+            port: None,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            max_concurrent_connections: MAX_CONCURRENT_CONNECTIONS,
+            auth_max_failures: crate::web_panel::security::MAX_AUTH_FAILURES_PER_MINUTE,
+            auth_window: crate::web_panel::security::AUTH_FAILURE_WINDOW,
+            auth_lockout: crate::web_panel::security::AUTH_LOCKOUT_DURATION,
+        }
+    }
+}
+
+/// Authenticated browser session stored purely in memory (never persisted to disk).
+#[derive(Clone)]
+struct WebSession {
+    id: SecretToken,
+    csrf_token: SecretToken,
+}
+
+/// In-memory opaque identifier maps ensuring file paths never cross the HTTP boundary (Decision D23).
+pub(crate) struct OpaqueIdRegistry {
+    secret: SecretToken,
+    model_id_to_path: HashMap<String, PathBuf>,
+    path_to_model_id: HashMap<String, String>,
+    profile_id_to_real: HashMap<String, String>,
+    real_to_profile_id: HashMap<String, String>,
+}
+
+impl OpaqueIdRegistry {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            secret: SecretToken::generate()?,
+            model_id_to_path: HashMap::new(),
+            path_to_model_id: HashMap::new(),
+            profile_id_to_real: HashMap::new(),
+            real_to_profile_id: HashMap::new(),
+        })
+    }
+
+    fn register_model(&mut self, path: &Path) -> String {
+        let key = normalize_path_key(path);
+        if let Some(existing) = self.path_to_model_id.get(&key) {
+            return existing.clone();
+        }
+        let id = derive_opaque_id('m', self.secret.raw_bytes(), "model", &key);
+        self.model_id_to_path.insert(id.clone(), path.to_path_buf());
+        self.path_to_model_id.insert(key, id.clone());
+        id
+    }
+
+    fn lookup_model_path(&self, opaque_id: &str) -> Option<PathBuf> {
+        self.model_id_to_path.get(opaque_id).cloned()
+    }
+
+    fn register_profile(&mut self, real_id: &str) -> String {
+        if let Some(existing) = self.real_to_profile_id.get(real_id) {
+            return existing.clone();
+        }
+        let id = derive_opaque_id('p', self.secret.raw_bytes(), "profile", real_id);
+        self.profile_id_to_real
+            .insert(id.clone(), real_id.to_owned());
+        self.real_to_profile_id
+            .insert(real_id.to_owned(), id.clone());
+        id
+    }
+
+    fn lookup_profile_real_id(&self, opaque_id: &str) -> Option<String> {
+        self.profile_id_to_real.get(opaque_id).cloned()
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Sanitized SSE event broadcast to active authenticated clients.
+#[derive(Debug, Clone)]
+pub(crate) struct SseBroadcastEvent {
+    pub event_name: &'static str,
+    pub json_data: String,
+}
+
+struct SessionStore {
+    access_token: SecretToken,
+    sessions: VecDeque<WebSession>,
+    rate_limiter: AuthRateLimiter,
+}
+
+impl SessionStore {
+    fn new(
+        access_token: SecretToken,
+        max_failures: usize,
+        window: Duration,
+        lockout: Duration,
+    ) -> Self {
+        Self {
+            access_token,
+            sessions: VecDeque::new(),
+            rate_limiter: AuthRateLimiter::new(max_failures, window, lockout),
+        }
+    }
+
+    fn find_session(&self, cookie_val: &str) -> Option<WebSession> {
+        // Scan every active session using constant-time equality so session lookup never short-circuits.
+        let mut matched: Option<WebSession> = None;
+        for sess in &self.sessions {
+            if sess.id.ct_matches(cookie_val) {
+                matched = Some(sess.clone());
+            }
+        }
+        matched
+    }
+
+    fn issue_session(&mut self) -> Result<WebSession, String> {
+        let session = WebSession {
+            id: SecretToken::generate()?,
+            csrf_token: SecretToken::generate()?,
+        };
+        while self.sessions.len() >= MAX_ACTIVE_SESSIONS {
+            self.sessions.pop_front();
+        }
+        self.sessions.push_back(session.clone());
+        Ok(session)
+    }
+
+    fn rotate(&mut self) -> Result<SecretToken, String> {
+        let next = SecretToken::generate()?;
+        self.access_token = next.clone();
+        self.sessions.clear();
+        Ok(next)
+    }
+}
+
+/// Shared runtime state held by the running HTTP server.
+pub(crate) struct SharedServerState {
+    pub app_state: AppEngineState,
+    pub port: u16,
+    pub body_read_timeout: Duration,
+    sessions: Mutex<SessionStore>,
+    opaque_ids: Mutex<OpaqueIdRegistry>,
+    sse_clients: AtomicUsize,
+    sse_tx: broadcast::Sender<SseBroadcastEvent>,
+    generation_tx: watch::Sender<u64>,
+}
+
+impl SharedServerState {
+    pub fn access_token_url(&self) -> String {
+        let guard = lock_unpoisoned(&self.sessions);
+        format!(
+            "http://{}:{}/?t={}",
+            WEB_PANEL_BIND_HOST,
+            self.port,
+            guard.access_token.expose_secret()
+        )
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        lock_unpoisoned(&self.sessions).sessions.len()
+    }
+
+    pub fn sse_client_count(&self) -> usize {
+        self.sse_clients.load(Ordering::SeqCst)
+    }
+
+    pub fn rotate_token(&self) -> Result<String, String> {
+        let next_url = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            let next_token = guard.rotate()?;
+            format!(
+                "http://{}:{}/?t={}",
+                WEB_PANEL_BIND_HOST,
+                self.port,
+                next_token.expose_secret()
+            )
+        };
+        // Disconnect all live SSE streams immediately when rotating the token (Decision D29).
+        let next_gen = self.generation_tx.borrow().wrapping_add(1);
+        let _ = self.generation_tx.send(next_gen);
+        Ok(next_url)
+    }
+
+    pub fn broadcast_event(&self, event_name: &'static str, json_data: String) {
+        if self.sse_clients.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if json_data.len() > MAX_SSE_EVENT_BYTES {
+            return;
+        }
+        let _ = self.sse_tx.send(SseBroadcastEvent {
+            event_name,
+            json_data,
+        });
+    }
+
+    pub fn sanitize_status(&self, snap: &EngineRuntimeSnapshot) -> WebStatusResponse {
+        let active_model_name = snap
+            .active_model
+            .as_deref()
+            .and_then(|p| p.file_stem().or_else(|| p.file_name()))
+            .map(|s| s.to_string_lossy().into_owned());
+
+        let active_model_id = snap.active_model.as_deref().map(|p| {
+            let mut reg = lock_unpoisoned(&self.opaque_ids);
+            reg.register_model(p)
+        });
+
+        let active_profile_real = self
+            .app_state
+            .load_profiles_checked()
+            .resolve_active_profile_id();
+        let active_profile_id = {
+            let mut reg = lock_unpoisoned(&self.opaque_ids);
+            Some(reg.register_profile(&active_profile_real))
+        };
+
+        WebStatusResponse {
+            status: snap.status.clone(),
+            endpoint: snap.endpoint.clone(),
+            pid: snap.pid,
+            active_model_name,
+            active_model_id,
+            active_profile_id,
+            restart_attempts: snap.restart_attempts,
+            max_restart_attempts: snap.max_restart_attempts,
+            auto_restart_enabled: snap.auto_restart_enabled,
+            idle_timeout_secs: snap.idle_timeout_secs,
+            idle_remaining_secs: snap.idle_remaining_secs,
+            last_note: snap.last_note.clone(),
+            last_note_code: snap.last_note_code.clone(),
+            safety_warnings: snap.safety_warnings.clone(),
+            metrics_enabled: snap.metrics_enabled,
+            tuner_running: self.app_state.tuner.is_running(),
+        }
+    }
+
+    pub fn broadcast_engine_status(&self, snap: &EngineRuntimeSnapshot) {
+        if self.sse_clients.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let dto = self.sanitize_status(snap);
+        if let Ok(json) = serde_json::to_string(&dto) {
+            self.broadcast_event("engine_status", json);
+        }
+    }
+
+    pub fn broadcast_telemetry(&self, sample: &TelemetrySample) {
+        if self.sse_clients.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(sample) {
+            self.broadcast_event("telemetry_sample", json);
+        }
+    }
+
+    pub fn broadcast_log(&self, entry: &LogEntry) {
+        if self.sse_clients.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(entry) {
+            self.broadcast_event("engine_log", json);
+        }
+    }
+
+    pub fn broadcast_profile_changed(&self, real_profile_id: &str, restarted: bool) {
+        if self.sse_clients.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let opaque_id = {
+            let mut reg = lock_unpoisoned(&self.opaque_ids);
+            reg.register_profile(real_profile_id)
+        };
+        let payload = serde_json::json!({
+            "active_profile_id": opaque_id,
+            "restarted": restarted,
+        });
+        if let Ok(json) = serde_json::to_string(&payload) {
+            self.broadcast_event("profile_changed", json);
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII guard decrementing active SSE count and returning [`TelemetrySampler`] to idle zero-polling.
+struct SseClientGuard {
+    shared: Arc<SharedServerState>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.shared.sse_clients.fetch_sub(1, Ordering::SeqCst);
+        self.shared.app_state.telemetry.remove_web_client();
+    }
+}
+
+/// Streaming HTTP response body backed by a bounded `mpsc` channel for SSE events.
+struct SseStreamBody {
+    rx: mpsc::Receiver<Bytes>,
+    _guard: SseClientGuard,
+}
+
+impl Body for SseStreamBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Unified response body supporting buffered payloads and streaming SSE responses.
+enum PanelBody {
+    Full(Full<Bytes>),
+    Stream(SseStreamBody),
+}
+
+impl Body for PanelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            PanelBody::Full(inner) => Pin::new(inner).poll_frame(cx),
+            PanelBody::Stream(inner) => Pin::new(inner).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            PanelBody::Full(inner) => inner.is_end_stream(),
+            PanelBody::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            PanelBody::Full(inner) => inner.size_hint(),
+            PanelBody::Stream(inner) => inner.size_hint(),
+        }
+    }
+}
+
+/// `TcpStream` wrapper enforcing a bounded per-write timeout so stalled clients cannot hold slots forever.
+struct TimedTcpStream {
+    inner: TcpStream,
+    write_timeout: Duration,
+    write_sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl TimedTcpStream {
+    fn new(inner: TcpStream, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_sleep: None,
+        }
+    }
+}
+
+impl AsyncRead for TimedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TimedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(res) => {
+                self.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let timeout = self.write_timeout;
+                let sleep = self
+                    .write_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.write_sleep = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "web panel write timeout",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Running local web panel HTTP server instance bound strictly to `127.0.0.1`.
+pub(crate) struct RunningWebPanel {
+    pub shared: Arc<SharedServerState>,
+    shutdown_tx: watch::Sender<bool>,
+    thread_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningWebPanel {
+    pub fn start(app_state: AppEngineState, config: WebPanelConfig) -> Result<Self, String> {
+        let ipv4 = validate_bind_host(&config.bind_host)?;
+        let requested_port = config.port.unwrap_or(0);
+        let bind_addr = SocketAddr::from((ipv4, requested_port));
+        let std_listener = std::net::TcpListener::bind(bind_addr)
+            .map_err(|err| format!("Could not bind local web panel on {bind_addr}: {err}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("Failed to set web panel socket non-blocking: {err}"))?;
+        let actual_port = std_listener
+            .local_addr()
+            .map_err(|err| format!("Failed to read bound web panel port: {err}"))?
+            .port();
+
+        let access_token = SecretToken::generate()?;
+        let opaque_ids = OpaqueIdRegistry::new()?;
+        let (sse_tx, _) = broadcast::channel(64);
+        let (generation_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let shared = Arc::new(SharedServerState {
+            app_state,
+            port: actual_port,
+            body_read_timeout: config.body_read_timeout,
+            sessions: Mutex::new(SessionStore::new(
+                access_token,
+                config.auth_max_failures,
+                config.auth_window,
+                config.auth_lockout,
+            )),
+            opaque_ids: Mutex::new(opaque_ids),
+            sse_clients: AtomicUsize::new(0),
+            sse_tx,
+            generation_tx,
+        });
+
+        let shared_for_thread = Arc::clone(&shared);
+        let max_conns = config.max_concurrent_connections.max(1);
+        let header_timeout = config.header_read_timeout;
+        let write_timeout = config.write_timeout;
+
+        let thread_handle = std::thread::Builder::new()
+            .name("speedia-web-panel".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        tracing::error!("Failed to create web panel runtime: {err}");
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let listener = match TcpListener::from_std(std_listener) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            tracing::error!("Failed to adopt web panel TCP listener: {err}");
+                            return;
+                        }
+                    };
+                    let conn_limit = Arc::new(Semaphore::new(max_conns));
+                    let mut conn_shutdown_rx = shutdown_rx.clone();
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            accept_res = listener.accept() => {
+                                let (mut stream, _peer) = match accept_res {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        tracing::debug!("Web panel accept error: {err}");
+                                        continue;
+                                    }
+                                };
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    // Connection limit reached (Decision D27): reject immediately with 503.
+                                    tokio::spawn(async move {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(250),
+                                            stream.write_all(
+                                                b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                            ),
+                                        ).await;
+                                        let _ = stream.shutdown().await;
+                                    });
+                                    continue;
+                                };
+
+                                let shared_conn = Arc::clone(&shared_for_thread);
+                                let mut stop_rx = conn_shutdown_rx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = stream.set_nodelay(true);
+                                    let io = TokioIo::new(TimedTcpStream::new(stream, write_timeout));
+                                    let service = service_fn(move |req: Request<Incoming>| {
+                                        let s = Arc::clone(&shared_conn);
+                                        async move { Ok::<_, Infallible>(handle_request(req, s).await) }
+                                    });
+
+                                    let mut builder = http1::Builder::new();
+                                    builder
+                                        .keep_alive(false)
+                                        .max_headers(MAX_HEADERS_COUNT)
+                                        .max_header_size(MAX_HEADER_BYTES)
+                                        .max_buf_size(MAX_HEADER_BYTES)
+                                        .timer(TokioTimer::new())
+                                        .header_read_timeout(header_timeout);
+
+                                    let conn = builder.serve_connection(io, service);
+                                    tokio::pin!(conn);
+                                    tokio::select! {
+                                        _ = &mut conn => {}
+                                        _ = stop_rx.changed() => {
+                                            conn.as_mut().graceful_shutdown();
+                                            let _ = tokio::time::timeout(Duration::from_millis(300), &mut conn).await;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    // Signal all active SSE streams to disconnect immediately.
+                    let next_gen = shared_for_thread.generation_tx.borrow().wrapping_add(1);
+                    let _ = shared_for_thread.generation_tx.send(next_gen);
+                    let _ = &mut conn_shutdown_rx;
+                });
+            })
+            .map_err(|err| format!("Failed to spawn local web panel server thread: {err}"))?;
+
+        Ok(Self {
+            shared,
+            shutdown_tx,
+            thread_handle: Some(thread_handle),
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        let next_gen = self.shared.generation_tx.borrow().wrapping_add(1);
+        let _ = self.shared.generation_tx.send(next_gen);
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.thread_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RunningWebPanel {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn empty_response(status: StatusCode) -> Response<PanelBody> {
+    apply_security_headers(Response::builder().status(status))
+        .body(PanelBody::Full(Full::new(Bytes::new())))
+        .unwrap_or_else(|_| Response::new(PanelBody::Full(Full::new(Bytes::new()))))
+}
+
+fn json_error_response(status: StatusCode, message: &str) -> Response<PanelBody> {
+    let payload = serde_json::to_vec(&WebErrorBody {
+        error: message.to_owned(),
+    })
+    .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec());
+    apply_security_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8"),
+    )
+    .body(PanelBody::Full(Full::new(Bytes::from(payload))))
+    .unwrap_or_else(|_| empty_response(status))
+}
+
+fn json_ok_response<T: serde::Serialize>(value: &T) -> Response<PanelBody> {
+    match serde_json::to_vec(value) {
+        Ok(bytes) => apply_security_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8"),
+        )
+        .body(PanelBody::Full(Full::new(Bytes::from(bytes))))
+        .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to serialize response.",
+        ),
+    }
+}
+
+fn method_not_allowed(allow: &'static str) -> Response<PanelBody> {
+    apply_security_headers(
+        Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, allow),
+    )
+    .body(PanelBody::Full(Full::new(Bytes::from_static(
+        b"{\"error\":\"Method not allowed\"}",
+    ))))
+    .unwrap_or_else(|_| empty_response(StatusCode::METHOD_NOT_ALLOWED))
+}
+
+fn too_many_requests(retry_after_secs: u64) -> Response<PanelBody> {
+    let mut builder = apply_security_headers(
+        Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        builder = builder.header(header::RETRY_AFTER, val);
+    }
+    builder
+        .body(PanelBody::Full(Full::new(Bytes::from_static(
+            b"{\"error\":\"Too many failed authentication attempts. Please wait and try again.\"}",
+        ))))
+        .unwrap_or_else(|_| empty_response(StatusCode::TOO_MANY_REQUESTS))
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    shared: Arc<SharedServerState>,
+) -> Response<PanelBody> {
+    // 1. Always enforce strict Host == 127.0.0.1:<port> BEFORE auth, routing, or body reads (Decision D26).
+    if validate_host_header(req.headers(), shared.port).is_err() {
+        return json_error_response(StatusCode::FORBIDDEN, "Forbidden host header.");
+    }
+
+    let method = req.method().clone();
+    let raw_path = req.uri().path().to_owned();
+    let raw_query = req.uri().query().map(str::to_owned);
+
+    // 2. One-time token handshake on `GET /?t=<token>` (Decision D25).
+    if raw_path == "/" && raw_query.is_some() {
+        if method != Method::GET {
+            return method_not_allowed("GET");
+        }
+        return handle_token_handshake(raw_query.as_deref(), &shared);
+    }
+
+    // 3. Authenticate every other request via `HttpOnly` session cookie (Decision D25).
+    let session = match authenticate_cookie(req.headers(), &shared) {
+        Ok(sess) => sess,
+        Err(resp) => return resp,
+    };
+
+    // 4. Validate CSRF/Origin/Sec-Fetch-Site headers on ANY non-GET/HEAD request BEFORE reading any body (Decision D26).
+    if method != Method::GET
+        && method != Method::HEAD
+        && validate_mutating_headers(req.headers(), shared.port, &session.csrf_token).is_err()
+    {
+        return json_error_response(StatusCode::FORBIDDEN, "CSRF or Origin validation failed.");
+    }
+
+    // 5. Strictly closed route allowlist (Decisions D21 & D22).
+    match raw_path.as_str() {
+        "/api/session" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            handle_get_session(&shared, &session)
+        }
+        "/api/status" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            let snap = shared.app_state.manager.snapshot();
+            json_ok_response(&shared.sanitize_status(&snap))
+        }
+        "/api/telemetry" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            let snap = shared.app_state.telemetry.snapshot();
+            json_ok_response(&snap)
+        }
+        "/api/models" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            handle_get_models(shared).await
+        }
+        "/api/profiles" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            handle_get_profiles(shared).await
+        }
+        "/api/logs" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            let snap = shared.app_state.manager.logs_since(None, MAX_WEB_LOG_LINES);
+            json_ok_response(&WebLogsResponse {
+                lines: snap.lines,
+                next_seq: snap.next_seq,
+            })
+        }
+        "/events" => {
+            if method != Method::GET {
+                return method_not_allowed("GET");
+            }
+            handle_sse_events(shared)
+        }
+        "/api/engine/start" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            handle_post_engine_start(req, shared).await
+        }
+        "/api/engine/stop" => {
+            if method != Method::POST {
+                return method_not_allowed("POST");
+            }
+            handle_post_engine_stop(req, shared).await
+        }
+        _ => {
+            if let Some((mime, bytes)) = lookup_embedded_asset(&raw_path) {
+                if method != Method::GET && method != Method::HEAD {
+                    return method_not_allowed("GET, HEAD");
+                }
+                let body = if method == Method::HEAD {
+                    Bytes::new()
+                } else {
+                    Bytes::from_static(bytes)
+                };
+                apply_security_headers(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime),
+                )
+                .body(PanelBody::Full(Full::new(body)))
+                .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+            } else {
+                json_error_response(StatusCode::NOT_FOUND, "Not found.")
+            }
+        }
+    }
+}
+
+fn handle_token_handshake(
+    raw_query: Option<&str>,
+    shared: &SharedServerState,
+) -> Response<PanelBody> {
+    let now = Instant::now();
+    let mut store = lock_unpoisoned(&shared.sessions);
+    if let Some(rem) = store.rate_limiter.lockout_remaining_secs(now) {
+        return too_many_requests(rem);
+    }
+    let valid = extract_query_token(raw_query)
+        .is_some_and(|candidate| store.access_token.ct_matches(&candidate));
+    if !valid {
+        if let Some(rem) = store.rate_limiter.record_failure(now) {
+            return too_many_requests(rem);
+        }
+        return json_error_response(StatusCode::UNAUTHORIZED, "Invalid access token.");
+    }
+
+    let Ok(session) = store.issue_session() else {
+        return json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to establish session.",
+        );
+    };
+    let cookie_val = format_session_set_cookie(&session.id);
+    let Ok(cookie_header) = HeaderValue::from_str(&cookie_val) else {
+        return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    apply_security_headers(
+        Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/")
+            .header(header::SET_COOKIE, cookie_header),
+    )
+    .body(PanelBody::Full(Full::new(Bytes::new())))
+    .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn authenticate_cookie(
+    headers: &http::HeaderMap,
+    shared: &SharedServerState,
+) -> Result<WebSession, Response<PanelBody>> {
+    let now = Instant::now();
+    let mut store = lock_unpoisoned(&shared.sessions);
+    if let Some(cookie_val) = extract_session_cookie(headers)
+        && let Some(session) = store.find_session(&cookie_val)
+    {
+        return Ok(session);
+    }
+    if let Some(rem) = store.rate_limiter.lockout_remaining_secs(now) {
+        return Err(too_many_requests(rem));
+    }
+    if let Some(rem) = store.rate_limiter.record_failure(now) {
+        return Err(too_many_requests(rem));
+    }
+    Err(json_error_response(
+        StatusCode::UNAUTHORIZED,
+        "Authentication required. Open the URL from the SpeedIA desktop app.",
+    ))
+}
+
+fn handle_get_session(shared: &SharedServerState, session: &WebSession) -> Response<PanelBody> {
+    let active_real = shared
+        .app_state
+        .load_profiles_checked()
+        .resolve_active_profile_id();
+    let active_opaque = {
+        let mut reg = lock_unpoisoned(&shared.opaque_ids);
+        reg.register_profile(&active_real)
+    };
+    json_ok_response(&WebSessionResponse {
+        mode: "web",
+        csrf_token: session.csrf_token.expose_secret().to_owned(),
+        app_info: build_app_info(),
+        active_profile_id: Some(active_opaque),
+    })
+}
+
+async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    let shared_for_blocking = Arc::clone(&shared);
+    let scan_res = tokio::task::spawn_blocking(move || {
+        let cancel = AtomicBool::new(false);
+        scan_models_for_state(&shared_for_blocking.app_state, &cancel)
+    })
+    .await;
+
+    let scan = match scan_res {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            tracing::warn!("Web panel model scan error: {err}");
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not scan configured model folders.",
+            );
+        }
+        Err(_) => {
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Model listing task interrupted.",
+            );
+        }
+    };
+
+    let mut reg = lock_unpoisoned(&shared.opaque_ids);
+    let models: Vec<WebModelEntry> = scan
+        .models
+        .into_iter()
+        .map(|entry| {
+            let opaque_id = reg.register_model(Path::new(&entry.path));
+            WebModelEntry {
+                id: opaque_id,
+                name: entry.name,
+                total_size_bytes: entry.total_size_bytes,
+                architecture: entry.architecture,
+                quantization_label: entry.quantization_label,
+                parameter_label: entry.parameter_label,
+                architecture_kind: entry.architecture_kind,
+                max_context_tokens: entry.max_context_tokens,
+                fit_max_context_tokens: entry.fit_max_context_tokens,
+                multipart: entry.multipart,
+                fit_status: entry.fit_status,
+                fits: entry.fits,
+                performance: entry.performance,
+            }
+        })
+        .collect();
+
+    json_ok_response(&WebModelsResponse {
+        models,
+        scanned_at_unix_ms: scan.scanned_at_unix_ms,
+    })
+}
+
+async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    let shared_for_blocking = Arc::clone(&shared);
+    let catalog_res = tokio::task::spawn_blocking(move || {
+        let active_model = shared_for_blocking
+            .app_state
+            .manager
+            .snapshot()
+            .active_model;
+        build_profile_catalog_for_state(
+            &shared_for_blocking.app_state,
+            active_model.as_deref(),
+            None,
+        )
+    })
+    .await;
+
+    let catalog = match catalog_res {
+        Ok(Ok(cat)) => cat,
+        Ok(Err(err)) => {
+            tracing::warn!("Web panel profile catalog error: {err}");
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load profiles.",
+            );
+        }
+        Err(_) => {
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Profile listing task interrupted.",
+            );
+        }
+    };
+
+    let mut reg = lock_unpoisoned(&shared.opaque_ids);
+    let active_profile_id = reg.register_profile(&catalog.active_profile_id);
+    let profiles: Vec<WebProfileEntry> = catalog
+        .profiles
+        .into_iter()
+        .map(|resolved| {
+            let p = resolved.profile;
+            let opaque_id = reg.register_profile(&p.id);
+            let bench = p.bench_result;
+            WebProfileEntry {
+                id: opaque_id,
+                name: p.name,
+                goal: p.goal,
+                builtin: p.builtin,
+                description: p.description,
+                bench_tg_tps: bench.as_ref().map(|b| b.tg_tokens_per_sec),
+                bench_pp_tps: bench.as_ref().map(|b| b.pp_tokens_per_sec),
+                is_estimated: bench.as_ref().is_some_and(|b| b.is_estimated),
+                ctx_size: p.config.ctx_size,
+                threads: p.config.threads,
+                gpu_layers: p.config.gpu_layers,
+                cache_type_k: p.config.cache_type_k,
+            }
+        })
+        .collect();
+
+    json_ok_response(&WebProfilesResponse {
+        active_profile_id,
+        profiles,
+    })
+}
+
+async fn read_bounded_body(
+    req: Request<Incoming>,
+    body_timeout: Duration,
+) -> Result<Bytes, Response<PanelBody>> {
+    // Reject declared Content-Length > MAX_BODY_BYTES before reading a single byte.
+    if let Some(cl_val) = req.headers().get(header::CONTENT_LENGTH) {
+        let Ok(cl_str) = cl_val.to_str() else {
+            return Err(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid Content-Length header.",
+            ));
+        };
+        let Ok(cl_num) = cl_str.trim().parse::<usize>() else {
+            return Err(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid Content-Length header.",
+            ));
+        };
+        if cl_num > MAX_BODY_BYTES {
+            return Err(json_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds 16 KiB limit.",
+            ));
+        }
+    }
+
+    let limited = Limited::new(req.into_body(), MAX_BODY_BYTES);
+    match tokio::time::timeout(body_timeout, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) => Err(json_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body exceeds 16 KiB limit or failed to read.",
+        )),
+        Err(_) => Err(json_error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "Request body read timed out.",
+        )),
+    }
+}
+
+async fn handle_post_engine_start(
+    req: Request<Incoming>,
+    shared: Arc<SharedServerState>,
+) -> Response<PanelBody> {
+    if validate_json_content_type(req.headers()).is_err() {
+        return json_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json.",
+        );
+    }
+
+    let body_bytes = match read_bounded_body(req, shared.body_read_timeout).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let payload: WebStartEngineRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid JSON body; expected opaque model_id and profile_id.",
+            );
+        }
+    };
+
+    if !is_valid_opaque_id(&payload.model_id, 'm') || !is_valid_opaque_id(&payload.profile_id, 'p')
+    {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid opaque model_id or profile_id.",
+        );
+    }
+
+    let (model_path, real_profile_id) = {
+        let reg = lock_unpoisoned(&shared.opaque_ids);
+        let Some(model_path) = reg.lookup_model_path(&payload.model_id) else {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Unknown model_id; refresh the model list first.",
+            );
+        };
+        let Some(real_profile_id) = reg.lookup_profile_real_id(&payload.profile_id) else {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Unknown profile_id; refresh the profile list first.",
+            );
+        };
+        (model_path, real_profile_id)
+    };
+
+    let shared_for_launch = Arc::clone(&shared);
+    let launch_res = tokio::task::spawn_blocking(move || {
+        let settings = shared_for_launch.app_state.load_settings_checked();
+        let options =
+            lifecycle_options_from_settings(&settings, &shared_for_launch.app_state.system_guard);
+        launch_with_profile_for_state(
+            &shared_for_launch.app_state,
+            &real_profile_id,
+            &model_path,
+            None,
+            options,
+        )
+    })
+    .await;
+
+    match launch_res {
+        Ok(Ok(snap)) => {
+            let status_dto = shared.sanitize_status(&snap);
+            json_ok_response(&status_dto)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("Web panel engine start rejected/failed: {err}");
+            // Never leak local file paths or tokens in HTTP error responses.
+            json_error_response(
+                StatusCode::CONFLICT,
+                "Could not start inference engine with the selected model and profile. Check the SpeedIA desktop app for details.",
+            )
+        }
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Engine launch task interrupted.",
+        ),
+    }
+}
+
+async fn handle_post_engine_stop(
+    req: Request<Incoming>,
+    shared: Arc<SharedServerState>,
+) -> Response<PanelBody> {
+    let body_bytes = match read_bounded_body(req, shared.body_read_timeout).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if !body_bytes.is_empty() && body_bytes.as_ref().trim_ascii() != b"{}" {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            "Unexpected request body for engine stop.",
+        );
+    }
+
+    let manager = Arc::clone(&shared.app_state.manager);
+    let stop_res = tokio::task::spawn_blocking(move || manager.stop()).await;
+    match stop_res {
+        Ok(Ok(snap)) => json_ok_response(&shared.sanitize_status(&snap)),
+        Ok(Err(err)) => {
+            tracing::warn!("Web panel engine stop failed: {err}");
+            json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not stop the inference engine.",
+            )
+        }
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Engine stop task interrupted.",
+        ),
+    }
+}
+
+fn handle_sse_events(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    // Atomically reserve an SSE client slot under MAX_SSE_CLIENTS.
+    let reserved = shared
+        .sse_clients
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
+            if curr < MAX_SSE_CLIENTS {
+                Some(curr.saturating_add(1))
+            } else {
+                None
+            }
+        });
+    if reserved.is_err() {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many active event stream clients.",
+        );
+    }
+
+    shared.app_state.telemetry.add_web_client();
+    let guard = SseClientGuard {
+        shared: Arc::clone(&shared),
+    };
+
+    let (tx, rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
+    let mut event_rx = shared.sse_tx.subscribe();
+    let mut gen_rx = shared.generation_tx.subscribe();
+    let initial_status = shared.sanitize_status(&shared.app_state.manager.snapshot());
+
+    tokio::spawn(async move {
+        let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
+        if let Ok(json) = serde_json::to_string(&initial_status)
+            && json.len() <= MAX_SSE_EVENT_BYTES
+        {
+            let frame = format!("event: engine_status\ndata: {json}\n\n");
+            let _ = tx.try_send(Bytes::from(frame));
+        }
+
+        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                changed = gen_rx.changed() => {
+                    let _ = changed;
+                    break;
+                }
+                ev = event_rx.recv() => {
+                    match ev {
+                        Ok(item) => {
+                            if item.json_data.len() <= MAX_SSE_EVENT_BYTES {
+                                let frame = format!("event: {}\ndata: {}\n\n", item.event_name, item.json_data);
+                                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Bytes::from(frame)) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Bytes::from_static(b": keepalive\n\n")) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    apply_security_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header("x-accel-buffering", "no"),
+    )
+    .body(PanelBody::Stream(SseStreamBody { rx, _guard: guard }))
+    .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+}

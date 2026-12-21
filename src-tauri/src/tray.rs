@@ -678,6 +678,7 @@ pub fn setup_tray(
                     state.exiting.store(true, Ordering::SeqCst);
                     tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppEngineState>();
+                        state.web_panel.shutdown();
                         state.telemetry.shutdown();
                         state.tuner.cancel();
                         state

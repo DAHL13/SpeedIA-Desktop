@@ -59,6 +59,8 @@ pub struct TelemetrySnapshot {
     pub sampling_active: bool,
     pub panel_visible: bool,
     pub engine_active: bool,
+    #[serde(default)]
+    pub web_clients: usize,
     pub sample_count: u64,
     pub history: Vec<TelemetrySample>,
     pub latest: Option<TelemetrySample>,
@@ -67,16 +69,20 @@ pub struct TelemetrySnapshot {
 /// Callback invoked whenever a new [`TelemetrySample`] is produced.
 pub type TelemetryListener = Arc<dyn Fn(&TelemetrySample, bool) + Send + Sync>;
 
+/// Callback invoked whenever a new [`TelemetrySample`] is produced for web panel SSE clients.
+pub type WebTelemetryListener = Arc<dyn Fn(&TelemetrySample) + Send + Sync>;
+
 struct SamplerSharedState {
     panel_visible: bool,
     engine_active: bool,
+    web_clients: usize,
     shutdown: bool,
     history: VecDeque<TelemetrySample>,
 }
 
 impl SamplerSharedState {
     fn should_poll(&self) -> bool {
-        !self.shutdown && (self.panel_visible || self.engine_active)
+        !self.shutdown && (self.panel_visible || self.engine_active || self.web_clients > 0)
     }
 }
 
@@ -87,6 +93,7 @@ pub struct TelemetrySampler {
     state: Arc<Mutex<SamplerSharedState>>,
     wake: Arc<Condvar>,
     listener: Arc<Mutex<Option<TelemetryListener>>>,
+    web_listener: Arc<Mutex<Option<WebTelemetryListener>>>,
     sample_count: Arc<AtomicU64>,
     started_shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -116,33 +123,29 @@ impl TelemetrySampler {
         let state = Arc::new(Mutex::new(SamplerSharedState {
             panel_visible: false,
             engine_active: is_engine_status_active(&manager.snapshot().status),
+            web_clients: 0,
             shutdown: false,
             history: VecDeque::with_capacity(TELEMETRY_HISTORY_CAPACITY),
         }));
         let wake = Arc::new(Condvar::new());
         let listener: Arc<Mutex<Option<TelemetryListener>>> = Arc::new(Mutex::new(None));
+        let web_listener: Arc<Mutex<Option<WebTelemetryListener>>> = Arc::new(Mutex::new(None));
         let sample_count = Arc::new(AtomicU64::new(0));
 
-        let worker_manager = Arc::clone(&manager);
-        let worker_platform = Arc::clone(&platform);
-        let worker_state = Arc::clone(&state);
-        let worker_wake = Arc::clone(&wake);
-        let worker_listener = Arc::clone(&listener);
-        let worker_count = Arc::clone(&sample_count);
+        let worker_ctx = TelemetryWorkerCtx {
+            manager: Arc::clone(&manager),
+            platform: Arc::clone(&platform),
+            state: Arc::clone(&state),
+            wake: Arc::clone(&wake),
+            listener: Arc::clone(&listener),
+            web_listener: Arc::clone(&web_listener),
+            sample_count: Arc::clone(&sample_count),
+            interval,
+        };
 
         let handle = std::thread::Builder::new()
             .name("speedia-telemetry".to_owned())
-            .spawn(move || {
-                telemetry_worker_loop(
-                    worker_manager,
-                    worker_platform,
-                    worker_state,
-                    worker_wake,
-                    worker_listener,
-                    worker_count,
-                    interval,
-                );
-            })
+            .spawn(move || telemetry_worker_loop(worker_ctx))
             .ok();
 
         Self {
@@ -151,6 +154,7 @@ impl TelemetrySampler {
             state,
             wake,
             listener,
+            web_listener,
             sample_count,
             started_shutdown: AtomicBool::new(false),
             worker: Mutex::new(handle),
@@ -164,6 +168,13 @@ impl TelemetrySampler {
         }
     }
 
+    /// Registers a listener invoked on each new telemetry sample while authenticated web SSE clients are connected.
+    pub fn set_web_listener(&self, listener: WebTelemetryListener) {
+        if let Ok(mut guard) = self.web_listener.lock() {
+            *guard = Some(listener);
+        }
+    }
+
     /// Updates whether the UI Telemetry panel is currently visible (and document is not hidden).
     pub fn set_panel_visible(&self, visible: bool) -> TelemetrySnapshot {
         if let Ok(mut guard) = self.state.lock() {
@@ -171,6 +182,33 @@ impl TelemetrySampler {
             self.wake.notify_all();
         }
         self.snapshot()
+    }
+
+    /// Increments the active authenticated web-panel SSE client count, waking telemetry sampling if needed.
+    pub fn add_web_client(&self) -> usize {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.web_clients = guard.web_clients.saturating_add(1);
+            let count = guard.web_clients;
+            self.wake.notify_all();
+            return count;
+        }
+        0
+    }
+
+    /// Decrements the active authenticated web-panel SSE client count, allowing idle zero-polling when 0.
+    pub fn remove_web_client(&self) -> usize {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.web_clients = guard.web_clients.saturating_sub(1);
+            let count = guard.web_clients;
+            self.wake.notify_all();
+            return count;
+        }
+        0
+    }
+
+    /// Returns the number of currently connected web-panel SSE clients.
+    pub fn web_client_count(&self) -> usize {
+        self.state.lock().map(|g| g.web_clients).unwrap_or(0)
     }
 
     /// Updates whether the inference engine is currently active (`Starting`, `Running`, `Unhealthy`).
@@ -198,6 +236,7 @@ impl TelemetrySampler {
                 sampling_active: false,
                 panel_visible: false,
                 engine_active: false,
+                web_clients: 0,
                 sample_count: self.sample_count.load(Ordering::Relaxed),
                 history: Vec::new(),
                 latest: None,
@@ -209,6 +248,7 @@ impl TelemetrySampler {
             sampling_active: guard.should_poll(),
             panel_visible: guard.panel_visible,
             engine_active: guard.engine_active,
+            web_clients: guard.web_clients,
             sample_count: self.sample_count.load(Ordering::Relaxed),
             history,
             latest,
@@ -244,6 +284,7 @@ impl TelemetrySampler {
             guard.shutdown = true;
             guard.panel_visible = false;
             guard.engine_active = false;
+            guard.web_clients = 0;
             self.wake.notify_all();
         }
         if let Ok(mut worker_guard) = self.worker.lock()
@@ -288,27 +329,40 @@ fn build_loopback_metrics_client() -> Option<Client> {
         .ok()
 }
 
-fn telemetry_worker_loop(
+struct TelemetryWorkerCtx {
     manager: Arc<EngineManager>,
     platform: Arc<dyn Platform>,
     state: Arc<Mutex<SamplerSharedState>>,
     wake: Arc<Condvar>,
     listener: Arc<Mutex<Option<TelemetryListener>>>,
+    web_listener: Arc<Mutex<Option<WebTelemetryListener>>>,
     sample_count: Arc<AtomicU64>,
     interval: Duration,
-) {
+}
+
+fn telemetry_worker_loop(ctx: TelemetryWorkerCtx) {
+    let TelemetryWorkerCtx {
+        manager,
+        platform,
+        state,
+        wake,
+        listener,
+        web_listener,
+        sample_count,
+        interval,
+    } = ctx;
     let mut sys: Option<System> = None;
     let mut http: Option<Client> = None;
     let mut prev_metrics: Option<(Option<u32>, LlamaServerMetrics)> = None;
 
     loop {
-        let panel_visible = {
+        let (panel_visible, had_web_clients) = {
             let Ok(mut guard) = state.lock() else {
                 return;
             };
             while !guard.shutdown && !guard.should_poll() {
                 // Idle: zero polling — park indefinitely until woken by panel visibility,
-                // engine start, or shutdown.
+                // engine start, web SSE client, or shutdown.
                 prev_metrics = None;
                 guard = match wake.wait(guard) {
                     Ok(g) => g,
@@ -318,7 +372,7 @@ fn telemetry_worker_loop(
             if guard.shutdown {
                 return;
             }
-            guard.panel_visible
+            (guard.panel_visible, guard.web_clients > 0)
         };
 
         if sys.is_none() {
@@ -337,7 +391,7 @@ fn telemetry_worker_loop(
         );
         sample_count.fetch_add(1, Ordering::Relaxed);
 
-        let current_panel_visible = {
+        let (current_panel_visible, current_web_clients) = {
             let Ok(mut guard) = state.lock() else {
                 return;
             };
@@ -350,12 +404,18 @@ fn telemetry_worker_loop(
             guard.history.push_back(sample.clone());
             // Keep engine_active synchronized with actual runtime status so idle stop is guaranteed.
             guard.engine_active = is_engine_status_active(&sample.engine_status);
-            guard.panel_visible
+            (guard.panel_visible, guard.web_clients > 0)
         };
 
         let cb = listener.lock().ok().and_then(|g| g.as_ref().cloned());
         if let Some(cb) = cb {
             cb(&sample, panel_visible || current_panel_visible);
+        }
+        if had_web_clients || current_web_clients {
+            let wcb = web_listener.lock().ok().and_then(|g| g.as_ref().cloned());
+            if let Some(wcb) = wcb {
+                wcb(&sample);
+            }
         }
 
         let Ok(guard) = state.lock() else {
@@ -707,6 +767,60 @@ mod tests {
             platform.hardware_telemetry_call_count(),
             platform_calls_after_close
         );
+
+        sampler.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sampler_polls_while_web_sse_client_connected_and_returns_to_zero_polling_on_disconnect() {
+        let root = std::env::temp_dir().join(format!(
+            "speedia_telemetry_web_client_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        let platform = Arc::new(MockPlatform::windows_with_high_performance());
+        let guard = Arc::new(speedia_platform::SystemGuard::new(
+            paths.restore_journal_path(),
+            platform.clone(),
+            true,
+        ));
+        let manager = Arc::new(EngineManager::with_system_guard(paths, guard));
+        let sampler =
+            TelemetrySampler::with_interval(manager, platform.clone(), Duration::from_millis(25));
+
+        let web_events = Arc::new(AtomicUsize::new(0));
+        let web_events_clone = Arc::clone(&web_events);
+        sampler.set_web_listener(Arc::new(move |_sample| {
+            web_events_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Zero polling with no desktop panel, stopped engine, and 0 web clients.
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(sampler.sample_count(), 0);
+        assert_eq!(web_events.load(Ordering::SeqCst), 0);
+        assert_eq!(sampler.web_client_count(), 0);
+
+        // First web SSE client connects -> wakes polling and triggers web_listener.
+        assert_eq!(sampler.add_web_client(), 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while web_events.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(web_events.load(Ordering::SeqCst) >= 1);
+        assert!(sampler.snapshot().sampling_active);
+        assert_eq!(sampler.snapshot().web_clients, 1);
+
+        // Last web SSE client disconnects -> returns to zero polling.
+        assert_eq!(sampler.remove_web_client(), 0);
+        std::thread::sleep(Duration::from_millis(120));
+        let count_after = sampler.sample_count();
+        let web_after = web_events.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(sampler.sample_count(), count_after);
+        assert_eq!(web_events.load(Ordering::SeqCst), web_after);
+        assert!(!sampler.snapshot().sampling_active);
 
         sampler.shutdown();
         let _ = std::fs::remove_dir_all(&root);

@@ -1,6 +1,7 @@
 //! Tauri desktop application entry point and IPC commands for SpeedIA.
 
 pub mod tray;
+pub mod web_panel;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +61,8 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::tray::{TrayController, TrayLanguage, TrayProfileEntry, TrayTelemetrySummary};
+use crate::web_panel::WebPanelController;
+use crate::web_panel::dto::WebPanelStatusSnapshot;
 
 #[derive(Clone)]
 struct CachedBenchProbe {
@@ -77,6 +80,7 @@ pub struct AppEngineState {
     pub system_guard: Arc<SystemGuard>,
     pub manager: Arc<EngineManager>,
     pub telemetry: Arc<TelemetrySampler>,
+    pub web_panel: Arc<WebPanelController>,
     pub exiting: Arc<AtomicBool>,
     pub tray: Arc<Mutex<Option<TrayController>>>,
     pub ui_language: Arc<Mutex<TrayLanguage>>,
@@ -160,12 +164,15 @@ impl AppEngineState {
             Arc::clone(&manager),
             Arc::clone(&platform),
         ));
+        let web_panel = Arc::new(WebPanelController::new());
+        web_panel.set_initial_preferences(settings.web_panel_enabled, settings.web_panel_port);
         Self {
             paths,
             platform,
             system_guard,
             manager,
             telemetry,
+            web_panel,
             exiting: Arc::new(AtomicBool::new(false)),
             tray: Arc::new(Mutex::new(None)),
             ui_language: Arc::new(Mutex::new(TrayLanguage::En)),
@@ -211,7 +218,7 @@ impl AppEngineState {
         }
     }
 
-    fn load_settings_checked(&self) -> EngineSettings {
+    pub(crate) fn load_settings_checked(&self) -> EngineSettings {
         if let Some(mem) = lock_unpoisoned(&self.in_memory_settings).clone() {
             return mem;
         }
@@ -253,7 +260,7 @@ impl AppEngineState {
         }
     }
 
-    fn load_profiles_checked(&self) -> ProfileStore {
+    pub(crate) fn load_profiles_checked(&self) -> ProfileStore {
         if let Some(mem) = lock_unpoisoned(&self.in_memory_profiles).clone() {
             return mem;
         }
@@ -1137,7 +1144,7 @@ fn resolve_profile_launch_config(
     Ok(custom.config_for_model(&model_path.to_string_lossy()))
 }
 
-fn lifecycle_options_from_settings(
+pub(crate) fn lifecycle_options_from_settings(
     settings: &EngineSettings,
     guard: &SystemGuard,
 ) -> LifecycleOptions {
@@ -1210,6 +1217,9 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
         );
     }
 
+    state
+        .web_panel
+        .broadcast_profile_changed(&canonical, restarted);
     let _ = app_handle.emit(
         "profiles://active-changed",
         ProfileChangedEvent {
@@ -1875,6 +1885,9 @@ async fn set_active_profile(
             restarted = true;
         }
 
+        temp_state
+            .web_panel
+            .broadcast_profile_changed(&canonical, restarted);
         let _ = app_handle.emit(
             "profiles://active-changed",
             ProfileChangedEvent {
@@ -2069,6 +2082,80 @@ async fn import_profile_json(
     .map_err(|err| format!("Failed to import profile: {err}"))?
 }
 
+/// Core profile-launch helper shared by desktop IPC and the local web panel (`POST /api/engine/start`).
+pub(crate) fn launch_with_profile_for_state(
+    state: &AppEngineState,
+    profile_id: &str,
+    model_path: &Path,
+    config_override: Option<EngineConfig>,
+    options: LifecycleOptions,
+) -> Result<EngineRuntimeSnapshot, String> {
+    validate_ipc_profile_id(profile_id)?;
+    let bin = resolve_active_server_binary(&state.paths, None).map_err(|e| e.to_string())?;
+    if model_path.as_os_str().is_empty() {
+        return Err("Please select a .gguf model file before launching.".to_owned());
+    }
+    validate_ipc_local_path(model_path, "model_path")?;
+
+    let (store, canonical) = {
+        let _guard = lock_unpoisoned(&state.profiles_io_lock);
+        let mut store = state.load_profiles_checked();
+        let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
+            builtin_id_for_goal(goal).to_owned()
+        } else {
+            profile_id.to_owned()
+        };
+        store.active_profile_id = canonical.clone();
+        if let Err(err) = state.save_profiles_checked(&store) {
+            tracing::warn!("Failed to persist active profile before launch: {err}");
+        }
+        (store, canonical)
+    };
+
+    let has_override = config_override.is_some();
+    let config = match config_override {
+        Some(mut cfg) => {
+            cfg.model_path = model_path.to_string_lossy().into_owned();
+            cfg
+        }
+        None => resolve_profile_launch_config(state, &canonical, model_path, &bin)?,
+    };
+
+    let mut priority_override = None;
+    if !has_override
+        && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
+        && let Ok(model_info) = read_model_info(model_path)
+    {
+        let probed = state.manager.probe_cached(&bin).ok();
+        let cache_identity = state.resolve_bench_cache_identity(Some(&bin), probed.as_ref());
+        let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(&bin));
+        if let Some(report) = find_cached_tuner_report(state, &hw, &model_info, &cache_identity)
+            && let Some(light) = report
+                .profiles
+                .iter()
+                .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
+            && light.recommended_priority == ProcessPriority::Normal
+        {
+            priority_override = Some(ProcessPriority::Normal);
+        }
+    }
+
+    let snap = start_engine_blocking(state, config, options, priority_override)?;
+
+    sync_tray_from_state(state, &store);
+    state.web_panel.broadcast_profile_changed(&canonical, false);
+    if let Some(handle) = lock_unpoisoned(&state.app_handle).as_ref() {
+        let _ = handle.emit(
+            "profiles://active-changed",
+            ProfileChangedEvent {
+                active_profile_id: canonical,
+                restarted: false,
+            },
+        );
+    }
+    Ok(snap)
+}
+
 #[tauri::command]
 async fn launch_with_profile(
     app_handle: tauri::AppHandle,
@@ -2079,77 +2166,11 @@ async fn launch_with_profile(
     options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
+    let _ = &app_handle;
 
     tauri::async_runtime::spawn_blocking(move || {
-        validate_ipc_profile_id(&profile_id)?;
-        let bin =
-            resolve_active_server_binary(&temp_state.paths, None).map_err(|e| e.to_string())?;
         let model = PathBuf::from(model_path.trim());
-        if model.as_os_str().is_empty() {
-            return Err("Please select a .gguf model file before launching.".to_owned());
-        }
-        validate_ipc_local_path(&model, "model_path")?;
-
-        let (store, canonical) = {
-            let _guard = lock_unpoisoned(&temp_state.profiles_io_lock);
-            let mut store = temp_state.load_profiles_checked();
-            let canonical = if let Some(goal) = builtin_goal_for_id(&profile_id) {
-                builtin_id_for_goal(goal).to_owned()
-            } else {
-                profile_id.clone()
-            };
-            store.active_profile_id = canonical.clone();
-            if let Err(err) = temp_state.save_profiles_checked(&store) {
-                tracing::warn!("Failed to persist active profile before launch: {err}");
-            }
-            (store, canonical)
-        };
-
-        let has_override = config_override.is_some();
-        let config = match config_override {
-            Some(mut cfg) => {
-                cfg.model_path = model.to_string_lossy().into_owned();
-                cfg
-            }
-            None => resolve_profile_launch_config(&temp_state, &canonical, &model, &bin)?,
-        };
-
-        let mut priority_override = None;
-        if !has_override
-            && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
-            && let Ok(model_info) = read_model_info(&model)
-        {
-            let probed = temp_state.manager.probe_cached(&bin).ok();
-            let cache_identity =
-                temp_state.resolve_bench_cache_identity(Some(&bin), probed.as_ref());
-            let hw = collect_hardware_for_platform(
-                temp_state.platform.as_ref(),
-                &temp_state.paths,
-                Some(&bin),
-            );
-            if let Some(report) =
-                find_cached_tuner_report(&temp_state, &hw, &model_info, &cache_identity)
-                && let Some(light) = report
-                    .profiles
-                    .iter()
-                    .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
-                && light.recommended_priority == ProcessPriority::Normal
-            {
-                priority_override = Some(ProcessPriority::Normal);
-            }
-        }
-
-        let snap = start_engine_blocking(&temp_state, config, options, priority_override)?;
-
-        sync_tray_from_state(&temp_state, &store);
-        let _ = app_handle.emit(
-            "profiles://active-changed",
-            ProfileChangedEvent {
-                active_profile_id: canonical,
-                restarted: false,
-            },
-        );
-        Ok(snap)
+        launch_with_profile_for_state(&temp_state, &profile_id, &model, config_override, options)
     })
     .await
     .map_err(|err| format!("Failed to launch with profile: {err}"))?
@@ -2907,6 +2928,83 @@ fn get_telemetry_snapshot(state: tauri::State<'_, AppEngineState>) -> TelemetryS
     state.telemetry.snapshot()
 }
 
+/// Persists web panel enablement and optional fixed port (NEVER the secret token) and starts/stops the server.
+pub fn configure_web_panel_for_state(
+    state: &AppEngineState,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<WebPanelStatusSnapshot, String> {
+    if port == Some(0) {
+        return Err(
+            "Web panel port must be between 1 and 65535 (or empty for automatic port).".to_owned(),
+        );
+    }
+
+    let snap = if enabled {
+        state.web_panel.start(state.clone(), port)?
+    } else {
+        state.web_panel.stop()
+    };
+
+    {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.web_panel_enabled = enabled;
+        settings.web_panel_port = port;
+        state.save_settings_checked(&settings)?;
+    }
+
+    Ok(snap)
+}
+
+#[tauri::command]
+fn get_web_panel_status(state: tauri::State<'_, AppEngineState>) -> WebPanelStatusSnapshot {
+    state.web_panel.snapshot()
+}
+
+#[tauri::command]
+async fn configure_web_panel(
+    state: tauri::State<'_, AppEngineState>,
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<WebPanelStatusSnapshot, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        configure_web_panel_for_state(&temp_state, enabled, port)
+    })
+    .await
+    .map_err(|err| format!("Web panel configuration task failed: {err}"))?
+}
+
+#[tauri::command]
+fn rotate_web_panel_token(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<WebPanelStatusSnapshot, String> {
+    state.web_panel.rotate_token()
+}
+
+#[tauri::command]
+fn get_onboarding_completed(state: tauri::State<'_, AppEngineState>) -> bool {
+    state.load_settings_checked().onboarding_completed
+}
+
+#[tauri::command]
+async fn set_onboarding_completed(
+    state: tauri::State<'_, AppEngineState>,
+    completed: bool,
+) -> Result<bool, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
+        let mut settings = temp_state.load_settings_checked();
+        settings.onboarding_completed = completed;
+        temp_state.save_settings_checked(&settings)?;
+        Ok(completed)
+    })
+    .await
+    .map_err(|err| format!("Failed to update onboarding status: {err}"))?
+}
+
 fn show_fatal_startup_error(title: &str, message: &str) {
     tracing::error!("{title}: {message}");
     eprintln!("{title}: {message}");
@@ -3047,6 +3145,7 @@ pub fn run() {
             let guard_for_status = Arc::clone(&state.system_guard);
             let manager_for_status = Arc::clone(&state.manager);
             let telemetry_for_status = Arc::clone(&state.telemetry);
+            let web_panel_for_status = Arc::clone(&state.web_panel);
             let exiting_for_status = Arc::clone(&state.exiting);
             let tray_for_status = Arc::clone(&state.tray);
 
@@ -3055,6 +3154,7 @@ pub fn run() {
                     return;
                 }
                 telemetry_for_status.set_engine_active(is_engine_status_active(&snapshot.status));
+                web_panel_for_status.broadcast_engine_status(snapshot);
                 let _ = status_handle.emit("engine://status", snapshot);
                 let _ = status_handle.emit("system://safety-updated", guard_for_status.snapshot());
 
@@ -3072,6 +3172,14 @@ pub fn run() {
                             tray.sync(&mgr.snapshot().status, modified_plan.as_deref());
                         }
                     });
+                }
+            }));
+
+            let web_panel_for_telemetry = Arc::clone(&state.web_panel);
+            let exiting_for_web_telemetry = Arc::clone(&state.exiting);
+            state.telemetry.set_web_listener(Arc::new(move |sample| {
+                if !exiting_for_web_telemetry.load(Ordering::SeqCst) {
+                    web_panel_for_telemetry.broadcast_telemetry(sample);
                 }
             }));
 
@@ -3118,9 +3226,20 @@ pub fn run() {
                 }));
 
             let log_handle = app.handle().clone();
+            let web_panel_for_logs = Arc::clone(&state.web_panel);
             state.manager.set_log_listener(Arc::new(move |entry| {
+                web_panel_for_logs.broadcast_log(entry);
                 let _ = log_handle.emit("engine://log", entry);
             }));
+
+            let startup_settings = state.load_settings_checked();
+            if startup_settings.web_panel_enabled
+                && let Err(err) = state
+                    .web_panel
+                    .start(state.inner().clone(), startup_settings.web_panel_port)
+            {
+                tracing::warn!("Could not start local web panel on startup: {err}");
+            }
 
             Ok(())
         })
@@ -3193,7 +3312,12 @@ pub fn run() {
             scan_models,
             list_models,
             set_telemetry_panel_visible,
-            get_telemetry_snapshot
+            get_telemetry_snapshot,
+            get_web_panel_status,
+            configure_web_panel,
+            rotate_web_panel_token,
+            get_onboarding_completed,
+            set_onboarding_completed
         ])
         .build(tauri::generate_context!());
 
@@ -3212,6 +3336,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let state = app_handle.state::<AppEngineState>();
             state.exiting.store(true, Ordering::SeqCst);
+            state.web_panel.shutdown();
             state.telemetry.shutdown();
             state.tuner.cancel();
             state.tuner.join_with_timeout(Duration::from_secs(3));

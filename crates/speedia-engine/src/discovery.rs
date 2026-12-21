@@ -112,6 +112,15 @@ pub struct EngineSettings {
     pub last_model_path: Option<PathBuf>,
     #[serde(default)]
     pub model_folders: Vec<PathBuf>,
+    /// Whether the optional loopback-only local web panel is enabled (Decision D29: disabled by default).
+    #[serde(default)]
+    pub web_panel_enabled: bool,
+    /// Optional fixed port for the local web panel (`None` = OS-assigned random loopback port; `Some(0)` is rejected).
+    #[serde(default)]
+    pub web_panel_port: Option<u16>,
+    /// Whether the first-run onboarding wizard has been completed or skipped by the user.
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for EngineSettings {
@@ -131,6 +140,9 @@ impl Default for EngineSettings {
             system_dry_run: false,
             last_model_path: None,
             model_folders: Vec::new(),
+            web_panel_enabled: false,
+            web_panel_port: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -183,6 +195,12 @@ impl EngineSettings {
                 )));
             }
             validate_local_path(folder)?;
+        }
+        if self.web_panel_port == Some(0) {
+            return Err(EngineError::InvalidConfig(
+                "web_panel_port must be greater than 0 when specified (use null for automatic port)"
+                    .to_owned(),
+            ));
         }
         Ok(())
     }
@@ -902,5 +920,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn web_panel_settings_default_disabled_and_reject_zero_fixed_port() {
+        let defaults = EngineSettings::default();
+        assert!(!defaults.web_panel_enabled);
+        assert_eq!(defaults.web_panel_port, None);
+        assert!(!defaults.onboarding_completed);
+        assert!(defaults.validate().is_ok());
+
+        let with_port = EngineSettings {
+            web_panel_enabled: true,
+            web_panel_port: Some(18443),
+            onboarding_completed: true,
+            ..EngineSettings::default()
+        };
+        assert!(with_port.validate().is_ok());
+
+        let bad_port = EngineSettings {
+            web_panel_port: Some(0),
+            ..EngineSettings::default()
+        };
+        assert!(bad_port.validate().is_err());
+
+        // Legacy engine.json without Stage 7 fields deserializes safely with defaults.
+        let legacy_json = r#"{
+            "schema": "speedia.engine_settings.v1",
+            "custom_binary_path": null,
+            "selected_engine_id": null,
+            "host": "127.0.0.1",
+            "port": 8080,
+            "idle_timeout_secs": null,
+            "auto_restart": false,
+            "max_restart_attempts": 2
+        }"#;
+        let parsed: EngineSettings =
+            serde_json::from_str(legacy_json).expect("legacy engine.json must deserialize");
+        assert!(!parsed.web_panel_enabled);
+        assert_eq!(parsed.web_panel_port, None);
+        assert!(!parsed.onboarding_completed);
     }
 }

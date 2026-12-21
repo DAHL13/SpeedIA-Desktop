@@ -1,0 +1,877 @@
+//! Real HTTP client security, abuse, and functional integration tests for the local web panel
+//! (Stage 7, Decisions D21–D29, Section 3.5).
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use speedia_app_lib::web_panel::security::{SecretToken, WEB_PANEL_CSP};
+use speedia_app_lib::web_panel::server::WebPanelConfig;
+use speedia_app_lib::{AppEngineState, add_model_folder_for_state, configure_web_panel_for_state};
+use speedia_engine::{EngineSettings, EngineStatus, SpeediaPaths, save_settings, server_exe_name};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn make_test_state(name: &str) -> (PathBuf, AppEngineState) {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "speedia_web_panel_{name}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+    let platform = Arc::new(speedia_platform::MockPlatform::windows_with_high_performance());
+    let state = AppEngineState::with_platform(paths, platform);
+    (root, state)
+}
+
+#[derive(Debug)]
+struct RawHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl RawHttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn has_any_cors_header(&self) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, _)| k.to_ascii_lowercase().starts_with("access-control-"))
+    }
+}
+
+fn send_raw_http(port: u16, raw_request: &str) -> std::io::Result<RawHttpResponse> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(raw_request.as_bytes())?;
+    stream.flush()?;
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, text.clone()))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    Ok(RawHttpResponse {
+        status,
+        headers,
+        body: body.to_owned(),
+    })
+}
+
+fn extract_token_from_url(url: &str) -> String {
+    url.split("?t=")
+        .nth(1)
+        .expect("url must contain ?t=")
+        .to_owned()
+}
+
+fn login_and_get_session(port: u16, token: &str) -> (String, String) {
+    let handshake = send_raw_http(
+        port,
+        &format!("GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("handshake request");
+    assert_eq!(
+        handshake.status, 302,
+        "expected 302 redirect: {handshake:?}"
+    );
+    assert_eq!(handshake.header("location"), Some("/"));
+    assert_eq!(handshake.header("cache-control"), Some("no-store"));
+    assert!(!handshake.has_any_cors_header());
+    let set_cookie = handshake
+        .header("set-cookie")
+        .expect("Set-Cookie header must be present");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/"));
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
+
+    let sess_resp = send_raw_http(
+        port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("session request");
+    assert_eq!(sess_resp.status, 200, "session failed: {sess_resp:?}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&sess_resp.body).expect("parse session json");
+    assert_eq!(parsed["mode"], "web");
+    let csrf = parsed["csrf_token"]
+        .as_str()
+        .expect("csrf_token")
+        .to_owned();
+    assert_eq!(csrf.len(), 64);
+    (cookie_pair, csrf)
+}
+
+#[test]
+fn refuses_non_loopback_bind_hosts_and_never_persists_or_logs_token() {
+    let (root, state) = make_test_state("bind_and_secret");
+    // Disabled by default (Decision D29).
+    let initial = state.web_panel.snapshot();
+    assert!(!initial.enabled);
+    assert!(!initial.running);
+    assert!(initial.url_with_token.is_none());
+
+    // Any bind host other than exact 127.0.0.1 is rejected (Decision D24).
+    for bad_host in [
+        "0.0.0.0",
+        "localhost",
+        "::1",
+        "[::1]",
+        "127.0.0.2",
+        "",
+        "127.0.0.1 ",
+    ] {
+        let cfg = WebPanelConfig {
+            bind_host: bad_host.to_owned(),
+            ..WebPanelConfig::default()
+        };
+        let err = state
+            .web_panel
+            .start_with_config(state.clone(), cfg)
+            .expect_err(&format!("must refuse bind host '{bad_host}'"));
+        assert!(err.contains("127.0.0.1"), "unexpected error: {err}");
+    }
+
+    // Enable via configuration helper -> persists enabled/port ONLY, never token.
+    let active = configure_web_panel_for_state(&state, true, None).expect("start web panel");
+    assert!(active.running);
+    let url = active.url_with_token.as_deref().expect("url with token");
+    let token = extract_token_from_url(url);
+    assert_eq!(token.len(), 64);
+
+    // Debug output of snapshot and SecretToken must redact the secret.
+    let debug_snap = format!("{active:?}");
+    assert!(!debug_snap.contains(&token), "Debug leaked token!");
+    let sec = SecretToken::generate().expect("gen secret");
+    let raw_sec = sec.expose_secret().to_owned();
+    assert_eq!(format!("{sec:?}"), "[REDACTED]");
+    assert_eq!(format!("{sec}"), "[REDACTED]");
+    assert!(!format!("{sec:?}").contains(&raw_sec));
+
+    // engine.json on disk must persist enabled=true, port=null, and NEVER the token.
+    let settings_raw =
+        std::fs::read_to_string(state.paths.engine_settings_path()).expect("read engine.json");
+    assert!(settings_raw.contains("\"web_panel_enabled\": true"));
+    assert!(
+        !settings_raw.contains(&token),
+        "token must NEVER be persisted to engine.json"
+    );
+
+    // Stopping stops the server and frees the port.
+    let port = active.active_port.expect("active port");
+    let stopped = configure_web_panel_for_state(&state, false, None).expect("stop web panel");
+    assert!(!stopped.running);
+    assert!(!stopped.enabled);
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "port {port} must be closed after disabling web panel"
+    );
+
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auth_cookie_rotation_and_rate_limit_lockout_are_enforced() {
+    let (root, state) = make_test_state("auth_and_rotation");
+    let cfg = WebPanelConfig {
+        auth_max_failures: 5,
+        auth_window: Duration::from_secs(60),
+        auth_lockout: Duration::from_secs(60),
+        ..WebPanelConfig::default()
+    };
+    let snap = state
+        .web_panel
+        .start_with_config(state.clone(), cfg)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token1 = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+
+    // Missing cookie and invalid cookie on API routes return 401 without leaking token.
+    let no_cookie = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("no cookie");
+    assert_eq!(no_cookie.status, 401);
+    assert!(!no_cookie.body.contains(&token1));
+
+    let bad_cookie = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=deadbeef\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("bad cookie");
+    assert_eq!(bad_cookie.status, 401);
+    assert!(!bad_cookie.body.contains(&token1));
+
+    // Valid handshake establishes session cookie and allows GET / + GET /api/status.
+    let (cookie1, _csrf1) = login_and_get_session(port, &token1);
+    let ok_index = send_raw_http(
+        port,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get /");
+    assert_eq!(ok_index.status, 200);
+    assert_eq!(
+        ok_index.header("content-security-policy"),
+        Some(WEB_PANEL_CSP)
+    );
+    assert_eq!(ok_index.header("cache-control"), Some("no-store"));
+    assert_eq!(ok_index.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(ok_index.header("x-frame-options"), Some("DENY"));
+    assert!(!ok_index.has_any_cors_header());
+
+    // Rotating the token invalidates old session cookie AND old access token immediately.
+    let rotated = state.web_panel.rotate_token().expect("rotate token");
+    let token2 = extract_token_from_url(rotated.url_with_token.as_deref().expect("url2"));
+    assert_ne!(token1, token2);
+
+    let after_rot_cookie = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("old cookie after rotation");
+    assert_eq!(after_rot_cookie.status, 401);
+
+    let after_rot_token = send_raw_http(
+        port,
+        &format!(
+            "GET /?t={token1} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("old token after rotation");
+    assert_eq!(after_rot_token.status, 401);
+
+    // 5th failure within 1 minute triggers 429 lockout blocking even the valid token.
+    // (We already had 4 failures above: no_cookie, bad_cookie, after_rot_cookie, after_rot_token.)
+    let fifth_fail = send_raw_http(
+        port,
+        &format!(
+            "GET /?t=invalid0000 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("fifth failure triggers lockout");
+    assert_eq!(fifth_fail.status, 429);
+    assert!(fifth_fail.header("retry-after").is_some());
+
+    let locked_valid = send_raw_http(
+        port,
+        &format!(
+            "GET /?t={token2} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("valid token blocked during lockout");
+    assert_eq!(locked_valid.status, 429);
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dns_rebinding_csrf_origin_closed_routes_methods_and_path_traversal_are_rejected() {
+    let (root, state) = make_test_state("csrf_and_routes");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    // 1. DNS rebinding: any Host != 127.0.0.1:<port> returns 403 immediately.
+    for bad_host in [
+        format!("evil.example:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        "127.0.0.1".to_owned(),
+        "127.0.0.1:1".to_owned(),
+    ] {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {bad_host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("bad host request");
+        assert_eq!(
+            resp.status, 403,
+            "Host '{bad_host}' must be rejected with 403"
+        );
+        assert!(!resp.has_any_cors_header());
+    }
+
+    // 2. CSRF protections on POST: missing/bad Origin, missing/bad X-SpeedIA-CSRF, cross-site Sec-Fetch-Site.
+    let csrf_cases: &[(&str, &str)] = &[
+        (
+            "missing Origin",
+            &format!(
+                "X-SpeedIA-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+        (
+            "foreign Origin",
+            &format!(
+                "Origin: http://evil.example\r\nX-SpeedIA-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+        (
+            "localhost Origin",
+            &format!(
+                "Origin: http://localhost:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+        (
+            "missing CSRF header",
+            &format!(
+                "Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+        (
+            "wrong CSRF header",
+            &format!(
+                "Origin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: 0000000000000000000000000000000000000000000000000000000000000000\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+        (
+            "cross-site Sec-Fetch-Site",
+            &format!(
+                "Origin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            ),
+        ),
+    ];
+    for (label, extra_headers) in csrf_cases {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{extra_headers}Connection: close\r\n\r\n{{}}"
+            ),
+        )
+        .expect("csrf test request");
+        assert_eq!(
+            resp.status, 403,
+            "CSRF case '{label}' must return 403: {resp:?}"
+        );
+        assert!(!resp.has_any_cors_header());
+    }
+
+    // 3. Disallowed D22 routes return 404 (even with valid cookie + CSRF).
+    for (method, path) in [
+        ("POST", "/api/download"),
+        ("POST", "/api/engine/download"),
+        ("POST", "/api/engine/accept"),
+        ("POST", "/api/folders/add"),
+        ("POST", "/api/profiles/export"),
+        ("POST", "/api/profiles/import"),
+        ("POST", "/api/profiles/save"),
+        ("POST", "/api/profiles/delete"),
+        ("POST", "/api/safety/update"),
+        ("POST", "/api/tuner/start"),
+        ("POST", "/api/tuner/cancel"),
+        ("POST", "/api/cache/clear"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/hardware/raw"),
+    ] {
+        let extra = if method == "POST" {
+            format!(
+                "Origin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            )
+        } else {
+            String::new()
+        };
+        let body = if method == "POST" { "{}" } else { "" };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{extra}Connection: close\r\n\r\n{body}"
+            ),
+        )
+        .expect("disallowed route request");
+        assert_eq!(resp.status, 404, "{method} {path} must return 404");
+    }
+
+    // 4. Disallowed HTTP methods on valid routes return 405 (and NO CORS headers).
+    for (method, path) in [
+        ("POST", "/api/status"),
+        ("DELETE", "/api/models"),
+        ("PUT", "/api/profiles"),
+        ("OPTIONS", "/api/status"),
+        ("GET", "/api/engine/start"),
+        ("GET", "/api/engine/stop"),
+    ] {
+        let extra = if method != "GET" {
+            format!(
+                "Origin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n"
+            )
+        } else {
+            String::new()
+        };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+        .expect("wrong method request");
+        assert_eq!(
+            resp.status, 405,
+            "{method} {path} must return 405: {resp:?}"
+        );
+        assert!(!resp.has_any_cors_header());
+    }
+
+    // 5. Passing file paths or unknown fields to POST /api/engine/start is rejected with 400.
+    for bad_json in [
+        r#"{"model_id":"C:\\models\\demo.gguf","profile_id":"builtin:fast"}"#,
+        r#"{"model_id":"../secret.gguf","profile_id":"p_0123456789abcdef01234567"}"#,
+        r#"{"model_id":"m_0123456789abcdef01234567","profile_id":"p_0123456789abcdef01234567","binary_path":"cmd.exe"}"#,
+    ] {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_json}",
+                bad_json.len()
+            ),
+        )
+        .expect("bad start payload");
+        assert_eq!(
+            resp.status, 400,
+            "bad payload '{bad_json}' must return 400: {resp:?}"
+        );
+    }
+
+    // 6. Static asset path traversal attempts (.., percent-encoded, backslashes) return 404.
+    for traversal in [
+        "/../Cargo.toml",
+        "/..%2fCargo.toml",
+        "/%2e%2e/Cargo.toml",
+        "/assets/../../src-tauri/Cargo.toml",
+        "/assets/%2e%2e%5cCargo.toml",
+        "/..\\windows\\win.ini",
+    ] {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET {traversal} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("traversal request");
+        assert_eq!(resp.status, 404, "traversal '{traversal}' must return 404");
+    }
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn abuse_limits_enforce_body_size_header_size_slow_clients_and_max_connections() {
+    let (root, state) = make_test_state("abuse_limits");
+    let cfg = WebPanelConfig {
+        header_read_timeout: Duration::from_millis(250),
+        body_read_timeout: Duration::from_millis(250),
+        write_timeout: Duration::from_millis(500),
+        max_concurrent_connections: 8,
+        ..WebPanelConfig::default()
+    };
+    let snap = state
+        .web_panel
+        .start_with_config(state.clone(), cfg)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    // 1. Oversized POST body (> 16 KiB) rejected with 413 Payload Too Large.
+    let big_body = "x".repeat(20 * 1024);
+    let oversized_resp = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+            big_body.len()
+        ),
+    )
+    .expect("oversized body");
+    assert_eq!(oversized_resp.status, 413);
+
+    // 2. Oversized HTTP headers (> 8 KiB) rejected by hyper (431 or connection closed).
+    let huge_header = "a".repeat(10 * 1024);
+    let huge_hdr_res = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nX-Pad: {huge_header}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    // Connection closed by server due to header limit (`Err`) is also valid.
+    if let Ok(resp) = huge_hdr_res {
+        assert!(
+            resp.status == 431 || resp.status == 400,
+            "oversized headers must fail with 431/400, got {resp:?}"
+        );
+    }
+
+    // 3. Slowloris client (sends incomplete headers and stalls) is closed promptly after header_read_timeout.
+    {
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).expect("connect slow client");
+        slow.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        slow.write_all(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:")
+            .expect("write partial headers");
+        let start = std::time::Instant::now();
+        let mut buf = [0u8; 256];
+        let n = slow.read(&mut buf).unwrap_or(0);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow client should be terminated near 250ms header timeout, took {elapsed:?}"
+        );
+        if n > 0 {
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                !txt.contains("200 OK"),
+                "slow client must never succeed: {txt}"
+            );
+        }
+    }
+
+    // 3b. Slow request body client (valid headers, stalls mid-body) gets 408 Request Timeout.
+    {
+        let mut slow_body =
+            TcpStream::connect(("127.0.0.1", port)).expect("connect slow body client");
+        slow_body
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set timeout");
+        let partial_req = format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{{\"mod"
+        );
+        slow_body
+            .write_all(partial_req.as_bytes())
+            .expect("write partial body");
+        let start = std::time::Instant::now();
+        let mut resp_bytes = Vec::new();
+        let _ = slow_body.read_to_end(&mut resp_bytes);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow body should time out near 250ms, took {elapsed:?}"
+        );
+        let txt = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            txt.contains("408 Request Timeout") || txt.is_empty(),
+            "expected 408 or closed socket on slow body, got: {txt}"
+        );
+    }
+
+    // 4. Connection limit (max 8 concurrent connections): 9th connection receives 503 immediately.
+    // Use longer header timeout in a fresh server so all 8 held connections stay open reliably.
+    state.web_panel.stop();
+    let cfg_conn = WebPanelConfig {
+        header_read_timeout: Duration::from_secs(5),
+        max_concurrent_connections: 8,
+        ..WebPanelConfig::default()
+    };
+    let snap2 = state
+        .web_panel
+        .start_with_config(state.clone(), cfg_conn)
+        .expect("restart panel for conn limit");
+    let port2 = snap2.active_port.expect("port2");
+
+    let mut held_sockets = Vec::new();
+    for _ in 0..8 {
+        let mut s = TcpStream::connect(("127.0.0.1", port2)).expect("open held conn");
+        s.write_all(b"GET /api/status HTTP/1.1\r\n")
+            .expect("write partial line");
+        held_sockets.push(s);
+    }
+    // Give the accept loop a moment to acquire all 8 semaphore permits.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let ninth = send_raw_http(
+        port2,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("9th connection response");
+    assert_eq!(
+        ninth.status, 503,
+        "9th simultaneous connection must receive 503 Service Unavailable: {ninth:?}"
+    );
+
+    for s in held_sockets {
+        let _ = s.shutdown(Shutdown::Both);
+    }
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn live_web_panel_lists_opaque_models_profiles_streams_sse_and_starts_stops_fake_engine() {
+    let (root, state) = make_test_state("live_flow");
+
+    // Compile fake_llama_server.rs so we can test real POST /api/engine/start & /stop cleanly.
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let fake_bin = bin_dir.join(server_exe_name());
+    let fake_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("fake_llama_server.rs");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let compile_status = std::process::Command::new(rustc)
+        .arg(&fake_src)
+        .arg("-o")
+        .arg(&fake_bin)
+        .status()
+        .expect("compile fake_llama_server");
+    assert!(
+        compile_status.success(),
+        "rustc failed on fake_llama_server.rs"
+    );
+
+    // Pick a free loopback port for fake_llama_server.
+    let srv_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let settings = EngineSettings {
+        custom_binary_path: Some(fake_bin),
+        selected_engine_id: Some("custom:user".to_owned()),
+        port: srv_port,
+        system_dry_run: true,
+        ..EngineSettings::default()
+    };
+    save_settings(&state.paths, &settings).expect("save settings");
+
+    let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures");
+    add_model_folder_for_state(&state, &fixtures_dir).expect("add fixtures folder");
+
+    // Zero telemetry polling before any SSE client connects and while engine is stopped.
+    assert_eq!(state.telemetry.sample_count(), 0);
+
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    // 1. GET /api/models returns opaque IDs and ZERO local filesystem paths.
+    let models_resp = send_raw_http(
+        port,
+        &format!("GET /api/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get models");
+    assert_eq!(models_resp.status, 200);
+    let fixtures_dir_str = fixtures_dir.to_string_lossy().into_owned();
+    assert!(
+        !models_resp.body.contains(&fixtures_dir_str)
+            && !models_resp.body.contains("tests\\fixtures"),
+        "GET /api/models must NEVER expose full filesystem paths: {}",
+        models_resp.body
+    );
+    let models_json: serde_json::Value =
+        serde_json::from_str(&models_resp.body).expect("parse models");
+    let models_arr = models_json["models"].as_array().expect("models array");
+    assert!(!models_arr.is_empty());
+    let model_id = models_arr[0]["id"]
+        .as_str()
+        .expect("opaque model id")
+        .to_owned();
+    assert!(model_id.starts_with("m_"));
+
+    // 2. GET /api/profiles returns opaque profile IDs and ZERO paths.
+    let profiles_resp = send_raw_http(
+        port,
+        &format!("GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get profiles");
+    assert_eq!(profiles_resp.status, 200);
+    let profiles_json: serde_json::Value =
+        serde_json::from_str(&profiles_resp.body).expect("parse profiles");
+    let profiles_arr = profiles_json["profiles"]
+        .as_array()
+        .expect("profiles array");
+    assert!(profiles_arr.len() >= 3);
+    let profile_id = profiles_arr[0]["id"]
+        .as_str()
+        .expect("opaque profile id")
+        .to_owned();
+    assert!(profile_id.starts_with("p_"));
+
+    // 3. Connect authenticated SSE (/events) -> increments web_clients and streams initial event.
+    let mut sse_stream = TcpStream::connect(("127.0.0.1", port)).expect("connect sse");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set sse timeout");
+    sse_stream
+        .write_all(
+            format!(
+                "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write sse req");
+    let mut sse_buf = [0u8; 2048];
+    let n = sse_stream
+        .read(&mut sse_buf)
+        .expect("read sse header+initial");
+    let sse_text = String::from_utf8_lossy(&sse_buf[..n]);
+    assert!(
+        sse_text.contains("200 OK"),
+        "expected SSE 200 OK: {sse_text}"
+    );
+    assert!(sse_text.contains("text/event-stream"));
+    assert_eq!(state.telemetry.web_client_count(), 1);
+
+    // 4a. POST /api/engine/start with an unknown opaque ID returns 400 and leaks no paths.
+    let bad_start_body =
+        r#"{"model_id":"m_000000000000000000000000","profile_id":"p_000000000000000000000000"}"#;
+    let bad_start_resp = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_start_body}",
+            bad_start_body.len()
+        ),
+    )
+    .expect("bad opaque id start");
+    assert_eq!(bad_start_resp.status, 400);
+    assert!(
+        !bad_start_resp
+            .body
+            .contains(root.to_string_lossy().as_ref())
+    );
+
+    // 4b. POST /api/engine/start with valid opaque IDs + Origin + X-SpeedIA-CSRF starts fake_llama_server.
+    let start_body = serde_json::json!({
+        "model_id": model_id,
+        "profile_id": profile_id,
+    })
+    .to_string();
+    let start_resp = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start_body}",
+            start_body.len()
+        ),
+    )
+    .expect("start engine via web panel");
+    assert_eq!(start_resp.status, 200, "start failed: {start_resp:?}");
+    assert!(
+        !start_resp.body.contains(root.to_string_lossy().as_ref()),
+        "status response must never leak local directory path: {}",
+        start_resp.body
+    );
+
+    // Wait briefly for the async health probe to transition fake_llama_server from Starting -> Running.
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut running_status = state.manager.snapshot().status;
+    while matches!(running_status, EngineStatus::Starting)
+        && std::time::Instant::now() < start_deadline
+    {
+        std::thread::sleep(Duration::from_millis(40));
+        running_status = state.manager.snapshot().status;
+    }
+    assert!(
+        matches!(running_status, EngineStatus::Running { .. }),
+        "expected Running engine after web start, got {running_status:?}"
+    );
+
+    // Verify GET /api/status reflects running state without leaking filesystem paths.
+    let status_resp = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get status while running");
+    assert_eq!(status_resp.status, 200);
+    assert!(status_resp.body.contains("\"running\""));
+    assert!(!status_resp.body.contains(root.to_string_lossy().as_ref()));
+
+    // Verify GET /api/logs omits log_file_path and does not leak local paths.
+    let logs_resp = send_raw_http(
+        port,
+        &format!("GET /api/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get logs");
+    assert_eq!(logs_resp.status, 200);
+    assert!(
+        !logs_resp.body.contains("log_file_path")
+            && !logs_resp.body.contains(root.to_string_lossy().as_ref()),
+        "GET /api/logs must never expose log_file_path or local root: {}",
+        logs_resp.body
+    );
+
+    // 5. POST /api/engine/stop stops the running server cleanly.
+    let stop_resp = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("stop engine via web panel");
+    assert_eq!(stop_resp.status, 200, "stop failed: {stop_resp:?}");
+    assert_eq!(state.manager.snapshot().status, EngineStatus::Stopped);
+
+    // 6. Rotating token closes the live SSE stream and returns telemetry web_client_count to 0.
+    let _ = state.web_panel.rotate_token().expect("rotate token");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while state.telemetry.web_client_count() > 0 && std::time::Instant::now() < deadline {
+        let mut drain = [0u8; 256];
+        let _ = sse_stream.read(&mut drain);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(sse_stream);
+    assert_eq!(
+        state.telemetry.web_client_count(),
+        0,
+        "rotating token must disconnect SSE clients and restore zero-polling state"
+    );
+
+    let _ = Path::new(&root);
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
