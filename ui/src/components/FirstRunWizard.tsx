@@ -1,0 +1,502 @@
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import type {
+  DiscoveredEngine,
+  HardwareFingerprint,
+  InstalledEngineEntry,
+  ModelScanResult,
+  ReleaseCatalog,
+} from "../types/speedia";
+import { formatBytes, sanitizeDisplayText } from "../utils/format";
+import { formatUserError } from "../utils/localize";
+
+interface FirstRunWizardProps {
+  open: boolean;
+  hardware: HardwareFingerprint | null;
+  hardwareLoading: boolean;
+  onRefreshHardware: () => Promise<void>;
+  selectedEngine: DiscoveredEngine | null;
+  onCheckReleases: () => Promise<ReleaseCatalog | null>;
+  onDownloadRelease: (
+    catalog: ReleaseCatalog,
+    assetName: string,
+  ) => Promise<InstalledEngineEntry | null>;
+  onAcceptEngine: (id: string) => Promise<void>;
+  onBrowseEngineBinary: () => Promise<void>;
+  modelScan: ModelScanResult | null;
+  modelsScanning: boolean;
+  onAddModelFolder: () => Promise<void>;
+  errorMsg?: string | null;
+  onComplete: () => Promise<void>;
+  onSkip: () => Promise<void>;
+}
+
+type WizardStep = 1 | 2 | 3;
+
+export function FirstRunWizard({
+  open,
+  hardware,
+  hardwareLoading,
+  onRefreshHardware,
+  selectedEngine,
+  onCheckReleases,
+  onDownloadRelease,
+  onAcceptEngine,
+  onBrowseEngineBinary,
+  modelScan,
+  modelsScanning,
+  onAddModelFolder,
+  errorMsg = null,
+  onComplete,
+  onSkip,
+}: FirstRunWizardProps) {
+  const { t } = useTranslation();
+  const [step, setStep] = useState<WizardStep>(1);
+  const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
+  const [selectedAssetName, setSelectedAssetName] = useState("");
+  const [checkingReleases, setCheckingReleases] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [confirmAccept, setConfirmAccept] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setConfirmAccept(false);
+  }, [selectedEngine?.id]);
+
+  useEffect(() => {
+    if (!open) return;
+    setStep(1);
+    const prevFocus = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        void onSkip();
+        return;
+      }
+      if (ev.key === "Tab" && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      prevFocus?.focus?.();
+    };
+  }, [open, onSkip]);
+
+  if (!open) {
+    return null;
+  }
+
+  const unknownText = t("common.unknown");
+  const selectedReleaseAsset =
+    releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
+  const folders = modelScan?.folders ?? [];
+  const discoveredCount = modelScan?.models.length ?? 0;
+
+  const handleCheck = async () => {
+    setCheckingReleases(true);
+    try {
+      const cat = await onCheckReleases();
+      if (cat) {
+        setReleases(cat);
+        if (cat.assets.length > 0) {
+          setSelectedAssetName(cat.assets[0].asset_name);
+        }
+      }
+    } finally {
+      setCheckingReleases(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!releases || !selectedAssetName) return;
+    setDownloading(true);
+    try {
+      await onDownloadRelease(releases, selectedAssetName);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const ramSummary = () => {
+    if (!hardware) return t("hardware.loading");
+    const avail =
+      hardware.ram.available_bytes.status === "known"
+        ? formatBytes(hardware.ram.available_bytes.value)
+        : unknownText;
+    const total =
+      hardware.ram.total_bytes.status === "known"
+        ? formatBytes(hardware.ram.total_bytes.value)
+        : unknownText;
+    return t("hardware.ramTotalAvailable", { available: avail, total });
+  };
+
+  const gpuPlainSummary = () => {
+    if (!hardware || hardware.gpus.length === 0) {
+      return t("hardware.noGpus");
+    }
+    const primary = hardware.gpus[0];
+    const kindLabel = t(`hardware.gpuKind.${primary.kind}`);
+    const vramText =
+      primary.vram_total_bytes.status === "known"
+        ? formatBytes(primary.vram_total_bytes.value)
+        : unknownText;
+    return t("wizard.step1GpuSummary", {
+      name: sanitizeDisplayText(primary.name),
+      kind: kindLabel,
+      vram: vramText,
+    });
+  };
+
+  return (
+    <div className="wizard-backdrop" role="presentation">
+      <div
+        ref={dialogRef}
+        className="wizard-dialog card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="wizard-title"
+        aria-describedby="wizard-subtitle"
+        tabIndex={-1}
+      >
+        <div className="card-header-row">
+          <div>
+            <h2 id="wizard-title" className="card-title">
+              {t("wizard.title")}
+            </h2>
+            <p id="wizard-subtitle" className="card-muted">
+              {t("wizard.stepCounter", { current: step, total: 3 })}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => void onSkip()}
+          >
+            {t("wizard.skipButton")}
+          </button>
+        </div>
+
+        <ol className="wizard-steps-bar" aria-label={t("wizard.stepsAriaLabel")}>
+          <li className={step === 1 ? "wizard-step-pill active" : "wizard-step-pill"}>
+            {t("wizard.step1Short")}
+          </li>
+          <li className={step === 2 ? "wizard-step-pill active" : "wizard-step-pill"}>
+            {t("wizard.step2Short")}
+          </li>
+          <li className={step === 3 ? "wizard-step-pill active" : "wizard-step-pill"}>
+            {t("wizard.step3Short")}
+          </li>
+        </ol>
+
+        {errorMsg && (
+          <p className="error-banner" role="alert">
+            {formatUserError(errorMsg, t)}
+          </p>
+        )}
+
+        {step === 1 && (
+          <div className="stack-md">
+            <h3 className="subsection-title">{t("wizard.step1Heading")}</h3>
+            <p className="card-muted">{t("wizard.step1Description")}</p>
+
+            {hardwareLoading || !hardware ? (
+              <p className="note-muted">{t("hardware.loading")}</p>
+            ) : (
+              <dl className="status-grid">
+                <div className="status-item">
+                  <dt>{t("hardware.cpu")}</dt>
+                  <dd>
+                    {hardware.cpu.model.status === "known"
+                      ? sanitizeDisplayText(hardware.cpu.model.value)
+                      : unknownText}
+                  </dd>
+                </div>
+                <div className="status-item">
+                  <dt>{t("hardware.ram")}</dt>
+                  <dd>{ramSummary()}</dd>
+                </div>
+                <div className="status-item">
+                  <dt>{t("hardware.gpusHeading")}</dt>
+                  <dd>{gpuPlainSummary()}</dd>
+                </div>
+                <div className="status-item">
+                  <dt>{t("hardware.power")}</dt>
+                  <dd>
+                    {hardware.power.status === "known"
+                      ? t(`hardware.powerState.${hardware.power.value}`)
+                      : t("hardware.powerState.unknown")}
+                  </dd>
+                </div>
+              </dl>
+            )}
+
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={hardwareLoading}
+                onClick={() => void onRefreshHardware()}
+              >
+                {hardwareLoading
+                  ? t("hardware.refreshing")
+                  : t("hardware.refresh")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setStep(2)}
+              >
+                {t("wizard.nextButton")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <div className="stack-md">
+            <h3 className="subsection-title">{t("wizard.step2Heading")}</h3>
+            <p className="card-muted">{t("wizard.step2Description")}</p>
+
+            {selectedEngine?.accepted ? (
+              <div className="active-session-banner" role="status">
+                <strong>{t("simple.engineReadyBadge")}</strong>
+                <p className="recovery-banner-body">
+                  {sanitizeDisplayText(selectedEngine.label)}
+                </p>
+              </div>
+            ) : selectedEngine && !selectedEngine.accepted ? (
+              <div className="stack-sm engine-onboarding-box">
+                <p className="note-muted mono-text">
+                  {t("engine.acceptDetails", {
+                    tag: selectedEngine.tag ?? unknownText,
+                    asset: selectedEngine.asset_name ?? unknownText,
+                    sha256: selectedEngine.sha256 ?? unknownText,
+                  })}
+                </p>
+                {selectedEngine.companion_asset_name && (
+                  <p className="note-muted mono-text">
+                    {t("engine.companionAcceptDetails", {
+                      asset: selectedEngine.companion_asset_name,
+                      sha256: selectedEngine.companion_sha256 ?? unknownText,
+                    })}
+                  </p>
+                )}
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={confirmAccept}
+                    onChange={(e) => setConfirmAccept(e.target.checked)}
+                  />
+                  <span>{t("engine.acceptCheckbox")}</span>
+                </label>
+                <div className="engine-actions-bar">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!confirmAccept}
+                    onClick={() => void onAcceptEngine(selectedEngine.id)}
+                  >
+                    {t("engine.acceptBinary")}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="stack-sm">
+                <div className="engine-actions-bar">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={checkingReleases}
+                    onClick={() => void handleCheck()}
+                  >
+                    {checkingReleases
+                      ? t("engine.checkingReleases")
+                      : t("simple.downloadEngineAction")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void onBrowseEngineBinary()}
+                  >
+                    {t("simple.browseEngineAction")}
+                  </button>
+                </div>
+
+                {releases && (
+                  <div className="stack-sm engine-onboarding-box">
+                    <p className="note-muted">
+                      {t("engine.releaseTag", { tag: releases.tag })}
+                    </p>
+                    <div className="controls-row">
+                      <div className="control-field control-grow">
+                        <label
+                          className="field-label"
+                          htmlFor="wizard-release-asset"
+                        >
+                          {t("engine.backendSelectLabel")}
+                        </label>
+                        <select
+                          id="wizard-release-asset"
+                          className="select-input"
+                          value={selectedAssetName}
+                          onChange={(e) => setSelectedAssetName(e.target.value)}
+                        >
+                          {releases.assets.map((opt) => (
+                            <option key={opt.asset_name} value={opt.asset_name}>
+                              {opt.backend_detail.toUpperCase()} —{" "}
+                              {opt.asset_name} ({formatBytes(opt.size_bytes)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={
+                          downloading ||
+                          !selectedReleaseAsset ||
+                          !selectedReleaseAsset.sha256 ||
+                          Boolean(
+                            selectedReleaseAsset.companion_asset &&
+                              !selectedReleaseAsset.companion_asset.sha256,
+                          )
+                        }
+                        onClick={() => void handleDownload()}
+                      >
+                        {downloading
+                          ? t("engine.downloading")
+                          : t("engine.downloadInstall")}
+                      </button>
+                    </div>
+                    {selectedReleaseAsset && (
+                      <div className="stack-sm">
+                        <p className="note-muted mono-text">
+                          {t("engine.sha256Line", {
+                            sha256: selectedReleaseAsset.sha256 ?? unknownText,
+                          })}
+                        </p>
+                        {!selectedReleaseAsset.sha256 && (
+                          <p className="warning-banner" role="status">
+                            {t("engine.missingSha256Warning")}
+                          </p>
+                        )}
+                        {selectedReleaseAsset.companion_asset && (
+                          <p className="note-muted mono-text">
+                            {t("engine.companionDownloadDetails", {
+                              asset:
+                                selectedReleaseAsset.companion_asset.asset_name,
+                              size: formatBytes(
+                                selectedReleaseAsset.companion_asset.size_bytes,
+                              ),
+                              sha256:
+                                selectedReleaseAsset.companion_asset.sha256 ??
+                                unknownText,
+                            })}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setStep(1)}
+              >
+                {t("wizard.backButton")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setStep(3)}
+              >
+                {t("wizard.nextButton")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div className="stack-md">
+            <h3 className="subsection-title">{t("wizard.step3Heading")}</h3>
+            <p className="card-muted">{t("wizard.step3Description")}</p>
+
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={modelsScanning}
+                onClick={() => void onAddModelFolder()}
+              >
+                {modelsScanning ? t("models.scanning") : t("models.addFolder")}
+              </button>
+            </div>
+
+            {folders.length === 0 ? (
+              <p className="note-muted">{t("wizard.step3NoFoldersHint")}</p>
+            ) : (
+              <div className="stack-sm">
+                <p className="note-muted">
+                  {t("wizard.step3FoundSummary", {
+                    folders: folders.length,
+                    models: discoveredCount,
+                  })}
+                </p>
+                <ul
+                  className="folder-chip-list"
+                  aria-label={t("models.foldersHeading")}
+                >
+                  {folders.map((folder) => (
+                    <li key={folder} className="folder-chip">
+                      <span className="mono-text">
+                        {sanitizeDisplayText(folder)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setStep(2)}
+              >
+                {t("wizard.backButton")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void onComplete()}
+              >
+                {t("wizard.finishButton")}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

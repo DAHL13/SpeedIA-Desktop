@@ -5,9 +5,12 @@ import type {
   EngineNoteCode,
   EstimatedAlternative,
   GpuDetectionNoteCode,
+  HeuristicNote,
   OmittedFlagWarning,
   PlanAlternative,
+  PlanWarning,
   RestoredActionSummary,
+  SafetyWarning,
 } from "../types/speedia";
 import { formatTokens, sanitizeDisplayText } from "./format";
 import { formatTokensPerSec } from "./tuner";
@@ -477,4 +480,121 @@ export function formatEngineNote(
     return sanitizeDisplayText(note);
   }
   return null;
+}
+
+export function formatPlanWarning(warning: PlanWarning, t: TFunction): string {
+  return t(`planner.warningCodes.${warning.code}`, {
+    defaultValue: sanitizeDisplayText(warning.message),
+  });
+}
+
+export function formatSafetyWarning(
+  warning: SafetyWarning,
+  t: TFunction,
+): string {
+  if (warning.code === "directory_permissions_failed") {
+    return `${t(`safety.warningCodes.${warning.code}`, {
+      defaultValue: sanitizeDisplayText(warning.message),
+    })} (${sanitizeDisplayText(warning.message)})`;
+  }
+  return t(`safety.warningCodes.${warning.code}`, {
+    defaultValue: sanitizeDisplayText(warning.message),
+  });
+}
+
+export function formatHeuristicNote(note: HeuristicNote, t: TFunction): string {
+  return t(`heuristics.noteCodes.${note.code}`, {
+    defaultValue: sanitizeDisplayText(note.message),
+  });
+}
+
+/**
+ * Translates raw backend or network errors into a clear localized message with
+ * cause and suggested action (never displaying raw internal codes alone).
+ */
+export function formatUserError(rawError: string, t: TFunction): string {
+  const clean = sanitizeDisplayText(rawError).trim();
+  if (!clean) {
+    return t("errors.unexpectedGeneric");
+  }
+  const lower = clean.toLowerCase();
+
+  if (
+    lower.includes("not been accepted") ||
+    lower.includes("needs acceptance") ||
+    lower.includes("accept the downloaded")
+  ) {
+    return t("errors.engineNotAccepted");
+  }
+  if (
+    lower.includes("no llama-server") ||
+    lower.includes("no engine") ||
+    lower.includes("binary not found") ||
+    lower.includes("llama-bench") && lower.includes("not found")
+  ) {
+    return t("errors.engineNotFound");
+  }
+  if (
+    lower.includes("already running") ||
+    lower.includes("engine is running") ||
+    lower.includes("stop the engine first")
+  ) {
+    return t("errors.engineAlreadyRunning");
+  }
+  if (
+    lower.includes("tuner is running") ||
+    lower.includes("autotune") && lower.includes("running")
+  ) {
+    return t("errors.tunerAlreadyRunning");
+  }
+  if (
+    lower.includes("permission denied") ||
+    lower.includes("access is denied") ||
+    lower.includes("os error 5")
+  ) {
+    return t("errors.permissionDenied", { detail: clean });
+  }
+  if (
+    lower.includes("not a valid gguf") ||
+    lower.includes("invalid gguf") ||
+    lower.includes("gguf magic")
+  ) {
+    return t("errors.invalidGgufFile", { detail: clean });
+  }
+  if (
+    lower.includes("cannot find the file") ||
+    lower.includes("no such file") ||
+    lower.includes("does not exist") ||
+    lower.includes("os error 2") ||
+    lower.includes("os error 3")
+  ) {
+    return t("errors.fileOrFolderNotFound", { detail: clean });
+  }
+  if (
+    lower.includes("address already in use") ||
+    lower.includes("os error 10048") ||
+    lower.includes("port") && lower.includes("in use")
+  ) {
+    return t("errors.portInUse", { detail: clean });
+  }
+  if (
+    lower.includes("dns") ||
+    lower.includes("failed to connect") ||
+    lower.includes("network") ||
+    lower.includes("timed out") ||
+    lower.includes("github")
+  ) {
+    return t("errors.networkUnavailable", { detail: clean });
+  }
+  if (lower.includes("unknown model_id") || lower.includes("unknown profile_id")) {
+    return t("errors.staleWebSelection");
+  }
+  if (lower.includes("http 401") || lower.includes("unauthorized")) {
+    return t("webPanel.sessionExpiredMessage");
+  }
+  if (lower.includes("http 429") || lower.includes("too many")) {
+    return t("webPanel.rateLimitedMessage");
+  }
+
+  return t("errors.genericWithDetail", { detail: clean });
 }

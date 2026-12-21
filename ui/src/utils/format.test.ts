@@ -5,6 +5,7 @@ import {
   formatPercent,
   formatQuantization,
   formatTokens,
+  isSafeLoopbackEndpoint,
   sanitizeDisplayText,
 } from "./format";
 
@@ -43,5 +44,18 @@ describe("format utilities", () => {
     expect(sanitizeDisplayText("Español · Rápido (8K)")).toBe(
       "Español · Rápido (8K)",
     );
+  });
+
+  it("validates strictly HTTP IPv4 loopback endpoints for Chat UI links", () => {
+    expect(isSafeLoopbackEndpoint("http://127.0.0.1:8080")).toBe(true);
+    expect(isSafeLoopbackEndpoint("http://127.0.0.1:8080/")).toBe(true);
+    expect(isSafeLoopbackEndpoint("http://localhost:8080")).toBe(false);
+    expect(isSafeLoopbackEndpoint("http://0.0.0.0:8080")).toBe(false);
+    expect(isSafeLoopbackEndpoint("https://127.0.0.1:8080")).toBe(false);
+    expect(isSafeLoopbackEndpoint("javascript:alert(1)")).toBe(false);
+    expect(isSafeLoopbackEndpoint("http://127.0.0.1:0")).toBe(false);
+    expect(isSafeLoopbackEndpoint("http://127.0.0.1:70000")).toBe(false);
+    expect(isSafeLoopbackEndpoint("http://127.0.0.1:8080/evil")).toBe(false);
+    expect(isSafeLoopbackEndpoint(null)).toBe(false);
   });
 });

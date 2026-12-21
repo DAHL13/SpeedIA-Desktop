@@ -567,12 +567,20 @@ export function TunerPanel({
                           </td>
                           <td className="mono-text">
                             {tr.measurement
-                              ? `${formatTokensPerSec(tr.measurement.tg_tokens_per_sec)} tok/s`
+                              ? t("telemetry.tokensPerSecValue", {
+                                  value: formatTokensPerSec(
+                                    tr.measurement.tg_tokens_per_sec,
+                                  ),
+                                })
                               : "-"}
                           </td>
                           <td className="mono-text">
                             {tr.measurement
-                              ? `${formatTokensPerSec(tr.measurement.pp_tokens_per_sec)} tok/s`
+                              ? t("telemetry.tokensPerSecValue", {
+                                  value: formatTokensPerSec(
+                                    tr.measurement.pp_tokens_per_sec,
+                                  ),
+                                })
                               : "-"}
                           </td>
                           <td className="mono-text">

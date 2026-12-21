@@ -1,0 +1,574 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import {
+  WebSessionExpiredError,
+  type WebModelEntry,
+  type WebPanelTransport,
+  type WebProfileEntry,
+  type WebSessionResponse,
+  type WebStatusResponse,
+} from "../api/types";
+import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "../i18n";
+import type {
+  EngineStatus,
+  FitStatus,
+  LogEntry,
+  TelemetrySample,
+  TelemetrySnapshot,
+} from "../types/speedia";
+import {
+  formatBytes,
+  formatTokens,
+  isSafeLoopbackEndpoint,
+  sanitizeDisplayText,
+} from "../utils/format";
+import { formatEngineNote, formatUserError } from "../utils/localize";
+import { appendTelemetrySample } from "../utils/telemetry";
+import { formatTokensPerSec } from "../utils/tuner";
+import { TelemetryPanel } from "./TelemetryPanel";
+
+interface WebPanelViewProps {
+  transport: WebPanelTransport;
+  session: WebSessionResponse;
+}
+
+function statusBadgeClass(status: EngineStatus): string {
+  switch (status.state) {
+    case "running":
+      return "badge badge-ok";
+    case "starting":
+    case "unhealthy":
+      return "badge badge-warn";
+    case "failed":
+      return "badge badge-err";
+    case "stopped":
+      return "badge badge-neutral";
+  }
+}
+
+function fitBadgeClass(status: FitStatus): string {
+  switch (status) {
+    case "fits":
+      return "badge badge-ok";
+    case "fits_tight":
+      return "badge badge-warn";
+    case "does_not_fit":
+      return "badge badge-err";
+  }
+}
+
+export function WebPanelView({ transport, session }: WebPanelViewProps) {
+  const { t, i18n } = useTranslation();
+  const [status, setStatus] = useState<WebStatusResponse | null>(null);
+  const [models, setModels] = useState<WebModelEntry[]>([]);
+  const [profiles, setProfiles] = useState<WebProfileEntry[]>([]);
+  const [selectedModelId, setSelectedModelId] = useState("");
+  const [selectedProfileId, setSelectedProfileId] = useState(
+    session.active_profile_id ?? "",
+  );
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [telemetrySnapshot, setTelemetrySnapshot] =
+    useState<TelemetrySnapshot | null>(null);
+  const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>(
+    [],
+  );
+  const [telemetryOpen, setTelemetryOpen] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [copiedEndpoint, setCopiedEndpoint] = useState(false);
+
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const currentLang: SupportedLanguage =
+    i18n.resolvedLanguage === "es" ? "es" : "en";
+
+  useEffect(() => {
+    document.documentElement.lang = currentLang;
+    document.title = `${t("app.title")} — ${t("webPanel.viewBadge")}`;
+  }, [currentLang, t]);
+
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const handleError = useCallback((err: unknown) => {
+    if (err instanceof WebSessionExpiredError) {
+      setSessionExpired(true);
+      return;
+    }
+    const raw = err instanceof Error ? err.message : String(err);
+    setErrorMsg(formatUserError(raw, tRef.current));
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [statusRes, modelsRes, profilesRes, logsRes, telRes] =
+        await Promise.all([
+          transport.getStatus(),
+          transport.getModels(),
+          transport.getProfiles(),
+          transport.getLogs(),
+          transport.getTelemetry(),
+        ]);
+      setStatus(statusRes);
+      setModels(modelsRes.models);
+      setProfiles(profilesRes.profiles);
+      setLogs(logsRes.lines);
+      setTelemetrySnapshot(telRes);
+      setTelemetrySamples(telRes.history.slice(-300));
+
+      setSelectedModelId((prev) => {
+        if (prev && modelsRes.models.some((m) => m.id === prev)) return prev;
+        if (
+          statusRes.active_model_id &&
+          modelsRes.models.some((m) => m.id === statusRes.active_model_id)
+        ) {
+          return statusRes.active_model_id;
+        }
+        return modelsRes.models[0]?.id ?? "";
+      });
+      setSelectedProfileId((prev) => {
+        if (prev && profilesRes.profiles.some((p) => p.id === prev)) {
+          return prev;
+        }
+        return (
+          profilesRes.active_profile_id || profilesRes.profiles[0]?.id || ""
+        );
+      });
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [transport, handleError]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (sessionExpired) return;
+    const unsubscribe = transport.subscribeEvents({
+      onStatus: (next) => setStatus(next),
+      onTelemetry: (sample) => {
+        setTelemetrySamples((prev) => appendTelemetrySample(prev, sample, 300));
+      },
+      onLog: (entry) => {
+        setLogs((prev) => {
+          const next = [...prev, entry];
+          return next.length > 200 ? next.slice(next.length - 200) : next;
+        });
+      },
+      onProfileChanged: (ev) => {
+        setSelectedProfileId(ev.active_profile_id);
+      },
+      onError: () => {
+        void transport.getSession().catch((err) => {
+          if (err instanceof WebSessionExpiredError) {
+            setSessionExpired(true);
+          }
+        });
+      },
+    });
+    return unsubscribe;
+  }, [transport, sessionExpired]);
+
+  const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };
+  const isActive =
+    currentStatus.state === "running" ||
+    currentStatus.state === "starting" ||
+    currentStatus.state === "unhealthy";
+
+  const safeChatEndpoint = useMemo(() => {
+    if (
+      currentStatus.state === "running" &&
+      isSafeLoopbackEndpoint(currentStatus.endpoint)
+    ) {
+      return currentStatus.endpoint;
+    }
+    return null;
+  }, [currentStatus]);
+
+  const handleStart = async () => {
+    if (!selectedModelId || !selectedProfileId) return;
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const next = await transport.startEngine(
+        selectedModelId,
+        selectedProfileId,
+      );
+      setStatus(next);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const next = await transport.stopEngine();
+      setStatus(next);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCopyEndpoint = async (endpoint: string) => {
+    try {
+      await navigator.clipboard.writeText(endpoint);
+      setCopiedEndpoint(true);
+      setTimeout(() => setCopiedEndpoint(false), 1800);
+    } catch {
+      // Ignore clipboard failure.
+    }
+  };
+
+  const getProfileTitle = (p: WebProfileEntry) =>
+    sanitizeDisplayText(
+      p.builtin
+        ? t(`profiles.builtinNames.${p.goal}`, { defaultValue: p.name })
+        : p.name,
+    );
+
+  const formattedLastNote = formatEngineNote(
+    status?.last_note,
+    status?.last_note_code,
+    t,
+  );
+
+  if (sessionExpired) {
+    return (
+      <div className="app-shell">
+        <main id="main-content" className="stack-md">
+          <section className="card" role="alert">
+            <h1 className="card-title">{t("webPanel.sessionExpiredTitle")}</h1>
+            <p className="card-muted">{t("webPanel.sessionExpiredMessage")}</p>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        {t("a11y.skipToContent")}
+      </a>
+
+      <header className="app-header">
+        <div>
+          <div className="badge-row">
+            <h1 className="app-title">{t("app.title")}</h1>
+            <span className="badge badge-ok">{t("webPanel.viewBadge")}</span>
+          </div>
+          <p className="app-subtitle">
+            {t("webPanel.viewSubtitle", { version: session.app_info.version })}
+          </p>
+        </div>
+
+        <div className="header-controls">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={loading}
+            onClick={() => void loadAll()}
+          >
+            {t("webPanel.refresh")}
+          </button>
+          <div
+            className="lang-switcher"
+            role="group"
+            aria-label={t("language.label")}
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                className={
+                  currentLang === lang ? "lang-btn active" : "lang-btn"
+                }
+                aria-pressed={currentLang === lang}
+                onClick={() => void i18n.changeLanguage(lang)}
+              >
+                {t(`language.${lang}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" className="stack-md">
+        <p className="note-muted">{t("webPanel.scopeNotice")}</p>
+
+      {errorMsg && (
+        <p className="error-banner" role="alert">
+          {errorMsg}
+        </p>
+      )}
+
+      {/* Engine status & quick controls */}
+      <section
+        id="web-panel-controls"
+        className="card"
+        aria-labelledby="web-engine-heading"
+      >
+        <div className="card-header-row">
+          <div>
+            <h2 id="web-engine-heading" className="card-title">
+              {t("webPanel.engineControlHeading")}
+            </h2>
+            {status?.active_model_name && (
+              <p className="card-muted">
+                {t("webPanel.activeModelLabel", {
+                  model: sanitizeDisplayText(status.active_model_name),
+                })}
+              </p>
+            )}
+          </div>
+          <span className={statusBadgeClass(currentStatus)}>
+            {t(`engine.status.${currentStatus.state}`)}
+          </span>
+        </div>
+
+        {models.length === 0 && !loading ? (
+          <p className="note-muted">{t("webPanel.emptyModelsNotice")}</p>
+        ) : (
+          <div className="stack-md">
+            <div className="controls-row">
+              <div className="control-field control-grow">
+                <label className="field-label" htmlFor="web-model-select">
+                  {t("webPanel.selectModelLabel")}
+                </label>
+                <select
+                  id="web-model-select"
+                  className="select-input"
+                  disabled={busyAction || models.length === 0}
+                  value={selectedModelId}
+                  onChange={(e) => setSelectedModelId(e.target.value)}
+                >
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {sanitizeDisplayText(m.name)} ·{" "}
+                      {sanitizeDisplayText(m.quantization_label)} ·{" "}
+                      {formatBytes(m.total_size_bytes)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="control-field control-grow">
+                <label className="field-label" htmlFor="web-profile-select">
+                  {t("webPanel.selectProfileLabel")}
+                </label>
+                <select
+                  id="web-profile-select"
+                  className="select-input"
+                  disabled={busyAction || profiles.length === 0}
+                  value={selectedProfileId}
+                  onChange={(e) => setSelectedProfileId(e.target.value)}
+                >
+                  {profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.bench_tg_tps !== null
+                        ? t("webPanel.profileOptionSpeed", {
+                            name: getProfileTitle(p),
+                            prefix: p.is_estimated ? "~" : "",
+                            tg: formatTokensPerSec(p.bench_tg_tps),
+                          })
+                        : getProfileTitle(p)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="engine-actions-bar">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={
+                  busyAction ||
+                  isActive ||
+                  Boolean(status?.tuner_running) ||
+                  !selectedModelId ||
+                  !selectedProfileId
+                }
+                onClick={() => void handleStart()}
+              >
+                {t("simple.launchButton")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction || !isActive}
+                onClick={() => void handleStop()}
+              >
+                {t("engine.stop")}
+              </button>
+
+              {safeChatEndpoint && (
+                <div className="endpoint-chip">
+                  <span className="mono-text">
+                    {safeChatEndpoint}
+                    {currentStatus.state === "running" && currentStatus.pid
+                      ? ` · ${t("telemetry.pidValue", { pid: currentStatus.pid })}`
+                      : ""}
+                  </span>
+                  <a
+                    className="btn btn-secondary"
+                    href={safeChatEndpoint}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t("simple.openChatLink")}
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void handleCopyEndpoint(safeChatEndpoint)}
+                  >
+                    {copiedEndpoint
+                      ? t("engine.copied")
+                      : t("simple.copyEndpoint")}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {status?.tuner_running && (
+          <p className="warning-banner" role="status">
+            {t("webPanel.tunerBusyNotice")}
+          </p>
+        )}
+
+        {formattedLastNote && (
+          <p className="note-muted">{formattedLastNote}</p>
+        )}
+
+        {status?.safety_warnings && status.safety_warnings.length > 0 && (
+          <ul className="warning-list">
+            {status.safety_warnings.map((w, idx) => (
+              <li key={`${w.code}-${idx}`}>
+                {t(`safety.warningCodes.${w.code}`, {
+                  defaultValue: sanitizeDisplayText(w.message),
+                })}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {/* Models summary table (opaque IDs, zero filesystem paths) */}
+      {models.length > 0 && (
+        <section className="card" aria-labelledby="web-models-heading">
+          <h2 id="web-models-heading" className="card-title">
+            {t("models.heading")}
+          </h2>
+          <div
+            className="model-table-wrap"
+            role="region"
+            aria-label={t("models.listRegionLabel")}
+            tabIndex={0}
+          >
+            <ul className="model-list">
+              {models.map((m) => (
+                <li
+                  key={m.id}
+                  className={
+                    m.id === selectedModelId
+                      ? "model-row model-row-selected"
+                      : "model-row"
+                  }
+                >
+                  <div className="model-row-main">
+                    <div className="model-row-header">
+                      <strong className="model-row-title">
+                        {sanitizeDisplayText(m.name)}
+                      </strong>
+                      <div className="badge-row">
+                        <span className={fitBadgeClass(m.fit_status)}>
+                          {t(`planner.verdict.${m.fit_status}`)}
+                        </span>
+                        <span className="badge badge-neutral">
+                          {sanitizeDisplayText(m.quantization_label)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="model-row-meta">
+                      <span>{formatBytes(m.total_size_bytes)}</span>
+                      <span>{sanitizeDisplayText(m.architecture)}</span>
+                      <span>
+                        {t("models.contextLabel", {
+                          ctx: formatTokens(m.max_context_tokens),
+                        })}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="model-row-right">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setSelectedModelId(m.id)}
+                    >
+                      {m.id === selectedModelId
+                        ? t("models.selectedAction")
+                        : t("models.selectAction")}
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+      )}
+
+      {/* Live Telemetry */}
+      <TelemetryPanel
+        visible={telemetryOpen}
+        onToggleVisible={() => setTelemetryOpen((prev) => !prev)}
+        engineActive={isActive}
+        snapshot={telemetrySnapshot}
+        samples={telemetrySamples}
+      />
+
+      {/* Recent Engine Logs */}
+      <section className="card" aria-labelledby="web-logs-heading">
+        <h2 id="web-logs-heading" className="card-title">
+          {t("engine.logsHeading")}
+        </h2>
+        <div
+          ref={logBoxRef}
+          className="log-viewer"
+          role="log"
+          aria-live="polite"
+          tabIndex={0}
+          aria-label={t("engine.logsHeading")}
+        >
+          {logs.length === 0 ? (
+            <span className="card-muted">{t("engine.noLogs")}</span>
+          ) : (
+            logs.map((entry) => (
+              <div key={entry.seq} className={`log-line log-${entry.stream}`}>
+                <span className="log-stream-tag">[{entry.stream}]</span>{" "}
+                <span>{sanitizeDisplayText(entry.line)}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+      </main>
+    </div>
+  );
+}

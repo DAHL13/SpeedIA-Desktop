@@ -438,17 +438,35 @@ export function AdvancedParamsPanel({
                   }
                 >
                   <div className="catalog-param-header">
-                    {param.param_type === "boolean" ? (
-                      <span id={nameId} className="catalog-param-label">
-                        <span>{param.label[lang]}</span>
-                        <code className="flag-pill">{param.flag}</code>
+                    <div className="catalog-param-title-group">
+                      {param.param_type === "boolean" ? (
+                        <span id={nameId} className="catalog-param-label">
+                          <span>{param.label[lang]}</span>
+                          <code className="flag-pill">{param.flag}</code>
+                        </span>
+                      ) : (
+                        <label className="catalog-param-label" htmlFor={inputId}>
+                          <span>{param.label[lang]}</span>
+                          <code className="flag-pill">{param.flag}</code>
+                        </label>
+                      )}
+                      <span className="param-tooltip-wrap">
+                        <button
+                          type="button"
+                          className="param-tooltip-btn"
+                          aria-label={t("catalog.tooltipLabel", {
+                            name: param.label[lang],
+                          })}
+                          aria-describedby={descId}
+                          title={param.description[lang]}
+                        >
+                          {t("catalog.tooltipIcon")}
+                        </button>
+                        <span className="param-tooltip-popover" role="tooltip">
+                          {param.description[lang]}
+                        </span>
                       </span>
-                    ) : (
-                      <label className="catalog-param-label" htmlFor={inputId}>
-                        <span>{param.label[lang]}</span>
-                        <code className="flag-pill">{param.flag}</code>
-                      </label>
-                    )}
+                    </div>
                     <span className={riskBadgeClass(param.risk)}>
                       {t(`catalog.risk.${param.risk}`)}
                     </span>
@@ -542,7 +560,7 @@ export function AdvancedParamsPanel({
                       type="text"
                       className="text-input mono-text"
                       aria-describedby={describedBy}
-                      placeholder=".ffn_.*_exps.=CPU"
+                      placeholder={t("catalog.overrideTensorsPlaceholder")}
                       value={
                         Array.isArray(value) ? value.join(", ") : ""
                       }

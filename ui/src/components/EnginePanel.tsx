@@ -11,7 +11,11 @@ import type {
   ReleaseCatalog,
 } from "../types/speedia";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
-import { formatEngineNote } from "../utils/localize";
+import {
+  formatEngineNote,
+  formatSafetyWarning,
+  formatUserError,
+} from "../utils/localize";
 
 interface EnginePanelProps {
   engines: DiscoveredEngine[];
@@ -157,7 +161,7 @@ export function EnginePanel({
 
       {errorMsg && (
         <p className="error-banner" role="alert">
-          {errorMsg}
+          {formatUserError(errorMsg, t)}
         </p>
       )}
 
@@ -357,7 +361,10 @@ export function EnginePanel({
               {selectedReleaseAsset && (
                 <div className="stack-sm">
                   <p className="note-muted mono-text">
-                    SHA-256: {selectedReleaseAsset.sha256 ?? t("common.unknown")}
+                    {t("engine.sha256Line", {
+                      sha256:
+                        selectedReleaseAsset.sha256 ?? t("common.unknown"),
+                    })}
                   </p>
                   {!selectedReleaseAsset.sha256 && (
                     <p className="warning-banner" role="status">
@@ -428,7 +435,10 @@ export function EnginePanel({
 
           {currentStatus.state === "running" && (
             <p className="note-muted mono-text">
-              {currentStatus.endpoint} · PID {currentStatus.pid ?? "?"}
+              {t("simple.runningEndpointPid", {
+                endpoint: sanitizeDisplayText(currentStatus.endpoint),
+                pid: currentStatus.pid ?? "?",
+              })}
               {snapshot?.idle_remaining_secs !== null &&
               snapshot?.idle_remaining_secs !== undefined
                 ? ` · ${t("engine.idleCountdown", { secs: snapshot.idle_remaining_secs })}`
@@ -449,9 +459,7 @@ export function EnginePanel({
             <ul className="warning-list">
               {snapshot.safety_warnings.map((w, idx) => (
                 <li key={`${w.code}-${idx}`}>
-                  {t(`safety.warningCodes.${w.code}`, {
-                    defaultValue: w.message,
-                  })}
+                  {formatSafetyWarning(w, t)}
                 </li>
               ))}
             </ul>

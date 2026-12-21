@@ -20,6 +20,7 @@ import {
 } from "../utils/models";
 
 interface ModelExplorerPanelProps {
+  embedded?: boolean;
   scanResult: ModelScanResult | null;
   scanning: boolean;
   errorMsg: string | null;
@@ -60,6 +61,7 @@ function performanceBadgeClass(perf: ModelPerformance): string {
 }
 
 export function ModelExplorerPanel({
+  embedded = false,
   scanResult,
   scanning,
   errorMsg,
@@ -193,14 +195,25 @@ export function ModelExplorerPanel({
     }
   };
 
+  const WrapperTag = embedded ? "div" : "section";
+  const HeadingTag = embedded ? "h3" : "h2";
+
   return (
-    <section className="card" aria-labelledby="models-explorer-heading">
+    <WrapperTag
+      className={embedded ? "stack-sm embedded-explorer" : "card"}
+      aria-labelledby={embedded ? undefined : "models-explorer-heading"}
+    >
       <div className="card-header-row">
         <div>
-          <h2 id="models-explorer-heading" className="card-title">
+          <HeadingTag
+            id="models-explorer-heading"
+            className={embedded ? "subsection-title" : "card-title"}
+          >
             {t("models.heading")}
-          </h2>
-          <p className="card-muted">{t("models.description")}</p>
+          </HeadingTag>
+          <p className={embedded ? "note-muted" : "card-muted"}>
+            {t("models.description")}
+          </p>
         </div>
         <div className="engine-actions-bar">
           <button
@@ -546,6 +559,6 @@ export function ModelExplorerPanel({
           )}
         </div>
       )}
-    </section>
+    </WrapperTag>
   );
 }

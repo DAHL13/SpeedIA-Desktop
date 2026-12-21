@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
+import { createTauriTransport } from "../api";
 import type {
   ProcessPriority,
   RestoreEntry,
@@ -10,13 +10,25 @@ import type {
   SystemSafetySnapshot,
 } from "../types/speedia";
 import { sanitizeDisplayText } from "../utils/format";
-import { formatDryRunRecord, formatPriorityLabel } from "../utils/localize";
+import {
+  formatDryRunRecord,
+  formatPriorityLabel,
+  formatSafetyWarning,
+  formatUserError,
+} from "../utils/localize";
 
 interface SystemSafetyPanelProps {
   safety: SystemSafetySnapshot | null;
   engineActive: boolean;
   onSafetyChange: (next: SystemSafetySnapshot) => void;
   onRefresh: () => Promise<void>;
+  onUpdateSettings?: (
+    switchPowerPlan: boolean,
+    switchPowerPlanOnBattery: boolean,
+    processPriority: ProcessPriority,
+    dryRun: boolean,
+  ) => Promise<SystemSafetySnapshot>;
+  onClearDryRunLog?: () => Promise<SystemSafetySnapshot>;
 }
 
 function formatJournalEntry(entry: RestoreEntry, t: TFunction): string {
@@ -39,6 +51,8 @@ export function SystemSafetyPanel({
   engineActive,
   onSafetyChange,
   onRefresh,
+  onUpdateSettings,
+  onClearDryRunLog,
 }: SystemSafetyPanelProps) {
   const { t } = useTranslation();
   const [saving, setSaving] = useState(false);
@@ -57,18 +71,24 @@ export function SystemSafetyPanel({
     setSaving(true);
     setErrorMsg(null);
     try {
-      const updated = await invoke<SystemSafetySnapshot>(
-        "update_system_safety_settings",
-        {
-          switchPowerPlan,
-          switchPowerPlanOnBattery,
-          processPriority,
-          dryRun,
-        },
-      );
+      const updated = onUpdateSettings
+        ? await onUpdateSettings(
+            switchPowerPlan,
+            switchPowerPlanOnBattery,
+            processPriority,
+            dryRun,
+          )
+        : await createTauriTransport().updateSystemSafetySettings(
+            switchPowerPlan,
+            switchPowerPlanOnBattery,
+            processPriority,
+            dryRun,
+          );
       onSafetyChange(updated);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(
+        formatUserError(err instanceof Error ? err.message : String(err), t),
+      );
     } finally {
       setSaving(false);
     }
@@ -77,10 +97,14 @@ export function SystemSafetyPanel({
   const handleClearDryRunLog = async () => {
     setErrorMsg(null);
     try {
-      const updated = await invoke<SystemSafetySnapshot>("clear_dry_run_log");
+      const updated = onClearDryRunLog
+        ? await onClearDryRunLog()
+        : await createTauriTransport().clearDryRunLog();
       onSafetyChange(updated);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(
+        formatUserError(err instanceof Error ? err.message : String(err), t),
+      );
     }
   };
 
@@ -282,15 +306,7 @@ export function SystemSafetyPanel({
             <h3 className="subsection-title">{t("safety.warningsHeading")}</h3>
             <ul className="warning-list">
               {combinedWarnings.map((w, idx) => (
-                <li key={`${w.code}-${idx}`}>
-                  {w.code === "directory_permissions_failed"
-                    ? `${t(`safety.warningCodes.${w.code}`, {
-                        defaultValue: w.message,
-                      })} (${sanitizeDisplayText(w.message)})`
-                    : t(`safety.warningCodes.${w.code}`, {
-                        defaultValue: w.message,
-                      })}
-                </li>
+                <li key={`${w.code}-${idx}`}>{formatSafetyWarning(w, t)}</li>
               ))}
             </ul>
           </div>

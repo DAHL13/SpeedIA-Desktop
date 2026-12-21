@@ -6,13 +6,17 @@ import {
   formatDryRunRecord,
   formatEngineNote,
   formatGpuDetectionNote,
+  formatHeuristicNote,
   formatOmittedFlagReason,
   formatPlanAlternativeLabel,
+  formatPlanWarning,
   formatPriorityLabel,
   formatRestoredActionSummary,
+  formatSafetyWarning,
   formatTunerAlternativeLabel,
   formatTunerCandidateLabel,
   formatTunerWarning,
+  formatUserError,
 } from "./localize";
 
 describe("Spanish localization of backend-generated strings (H3-15)", () => {
@@ -188,5 +192,41 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
         t,
       ),
     ).toBe("Descargado por inactividad");
+  });
+
+  it("localizes planner warnings, safety warnings, heuristic notes, and actionable user errors in Spanish", async () => {
+    await i18n.changeLanguage("es");
+    const t = i18n.t.bind(i18n);
+
+    expect(
+      formatPlanWarning(
+        { code: "does_not_fit", message: "Estimated footprint exceeds 90%" },
+        t,
+      ),
+    ).toContain("supera el 90 %");
+
+    expect(
+      formatSafetyWarning(
+        { code: "mlock_fallback", message: "mlock failed" },
+        t,
+      ),
+    ).toContain("se reinició sin mlock");
+
+    expect(
+      formatHeuristicNote(
+        { code: "battery_threads_reduced", message: "Reduced CPU threads" },
+        t,
+      ),
+    ).toContain("batería");
+
+    expect(
+      formatUserError("Downloaded binary has not been accepted yet", t),
+    ).toContain("SHA-256");
+    expect(formatUserError("Address already in use (os error 10048)", t)).toContain(
+      "127.0.0.1",
+    );
+    expect(formatUserError("Engine is already running", t)).toContain(
+      "Detén el servidor",
+    );
   });
 });

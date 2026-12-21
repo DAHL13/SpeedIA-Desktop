@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 
 import "./App.css";
+import {
+  detectSpeediaTransport,
+  type DesktopTransport,
+  type WebPanelStatusSnapshot,
+  type WebPanelTransport,
+  type WebSessionResponse,
+} from "./api";
 import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
 import { DirectoryPermissionsBanner } from "./components/DirectoryPermissionsBanner";
 import { EnginePanel } from "./components/EnginePanel";
+import { FirstRunWizard } from "./components/FirstRunWizard";
 import { ModelExplorerPanel } from "./components/ModelExplorerPanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
 import { TelemetryPanel } from "./components/TelemetryPanel";
 import { TunerPanel } from "./components/TunerPanel";
+import { WebPanelSettingsPanel } from "./components/WebPanelSettingsPanel";
+import { WebPanelView } from "./components/WebPanelView";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
@@ -19,7 +27,6 @@ import type {
   Detected,
   DiscoveredEngine,
   EngineConfig,
-  EngineListResponse,
   EngineProbeResult,
   EngineRuntimeSnapshot,
   FitStatus,
@@ -27,7 +34,6 @@ import type {
   InstalledEngineEntry,
   KvCacheType,
   LogEntry,
-  LogSnapshot,
   ModelScanResult,
   OptimizationGoal,
   ParamCatalog,
@@ -51,7 +57,10 @@ import {
 import {
   formatGpuDetectionNote,
   formatPlanAlternativeLabel,
+  formatPlanWarning,
   formatRestoredActionSummary,
+  formatSafetyWarning,
+  formatUserError,
 } from "./utils/localize";
 import { getActiveModifiedPowerPlan } from "./utils/safety";
 import { appendTelemetrySample } from "./utils/telemetry";
@@ -60,7 +69,9 @@ type AppMode = "simple" | "advanced";
 
 type BackendState =
   | { kind: "loading" }
-  | { kind: "ready"; info: AppInfo }
+  | { kind: "ready"; info: AppInfo; desktop: DesktopTransport }
+  | { kind: "web"; web: WebPanelTransport; session: WebSessionResponse }
+  | { kind: "web_unauthenticated"; status: number }
   | { kind: "preview" };
 
 type HardwareState =
@@ -177,7 +188,17 @@ function App() {
     [],
   );
 
+  const [webPanelStatus, setWebPanelStatus] =
+    useState<WebPanelStatusSnapshot | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+
+  const desktopRef = useRef<DesktopTransport | null>(null);
+  if (backend.kind === "ready") {
+    desktopRef.current = backend.desktop;
+  }
+
   const initialModelAppliedRef = useRef(false);
+  const wizardAutoCheckedRef = useRef(false);
   const modelPathRef = useRef(modelPath);
   modelPathRef.current = modelPath;
 
@@ -195,35 +216,52 @@ function App() {
   );
 
   const loadSafety = useCallback(async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      const snap = await invoke<SystemSafetySnapshot>(
-        "get_system_safety_status",
-      );
+      const snap = await desktop.getSystemSafetyStatus();
       setSafety(snap);
     } catch {
       // Ignore outside Tauri runtime.
     }
   }, []);
 
+  const loadWebPanelStatus = useCallback(async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    try {
+      const snap = await desktop.getWebPanelStatus();
+      setWebPanelStatus(snap);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, []);
+
   const loadModels = useCallback(async (forceScan = false) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
     setModelsScanning(true);
     setModelsError(null);
     try {
-      const res = await invoke<ModelScanResult>(
-        forceScan ? "scan_models" : "list_models",
-      );
+      const res = forceScan
+        ? await desktop.scanModels()
+        : await desktop.listModels();
       setModelScan(res);
+      return res;
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : String(err));
+      return null;
     } finally {
       setModelsScanning(false);
     }
   }, []);
 
   const loadHardware = useCallback(async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setHardware({ kind: "loading" });
     try {
-      const data = await invoke<HardwareFingerprint>("detect_hardware");
+      const data = await desktop.detectHardware();
       setHardware({ kind: "ready", data });
     } catch (err) {
       setHardware({
@@ -234,11 +272,13 @@ function App() {
   }, []);
 
   const loadEnginesAndStatus = useCallback(async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
     try {
       const [listRes, statusRes, logRes] = await Promise.all([
-        invoke<EngineListResponse>("list_engines"),
-        invoke<EngineRuntimeSnapshot>("get_engine_status"),
-        invoke<LogSnapshot>("get_engine_logs", { sinceSeq: null, limit: 300 }),
+        desktop.listEngines(),
+        desktop.getEngineStatus(),
+        desktop.getEngineLogs(null, 300),
       ]);
       setEngines(listRes.engines);
       setCustomPathInput(listRes.settings.custom_binary_path ?? "");
@@ -270,17 +310,21 @@ function App() {
       setSnapshot(statusRes);
       setLogs(logRes.lines);
       setLogFilePath(logRes.log_file_path);
+      return listRes;
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
+      return null;
     }
   }, []);
 
   const loadProfiles = useCallback(
     async (targetModelPath: string, forceSyncDraft = false) => {
+      const desktop = desktopRef.current;
+      if (!desktop) return;
       try {
-        const res = await invoke<ProfileCatalogResponse>("list_profiles", {
-          modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
-        });
+        const res = await desktop.listProfiles(
+          targetModelPath.trim() ? targetModelPath.trim() : null,
+        );
         setProfilesResponse(res);
         setActiveProfileId(res.active_profile_id);
         setHardware({ kind: "ready", data: res.hardware });
@@ -307,8 +351,9 @@ function App() {
       selectedCtx: string,
       selectedKv: KvCacheType,
     ) => {
+      const desktop = desktopRef.current;
       const trimmed = pathToPlan.trim();
-      if (!trimmed) {
+      if (!desktop || !trimmed) {
         return;
       }
       const targetCtx =
@@ -316,11 +361,7 @@ function App() {
         null;
       setPlanner({ kind: "loading" });
       try {
-        const result = await invoke<PlanModelResponse>("plan_model", {
-          modelPath: trimmed,
-          targetCtx,
-          kvCacheType: selectedKv,
-        });
+        const result = await desktop.planModel(trimmed, targetCtx, selectedKv);
         setPlanner({ kind: "ready", data: result });
         setHardware({ kind: "ready", data: result.hardware });
       } catch (err) {
@@ -336,40 +377,80 @@ function App() {
   useEffect(() => {
     let cancelled = false;
 
-    invoke<AppInfo>("get_app_info")
-      .then((info) => {
-        if (!cancelled) {
-          setBackend({ kind: "ready", info });
-          void loadHardware();
-          void loadSafety();
-          void loadEnginesAndStatus();
-          void loadModels(false);
-          void invoke<ParamCatalog>("get_param_catalog")
-            .then((cat) => {
-              if (!cancelled) setParamCatalog(cat);
-            })
-            .catch(() => {});
-          void invoke("set_ui_language", { lang: currentLang }).catch(() => {});
-          void invoke<string[]>("get_quarantine_notices")
-            .then((notices) => {
-              if (!cancelled && notices.length > 0) {
-                setQuarantineNotices(notices);
-              }
-            })
-            .catch(() => {});
+    void detectSpeediaTransport().then(async (detected) => {
+      if (cancelled) return;
+      if (detected.kind === "web") {
+        setBackend({
+          kind: "web",
+          web: detected.web,
+          session: detected.session,
+        });
+        return;
+      }
+      if (detected.kind === "web_unauthenticated") {
+        setBackend({ kind: "web_unauthenticated", status: detected.status });
+        return;
+      }
+      if (detected.kind === "preview") {
+        setBackend({ kind: "preview" });
+        setHardware({ kind: "error", message: "" });
+        return;
+      }
+
+      const { desktop, appInfo } = detected;
+      desktopRef.current = desktop;
+      setBackend({ kind: "ready", info: appInfo, desktop });
+
+      void loadHardware();
+      void loadSafety();
+      void loadWebPanelStatus();
+      void desktop
+        .getParamCatalog()
+        .then((cat) => {
+          if (!cancelled) setParamCatalog(cat);
+        })
+        .catch(() => {});
+      void desktop
+        .getQuarantineNotices()
+        .then((notices) => {
+          if (!cancelled && notices.length > 0) {
+            setQuarantineNotices(notices);
+          }
+        })
+        .catch(() => {});
+
+      const [engList, scanRes, onboardingDone] = await Promise.all([
+        loadEnginesAndStatus(),
+        loadModels(false),
+        desktop.getOnboardingCompleted().catch(() => true),
+      ]);
+      if (!cancelled && !wizardAutoCheckedRef.current) {
+        wizardAutoCheckedRef.current = true;
+        const hasAccepted = Boolean(
+          engList?.engines.some((eng) => eng.accepted),
+        );
+        const hasFolders = Boolean(scanRes && scanRes.folders.length > 0);
+        if (!onboardingDone && (!hasAccepted || !hasFolders)) {
+          setWizardOpen(true);
         }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setBackend({ kind: "preview" });
-          setHardware({ kind: "error", message: "" });
-        }
-      });
+      }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [loadHardware, loadSafety, loadEnginesAndStatus, loadModels, currentLang]);
+  }, [
+    loadHardware,
+    loadSafety,
+    loadWebPanelStatus,
+    loadEnginesAndStatus,
+    loadModels,
+  ]);
+
+  useEffect(() => {
+    if (backend.kind !== "ready") return;
+    void backend.desktop.setUiLanguage(currentLang).catch(() => {});
+  }, [backend, currentLang]);
 
   useEffect(() => {
     const handleVisibility = () => {
@@ -385,15 +466,15 @@ function App() {
     backend.kind === "ready" && telemetryPanelOpen && !documentHidden;
 
   useEffect(() => {
-    if (!effectiveTelemetryVisible) {
+    if (!effectiveTelemetryVisible || backend.kind !== "ready") {
       return;
     }
+    const desktop = backend.desktop;
     let cancelled = false;
     let unlistenTelemetry: (() => void) | undefined;
 
-    void invoke<TelemetrySnapshot>("set_telemetry_panel_visible", {
-      visible: true,
-    })
+    void desktop
+      .setTelemetryPanelVisible(true)
       .then((snap) => {
         if (!cancelled) {
           setTelemetrySnapshot(snap);
@@ -402,36 +483,38 @@ function App() {
       })
       .catch(() => {});
 
-    void listen<TelemetrySample>("telemetry://sample", (event) => {
-      if (!cancelled) {
-        setTelemetrySamples((prev) =>
-          appendTelemetrySample(prev, event.payload, 300),
-        );
-      }
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenTelemetry = fn;
-      }
-    });
+    void desktop
+      .listen<TelemetrySample>("telemetry://sample", (sample) => {
+        if (!cancelled) {
+          setTelemetrySamples((prev) =>
+            appendTelemetrySample(prev, sample, 300),
+          );
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenTelemetry = fn;
+        }
+      });
 
     return () => {
       cancelled = true;
       if (unlistenTelemetry) {
         unlistenTelemetry();
       }
-      void invoke("set_telemetry_panel_visible", { visible: false }).catch(
-        () => {},
-      );
+      void desktop.setTelemetryPanelVisible(false).catch(() => {});
     };
-  }, [effectiveTelemetryVisible]);
+  }, [effectiveTelemetryVisible, backend]);
 
   const loadTunerStatus = useCallback(async (targetModelPath: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      const res = await invoke<TunerRuntimeSnapshot>("get_tuner_status", {
-        modelPath: targetModelPath.trim() ? targetModelPath.trim() : null,
-      });
+      const res = await desktop.getTunerStatus(
+        targetModelPath.trim() ? targetModelPath.trim() : null,
+      );
       setTunerSnapshot(res);
     } catch {
       // Ignore outside Tauri runtime.
@@ -458,14 +541,14 @@ function App() {
 
   useEffect(() => {
     if (backend.kind !== "ready") return;
+    const desktop = backend.desktop;
     const effectiveConfig: EngineConfig = {
       ...draftConfig,
       model_path: modelPath.trim() || draftConfig.model_path || "model.gguf",
     };
     let cancelled = false;
-    invoke<CommandPreviewResponse>("preview_engine_command", {
-      config: effectiveConfig,
-    })
+    desktop
+      .previewEngineCommand(effectiveConfig)
       .then((res) => {
         if (!cancelled) {
           setPreview(res);
@@ -480,7 +563,7 @@ function App() {
       cancelled = true;
     };
   }, [
-    backend.kind,
+    backend,
     selectedEngine?.id,
     selectedEngine?.accepted,
     draftConfig,
@@ -488,6 +571,8 @@ function App() {
   ]);
 
   useEffect(() => {
+    if (backend.kind !== "ready") return;
+    const desktop = backend.desktop;
     let unlistenSafety: (() => void) | undefined;
     let unlistenTrayStart: (() => void) | undefined;
     let unlistenStatus: (() => void) | undefined;
@@ -497,62 +582,78 @@ function App() {
     let unlistenTunerFinished: (() => void) | undefined;
     let unlistenQuarantine: (() => void) | undefined;
 
-    void listen<SystemSafetySnapshot>("system://safety-updated", (event) => {
-      setSafety(event.payload);
-    }).then((fn) => {
-      unlistenSafety = fn;
-    });
-
-    void listen("tray://start-requested", () => {
-      setTrayStartNote(true);
-    }).then((fn) => {
-      unlistenTrayStart = fn;
-    });
-
-    void listen<EngineRuntimeSnapshot>("engine://status", (event) => {
-      setSnapshot(event.payload);
-    }).then((fn) => {
-      unlistenStatus = fn;
-    });
-
-    void listen<LogEntry>("engine://log", (event) => {
-      setLogs((prev) => {
-        const next = [...prev, event.payload];
-        return next.length > 1000 ? next.slice(next.length - 1000) : next;
+    void desktop
+      .listen<SystemSafetySnapshot>("system://safety-updated", (payload) => {
+        setSafety(payload);
+      })
+      .then((fn) => {
+        unlistenSafety = fn;
       });
-    }).then((fn) => {
-      unlistenLog = fn;
-    });
 
-    void listen<ProfileChangedEvent>("profiles://active-changed", (event) => {
-      setActiveProfileId(event.payload.active_profile_id);
-      setDraftDirty(false);
-      void loadProfiles(modelPathRef.current, true);
-    }).then((fn) => {
-      unlistenProfile = fn;
-    });
+    void desktop
+      .listen("tray://start-requested", () => {
+        setTrayStartNote(true);
+      })
+      .then((fn) => {
+        unlistenTrayStart = fn;
+      });
 
-    void listen<TunerRuntimeSnapshot>("tuner://progress", (event) => {
-      setTunerSnapshot(event.payload);
-    }).then((fn) => {
-      unlistenTunerProgress = fn;
-    });
+    void desktop
+      .listen<EngineRuntimeSnapshot>("engine://status", (payload) => {
+        setSnapshot(payload);
+      })
+      .then((fn) => {
+        unlistenStatus = fn;
+      });
 
-    void listen<TunerRuntimeSnapshot>("tuner://finished", (event) => {
-      setTunerSnapshot(event.payload);
-      if (event.payload.state === "completed") {
+    void desktop
+      .listen<LogEntry>("engine://log", (payload) => {
+        setLogs((prev) => {
+          const next = [...prev, payload];
+          return next.length > 1000 ? next.slice(next.length - 1000) : next;
+        });
+      })
+      .then((fn) => {
+        unlistenLog = fn;
+      });
+
+    void desktop
+      .listen<ProfileChangedEvent>("profiles://active-changed", (payload) => {
+        setActiveProfileId(payload.active_profile_id);
+        setDraftDirty(false);
         void loadProfiles(modelPathRef.current, true);
-        void loadModels(false);
-      }
-    }).then((fn) => {
-      unlistenTunerFinished = fn;
-    });
+      })
+      .then((fn) => {
+        unlistenProfile = fn;
+      });
 
-    void listen<string[]>("state://quarantined", (event) => {
-      setQuarantineNotices(event.payload);
-    }).then((fn) => {
-      unlistenQuarantine = fn;
-    });
+    void desktop
+      .listen<TunerRuntimeSnapshot>("tuner://progress", (payload) => {
+        setTunerSnapshot(payload);
+      })
+      .then((fn) => {
+        unlistenTunerProgress = fn;
+      });
+
+    void desktop
+      .listen<TunerRuntimeSnapshot>("tuner://finished", (payload) => {
+        setTunerSnapshot(payload);
+        if (payload.state === "completed") {
+          void loadProfiles(modelPathRef.current, true);
+          void loadModels(false);
+        }
+      })
+      .then((fn) => {
+        unlistenTunerFinished = fn;
+      });
+
+    void desktop
+      .listen<string[]>("state://quarantined", (payload) => {
+        setQuarantineNotices(payload);
+      })
+      .then((fn) => {
+        unlistenQuarantine = fn;
+      });
 
     return () => {
       if (unlistenSafety) unlistenSafety();
@@ -564,17 +665,47 @@ function App() {
       if (unlistenTunerFinished) unlistenTunerFinished();
       if (unlistenQuarantine) unlistenQuarantine();
     };
-  }, [loadProfiles, loadModels]);
+  }, [backend, loadProfiles, loadModels]);
 
   const handleLanguageChange = (lang: SupportedLanguage) => {
     void i18n.changeLanguage(lang);
-    void invoke("set_ui_language", { lang }).catch(() => {});
+    void desktopRef.current?.setUiLanguage(lang).catch(() => {});
+  };
+
+  const handleCompleteWizard = async () => {
+    setWizardOpen(false);
+    try {
+      await desktopRef.current?.setOnboardingCompleted(true);
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  };
+
+  const handleConfigureWebPanel = async (
+    enabled: boolean,
+    port: number | null,
+  ): Promise<WebPanelStatusSnapshot | null> => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
+    const snap = await desktop.configureWebPanel(enabled, port);
+    setWebPanelStatus(snap);
+    return snap;
+  };
+
+  const handleRotateWebPanelToken = async (): Promise<
+    WebPanelStatusSnapshot | null
+  > => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
+    const snap = await desktop.rotateWebPanelToken();
+    setWebPanelStatus(snap);
+    return snap;
   };
 
   const handleDismissRecovery = async () => {
     try {
-      const next = await invoke<SystemSafetySnapshot>("dismiss_recovery_notice");
-      setSafety(next);
+      const next = await desktopRef.current?.dismissRecoveryNotice();
+      if (next) setSafety(next);
     } catch {
       // Ignore outside Tauri runtime.
     }
@@ -583,15 +714,17 @@ function App() {
   const handleDismissQuarantine = async () => {
     setQuarantineNotices([]);
     try {
-      await invoke("dismiss_quarantine_notices");
+      await desktopRef.current?.dismissQuarantineNotices();
     } catch {
       // Ignore outside Tauri runtime.
     }
   };
 
   const handleBrowseModel = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      const selected = await invoke<string | null>("pick_model_file");
+      const selected = await desktop.pickModelFile();
       if (typeof selected === "string" && selected.length > 0) {
         setModelPath(selected);
         setDraftDirty(false);
@@ -605,13 +738,13 @@ function App() {
   };
 
   const handleSelectEngine = async (id: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setSelectedEngineId(id);
     setProbe(null);
     setEngineError(null);
     try {
-      const res = await invoke<EngineListResponse>("select_engine", {
-        selectedId: id,
-      });
+      const res = await desktop.selectEngine(id);
       setEngines(res.engines);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -619,9 +752,11 @@ function App() {
   };
 
   const handleClearCustomPath = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const res = await invoke<EngineListResponse>("clear_custom_engine_path");
+      const res = await desktop.clearCustomEnginePath();
       setEngines(res.engines);
       setCustomPathInput("");
       setSelectedEngineId(
@@ -634,11 +769,11 @@ function App() {
   };
 
   const handleBrowseBinary = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const res = await invoke<EngineListResponse | null>(
-        "pick_custom_engine_binary",
-      );
+      const res = await desktop.pickCustomEngineBinary();
       if (res) {
         setEngines(res.engines);
         setCustomPathInput(res.settings.custom_binary_path ?? "");
@@ -653,9 +788,11 @@ function App() {
   };
 
   const handleAcceptEngine = async (id: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      await invoke<InstalledEngineEntry>("accept_managed_engine", { id });
+      await desktop.acceptManagedEngine(id);
       await loadEnginesAndStatus();
       await loadHardware();
     } catch (err) {
@@ -664,10 +801,12 @@ function App() {
   };
 
   const handleProbe = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setProbing(true);
     setEngineError(null);
     try {
-      const res = await invoke<EngineProbeResult>("probe_engine");
+      const res = await desktop.probeEngine();
       setProbe(res);
       await loadProfiles(modelPath, false);
     } catch (err) {
@@ -678,9 +817,11 @@ function App() {
   };
 
   const handleCheckReleases = async (): Promise<ReleaseCatalog | null> => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
     setEngineError(null);
     try {
-      return await invoke<ReleaseCatalog>("fetch_llama_releases");
+      return await desktop.fetchLlamaReleases();
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
       return null;
@@ -691,15 +832,11 @@ function App() {
     catalog: ReleaseCatalog,
     assetName: string,
   ): Promise<InstalledEngineEntry | null> => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
     setEngineError(null);
     try {
-      const entry = await invoke<InstalledEngineEntry>(
-        "download_llama_release",
-        {
-          tag: catalog.tag,
-          assetName,
-        },
-      );
+      const entry = await desktop.downloadLlamaRelease(catalog.tag, assetName);
       await loadEnginesAndStatus();
       await loadHardware();
       return entry;
@@ -710,6 +847,8 @@ function App() {
   };
 
   const handleSelectProfile = async (profileId: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     setActiveProfileId(profileId);
     const localMatch = profilesResponse?.profiles.find(
@@ -723,10 +862,7 @@ function App() {
       setDraftDirty(false);
     }
     try {
-      const res = await invoke<ProfileCatalogResponse>("set_active_profile", {
-        profileId,
-        applyToRunning: false,
-      });
+      const res = await desktop.setActiveProfile(profileId, false);
       setProfilesResponse(res);
       setActiveProfileId(res.active_profile_id);
       const synced = res.profiles.find(
@@ -764,15 +900,17 @@ function App() {
     description: string | null,
     config: EngineConfig,
   ) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const res = await invoke<ProfileCatalogResponse>("save_custom_profile", {
+      const res = await desktop.saveCustomProfile(
         id,
         name,
         goal,
         description,
         config,
-      });
+      );
       setProfilesResponse(res);
       setActiveProfileId(res.active_profile_id);
       setDraftDirty(false);
@@ -783,12 +921,11 @@ function App() {
   };
 
   const handleDeleteCustomProfile = async (profileId: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const res = await invoke<ProfileCatalogResponse>(
-        "delete_custom_profile",
-        { profileId },
-      );
+      const res = await desktop.deleteCustomProfile(profileId);
       setProfilesResponse(res);
       setActiveProfileId(res.active_profile_id);
       setDraftDirty(false);
@@ -799,23 +936,25 @@ function App() {
   };
 
   const handleExportProfile = async (profileId: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      await invoke<string | null>("export_profile_json", {
+      await desktop.exportProfileJson(
         profileId,
-        modelPath: modelPath.trim() ? modelPath.trim() : null,
-      });
+        modelPath.trim() ? modelPath.trim() : null,
+      );
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleImportProfile = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const imported = await invoke<ProfileCatalogResponse | null>(
-        "import_profile_json",
-      );
+      const imported = await desktop.importProfileJson();
       if (!imported) return;
       setDraftDirty(false);
       await loadProfiles(modelPath, true);
@@ -848,6 +987,8 @@ function App() {
   };
 
   const handleLaunch = async (useDraftOverride: boolean) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     if (!modelPath.trim()) {
       setEngineError(t("engine.errors.modelRequired"));
       return;
@@ -855,14 +996,14 @@ function App() {
     setBusyAction(true);
     setEngineError(null);
     try {
-      const snap = await invoke<EngineRuntimeSnapshot>("launch_with_profile", {
-        profileId: activeProfileId,
-        modelPath: modelPath.trim(),
-        configOverride: useDraftOverride
+      const snap = await desktop.launchWithProfile(
+        activeProfileId,
+        modelPath.trim(),
+        useDraftOverride
           ? { ...draftConfig, model_path: modelPath.trim() }
           : null,
-        options: buildLifecycleOptions(),
-      });
+        buildLifecycleOptions(),
+      );
       setSnapshot(snap);
       await loadSafety();
     } catch (err) {
@@ -873,10 +1014,12 @@ function App() {
   };
 
   const handleStop = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setBusyAction(true);
     setEngineError(null);
     try {
-      const snap = await invoke<EngineRuntimeSnapshot>("stop_engine");
+      const snap = await desktop.stopEngine();
       setSnapshot(snap);
       await loadSafety();
     } catch (err) {
@@ -887,10 +1030,12 @@ function App() {
   };
 
   const handleRestart = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setBusyAction(true);
     setEngineError(null);
     try {
-      const snap = await invoke<EngineRuntimeSnapshot>("restart_engine");
+      const snap = await desktop.restartEngine();
       setSnapshot(snap);
       await loadSafety();
     } catch (err) {
@@ -901,11 +1046,10 @@ function App() {
   };
 
   const handleRefreshLogs = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      const res = await invoke<LogSnapshot>("get_engine_logs", {
-        sinceSeq: null,
-        limit: 300,
-      });
+      const res = await desktop.getEngineLogs(null, 300);
       setLogs(res.lines);
       setLogFilePath(res.log_file_path);
     } catch (err) {
@@ -914,8 +1058,10 @@ function App() {
   };
 
   const handleClearLogs = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      await invoke("clear_engine_logs");
+      await desktop.clearEngineLogs();
       setLogs([]);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -930,32 +1076,14 @@ function App() {
   }, [profilesResponse, activeProfileId]);
 
   const handleStartOptimize = async (options: TunerStartOptions) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setEngineError(null);
     try {
-      const snap = await invoke<TunerRuntimeSnapshot>("start_autotune", {
-        modelPath: modelPath.trim(),
-        goal: activeGoal,
+      const snap = await desktop.startAutotune(
+        modelPath.trim(),
+        activeGoal,
         options,
-      });
-      setTunerSnapshot(snap);
-    } catch (err) {
-      setEngineError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleCancelOptimize = async () => {
-    try {
-      const snap = await invoke<TunerRuntimeSnapshot>("cancel_autotune");
-      setTunerSnapshot(snap);
-    } catch (err) {
-      setEngineError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleDiscardCheckpoint = async () => {
-    try {
-      const snap = await invoke<TunerRuntimeSnapshot>(
-        "clear_tuner_checkpoint",
       );
       setTunerSnapshot(snap);
     } catch (err) {
@@ -963,9 +1091,33 @@ function App() {
     }
   };
 
-  const handleClearBenchCache = async () => {
+  const handleCancelOptimize = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     try {
-      const snap = await invoke<TunerRuntimeSnapshot>("clear_bench_cache");
+      const snap = await desktop.cancelAutotune();
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDiscardCheckpoint = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    try {
+      const snap = await desktop.clearTunerCheckpoint();
+      setTunerSnapshot(snap);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearBenchCache = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    try {
+      const snap = await desktop.clearBenchCache();
       setTunerSnapshot(snap);
       await loadProfiles(modelPath, true);
       await loadModels(false);
@@ -975,10 +1127,12 @@ function App() {
   };
 
   const handleAddModelFolder = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setModelsScanning(true);
     setModelsError(null);
     try {
-      const res = await invoke<ModelScanResult | null>("add_model_folder");
+      const res = await desktop.addModelFolder();
       if (res) {
         setModelScan(res);
       }
@@ -990,12 +1144,12 @@ function App() {
   };
 
   const handleRemoveModelFolder = async (folder: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setModelsScanning(true);
     setModelsError(null);
     try {
-      const res = await invoke<ModelScanResult>("remove_model_folder", {
-        folder,
-      });
+      const res = await desktop.removeModelFolder(folder);
       setModelScan(res);
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : String(err));
@@ -1010,15 +1164,13 @@ function App() {
   };
 
   const handleOptimizeExploredModel = async (path: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setModelPath(path);
     setDraftDirty(false);
     setEngineError(null);
     try {
-      const snap = await invoke<TunerRuntimeSnapshot>("start_autotune", {
-        modelPath: path.trim(),
-        goal: activeGoal,
-        options: {},
-      });
+      const snap = await desktop.startAutotune(path.trim(), activeGoal, {});
       setTunerSnapshot(snap);
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : String(err));
@@ -1026,17 +1178,19 @@ function App() {
   };
 
   const handleLaunchExploredModel = async (path: string) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
     setModelPath(path);
     setDraftDirty(false);
     setBusyAction(true);
     setEngineError(null);
     try {
-      const snap = await invoke<EngineRuntimeSnapshot>("launch_with_profile", {
-        profileId: activeProfileId,
-        modelPath: path.trim(),
-        configOverride: null,
-        options: buildLifecycleOptions(),
-      });
+      const snap = await desktop.launchWithProfile(
+        activeProfileId,
+        path.trim(),
+        null,
+        buildLifecycleOptions(),
+      );
       setSnapshot(snap);
       await loadSafety();
     } catch (err) {
@@ -1071,15 +1225,87 @@ function App() {
     [safety],
   );
 
+  if (backend.kind === "web") {
+    return (
+      <WebPanelView transport={backend.web} session={backend.session} />
+    );
+  }
+
+  if (backend.kind === "web_unauthenticated") {
+    return (
+      <div className="app-shell">
+        <header className="app-header">
+          <div>
+            <h1 className="app-title">{t("app.title")}</h1>
+            <p className="app-subtitle">{t("webPanel.viewBadge")}</p>
+          </div>
+          <div
+            className="lang-switcher"
+            role="group"
+            aria-label={t("language.label")}
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                className={
+                  currentLang === lang ? "lang-btn active" : "lang-btn"
+                }
+                aria-pressed={currentLang === lang}
+                onClick={() => void i18n.changeLanguage(lang)}
+              >
+                {t(`language.${lang}`)}
+              </button>
+            ))}
+          </div>
+        </header>
+        <main id="main-content" className="stack-md">
+          <section className="card" role="alert">
+            <h2 className="card-title">{t("webPanel.authRequiredTitle")}</h2>
+            <p className="card-muted">
+              {backend.status === 429
+                ? t("webPanel.rateLimitedMessage")
+                : t("webPanel.authRequiredMessage")}
+            </p>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
   return (
-    <main className="app-shell">
+    <div className="app-shell">
+      <a className="skip-link" href="#main-content">
+        {t("a11y.skipToContent")}
+      </a>
+
       <header className="app-header">
         <div>
-          <h1 className="app-title">{t("app.title")}</h1>
+          <div className="badge-row">
+            <h1 className="app-title">{t("app.title")}</h1>
+            {webPanelStatus?.running && webPanelStatus.active_port && (
+              <span className="badge badge-ok">
+                {t("webPanel.activeHeaderBadge", {
+                  host: webPanelStatus.bind_host,
+                  port: webPanelStatus.active_port,
+                })}
+              </span>
+            )}
+          </div>
           <p className="app-subtitle">{t("app.subtitle")}</p>
         </div>
 
         <div className="header-controls">
+          {backend.kind === "ready" && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setWizardOpen(true)}
+            >
+              {t("app.openWizard")}
+            </button>
+          )}
+
           <div
             className="lang-switcher"
             role="group"
@@ -1122,6 +1348,8 @@ function App() {
           </div>
         </div>
       </header>
+
+      <main id="main-content" className="stack-md">
 
       {(engineActive || modifiedPowerPlan !== null) && (
         <section className="active-session-banner" role="status">
@@ -1211,9 +1439,7 @@ function App() {
               <ul className="warning-list">
                 {safety.last_recovery.warnings.map((w, idx) => (
                   <li key={`${w.code}-${idx}`}>
-                    {t(`safety.warningCodes.${w.code}`, {
-                      defaultValue: w.message,
-                    })}
+                    {formatSafetyWarning(w, t)}
                   </li>
                 ))}
               </ul>
@@ -1293,6 +1519,94 @@ function App() {
       )}
 
       {backend.kind === "ready" && (
+        <FirstRunWizard
+          open={wizardOpen}
+          hardware={hardware.kind === "ready" ? hardware.data : null}
+          hardwareLoading={hardware.kind === "loading"}
+          onRefreshHardware={loadHardware}
+          selectedEngine={selectedEngine}
+          onCheckReleases={handleCheckReleases}
+          onDownloadRelease={handleDownloadRelease}
+          onAcceptEngine={handleAcceptEngine}
+          onBrowseEngineBinary={handleBrowseBinary}
+          modelScan={modelScan}
+          modelsScanning={modelsScanning}
+          onAddModelFolder={handleAddModelFolder}
+          errorMsg={engineError ?? modelsError}
+          onComplete={handleCompleteWizard}
+          onSkip={handleCompleteWizard}
+        />
+      )}
+
+      {backend.kind === "ready" && mode === "simple" && (
+        <>
+          <SimpleModePanel
+            modelPath={modelPath}
+            onModelPathChange={(nextPath) => {
+              setModelPath(nextPath);
+              setDraftDirty(false);
+            }}
+            onBrowseModel={handleBrowseModel}
+            onAnalyzeModel={() => runPlan(modelPath, ctxOption, kvType)}
+            plannerLoading={planner.kind === "loading"}
+            plannerError={planner.kind === "error" ? planner.message : null}
+            plannerResult={planner.kind === "ready" ? planner.data : null}
+            selectedEngine={selectedEngine}
+            onAcceptEngine={handleAcceptEngine}
+            onBrowseEngineBinary={handleBrowseBinary}
+            onCheckReleases={handleCheckReleases}
+            onDownloadRelease={handleDownloadRelease}
+            profilesResponse={profilesResponse}
+            activeProfileId={activeProfileId}
+            onSelectProfile={handleSelectProfile}
+            preview={preview}
+            snapshot={snapshot}
+            logs={logs}
+            onClearLogs={handleClearLogs}
+            onLaunch={() => handleLaunch(false)}
+            onStop={handleStop}
+            onRestart={handleRestart}
+            busyAction={busyAction}
+            errorMsg={engineError}
+            onSwitchToAdvanced={() => setMode("advanced")}
+            tunerSnapshot={tunerSnapshot}
+            onStartOptimize={handleStartOptimize}
+            onCancelOptimize={handleCancelOptimize}
+            onDiscardCheckpoint={handleDiscardCheckpoint}
+            onClearBenchCache={handleClearBenchCache}
+            modelExplorer={{
+              scanResult: modelScan,
+              scanning: modelsScanning,
+              errorMsg: modelsError,
+              onAddFolder: handleAddModelFolder,
+              onRemoveFolder: handleRemoveModelFolder,
+              onRescan: async () => {
+                await loadModels(true);
+              },
+              onSelectModel: handleSelectExploredModel,
+              onOptimizeModel: handleOptimizeExploredModel,
+              onLaunchModel: handleLaunchExploredModel,
+            }}
+          />
+
+          <TelemetryPanel
+            visible={telemetryPanelOpen}
+            onToggleVisible={() => setTelemetryPanelOpen((prev) => !prev)}
+            engineActive={engineActive}
+            snapshot={telemetrySnapshot}
+            samples={telemetrySamples}
+          />
+
+          <WebPanelSettingsPanel
+            status={webPanelStatus}
+            onConfigure={handleConfigureWebPanel}
+            onRotateToken={handleRotateWebPanelToken}
+            onRefresh={loadWebPanelStatus}
+          />
+        </>
+      )}
+
+      {backend.kind === "ready" && mode === "advanced" && (
         <>
           <ModelExplorerPanel
             scanResult={modelScan}
@@ -1303,7 +1617,9 @@ function App() {
             tunerRunning={tunerSnapshot?.state === "running"}
             onAddFolder={handleAddModelFolder}
             onRemoveFolder={handleRemoveModelFolder}
-            onRescan={() => loadModels(true)}
+            onRescan={async () => {
+              await loadModels(true);
+            }}
             onSelectModel={handleSelectExploredModel}
             onOptimizeModel={handleOptimizeExploredModel}
             onLaunchModel={handleLaunchExploredModel}
@@ -1316,49 +1632,6 @@ function App() {
             snapshot={telemetrySnapshot}
             samples={telemetrySamples}
           />
-        </>
-      )}
-
-      {backend.kind === "ready" && mode === "simple" && (
-        <SimpleModePanel
-          modelPath={modelPath}
-          onModelPathChange={(nextPath) => {
-            setModelPath(nextPath);
-            setDraftDirty(false);
-          }}
-          onBrowseModel={handleBrowseModel}
-          onAnalyzeModel={() => runPlan(modelPath, ctxOption, kvType)}
-          plannerLoading={planner.kind === "loading"}
-          plannerError={planner.kind === "error" ? planner.message : null}
-          plannerResult={planner.kind === "ready" ? planner.data : null}
-          selectedEngine={selectedEngine}
-          onAcceptEngine={handleAcceptEngine}
-          onBrowseEngineBinary={handleBrowseBinary}
-          onCheckReleases={handleCheckReleases}
-          onDownloadRelease={handleDownloadRelease}
-          profilesResponse={profilesResponse}
-          activeProfileId={activeProfileId}
-          onSelectProfile={handleSelectProfile}
-          preview={preview}
-          snapshot={snapshot}
-          logs={logs}
-          onClearLogs={handleClearLogs}
-          onLaunch={() => handleLaunch(false)}
-          onStop={handleStop}
-          onRestart={handleRestart}
-          busyAction={busyAction}
-          errorMsg={engineError}
-          onSwitchToAdvanced={() => setMode("advanced")}
-          tunerSnapshot={tunerSnapshot}
-          onStartOptimize={handleStartOptimize}
-          onCancelOptimize={handleCancelOptimize}
-          onDiscardCheckpoint={handleDiscardCheckpoint}
-          onClearBenchCache={handleClearBenchCache}
-        />
-      )}
-
-      {backend.kind === "ready" && mode === "advanced" && (
-        <>
           <section className="card" aria-labelledby="status-heading">
             <h2 id="status-heading" className="card-title">
               {t("status.heading")}
@@ -1659,9 +1932,9 @@ function App() {
                       setKvType(e.target.value as KvCacheType)
                     }
                   >
-                    <option value="f16">f16</option>
-                    <option value="q8_0">q8_0</option>
-                    <option value="q4_0">q4_0</option>
+                    <option value="f16">{t("planner.kvTypes.f16")}</option>
+                    <option value="q8_0">{t("planner.kvTypes.q8_0")}</option>
+                    <option value="q4_0">{t("planner.kvTypes.q4_0")}</option>
                   </select>
                 </div>
 
@@ -1684,7 +1957,7 @@ function App() {
 
             {planner.kind === "error" && (
               <p className="error-banner" role="alert">
-                {t("planner.error")} {planner.message}
+                {t("planner.error")} {formatUserError(planner.message, t)}
               </p>
             )}
 
@@ -1905,9 +2178,7 @@ function App() {
                     <ul className="warning-list">
                       {planner.data.plan.warnings.map((w, idx) => (
                         <li key={`${w.code}-${idx}`}>
-                          {t(`planner.warningCodes.${w.code}`, {
-                            defaultValue: w.message,
-                          })}
+                          {formatPlanWarning(w, t)}
                         </li>
                       ))}
                     </ul>
@@ -1947,8 +2218,11 @@ function App() {
                             </span>
                             {alt.estimated_vram_required_bytes !== null && (
                               <span>
-                                · VRAM:{" "}
-                                {formatBytes(alt.estimated_vram_required_bytes)}
+                                {t("planner.altVram", {
+                                  vram: formatBytes(
+                                    alt.estimated_vram_required_bytes,
+                                  ),
+                                })}
                               </span>
                             )}
                           </div>
@@ -2031,15 +2305,27 @@ function App() {
             errorMsg={engineError}
           />
 
+          <WebPanelSettingsPanel
+            status={webPanelStatus}
+            onConfigure={handleConfigureWebPanel}
+            onRotateToken={handleRotateWebPanelToken}
+            onRefresh={loadWebPanelStatus}
+          />
+
           <SystemSafetyPanel
             safety={safety}
             engineActive={engineActive}
             onSafetyChange={setSafety}
             onRefresh={loadSafety}
+            onUpdateSettings={(sw, bat, prio, dry) =>
+              backend.desktop.updateSystemSafetySettings(sw, bat, prio, dry)
+            }
+            onClearDryRunLog={() => backend.desktop.clearDryRunLog()}
           />
         </>
       )}
-    </main>
+      </main>
+    </div>
   );
 }
 

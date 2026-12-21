@@ -62,3 +62,23 @@ const BIDI_AND_CONTROL_RE =
 export function sanitizeDisplayText(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "").replace(BIDI_AND_CONTROL_RE, "");
 }
+
+const LOOPBACK_ENDPOINT_RE = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/?$/;
+
+/**
+ * Validates that a server endpoint is strictly HTTP on IPv4 loopback `127.0.0.1`
+ * with a valid port (1..65535), preventing `javascript:` or non-loopback links.
+ */
+export function isSafeLoopbackEndpoint(
+  url: string | null | undefined,
+): url is string {
+  if (!url) {
+    return false;
+  }
+  const match = LOOPBACK_ENDPOINT_RE.exec(url.trim());
+  if (!match) {
+    return false;
+  }
+  const port = Number.parseInt(match[1], 10);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}

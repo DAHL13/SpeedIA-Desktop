@@ -350,6 +350,9 @@ export interface EngineSettings {
   system_dry_run?: boolean;
   last_model_path?: string | null;
   model_folders?: string[];
+  web_panel_enabled?: boolean;
+  web_panel_port?: number | null;
+  onboarding_completed?: boolean;
 }
 
 export interface EngineListResponse {
@@ -985,6 +988,7 @@ export interface TelemetrySnapshot {
   sampling_active: boolean;
   panel_visible: boolean;
   engine_active: boolean;
+  web_clients?: number;
   sample_count: number;
   history: TelemetrySample[];
   latest: TelemetrySample | null;

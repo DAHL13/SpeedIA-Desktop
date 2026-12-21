@@ -82,6 +82,31 @@ export function TelemetryPanel({
     state: "stopped",
   };
   const ramPct = latest ? computeRamUsagePercent(latest) : null;
+  const chartTextSummary = useMemo(() => {
+    const na = t("telemetry.notAvailable");
+    const cpu =
+      latest?.system_cpu_percent.status === "known"
+        ? `${latest.system_cpu_percent.value.toFixed(1)}%`
+        : na;
+    const ram = ramPct !== null ? `${ramPct.toFixed(0)}%` : na;
+    const gpu =
+      latest?.hardware.gpu_utilization_percent.status === "known"
+        ? `${latest.hardware.gpu_utilization_percent.value.toFixed(1)}%`
+        : na;
+    const tps =
+      latest?.tokens_per_sec.status === "known"
+        ? t("telemetry.tokensPerSecValue", {
+            value: latest.tokens_per_sec.value.toFixed(1),
+          })
+        : na;
+    return t("telemetry.chartTextSummary", {
+      count: samples.length,
+      cpu,
+      ram,
+      gpu,
+      tps,
+    });
+  }, [latest, ramPct, samples.length, t]);
 
   return (
     <section className="card" aria-labelledby="telemetry-heading">
@@ -297,8 +322,12 @@ export function TelemetryPanel({
                   </span>
                   {latest.hardware.gpu_temperature_celsius.status === "known" ? (
                     <strong>
-                      {latest.hardware.gpu_temperature_celsius.value.toFixed(1)}{" "}
-                      °C
+                      {t("telemetry.tempCelsiusValue", {
+                        value:
+                          latest.hardware.gpu_temperature_celsius.value.toFixed(
+                            1,
+                          ),
+                      })}
                     </strong>
                   ) : (
                     <span className="muted-inline">
@@ -324,10 +353,12 @@ export function TelemetryPanel({
                   "known" ? (
                     <>
                       <strong>
-                        {latest.hardware.system_temperature_celsius.value.toFixed(
-                          1,
-                        )}{" "}
-                        °C
+                        {t("telemetry.tempCelsiusValue", {
+                          value:
+                            latest.hardware.system_temperature_celsius.value.toFixed(
+                              1,
+                            ),
+                        })}
                       </strong>
                       <div className="note-muted">
                         {t("telemetry.systemTempNote")}
@@ -375,6 +406,7 @@ export function TelemetryPanel({
               aria-label={t("telemetry.chartAriaLabel", {
                 count: samples.length,
               })}
+              aria-describedby="telemetry-chart-summary"
             >
               <line
                 x1="6"
@@ -422,6 +454,9 @@ export function TelemetryPanel({
                 />
               )}
             </svg>
+            <p id="telemetry-chart-summary" className="sr-only">
+              {chartTextSummary}
+            </p>
 
             <div className="telemetry-legend">
               <span className="legend-item legend-cpu">

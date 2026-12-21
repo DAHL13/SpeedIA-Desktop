@@ -9,6 +9,7 @@ import type {
   FitStatus,
   InstalledEngineEntry,
   LogEntry,
+  ModelScanResult,
   OptimizationGoal,
   PlanModelResponse,
   ProfileCatalogResponse,
@@ -18,10 +19,35 @@ import type {
   TunerStartOptions,
 } from "../types/speedia";
 import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
-import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
-import { formatOmittedFlagReason } from "../utils/localize";
+import {
+  formatBytes,
+  formatTokens,
+  isSafeLoopbackEndpoint,
+  sanitizeDisplayText,
+} from "../utils/format";
+import {
+  formatHeuristicNote,
+  formatOmittedFlagReason,
+  formatPlanAlternativeLabel,
+  formatPlanWarning,
+  formatSafetyWarning,
+  formatUserError,
+} from "../utils/localize";
 import { formatTokensPerSec } from "../utils/tuner";
+import { ModelExplorerPanel } from "./ModelExplorerPanel";
 import { TunerPanel } from "./TunerPanel";
+
+export interface SimpleModelExplorerProps {
+  scanResult: ModelScanResult | null;
+  scanning: boolean;
+  errorMsg: string | null;
+  onAddFolder: () => Promise<void>;
+  onRemoveFolder: (folder: string) => Promise<void>;
+  onRescan: () => Promise<void>;
+  onSelectModel: (path: string) => void;
+  onOptimizeModel: (path: string) => Promise<void>;
+  onLaunchModel: (path: string) => Promise<void>;
+}
 
 interface SimpleModePanelProps {
   modelPath: string;
@@ -57,6 +83,7 @@ interface SimpleModePanelProps {
   onCancelOptimize: () => Promise<void>;
   onDiscardCheckpoint: () => Promise<void>;
   onClearBenchCache: () => Promise<void>;
+  modelExplorer?: SimpleModelExplorerProps;
 }
 
 function statusBadgeClass(status: EngineStatus): string {
@@ -115,6 +142,7 @@ export function SimpleModePanel({
   onCancelOptimize,
   onDiscardCheckpoint,
   onClearBenchCache,
+  modelExplorer,
 }: SimpleModePanelProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -379,8 +407,10 @@ export function SimpleModePanel({
                 {selectedReleaseAsset && (
                   <div className="stack-sm">
                     <p className="note-muted mono-text">
-                      SHA-256:{" "}
-                      {selectedReleaseAsset.sha256 ?? t("common.unknown")}
+                      {t("engine.sha256Line", {
+                        sha256:
+                          selectedReleaseAsset.sha256 ?? t("common.unknown"),
+                      })}
                     </p>
                     {!selectedReleaseAsset.sha256 && (
                       <p className="warning-banner" role="status">
@@ -425,59 +455,147 @@ export function SimpleModePanel({
           )}
         </div>
 
-        <div className="path-input-group simple-model-row">
-          <input
-            id="simple-model-input"
-            type="text"
-            className="text-input"
-            aria-label={t("planner.pathLabel")}
-            value={modelPath}
-            onChange={(e) => onModelPathChange(e.target.value)}
-            placeholder={t("planner.pathPlaceholder")}
+        {modelExplorer && (
+          <ModelExplorerPanel
+            embedded
+            scanResult={modelExplorer.scanResult}
+            scanning={modelExplorer.scanning}
+            errorMsg={modelExplorer.errorMsg}
+            selectedModelPath={modelPath}
+            busyAction={busyAction}
+            tunerRunning={tunerSnapshot?.state === "running"}
+            onAddFolder={modelExplorer.onAddFolder}
+            onRemoveFolder={modelExplorer.onRemoveFolder}
+            onRescan={modelExplorer.onRescan}
+            onSelectModel={modelExplorer.onSelectModel}
+            onOptimizeModel={modelExplorer.onOptimizeModel}
+            onLaunchModel={modelExplorer.onLaunchModel}
           />
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void onBrowseModel()}
-          >
-            {t("planner.chooseFile")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={plannerLoading || modelPath.trim().length === 0}
-            onClick={() => void onAnalyzeModel()}
-          >
-            {plannerLoading ? t("planner.analyzing") : t("planner.analyze")}
-          </button>
+        )}
+
+        <div className={modelExplorer ? "subsection" : ""}>
+          {modelExplorer && (
+            <label className="field-label" htmlFor="simple-model-input">
+              {t("simple.singleFileFallbackLabel")}
+            </label>
+          )}
+          <div className="path-input-group simple-model-row">
+            <input
+              id="simple-model-input"
+              type="text"
+              className="text-input"
+              aria-label={t("planner.pathLabel")}
+              value={modelPath}
+              onChange={(e) => onModelPathChange(e.target.value)}
+              placeholder={t("planner.pathPlaceholder")}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void onBrowseModel()}
+            >
+              {t("planner.chooseFile")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={plannerLoading || modelPath.trim().length === 0}
+              onClick={() => void onAnalyzeModel()}
+            >
+              {plannerLoading ? t("planner.analyzing") : t("planner.analyze")}
+            </button>
+          </div>
         </div>
 
         {plannerError && (
           <p className="error-banner" role="alert">
-            {t("planner.error")} {plannerError}
+            {t("planner.error")} {formatUserError(plannerError, t)}
           </p>
         )}
 
         {plannerResult && (
-          <div className="simple-model-summary">
-            <span>
-              <strong>
-                {sanitizeDisplayText(
-                  plannerResult.model.metadata.name ??
-                    plannerResult.model.metadata.architecture,
-                )}
-              </strong>{" "}
-              ({formatBytes(plannerResult.model.file_size_bytes)})
-            </span>
-            <span className="muted-inline">
-              {t("planner.maxContext")}:{" "}
-              {formatTokens(plannerResult.plan.max_context_tokens)}
-            </span>
-            {plannerResult.plan.status === "does_not_fit" && (
-              <span className="simple-fit-advice">
-                {t("simple.modelDoesNotFitAdvice")}
+          <div className="stack-sm">
+            <div className="simple-model-summary">
+              <span>
+                <strong>
+                  {sanitizeDisplayText(
+                    plannerResult.model.metadata.name ??
+                      plannerResult.model.metadata.architecture,
+                  )}
+                </strong>{" "}
+                ({formatBytes(plannerResult.model.file_size_bytes)})
               </span>
+              <span className="muted-inline">
+                {t("planner.maxContext")}:{" "}
+                {formatTokens(plannerResult.plan.max_context_tokens)}
+              </span>
+              {plannerResult.plan.status === "does_not_fit" && (
+                <span className="simple-fit-advice">
+                  {t("simple.modelDoesNotFitAdvice")}
+                </span>
+              )}
+              {plannerResult.plan.status === "fits_tight" && (
+                <span className="simple-fit-advice">
+                  {t("simple.modelTightAdvice")}
+                </span>
+              )}
+            </div>
+
+            {plannerResult.plan.warnings.length > 0 && (
+              <ul className="warning-list">
+                {plannerResult.plan.warnings.map((w, idx) => (
+                  <li key={`${w.code}-${idx}`}>{formatPlanWarning(w, t)}</li>
+                ))}
+              </ul>
             )}
+
+            {plannerResult.plan.status !== "fits" &&
+              plannerResult.plan.alternatives.length > 0 && (
+                <div className="subsection">
+                  <h3 className="subsection-title">
+                    {t("simple.alternativesSuggestionHeading")}
+                  </h3>
+                  <ul className="alt-list">
+                    {plannerResult.plan.alternatives.map((alt, idx) => (
+                      <li key={`${alt.kind}-${idx}`} className="alt-item">
+                        <div className="alt-main">
+                          <span
+                            className={
+                              alt.fits ? "badge badge-ok" : "badge badge-err"
+                            }
+                          >
+                            {alt.fits
+                              ? t("planner.altFits")
+                              : t("planner.altNoFit")}
+                          </span>
+                          <strong>{t(`planner.altKind.${alt.kind}`)}</strong>
+                          <span className="muted-inline">
+                            {formatPlanAlternativeLabel(alt, t)}
+                          </span>
+                        </div>
+                        <div className="alt-meta">
+                          <span>
+                            {t("planner.altRamVram", {
+                              ram: formatBytes(
+                                alt.estimated_ram_required_bytes,
+                              ),
+                            })}
+                          </span>
+                          {alt.estimated_vram_required_bytes !== null && (
+                            <span>
+                              {t("planner.altVram", {
+                                vram: formatBytes(
+                                  alt.estimated_vram_required_bytes,
+                                ),
+                              })}
+                            </span>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
           </div>
         )}
       </section>
@@ -559,14 +677,17 @@ export function SimpleModePanel({
                             : "badge badge-ok"
                         }
                       >
-                        {entry.profile.bench_result.is_estimated ? "~" : ""}
-                        {formatTokensPerSec(
-                          entry.profile.bench_result.tg_tokens_per_sec,
-                        )}{" "}
-                        tok/s ·{" "}
-                        {entry.profile.bench_result.is_estimated
-                          ? t("tuner.estimatedTag")
-                          : t("tuner.measuredTag")}
+                        {t("simple.profileSpeedBadge", {
+                          prefix: entry.profile.bench_result.is_estimated
+                            ? "~"
+                            : "",
+                          tg: formatTokensPerSec(
+                            entry.profile.bench_result.tg_tokens_per_sec,
+                          ),
+                          tag: entry.profile.bench_result.is_estimated
+                            ? t("tuner.estimatedTag")
+                            : t("tuner.measuredTag"),
+                        })}
                       </span>
                     )}
                     {entry.plan && (
@@ -579,22 +700,30 @@ export function SimpleModePanel({
                 <p className="profile-card-desc">{getProfileDesc(entry)}</p>
                 <div className="profile-card-metrics mono-text">
                   <span>
-                    -t {entry.profile.config.threads ?? t("engine.autoPlaceholder")}
+                    {t("simple.metricThreads", {
+                      value:
+                        entry.profile.config.threads ??
+                        t("engine.autoPlaceholder"),
+                    })}
                   </span>
                   <span>
-                    -c{" "}
-                    {entry.profile.config.ctx_size
-                      ? formatTokens(entry.profile.config.ctx_size)
-                      : t("engine.autoPlaceholder")}
+                    {t("simple.metricCtx", {
+                      value: entry.profile.config.ctx_size
+                        ? formatTokens(entry.profile.config.ctx_size)
+                        : t("engine.autoPlaceholder"),
+                    })}
                   </span>
                   <span>
-                    -ngl{" "}
-                    {entry.profile.config.gpu_layers ??
-                      t("engine.autoPlaceholder")}
+                    {t("simple.metricNgl", {
+                      value:
+                        entry.profile.config.gpu_layers ??
+                        t("engine.autoPlaceholder"),
+                    })}
                   </span>
                   <span>
-                    KV{" "}
-                    {entry.profile.config.cache_type_k ?? "f16"}
+                    {t("simple.metricKv", {
+                      value: entry.profile.config.cache_type_k ?? "f16",
+                    })}
                   </span>
                 </div>
               </button>
@@ -630,9 +759,7 @@ export function SimpleModePanel({
           <ul className="warning-list heuristic-notes-list">
             {activeResolved.notes.map((note, idx) => (
               <li key={`${note.code}-${idx}`}>
-                {t(`heuristics.noteCodes.${note.code}`, {
-                  defaultValue: note.message,
-                })}
+                {formatHeuristicNote(note, t)}
               </li>
             ))}
           </ul>
@@ -668,7 +795,7 @@ export function SimpleModePanel({
 
         {errorMsg && (
           <p className="error-banner" role="alert">
-            {errorMsg}
+            {formatUserError(errorMsg, t)}
           </p>
         )}
 
@@ -707,8 +834,21 @@ export function SimpleModePanel({
           {currentStatus.state === "running" && (
             <div className="endpoint-chip">
               <span className="mono-text">
-                {currentStatus.endpoint} · PID {currentStatus.pid ?? "?"}
+                {t("simple.runningEndpointPid", {
+                  endpoint: sanitizeDisplayText(currentStatus.endpoint),
+                  pid: currentStatus.pid ?? "?",
+                })}
               </span>
+              {isSafeLoopbackEndpoint(currentStatus.endpoint) && (
+                <a
+                  className="btn btn-secondary"
+                  href={currentStatus.endpoint}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {t("simple.openChatLink")}
+                </a>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -728,6 +868,21 @@ export function SimpleModePanel({
             </span>
           )}
         </div>
+
+        {!selectedEngine && (
+          <p className="note-muted">{t("simple.launchDisabledNoEngine")}</p>
+        )}
+        {selectedEngine && !selectedEngine.accepted && (
+          <p className="note-muted">
+            {t("simple.launchDisabledUnacceptedEngine")}
+          </p>
+        )}
+        {selectedEngine?.accepted && modelPath.trim().length === 0 && (
+          <p className="note-muted">{t("simple.launchDisabledNoModel")}</p>
+        )}
+        {isActive && (
+          <p className="note-muted">{t("simple.launchDisabledAlreadyRunning")}</p>
+        )}
 
         <div className="subsection">
           <div className="card-header-row">
@@ -775,9 +930,7 @@ export function SimpleModePanel({
             <ul className="warning-list">
               {snapshot.safety_warnings.map((w, idx) => (
                 <li key={`${w.code}-${idx}`}>
-                  {t(`safety.warningCodes.${w.code}`, {
-                    defaultValue: w.message,
-                  })}
+                  {formatSafetyWarning(w, t)}
                 </li>
               ))}
             </ul>
