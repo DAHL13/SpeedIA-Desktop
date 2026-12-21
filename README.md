@@ -2,9 +2,9 @@
 
 [Leer en español (README.es.md)](README.es.md)
 
-**SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance with `llama-bench`, and configures local AI engines (`llama.cpp` today, `Ollama` planned) so GGUF models run safely and reproducibly on your machine.
+**SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance with `llama-bench`, and configures local AI engines (`llama.cpp` and `Ollama`) so models run safely and reproducibly on Windows, Linux, and macOS.
 
-> **Status:** Release **`v0.2.0`** (Stages 0–7 complete). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), Windows safety journal & system tray, and CLI (`speedia-cli`).
+> **Status:** Stages 0–8 complete (cross-platform Windows / Linux / macOS + Ollama support added on top of `v0.2.0`). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
 
 ---
 
@@ -28,17 +28,25 @@
 
 ---
 
-## Installation (Windows x64)
+## Installation (Windows, Linux & macOS)
 
-Download one of the Windows packages from the GitHub Releases page (and verify its hash against `SHA256SUMS.txt`):
+Download the package for your operating system from the GitHub Releases page and verify its hash against `SHA256SUMS.txt`:
 
-- **NSIS Installer (recommended):** `SpeedIA-0.2.0-windows-x64-setup.exe`
-- **MSI Installer:** `SpeedIA-0.2.0-windows-x64.msi`
-- **Portable Archive:** `SpeedIA-0.2.0-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
+- **Windows x64:**
+  - **NSIS Installer (recommended):** `SpeedIA-<version>-windows-x64-setup.exe`
+  - **MSI Installer:** `SpeedIA-<version>-windows-x64.msi`
+  - **Portable Archive:** `SpeedIA-<version>-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
+- **Linux (`x64` / `arm64`):**
+  - **AppImage:** `SpeedIA-<version>-linux-<arch>.AppImage`
+  - **Debian / Ubuntu package:** `SpeedIA-<version>-linux-<arch>.deb`
+  - **Portable Archive:** `SpeedIA-<version>-linux-<arch>-portable.tar.gz` (uses `portable.flag` + `./data/`).
+- **macOS (`arm64` / `x64`):**
+  - **Disk Image:** `SpeedIA-<version>-macos-<arch>.dmg`
+  - **App Bundle Archive:** `SpeedIA-<version>-macos-<arch>-app.tar.gz`
 
-### Windows SmartScreen Notice
+### Unsigned Release Notice (Windows SmartScreen & macOS Gatekeeper)
 
-Community releases are **not code-signed** with a commercial certificate. Windows Defender SmartScreen may display an *"Unknown publisher"* warning the first time you run a downloaded binary. Always verify downloaded archives against the published `SHA256SUMS.txt` checksums on GitHub Releases, or compile directly from source below.
+Community releases are **not code-signed or notarized** with commercial certificates. Windows Defender SmartScreen (*"Unknown publisher"*) and macOS Gatekeeper may warn the first time you run a downloaded binary. Always verify downloaded archives against the published `SHA256SUMS.txt` checksums on GitHub Releases, or compile directly from source below.
 
 ---
 
@@ -90,7 +98,8 @@ Independent `llama-bench` verification from [`docs/pruebas/REPORTE_PRUEBAS_Speed
 - **Catalog-Driven Advanced Mode:** Every parameter, range, risk level, and bilingual tooltip comes from [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (see the auto-generated [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
 - **Model Explorer & Live Telemetry:** Fast header-only GGUF folder scanning, `Measured` / `Partial` / `Estimated` / `Unavailable` labels, and collapsible live telemetry with **zero background polling** when idle.
 - **Hardened Local Web Panel (`127.0.0.1`):** Optional, disabled by default, 32-byte in-memory token -> `HttpOnly; SameSite=Strict` cookie, Host/Origin/CSRF protection, closed allowlist with opaque IDs, and live SSE updates. See [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
-- **Reversible Windows Safety & System Tray:** Temporary power-plan and process-priority changes are journaled in `restore.json` and reverted automatically on stop, exit, or crash recovery; supports dry-run mode and tray quick profile switching.
+- **Multi-Engine Support (`llama.cpp` + `Ollama`):** Switch between managed/local `llama.cpp` builds and a local `Ollama` installation in both the desktop UI and `speedia-cli` (`--engine ollama`). SpeedIA configures Ollama strictly on `127.0.0.1` via verified `OLLAMA_*` environment variables (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), discovers local Ollama models, and transparently lists any `llama.cpp`-only flags that are omitted.
+- **Cross-Platform OS Safety & System Tray (Windows, Linux, macOS):** Temporary power-plan (`powercfg` on Windows, `powerprofilesctl` on Linux; safely skipped without `sudo` on macOS) and process-priority (`SetPriorityClass` / POSIX `nice`) changes are journaled in `restore.json` and reverted automatically on stop, exit, or crash recovery; child processes are contained via Windows Job Objects or Unix process groups (`setpgid`/`killpg` + Linux `PR_SET_PDEATHSIG`).
 - **Accessible & Bilingual (`en` / `es`):** Keyboard navigation, managed modal focus, screen-reader chart summaries, `prefers-reduced-motion`, WCAG AA contrast, and automated `axe-core` + hardcoded-string test suites.
 
 ---
@@ -130,8 +139,13 @@ cargo run -p speedia-cli -- info
 cd ui
 npm run tauri dev
 
-# 4. Build Windows installers (NSIS + MSI), portable ZIP, and SHA256SUMS.txt locally
+# 4. Build installers / bundles and SHA256SUMS locally
+# Windows:
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+# Linux (AppImage, DEB, portable tarball):
+bash ./scripts/package-linux.sh
+# macOS (DMG, .app tarball):
+bash ./scripts/package-macos.sh
 ```
 
 ---

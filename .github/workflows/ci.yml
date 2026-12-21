@@ -126,10 +126,5 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Build workspace (Windows)
-        if: runner.os == 'Windows'
+      - name: Build workspace
         run: cargo build --workspace
-
-      - name: Check workspace (Linux/macOS)
-        if: runner.os != 'Windows'
-        run: cargo check --workspace --all-targets

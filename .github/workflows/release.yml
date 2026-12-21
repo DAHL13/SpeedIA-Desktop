@@ -39,7 +39,7 @@ jobs:
           $rawTag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
           $tagName = if ($null -ne $rawTag) { $rawTag.Trim() } else { "" }
           if ($tagName -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag format: '$tagName'. Expected semantic version tag like v0.1.0."
+            throw "Invalid release tag format: '$tagName'. Expected semantic version tag like v0.2.0."
           }
           $ver = $tagName.Substring(1)
           "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -140,19 +140,19 @@ jobs:
             "SpeedIA $($env:TAG_NAME) release."
           }
 
-          $smartScreenLines = @(
+          $unsignedLines = @(
             '',
-            '## Windows SmartScreen Notice',
-            'Initial releases are not code-signed with a commercial certificate. Windows Defender SmartScreen may display an "Unknown publisher" prompt on first run. Verify downloaded files against `SHA256SUMS.txt` before executing.'
+            '## Unsigned Release Notice (Windows SmartScreen & macOS Gatekeeper)',
+            'Initial releases are not code-signed or notarized with commercial certificates. Windows Defender SmartScreen ("Unknown publisher") and macOS Gatekeeper may prompt on first run. Always verify downloaded files against `SHA256SUMS.txt` before executing.'
           )
-          $smartScreenNote = $smartScreenLines -join "`n"
+          $unsignedNote = $unsignedLines -join "`n"
           [System.IO.File]::WriteAllText(
             $notesFile,
-            ($body + "`n" + $smartScreenNote),
+            ($body + "`n" + $unsignedNote),
             (New-Object System.Text.UTF8Encoding($false))
           )
 
-      - name: Upload release artifacts
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-release-artifacts
@@ -168,18 +168,229 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  package-linux:
+    name: Build & Package Linux Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RAW_TAG="$INPUT_TAG"
+          else
+            RAW_TAG="$REF_NAME"
+          fi
+          TAG_NAME="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: '$TAG_NAME'. Expected semantic version tag like v0.2.0." >&2
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Linux Tauri system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Verify tag version matches repository metadata
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          UI_VER="$(node -p "require('./ui/package.json').version")"
+          CARGO_VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('Cargo.toml','utf8').match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*\"([^\"]+)\"/m);if(!m)process.exit(1);console.log(m[1]);")"
+          if [[ "$TAURI_VER" != "$RELEASE_VERSION" || "$UI_VER" != "$RELEASE_VERSION" || "$CARGO_VER" != "$RELEASE_VERSION" ]]; then
+            echo "Tag version '$RELEASE_VERSION' mismatch: tauri=$TAURI_VER ui=$UI_VER cargo=$CARGO_VER" >&2
+            exit 1
+          fi
+
+      - name: Install UI dependencies, typecheck, test, and build
+        working-directory: ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: Build Linux AppImage, DEB, portable tarball, and checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          bash ./scripts/package-linux.sh --version "$RELEASE_VERSION" --skip-ui-build
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-release-artifacts
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 5
+
+  package-macos:
+    name: Build & Package macOS Release
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve_tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RAW_TAG="$INPUT_TAG"
+          else
+            RAW_TAG="$REF_NAME"
+          fi
+          TAG_NAME="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: '$TAG_NAME'. Expected semantic version tag like v0.2.0." >&2
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Verify tag version matches repository metadata
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          UI_VER="$(node -p "require('./ui/package.json').version")"
+          CARGO_VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('Cargo.toml','utf8').match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*\"([^\"]+)\"/m);if(!m)process.exit(1);console.log(m[1]);")"
+          if [[ "$TAURI_VER" != "$RELEASE_VERSION" || "$UI_VER" != "$RELEASE_VERSION" || "$CARGO_VER" != "$RELEASE_VERSION" ]]; then
+            echo "Tag version '$RELEASE_VERSION' mismatch: tauri=$TAURI_VER ui=$UI_VER cargo=$CARGO_VER" >&2
+            exit 1
+          fi
+
+      - name: Install UI dependencies, typecheck, test, and build
+        working-directory: ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace
+
+      - name: Build macOS DMG, .app archive, and checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash ./scripts/package-macos.sh --version "$RELEASE_VERSION" --skip-ui-build
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-release-artifacts
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 5
+
   publish-release:
     name: Publish GitHub Release
-    needs: [package-windows]
+    needs: [package-windows, package-linux, package-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download release artifacts
+      - name: Download Windows release artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: windows-release-artifacts
-          path: release-staging/artifacts
+          path: release-staging/windows
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: linux-release-artifacts
+          path: release-staging/linux
+
+      - name: Download macOS release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-release-artifacts
+          path: release-staging/macos
 
       - name: Download release notes
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -187,7 +398,7 @@ jobs:
           name: windows-release-notes
           path: release-staging/notes
 
-      - name: Publish immutable GitHub Release
+      - name: Merge artifacts, verify SHA256SUMS, and publish immutable GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -203,7 +414,26 @@ jobs:
             echo "Release $TAG_NAME already exists; refusing to overwrite existing release assets." >&2
             exit 1
           fi
+
+          mkdir -p release-staging/artifacts
           shopt -s nullglob
+          for os_dir in release-staging/windows release-staging/linux release-staging/macos; do
+            for f in "$os_dir"/*; do
+              base="$(basename "$f")"
+              if [[ "$base" == SHA256SUMS*.txt ]]; then
+                continue
+              fi
+              mv "$f" "release-staging/artifacts/$base"
+            done
+          done
+
+          cat release-staging/windows/SHA256SUMS*.txt \
+              release-staging/linux/SHA256SUMS*.txt \
+              release-staging/macos/SHA256SUMS*.txt \
+            | LC_ALL=C sort -k2 > release-staging/artifacts/SHA256SUMS.txt
+
+          (cd release-staging/artifacts && sha256sum -c SHA256SUMS.txt)
+
           files=(release-staging/artifacts/*)
           if (( ${#files[@]} == 0 )); then
             echo "No release artifacts found to upload." >&2

@@ -2,9 +2,9 @@
 
 [Read in English (README.md)](README.md)
 
-**SpeedIA** es una aplicación de escritorio ligera y de código abierto que analiza el hardware de tu equipo, mide el rendimiento real con `llama-bench` y configura motores de inferencia local (`llama.cpp` hoy, `Ollama` previsto) para ejecutar modelos GGUF de forma segura y reproducible.
+**SpeedIA** es una aplicación de escritorio ligera y de código abierto que analiza el hardware de tu equipo, mide el rendimiento real con `llama-bench` y configura motores de inferencia local (`llama.cpp` y `Ollama`) para ejecutar modelos de forma segura y reproducible en Windows, Linux y macOS.
 
-> **Estado:** Versión **`v0.2.0`** (Etapas 0–7 completadas). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad de Windows con bandeja del sistema y CLI (`speedia-cli`).
+> **Estado:** Etapas 0–8 completadas (soporte multiplataforma Windows / Linux / macOS + Ollama añadido sobre `v0.2.0`). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), selección de motor `llama.cpp` u `Ollama` estrictamente en `127.0.0.1`, Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad reversible por SO con bandeja del sistema y CLI (`speedia-cli`).
 
 ---
 
@@ -28,17 +28,25 @@
 
 ---
 
-## Instalación (Windows x64)
+## Instalación (Windows, Linux y macOS)
 
-Descarga uno de los paquetes de Windows desde GitHub Releases (y verifica su hash con `SHA256SUMS.txt`):
+Descarga el paquete correspondiente a tu sistema operativo desde GitHub Releases y verifica su hash con `SHA256SUMS.txt`:
 
-- **Instalador NSIS (recomendado):** `SpeedIA-0.2.0-windows-x64-setup.exe`
-- **Instalador MSI:** `SpeedIA-0.2.0-windows-x64.msi`
-- **Versión portable (ZIP):** `SpeedIA-0.2.0-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
+- **Windows x64:**
+  - **Instalador NSIS (recomendado):** `SpeedIA-<version>-windows-x64-setup.exe`
+  - **Instalador MSI:** `SpeedIA-<version>-windows-x64.msi`
+  - **Versión portable (ZIP):** `SpeedIA-<version>-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
+- **Linux (`x64` / `arm64`):**
+  - **AppImage:** `SpeedIA-<version>-linux-<arch>.AppImage`
+  - **Paquete Debian / Ubuntu:** `SpeedIA-<version>-linux-<arch>.deb`
+  - **Versión portable (`.tar.gz`):** `SpeedIA-<version>-linux-<arch>-portable.tar.gz` (usa `portable.flag` + `./data/`).
+- **macOS (`arm64` / `x64`):**
+  - **Imagen de disco:** `SpeedIA-<version>-macos-<arch>.dmg`
+  - **Paquete `.app` comprimido:** `SpeedIA-<version>-macos-<arch>-app.tar.gz`
 
-### Aviso sobre Windows SmartScreen
+### Aviso de versiones sin firma (Windows SmartScreen y macOS Gatekeeper)
 
-Las versiones comunitarias **no cuentan con firma de código** comercial. Windows Defender SmartScreen puede mostrar una advertencia de *"Editor desconocido"* al ejecutar un binario descargado por primera vez. Verifica siempre los archivos contra los checksums publicados en `SHA256SUMS.txt` en GitHub Releases, o compila directamente desde el código fuente.
+Las versiones comunitarias **no cuentan con firma de código ni notarización** comercial. Windows Defender SmartScreen (*"Editor desconocido"*) y macOS Gatekeeper pueden mostrar una advertencia la primera vez que ejecutes un binario descargado. Verifica siempre los archivos contra los checksums publicados en `SHA256SUMS.txt` en GitHub Releases, o compila directamente desde el código fuente.
 
 ---
 
@@ -90,7 +98,8 @@ Verificación independiente con `llama-bench` documentada en [`docs/pruebas/REPO
 - **Modo Avanzado desde catálogo:** Cada parámetro, rango, riesgo y tooltip bilingüe nace de [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (ver glosario autogenerado en [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
 - **Explorador de modelos y telemetría en vivo:** Escaneo rápido por cabeceras GGUF, etiquetas `Medido` / `Parcial` / `Estimado` / `No se puede estimar` y panel colapsable de telemetría con **cero sondeo en reposo**.
 - **Panel web local endurecido (`127.0.0.1`):** Opcional, desactivado por defecto, token de 32 bytes en memoria → cookie `HttpOnly; SameSite=Strict`, validación de `Host`/`Origin`/CSRF, lista cerrada de rutas con IDs opacos y eventos SSE en vivo. Ver [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
-- **Seguridad reversible en Windows y bandeja:** Los cambios temporales de plan de energía y prioridad se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado; incluye modo `dry-run` y cambio rápido desde la bandeja.
+- **Soporte multi-motor (`llama.cpp` + `Ollama`):** Cambia entre compilaciones locales/gestionadas de `llama.cpp` y una instalación local de `Ollama` tanto en la interfaz de escritorio como en `speedia-cli` (`--engine ollama`). SpeedIA configura Ollama estrictamente en `127.0.0.1` con variables de entorno `OLLAMA_*` verificadas (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), detecta modelos locales y reporta de forma transparente los flags exclusivos de `llama.cpp` omitidos.
+- **Seguridad reversible y bandeja multiplataforma (Windows, Linux, macOS):** Los cambios temporales de plan de energía (`powercfg` en Windows, `powerprofilesctl` en Linux; omitido sin `sudo` en macOS) y prioridad de proceso (`SetPriorityClass` / `nice` POSIX) se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado; los subprocesos se contienen con Windows Job Objects o grupos de procesos Unix (`setpgid`/`killpg` + `PR_SET_PDEATHSIG` en Linux).
 - **Accesible y bilingüe (`es` / `en`):** Navegación completa por teclado, foco gestionado en diálogos, resumen textual para gráficas, respeto a `prefers-reduced-motion`, contraste WCAG AA y pruebas automatizadas con `axe-core` y detección de textos fijos.
 
 ---
@@ -130,8 +139,13 @@ cargo run -p speedia-cli -- info
 cd ui
 npm run tauri dev
 
-# 4. Generar instaladores (NSIS + MSI), ZIP portable y SHA256SUMS.txt localmente
+# 4. Generar instaladores / paquetes y SHA256SUMS localmente
+# Windows:
 powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+# Linux (AppImage, DEB, tarball portable):
+bash ./scripts/package-linux.sh
+# macOS (DMG, tarball .app):
+bash ./scripts/package-macos.sh
 ```
 
 ---

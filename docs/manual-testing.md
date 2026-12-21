@@ -237,3 +237,42 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
 ### 3. Parameter Glossary & `v0.2.0` Packaging
 1. Verify `docs/PARAMETERS.md` matches `cargo run -q -p speedia-cli -- catalog --markdown` (also checked automatically by `cargo test -p speedia-core`).
 2. Run `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` and verify `dist\release\` contains the `0.2.0` NSIS installer, MSI installer, portable ZIP, and valid `SHA256SUMS.txt`.
+
+---
+
+## Stage 8 — Multiplatform (Linux & macOS) and Ollama Engine
+
+### 1. Ollama Engine (CLI & Desktop UI — Windows, Linux, macOS)
+1. Verify local Ollama detection and model discovery without starting the server:
+   ```powershell
+   .\target\debug\speedia-cli.exe engine list
+   .\target\debug\speedia-cli.exe engine probe --engine ollama
+   .\target\debug\speedia-cli.exe engine probe --engine ollama --json
+   ```
+   Confirm SpeedIA reports the installed `ollama` binary path, parsed version, loopback endpoint (`127.0.0.1:11434`), and locally pulled Ollama models (via `/api/tags` if already running or offline manifest scan otherwise).
+2. Preview Ollama environment variables and verify strict loopback enforcement:
+   ```powershell
+   .\target\debug\speedia-cli.exe run --engine ollama qwen2.5:3b --port 11435 --ctx 8192 --flash-attn on --kv-type q8-0 --mlock --dry-run
+   ```
+   Confirm `OLLAMA_HOST=127.0.0.1:11435`, `OLLAMA_CONTEXT_LENGTH=8192`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_NO_CLOUD=1`, and an omitted-flag warning for `--mlock`. Confirm `--host 0.0.0.0` is rejected.
+3. Launch Ollama through SpeedIA on a free loopback port (e.g. `11435`):
+   - In the desktop UI (`cd ui; npm run tauri dev`), switch the backend toggle from **llama.cpp** to **Ollama** in Simple Mode or Engine settings.
+   - Verify the Ollama status badge, local model dropdown, loopback port input, and `OLLAMA_*` command preview update live.
+   - Click **Launch**, confirm status turns **Running** (`http://127.0.0.1:11435`), verify `GET http://127.0.0.1:11435/api/version` responds HTTP 200, and click **Stop** to verify the model unloads cleanly (`keep_alive: 0`) and the port closes.
+
+### 2. Native Linux Verification Checklist (Ubuntu / Fedora / Arch)
+1. Run `cargo test --workspace` and `cargo run -p speedia-cli -- detect`:
+   - Confirm CPU, RAM, AC/battery (`/sys/class/power_supply`), GPU (`/sys/class/drm` + optional `libnvidia-ml.so.1` or `llama.cpp --list-devices`), and `speedia-cli telemetry` thermal zones (`/sys/class/thermal`).
+2. Run `speedia-cli system status`:
+   - If `powerprofilesctl` is installed (`power-profiles-daemon`), verify active profile (`balanced` / `power-saver` / `performance`) is listed without invoking `sudo`.
+   - Launch an engine with `--priority above-normal` and verify `restore.json` journals the original profile/priority and restores both cleanly on stop/Ctrl+C.
+3. Verify Unix process containment (`setpgid` + `PR_SET_PDEATHSIG`): kill `speedia-cli` with `SIGKILL` (`kill -9`) while the engine is running and confirm the child engine process exits promptly without becoming an orphan.
+4. Package locally with `bash ./scripts/package-linux.sh` and verify `.AppImage`, `.deb`, `-portable.tar.gz` (with `portable.flag` and `THIRD_PARTY_LICENSES.txt`), and `SHA256SUMS-linux.txt`.
+
+### 3. Native macOS Verification Checklist (Apple Silicon & Intel)
+1. Run `cargo test --workspace` and `cargo run -p speedia-cli -- detect`:
+   - Confirm CPU, RAM (`system_profiler SPMemoryDataType -json` unified memory / DIMMs), GPU (`system_profiler SPDisplaysDataType -json` Metal / Apple Silicon), and AC/battery (`pmset -g batt`).
+2. Run `speedia-cli system status`:
+   - Confirm power-plan switching cleanly reports unsupported without ever prompting for `sudo`, while process priority (`nice`) and `restore.json` work cleanly.
+3. Launch the desktop app (`cd ui && npm run tauri dev`), verify system tray + both `llama.cpp` (Metal) and `Ollama` engines start and stop cleanly on `127.0.0.1`.
+4. Package locally with `bash ./scripts/package-macos.sh` and verify `.dmg`, `-app.tar.gz` (with `THIRD_PARTY_LICENSES.txt` and Gatekeeper notice), and `SHA256SUMS-macos.txt`.

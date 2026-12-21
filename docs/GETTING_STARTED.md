@@ -4,15 +4,15 @@ This guide walks a new user from installation to running an optimized local GGUF
 
 ---
 
-## 1. Install SpeedIA (Windows x64)
+## 1. Install SpeedIA (Windows, Linux & macOS)
 
-Choose one of the three Windows release packages from the GitHub Releases page:
+Choose the release package for your platform from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
 
-1. **NSIS Setup Installer (`SpeedIA-0.2.0-windows-x64-setup.exe`)** — Recommended for most desktop users. Installs SpeedIA and creates a Start Menu shortcut.
-2. **Windows Installer (`SpeedIA-0.2.0-windows-x64.msi`)** — Standard MSI package for enterprise or silent installs.
-3. **Portable ZIP (`SpeedIA-0.2.0-windows-x64-portable.zip`)** — Extract anywhere (including a USB drive). Keep the `portable.flag` file next to `speedia.exe` so all configuration, caches, profiles, and downloaded engines stay inside `./data/` instead of `%LOCALAPPDATA%`.
+- **Windows x64:** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
+- **Linux (`x64` / `arm64`):** AppImage (`.AppImage`), Debian/Ubuntu `.deb`, or Portable `.tar.gz` (with `portable.flag` -> `./data/`).
+- **macOS (`arm64` / `x64`):** Disk Image (`.dmg`) or `.app.tar.gz` bundle archive.
 
-> **Windows SmartScreen notice:** Release binaries are currently unsigned. If Windows Defender SmartScreen shows *"Windows protected your PC"*, verify the file's SHA-256 hash against `SHA256SUMS.txt` on the Releases page before clicking **More info → Run anyway**, or build directly from source.
+> **Unsigned release notice:** Release binaries are currently not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper may warn on first run. Verify the file's SHA-256 hash against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
 
 ---
 
@@ -65,6 +65,7 @@ Simple Mode is the default screen and unifies the entire workflow:
 - **System Tray Quick Switch:** Closing the window while the engine is running minimizes SpeedIA to the Windows tray, where you can view status, switch profiles, stop the engine, or quit cleanly (restoring any temporary power-plan or process-priority changes).
 - **Advanced Mode:** Switch to **Advanced** in the top bar for the full catalog-driven parameter editor (every control has hover/keyboard tooltips), profile diff table, custom JSON profile export/import, engine probing, and Windows safety/dry-run controls. See [PARAMETERS.md](PARAMETERS.md) for the complete generated glossary.
 - **Local Web Panel:** Control and monitor SpeedIA from a local browser tab on `127.0.0.1`. See [WEB_PANEL.md](WEB_PANEL.md).
+- **Using Ollama Instead of `llama.cpp`:** In Simple Mode or Advanced Mode, click **Ollama** in the engine backend switcher. SpeedIA auto-detects your local `ollama` installation (or lets you browse to it), lists locally pulled models, binds `ollama serve` strictly to `127.0.0.1:<port>` (default `11434`), applies your selected profile's context/Flash Attention/KV cache/keep-alive via verified `OLLAMA_*` environment variables, and displays the exact launch configuration before starting.
 - **Command-Line Interface (`speedia-cli`):**
   ```powershell
   speedia-cli detect
@@ -72,4 +73,6 @@ Simple Mode is the default screen and unifies the entire workflow:
   speedia-cli plan C:\Models\model.gguf
   speedia-cli bench C:\Models\model.gguf --goal fast
   speedia-cli run C:\Models\model.gguf --profile builtin:fast
+  speedia-cli engine probe --engine ollama
+  speedia-cli run --engine ollama qwen2.5:3b --ctx 8192 --dry-run
   ```
