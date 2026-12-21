@@ -441,6 +441,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the parameter catalog (as Markdown glossary or JSON).
+    Catalog {
+        /// Render the bilingual Markdown parameter glossary (used to generate docs/PARAMETERS.md).
+        #[arg(long)]
+        markdown: bool,
+        /// Output raw JSON from param_catalog.json.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -639,6 +648,36 @@ fn run_command(cli: Cli) -> ExitCode {
         Command::Profile { action } => handle_profile_command(action),
         Command::Models { action } => handle_models_command(action),
         Command::Telemetry { json } => handle_telemetry_command(json),
+        Command::Catalog { markdown, json } => handle_catalog_command(markdown, json),
+    }
+}
+
+fn handle_catalog_command(markdown: bool, json: bool) -> ExitCode {
+    let catalog = speedia_core::catalog::ParamCatalog::default_catalog();
+    if json {
+        match serde_json::to_string_pretty(catalog) {
+            Ok(out) => {
+                println!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("Failed to serialize parameter catalog: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    } else if markdown {
+        print!("{}", catalog.render_markdown_glossary());
+        ExitCode::SUCCESS
+    } else {
+        println!(
+            "SpeedIA Parameter Catalog ({}) — {} parameters:",
+            catalog.schema,
+            catalog.parameters.len()
+        );
+        for p in &catalog.parameters {
+            println!("  {:18} {:16} {}", p.id, p.flag, p.label.en);
+        }
+        ExitCode::SUCCESS
     }
 }
 

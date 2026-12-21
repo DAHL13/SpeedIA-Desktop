@@ -2,80 +2,148 @@
 
 [Read in English (README.md)](README.md)
 
-**SpeedIA** es una aplicación de escritorio ligera y de código abierto que detecta el hardware de tu equipo, mide el rendimiento real y configura motores de inferencia local (`llama.cpp` primero y `Ollama` más adelante) para sacar el máximo provecho a cualquier modelo GGUF.
+**SpeedIA** es una aplicación de escritorio ligera y de código abierto que analiza el hardware de tu equipo, mide el rendimiento real con `llama-bench` y configura motores de inferencia local (`llama.cpp` hoy, `Ollama` previsto) para ejecutar modelos GGUF de forma segura y reproducible.
 
-> **Estado:** MVP `v0.1.0` (Etapas 0–4 completadas). Ya incluye detección de hardware, planificador GGUF, gestión de `llama.cpp`, integración segura con Windows y bandeja, catálogo de parámetros como datos, modo Simple y Avanzado y perfiles heurísticos/JSON. El benchmark automático (Etapa 5) y explorador/telemetría (Etapa 6) continúan según [`docs/plan/`](docs/plan/00_CONTEXTO.md).
+> **Estado:** Versión **`v0.2.0`** (Etapas 0–7 completadas). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad de Windows con bandeja del sistema y CLI (`speedia-cli`).
 
-## Principios
+---
 
-- **Medir, no suponer:** las decisiones de ajuste se basan en benchmarks reales.
-- **Fácil primero, potente después:** metas en un clic (`Rápido`, `Contexto largo`, `Ligero`) junto con control total de parámetros.
-- **Transparente y solo local:** muestra siempre el comando generado; los servidores locales escuchan únicamente en `127.0.0.1` y sin telemetría.
-- **Reversible y seguro:** cualquier cambio temporal del sistema (plan de energía, prioridad de proceso) se registra en un journal y se revierte incluso tras un cierre inesperado.
-- **Núcleo independiente del sistema operativo:** la lógica de dominio vive en `speedia-core`, mientras que los adaptadores de sistema quedan detrás del trait `Platform` (Windows primero; Linux y macOS devuelven actualmente no soportado).
+## ¿Para quién es SpeedIA?
 
-## Estructura del repositorio
+- **Personas nuevas en IA local** que quieren saber *si un modelo GGUF cabe en su memoria*, pulsar **Optimizar** y abrir una interfaz de chat local sin memorizar flags de `llama.cpp`.
+- **Usuarios avanzados** que buscan mediciones honestas con `llama-bench` frente a los valores por defecto de `llama.cpp`, transparencia total del comando generado, edición de parámetros desde catálogo, perfiles JSON compartibles y una CLI automatizable.
 
-```text
-SpeedIA/
-├─ Cargo.toml                  # Workspace de Rust
-├─ crates/
-│  ├─ speedia-core/            # Dominio puro, esquemas, planificador y tuner
-│  ├─ speedia-engine/          # Trait Engine, gestión de llama.cpp y constructor de comandos
-│  ├─ speedia-platform/        # Trait Platform + adaptadores Windows/Linux/macOS
-│  └─ speedia-cli/             # CLI de desarrollo (info, detect, plan, bench, run)
-├─ src-tauri/                  # Aplicación de escritorio Tauri 2
-├─ ui/                         # Interfaz React + TypeScript + Vite (i18n: es/en)
-├─ tests/fixtures/             # Fixtures de metadatos GGUF y motores simulados
-├─ docs/                       # Arquitectura y planes por etapa
-└─ .github/workflows/          # CI (fmt, clippy, tests, UI y matriz multiplataforma)
-```
+---
 
-## Requisitos previos (Windows)
+## Capturas de pantalla
+
+> Marcadores de capturas según la Decisión D31 — consulta [`docs/img/README.md`](docs/img/README.md) para ver la lista y rutas exactas de las capturas pendientes.
+
+- **Asistente de primer uso:** `docs/img/wizard-hardware.png`
+- **Modo Simple (Explorador de modelos + Meta + Optimizar):** `docs/img/simple-mode-overview.png`
+- **Resultado de Optimización y botón Lanzar / Chat:** `docs/img/simple-mode-optimize-result.png`
+- **Modo Avanzado (Catálogo y tooltips):** `docs/img/advanced-catalog-tooltips.png`
+- **Telemetría en vivo:** `docs/img/model-explorer-telemetry.png`
+- **Panel web local (`127.0.0.1`):** `docs/img/web-panel-local.png`
+
+---
+
+## Instalación (Windows x64)
+
+Descarga uno de los paquetes de Windows desde GitHub Releases (y verifica su hash con `SHA256SUMS.txt`):
+
+- **Instalador NSIS (recomendado):** `SpeedIA-0.2.0-windows-x64-setup.exe`
+- **Instalador MSI:** `SpeedIA-0.2.0-windows-x64.msi`
+- **Versión portable (ZIP):** `SpeedIA-0.2.0-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
+
+### Aviso sobre Windows SmartScreen
+
+Las versiones comunitarias **no cuentan con firma de código** comercial. Windows Defender SmartScreen puede mostrar una advertencia de *"Editor desconocido"* al ejecutar un binario descargado por primera vez. Verifica siempre los archivos contra los checksums publicados en `SHA256SUMS.txt` en GitHub Releases, o compila directamente desde el código fuente.
+
+---
+
+## Primeros pasos (Modo Simple — 3 pasos)
+
+Al abrir SpeedIA por primera vez, el **Asistente** de 3 pasos muestra el hardware detectado en lenguaje claro, te permite descargar `llama.cpp` (con SHA-256 visible y aceptación explícita) o elegir un `llama-server.exe` local, y añadir tu carpeta de modelos `.gguf`. Después, en **Modo Simple**:
+
+1. **Elegir modelo** — Selecciona un modelo `.gguf` desde el **Explorador de modelos** integrado (o elige un archivo individual) para ver tamaño, cuantización, arquitectura (Denso o MoE), veredicto de memoria y alternativas ordenadas si el margen es justo o no cabe.
+2. **Elegir meta y optimizar** — Elige **Rápido**, **Contexto largo** o **Ligero** y pulsa **Optimizar** para medir velocidades reales con `llama-bench` (con progreso en vivo, cancelación/reanudación y caché).
+3. **Lanzar servidor** — Pulsa **Lanzar** para iniciar `llama-server` únicamente en `127.0.0.1`, revisa o copia el comando exacto generado y pulsa **Abrir interfaz de chat** para abrir el chat local en tu navegador.
+
+Para una guía detallada, consulta [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
+
+---
+
+## Qué mide SpeedIA y qué no
+
+| Qué mide y verifica | Qué NO mide ni promete |
+| --- | --- |
+| Velocidad real de lectura (`pp512`) y generación (`tg128`) con `llama-bench` | Calidad de respuestas, razonamiento o benchmarks de precisión del modelo |
+| Comparación frente a **los valores por defecto de `llama.cpp`** y frente a la heurística de SpeedIA | Mejora garantizada en todos los modelos (si los valores por defecto ya son óptimos, lo indica claramente) |
+| Cota superior de memoria RAM/VRAM leyendo solo cabeceras GGUF (sin cargar los pesos) | Latencia de APIs en la nube o servidores remotos |
+| CPU, RAM, `tok/s` en vivo desde `/metrics` y sensores GPU/térmicos sin permisos de administrador | Telemetría remota ni controladores de kernel con privilegios elevados |
+
+---
+
+## Resultados reales de pruebas (reporte honesto)
+
+Verificación independiente con `llama-bench` documentada en [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md) en un portátil Windows real:
+
+- **Equipo:** AMD Ryzen 5 7530U (6N/12H), 32 GiB DDR4-3200 doble canal, GPU integrada AMD Radeon (Vulkan UMA), Windows 11 Pro (`26300`), corriente alterna (`Equilibrado`, Modern Standby)
+- **Motor:** `llama.cpp b13091` (backends Vulkan + CPU)
+- **Nota metodológica:** Probado desde `speedia-cli` con 3 repeticiones limpias por bloque (aún pendiente de confirmación con ronda alternada térmica); cambios `< 5 %` se consideran ruido de medición.
+
+| Modelo | Métrica | `llama.cpp` vainilla (mediana) | SpeedIA afinado (mediana) | Cambio | ¿Mejora real? |
+| --- | --- | ---: | ---: | ---: | --- |
+| `Llama-3.2-3B-Instruct-Q4_K_M` (ligero, denso) | `pp512` | `126.19 t/s` | `126.48 t/s` | `+0.23 %` | **No** (< 5 %, ruido) |
+| `Llama-3.2-3B-Instruct-Q4_K_M` (ligero, denso) | `tg128` | `19.75 t/s` | `20.39 t/s` | `+3.24 %` | **No** (< 5 %, ruido — por defecto ya era óptimo) |
+| `gpt-oss-20b-MXFP4` (pesado, MoE) | `pp512` | `86.67 t/s` | `80.73 t/s` | `-6.85 %` | **Marginal negativo** (5–10 %) |
+| `gpt-oss-20b-MXFP4` (pesado, MoE) | `tg128` | `12.40 t/s` | `13.51 t/s` | **`+8.95 %`** | **Marginal positivo** (descubrió `-ngl 0` solo CPU en iGPU) |
+
+**Conclusión honesta:** En `Llama-3.2-3B`, los valores por defecto de `llama.cpp` ya eran óptimos y SpeedIA **no** superó el umbral de ruido. En `gpt-oss-20b` (MoE de 20B sobre GPU integrada), el autoajuste descubrió automáticamente que desactivar la descarga a iGPU (`-ngl 0`) mejoró la generación en `+8.95 %` (y `+6.67 %` en servidor POST-FIX frente a la referencia vainilla de sesión), además de acotar el contexto del servidor de forma segura a `8192` tokens.
+
+---
+
+## Funcionalidades principales en `v0.2.0`
+
+- **Asistente inicial y Modo Simple unificado:** Resumen de hardware, descarga verificada de `llama.cpp`, Explorador de modelos integrado, advertencias de memoria con alternativas concretas, **Optimizar** en un clic y **Lanzar** con enlace directo **Abrir interfaz de chat**.
+- **Modo Avanzado desde catálogo:** Cada parámetro, rango, riesgo y tooltip bilingüe nace de [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (ver glosario autogenerado en [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
+- **Explorador de modelos y telemetría en vivo:** Escaneo rápido por cabeceras GGUF, etiquetas `Medido` / `Parcial` / `Estimado` / `No se puede estimar` y panel colapsable de telemetría con **cero sondeo en reposo**.
+- **Panel web local endurecido (`127.0.0.1`):** Opcional, desactivado por defecto, token de 32 bytes en memoria → cookie `HttpOnly; SameSite=Strict`, validación de `Host`/`Origin`/CSRF, lista cerrada de rutas con IDs opacos y eventos SSE en vivo. Ver [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
+- **Seguridad reversible en Windows y bandeja:** Los cambios temporales de plan de energía y prioridad se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado; incluye modo `dry-run` y cambio rápido desde la bandeja.
+- **Accesible y bilingüe (`es` / `en`):** Navegación completa por teclado, foco gestionado en diálogos, resumen textual para gráficas, respeto a `prefers-reduced-motion`, contraste WCAG AA y pruebas automatizadas con `axe-core` y detección de textos fijos.
+
+---
+
+## Compilar, probar y empaquetar desde el código fuente
+
+### Requisitos previos (Windows)
 
 - **Rust** (canal estable, target `x86_64-pc-windows-msvc`, con `rustfmt` y `clippy`)
-- **Microsoft C++ Build Tools** (carga de trabajo *Desarrollo para el escritorio con C++*, con MSVC y Windows 10/11 SDK)
+- **Microsoft C++ Build Tools** (*Desarrollo para el escritorio con C++*, MSVC y Windows 10/11 SDK)
 - **Microsoft Edge WebView2 Runtime** (preinstalado en Windows 10/11)
 - **Node.js** 24+ y npm
 
-## Compilar, probar y ejecutar
+### Comandos
 
 ```powershell
-# 1. Instalar dependencias de la interfaz y compilar el frontend
+# 1. Instalar dependencias de la interfaz, comprobar tipos/tests/a11y y compilar frontend
 cd ui
 npm ci
 npm run typecheck
 npm run test
 npm run build
+npm audit --audit-level=moderate
 cd ..
 
-# 2. Comprobar formato, lints, tests y compilar el workspace de Rust
+# 2. Comprobar formato, lints, tests, auditorías y compilar el workspace Rust
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
 cargo test --workspace
 cargo build --workspace
+cargo audit
+cargo deny check
 
-# 3. Ejecutar la CLI de desarrollo o abrir la app de escritorio Tauri (inicia Vite + Tauri)
+# 3. Ejecutar la CLI o abrir la aplicación de escritorio en modo desarrollo
 cargo run -p speedia-cli -- info
 cd ui
 npm run tauri dev
+
+# 4. Generar instaladores (NSIS + MSI), ZIP portable y SHA256SUMS.txt localmente
+powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 ```
 
-## Funcionalidades en `v0.1.0`
+---
 
-- **Modo Simple:** Elige un modelo `.gguf`, selecciona **Rápido**, **Contexto largo** o **Ligero** (o un perfil personalizado) y pulsa **Lanzar** viendo el comando exacto generado.
-- **Modo Avanzado:** Editor generado desde `param_catalog.json` con niveles de riesgo, tabla de diferencias frente al perfil elegido, gestión de perfiles y exportación/importación JSON (sin rutas locales).
-- **Cambio rápido desde la bandeja:** Consulta el estado, cambia el perfil activo o inicia/detiene `llama-server` desde el área de notificaciones de Windows.
-- **Instalador y versión portable:**
-  - Instala con `SpeedIA-0.1.0-windows-x64-setup.exe` (o `.msi`), o descomprime `SpeedIA-0.1.0-windows-x64-portable.zip` (conservando `portable.flag` junto a `speedia.exe` para guardar todo en `./data/`).
-  - Para empaquetar localmente en Windows: `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`.
+## Documentación y políticas
 
-## Aviso sobre Windows SmartScreen
-
-Las primeras versiones **no cuentan con firma de código** comercial. Windows Defender SmartScreen puede mostrar una advertencia de *"Editor desconocido"* al ejecutar binarios descargados por primera vez. Puedes verificar las descargas comparando los checksums SHA-256 publicados en GitHub Releases o compilar directamente desde el código fuente.
-
-## Contribuir y seguridad
-
-- Consulta [CONTRIBUTING.md](CONTRIBUTING.md) antes de abrir un pull request.
-- Consulta [SECURITY.md](SECURITY.md) para nuestras garantías de privacidad y reporte de vulnerabilidades.
-- Revisa [CHANGELOG.md](CHANGELOG.md) y [LICENSE](LICENSE) (MIT).
+- [Guía de primeros pasos (en inglés)](docs/GETTING_STARTED.md)
+- [Glosario de parámetros (autogenerado desde el catálogo)](docs/PARAMETERS.md)
+- [Preguntas frecuentes (FAQ)](docs/FAQ.md)
+- [Guía del Panel web local](docs/WEB_PANEL.md)
+- [Guía de pruebas manuales](docs/manual-testing.md)
+- [Política de seguridad y modelo de amenazas del Panel web](SECURITY.md)
+- [Guía para contribuir](CONTRIBUTING.md)
+- [Historial de cambios (CHANGELOG)](CHANGELOG.md)
+- [Licencia (MIT)](LICENSE) y [Licencias de terceros](THIRD_PARTY_LICENSES.txt)

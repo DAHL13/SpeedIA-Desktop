@@ -25,9 +25,10 @@ repositories listed below (and via https://crates.io):
 - selectors 0.41.0 (MPL-2.0)
   Source: https://github.com/servo/stylo
 
-Note: In the frontend build toolchain (ui/package.json devDependencies),
-lightningcss (MPL-2.0) is used only at build time by Vite and is not bundled
-into compiled SpeedIA artifacts.
+Note: In the frontend build and test toolchain (ui/package.json devDependencies),
+lightningcss (MPL-2.0, used at build time by Vite) and axe-core (MPL-2.0, used
+only during automated Vitest accessibility tests) are never bundled into
+compiled SpeedIA artifacts.
 
 ===============================================================================
 2. Non-MIT Rust Dependencies (Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0,
@@ -71,7 +72,7 @@ into compiled SpeedIA artifacts.
 3. Complete Rust Dependency Inventory (Cargo.lock)
 ===============================================================================
 
-Total external crates in workspace graph (all target platforms): 521
+Total external crates in workspace graph (all target platforms): 522
 
 - adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2
 - aho-corasick 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick
@@ -235,6 +236,7 @@ Total external crates in workspace graph (all target platforms): 521
 - http-body 1.1.0 | MIT | https://github.com/hyperium/http-body
 - http-body-util 0.1.5 | MIT | https://github.com/hyperium/http-body
 - httparse 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse
+- httpdate 1.0.4 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate
 - hybrid-array 0.4.15 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array
 - hyper 1.13.1 | MIT | https://github.com/hyperium/hyper
 - hyper-rustls 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls

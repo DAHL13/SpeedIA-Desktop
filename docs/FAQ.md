@@ -1,0 +1,85 @@
+# SpeedIA — Frequently Asked Questions (FAQ)
+
+---
+
+## Performance, Benchmarks & Measurements
+
+### Why didn't SpeedIA speed up my model?
+
+Because **SpeedIA measures honestly and never fakes gains**. On some model/hardware combinations, `llama.cpp`'s built-in defaults are already at or near the hardware limit (usually RAM or VRAM bandwidth).
+
+For example, in our real Windows 11 tests on an AMD Ryzen 5 7530U laptop (32 GiB DDR4-3200 dual-channel, Radeon integrated GPU via Vulkan):
+
+- On **`Llama-3.2-3B-Instruct-Q4_K_M`**, `llama.cpp` defaults already delivered `19.75 tok/s` generation and `126.19 tok/s` prompt processing. SpeedIA measured `20.39 tok/s` (`+3.24%`) and `126.48 tok/s` (`+0.23%`)—both within the 5% measurement noise threshold. SpeedIA explicitly tells you when `llama.cpp` defaults are already optimal.
+- On **`gpt-oss-20b-MXFP4`** (a 20B Mixture-of-Experts model), `llama.cpp` defaulted to offloading layers to the shared-memory integrated GPU (`-ngl -1`). SpeedIA's autotuner discovered that CPU-only execution (`-ngl 0`) improved generation by **`+8.95%`** (`12.40 → 13.51 tok/s`, trading `-6.85%` on prompt reading) while safely capping server context to `8192` tokens instead of allocating the full trained context.
+
+Even when speed is identical to defaults, SpeedIA still helps by verifying memory fit before launch, picking safe context limits, finding non-obvious offload settings, keeping reproducible profiles, and showing the exact command line.
+
+### How do power saving, battery mode, and Modern Standby affect measurements?
+
+Power limits and thermal throttling strongly affect CPU/iGPU clocks and RAM bandwidth:
+
+- **Separate AC vs. Battery cache keys:** `bench_cache.json` includes your power state (`ac` or `battery`). A benchmark measured while plugged in will not silently be treated as valid for battery mode (and vice versa). In the Model Explorer, entries measured under a different power state are labeled explicitly (*Measured on AC power* / *Measured on battery*).
+- **Thermal throttling detection:** During benchmark repetitions, if generation speed drops by more than `10%` across runs, SpeedIA flags a thermal/power throttling warning so you know sustained performance may dip under long loads.
+- **Windows Modern Standby laptops:** Many modern laptops only expose the **Balanced** power scheme (`381b4222-...`) and do not include a **High Performance** scheme. SpeedIA checks for High Performance safely, reports that it is absent without creating or modifying OS schemes, and never touches power plans while on battery unless you explicitly opt in.
+- **Best measurement practice:** Plug into AC power, close browsers and heavy background apps, and wait a couple of minutes after heavy workloads so the CPU/GPU is cool before clicking **Optimize**.
+
+### What is the difference between **Measured**, **Partial**, and **Estimated** speeds?
+
+- **Measured:** Real `tokens/s` recorded by `llama-bench` on your exact hardware, engine version, backend, and power state.
+- **Partial (`X/Y`):** Best measured configuration recorded so far when an optimization run stopped early (cancelled or hit its time budget).
+- **Estimated (`~N tok/s`):** Indicative RAM-bandwidth projection (calibrated on one reference DDR4-3200 device) shown for models that have not been benchmarked yet, or for derived profiles (`Long Context` / `Lightweight`) that were not individually re-benchmarked. Always labeled clearly as estimated.
+- **Cannot estimate:** Shown when RAM bandwidth cannot be read, MoE active experts are missing, or a dedicated GPU is used (run **Optimize** to measure real VRAM speed).
+
+---
+
+## Autotune Cache, Partial Results & `--resume`
+
+### What happens if I cancel Optimize or hit the time budget?
+
+SpeedIA saves two things atomically:
+
+1. **A resumable checkpoint (`tuner_checkpoint.json`):** Stores completed trials and the exact options used (`goal`, time budget, KV quality option, extended thermal option, engine binary, and backend).
+2. **A partial cache entry in `bench_cache.json` (`complete: false`):** Stores the best measured configuration found so far along with `steps_done` / `steps_total`.
+   - A partial result **never** overwrites an existing complete cache entry for the same model and hardware.
+   - When you launch or inspect profiles, SpeedIA shows a notice (*Partial autotune result (X of Y steps)*) and lets you resume.
+
+### How do I resume a partial optimization?
+
+- **In the desktop app:** Click **Resume (N trials saved)** inside the **Automatic Optimization** card. Tuning options stay locked to match the saved checkpoint; if you want to change options and start fresh, click **Discard Checkpoint** and confirm.
+- **In the CLI:**
+  ```powershell
+  speedia-cli bench C:\Models\my-model.gguf --goal fast --resume
+  ```
+  If you want a longer window for a large model, pass `--budget-secs 1200` (or increase the time budget in the UI options before starting).
+
+### Why did SpeedIA automatically extend the default time budget?
+
+After the first benchmark trial finishes, SpeedIA estimates total tuning time (`remaining steps × trial duration`). If you did not set an explicit time budget, SpeedIA automatically adapts the default budget between `600s` (10 min) and `1800s` (30 min) so large models have a realistic chance to complete. Explicit `--budget-secs` values or user-edited UI budgets are always respected.
+
+---
+
+## Safety, Privacy & Troubleshooting
+
+### Why does Windows SmartScreen warn about an "Unknown publisher"?
+
+SpeedIA's community releases are not signed with a paid commercial Authenticode certificate. Always verify downloaded archives against `SHA256SUMS.txt` on the official GitHub Releases page, or compile directly from source.
+
+### Does SpeedIA send any data or prompts over the internet?
+
+No. SpeedIA has **zero telemetry**. Network access occurs only when you explicitly click **Check Releases / Download** (`ggml-org/llama.cpp` over HTTPS with SHA-256 verification). Both `llama-server` and the optional Local Web Panel bind strictly to `127.0.0.1`.
+
+### Why does Live Telemetry say "Not available on this device" for GPU temperature or VRAM?
+
+SpeedIA runs without administrator privileges and refuses to install kernel drivers. On Windows:
+- NVIDIA GPUs expose utilization, VRAM, and temperature via the standard user-mode `nvml.dll` loaded strictly from `System32`.
+- Non-NVIDIA GPUs (AMD/Intel) expose utilization and dedicated VRAM via standard Windows PDH performance counters when supported by the driver, while GPU temperature is typically not exposed without vendor-elevated drivers.
+- System thermal zone readings come from standard Windows ACPI counters (filtering out dummy `>= 100 °C` values) and are clearly labeled as system thermal zones rather than CPU/GPU die sensors.
+
+### What happens if `--mlock` fails on Windows?
+
+Windows restricts locked working-set memory (`SeLockMemoryPrivilege`) for standard accounts. If `llama-server` fails because of `--mlock`, SpeedIA detects the failure, automatically retries without `--mlock`, and surfaces a localized warning (`mlock_fallback`) so your model still starts.
+
+### What if SpeedIA crashes while a Windows power plan or process priority is active?
+
+Before changing your power plan or engine process priority, SpeedIA writes the original state atomically to `restore.json` (using a locked journal with PID + process creation timestamp verification). On normal stop, exit, or the next launch after a crash, SpeedIA automatically restores your original Windows settings and removes `restore.json`.

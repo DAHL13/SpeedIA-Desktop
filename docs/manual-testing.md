@@ -206,3 +206,34 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    - Expand **Show Telemetry** / **Mostrar telemetría** and confirm live CPU, RAM, GPU, and temperature cards update every ~1.5 s alongside the bounded 300-point chart, with explicit `"Not available on this device"` / `"No disponible en este equipo"` messages and reasons for unsupported sensors.
    - Start `llama-server` on a local model, send a prompt to `http://127.0.0.1:8080/completion`, and confirm live generation/prompt `tok/s` appear in both the panel and the system tray tooltip (truncated <= 120 chars, updated at most every 5 s, disappearing once the engine stops).
    - Collapse the telemetry panel and stop the engine to return to zero background polling.
+
+---
+
+## Stage 7 — Experience, First-Run Wizard, Local Web Panel & `v0.2.0` Release
+
+### 1. First-Run Wizard & Unified Simple Mode
+1. Launch SpeedIA in a clean portable data directory (copy `speedia.exe` + empty `portable.flag` into a temp folder) or click **Setup Guide** / **Asistente** in the top header.
+2. Walk through the 3-step wizard:
+   - Step 1: Verify CPU, RAM, GPU, and power state display in plain language.
+   - Step 2: Check `llama.cpp` releases (confirm SHA-256 and explicit acceptance checkbox) or browse an existing `llama-server.exe`.
+   - Step 3: Add a local `.gguf` model folder using the native folder picker and click **Start Using SpeedIA**.
+3. Confirm **Simple Mode** presents the complete unified flow without needing Advanced Mode:
+   - Step 1 shows the embedded Model Explorer, single-file fallback, memory-fit badge, and ordered actionable alternatives if a model is tight or does not fit.
+   - Step 2 lets you choose **Fast** / **Long Context** / **Lightweight** and run **Optimize** with plain-language `tok/s` results (stating Measured vs. Estimated and comparison vs. `llama.cpp` defaults).
+   - Step 3 launches `llama-server`, verifies the **Generated Command** matches the running process, and displays the **Open Chat UI** (`http://127.0.0.1:<port>`) link alongside **Copy URL**.
+4. Test keyboard navigation (`Tab`, arrow keys on the profile radio group, `Escape` on the wizard) and verify tooltips on every parameter in **Advanced Mode** (both hover and keyboard focus).
+
+### 2. Hardened Local Web Panel (`127.0.0.1`) in a Real Browser
+1. Confirm **Local Web Panel (127.0.0.1)** is **Off** by default.
+2. Toggle **Enable local web panel on 127.0.0.1** on (with automatic or fixed port) and note the displayed listening address `127.0.0.1:<port>` and header badge.
+3. Click **Copy URL** and open `http://127.0.0.1:<port>/?t=<token>` in a real desktop browser (Edge, Chrome, or Firefox):
+   - Confirm immediate redirect to `http://127.0.0.1:<port>/` with `?t=` removed from the address bar.
+   - Confirm the page renders engine status, opaque model/profile dropdowns (zero local filesystem paths), live SSE telemetry updates, and recent logs.
+   - Confirm desktop-only admin features (engine downloads, folder management, profile import/export, autotuner, Windows safety settings) are absent.
+   - Start and stop the engine from the web panel and open the **Open Chat UI** link while running.
+4. Click **Rotate Token** in the desktop app and refresh the browser tab: confirm the previous session is immediately invalidated (`Web panel session expired`).
+5. Disable the Local Web Panel (or quit SpeedIA) and confirm the local port closes cleanly and telemetry returns to zero background polling.
+
+### 3. Parameter Glossary & `v0.2.0` Packaging
+1. Verify `docs/PARAMETERS.md` matches `cargo run -q -p speedia-cli -- catalog --markdown` (also checked automatically by `cargo test -p speedia-core`).
+2. Run `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1` and verify `dist\release\` contains the `0.2.0` NSIS installer, MSI installer, portable ZIP, and valid `SHA256SUMS.txt`.

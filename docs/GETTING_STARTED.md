@@ -1,0 +1,75 @@
+# Getting Started with SpeedIA
+
+This guide walks a new user from installation to running an optimized local GGUF model in under five minutes—no prior `llama.cpp` flag knowledge required.
+
+---
+
+## 1. Install SpeedIA (Windows x64)
+
+Choose one of the three Windows release packages from the GitHub Releases page:
+
+1. **NSIS Setup Installer (`SpeedIA-0.2.0-windows-x64-setup.exe`)** — Recommended for most desktop users. Installs SpeedIA and creates a Start Menu shortcut.
+2. **Windows Installer (`SpeedIA-0.2.0-windows-x64.msi`)** — Standard MSI package for enterprise or silent installs.
+3. **Portable ZIP (`SpeedIA-0.2.0-windows-x64-portable.zip`)** — Extract anywhere (including a USB drive). Keep the `portable.flag` file next to `speedia.exe` so all configuration, caches, profiles, and downloaded engines stay inside `./data/` instead of `%LOCALAPPDATA%`.
+
+> **Windows SmartScreen notice:** Release binaries are currently unsigned. If Windows Defender SmartScreen shows *"Windows protected your PC"*, verify the file's SHA-256 hash against `SHA256SUMS.txt` on the Releases page before clicking **More info → Run anyway**, or build directly from source.
+
+---
+
+## 2. Complete the 3-Step First-Run Wizard
+
+When SpeedIA opens for the first time (or anytime you click **Setup Guide** / **Asistente** in the top bar), the 3-step wizard guides you through:
+
+1. **Your PC (Hardware Check):** Displays your CPU, available vs. total RAM, detected GPU(s), and power source (AC vs. battery) in plain language. SpeedIA uses this to check whether models fit safely in memory.
+2. **Inference Engine (`llama.cpp`):**
+   - Click **Check llama.cpp Releases** to list official `ggml-org/llama.cpp` builds compatible with your system (Vulkan, CUDA, or CPU), inspect the published **SHA-256** checksum, download, and explicitly check the acceptance box before SpeedIA executes the binary.
+   - Or click **Browse llama-server.exe** if you already have a local `llama.cpp` build.
+3. **Model Folder:** Click **Add Folder** to pick a local directory containing `.gguf` files (for example `C:\Models`). SpeedIA reads only GGUF headers (never full multi-gigabyte tensor weights) to show file size, quantization, architecture (Dense vs. MoE), memory fit, and speed.
+
+You can skip the wizard at any step and return to it later from the header.
+
+---
+
+## 3. Simple Mode: 3 Steps from Model to Chat
+
+Simple Mode is the default screen and unifies the entire workflow:
+
+### Step 1 — Choose Model
+- Select any `.gguf` model from your scanned folders (filter by name, memory fit, quantization, or performance), or browse a single `.gguf` file directly.
+- SpeedIA immediately evaluates memory fit:
+  - **Fits comfortably** — Safe to run with generous headroom.
+  - **Fits with tight headroom** — Runs, but close heavy background apps and review the suggested alternatives.
+  - **Does not fit in available memory** — Shows ordered actionable alternatives (smaller context, quantized KV cache, CPU/GPU split, MoE offload, or smaller quantization such as `Q4_K_M` / `Q3_K_M`).
+
+### Step 2 — Choose Goal & Optimize
+- Pick one of the three built-in goals:
+  - **Fast** — Maximizes token generation speed with a balanced context window (up to 8K).
+  - **Long Context** — Prioritizes larger context (up to 32K when memory allows, using `q8_0` KV cache if supported).
+  - **Lightweight** — Reduces CPU threads and context (2K) for lower RAM use, cooler thermals, and quieter fans.
+- Click **Optimize** to run real `llama-bench` measurements on your PC:
+  - SpeedIA measures `llama.cpp` defaults, the heuristic baseline, and safe candidate variations (threads, GPU layers, batch/micro-batch, Flash Attention, and optionally `q8_0` KV cache), ignoring changes smaller than the 3% noise floor.
+  - You can **Cancel** at any time; progress is saved in a checkpoint so you can **Resume** later.
+  - Results are cached in `bench_cache.json` so re-selecting the model applies the tuned settings immediately.
+  - When finished, SpeedIA shows a plain-language result (for example, *"Your PC reaches ~13.5 tokens/s with this model"*), explicitly tagged **Measured** or **Estimated**, alongside how it compares to `llama.cpp` defaults and the heuristic baseline.
+
+### Step 3 — Launch Server
+- Click **Launch** to start `llama-server` strictly on `127.0.0.1` with your tuned profile.
+- Inspect the **Generated Command** box (marked **Matches running command** while active) or copy it to run manually.
+- Once status turns **Running**, click **Open Chat UI** to open `llama-server`'s built-in local chat interface in your browser, or click **Copy URL** to connect any OpenAI-compatible local client (such as Open WebUI, Continue, or curl) to `http://127.0.0.1:<port>`.
+
+---
+
+## 4. Going Further
+
+- **Live Telemetry:** Expand **Show Telemetry** to inspect live CPU, RAM, generation/prompt `tok/s`, GPU usage, and thermal readings (collapsed by default with **zero background polling** when idle).
+- **System Tray Quick Switch:** Closing the window while the engine is running minimizes SpeedIA to the Windows tray, where you can view status, switch profiles, stop the engine, or quit cleanly (restoring any temporary power-plan or process-priority changes).
+- **Advanced Mode:** Switch to **Advanced** in the top bar for the full catalog-driven parameter editor (every control has hover/keyboard tooltips), profile diff table, custom JSON profile export/import, engine probing, and Windows safety/dry-run controls. See [PARAMETERS.md](PARAMETERS.md) for the complete generated glossary.
+- **Local Web Panel:** Control and monitor SpeedIA from a local browser tab on `127.0.0.1`. See [WEB_PANEL.md](WEB_PANEL.md).
+- **Command-Line Interface (`speedia-cli`):**
+  ```powershell
+  speedia-cli detect
+  speedia-cli models scan C:\Models
+  speedia-cli plan C:\Models\model.gguf
+  speedia-cli bench C:\Models\model.gguf --goal fast
+  speedia-cli run C:\Models\model.gguf --profile builtin:fast
+  ```

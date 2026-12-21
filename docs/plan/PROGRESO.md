@@ -13,7 +13,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 4 — Parámetros, perfiles y MVP (release v0.1.0) | Completada |
 | 5 — Autoajuste | Completada |
 | 6 — Explorador de modelos y telemetría | Completada |
-| 7 — Experiencia, panel web y documentación (release v0.2.0) | Pendiente |
+| 7 — Experiencia, panel web y documentación (release v0.2.0) | Completada |
 | 8 — Multiplataforma y Ollama | Pendiente |
 | 9 — Comunidad (posterior) | Pendiente |
 
@@ -21,7 +21,7 @@ Estados posibles: Pendiente · En curso · Completada.
 
 ## Última etapa completada
 
-Etapa 6 — Explorador de modelos y telemetría (2026-12-18).
+Etapa 7 — Experiencia, panel web y documentación (release v0.2.0) (2026-12-20).
 
 ## Cómo compilar, ejecutar y probar
 
@@ -34,14 +34,18 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
    npm run typecheck
    npm run test
    npm run build
+   npm audit --audit-level=moderate
    cd ..
    ```
-2. **Workspace de Rust (requiere que `ui/dist` exista antes para `tauri::generate_context!()`):**
+2. **Workspace de Rust (requiere que `ui/dist` exista antes para `tauri::generate_context!()` y `src-tauri/build.rs`):**
    ```powershell
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
+   cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
    cargo test --workspace
    cargo build --workspace
+   cargo deny check
+   cargo audit --no-fetch
    ```
 3. **Ejecución:**
    - CLI de desarrollo:
@@ -55,7 +59,9 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
      - `cargo run -p speedia-cli -- bench <modelo.gguf>` (acepta `--goal fast|long-context|lightweight`, `--bench-bin <ruta>`, `--budget-secs <N>`, `--allow-kv-quality-loss`, `--no-cache`, `--resume`, `--extended-thermal`, `--repetitions`, `--n-prompt`, `--n-gen`, `--json`)
      - `cargo run -p speedia-cli -- models scan [carpetas...]` (acepta `--json`; escanea carpetas configuradas o pasadas por argumento)
      - `cargo run -p speedia-cli -- telemetry` (acepta `--json`; muestra una instantánea bajo demanda de CPU, RAM, GPU y temperatura)
+     - `cargo run -p speedia-cli -- catalog [--markdown] [--json]` (imprime el catálogo o genera `docs/PARAMETERS.md`)
    - App de escritorio Tauri (desarrollo): `cd ui; npm run tauri dev`
+   - Panel web local (`127.0.0.1`, desactivado por defecto): activar desde la tarjeta **Panel web local** en la ventana de escritorio, copiar la URL con token `http://127.0.0.1:<puerto>/?t=<token>`, abrirla en un navegador local y probar **Rotar token** / desactivar.
    - Empaquetado Windows (instaladores NSIS/MSI, `.zip` portable y `SHA256SUMS.txt`): `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`
 
 ## Verificaciones reales
@@ -171,6 +177,12 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **Flag `--metrics` integrado en `param_catalog.json` (`category: "internal"`, `visible_in_advanced: false`) y `TelemetrySampler` de hilo único dormido por `Condvar::wait` en reposo (D16/D17)** · habilita `/metrics` solo en builds que anuncian `--metrics` en `--help`, refresca únicamente CPU/RAM/PID del motor en `sysinfo` cada `1.5 s` con historial acotado a 300 puntos y garantiza cero sondeo con panel cerrado y motor detenido · Etapa 6.
 - **Telemetría GPU/temperatura de mejor esfuerzo detrás de `Platform` (NVML dinámico desde `System32` con `LOAD_LIBRARY_SEARCH_SYSTEM32` + contadores PDH ingleses de Windows sin administrador)** · evita DLL planting y ofrece utilización GPU, VRAM dedicada y zona térmica ACPI válida (filtrando zonas dummy `>= 100 °C`) incluso en APUs AMD sin pedir elevación, reportando `Detected::unknown` con motivo explícito cuando un sensor no existe · Etapa 6.
 - **Indicador de telemetría en tooltip de la bandeja limitado a `>= 5 s` y `<= 120` caracteres solo con el motor activo** · evita tráfico innecesario al hilo UI de Windows y conserva intactos los avisos de estado del motor y plan de energía · Etapa 6.
+- **Dependencia HTTP elegida para el Panel web local: `hyper 1.13.1` (`server` + `http1`) + `hyper-util 0.1.21` (`tokio`) + `http 1.6.0` + `http-body 1.1.0` + `http-body-util 0.1.5` + `bytes 1.12.2` + `subtle 2.6.1` + `getrandom 0.4.4`** · todos estos crates ya formaban parte del grafo `Cargo.lock` (vía `reqwest`/`tauri`/`rustls`), por lo que promoverlos a `[workspace.dependencies]` solo incorporó **un único crate hoja** a `Cargo.lock`: `httpdate 1.0.4` (`MIT OR Apache-2.0`, 0 subdependencias, 521 -> 522 crates externos), sin duplicados de versiones, 0 vulnerabilidades en `cargo audit` y `cargo deny check` en verde. Frente a `axum` (añade múltiples crates de enrutamiento/extractores innecesarios para una lista cerrada de 10 rutas) o `tiny_http` (síncrono, menor control fino de cabeceras/timeouts/SSE), `hyper 1.13` ofrece control directo sobre `max_header_size(8192)`, `max_headers(32)`, `max_buf_size(8192)`, `header_read_timeout`, `keep_alive(false)`, `TimedTcpStream` para timeout de escritura, límite estricto `Semaphore(8)` devolviendo `503`, `Limited(16384)` para cuerpos `POST`, streaming SSE con guarda `SseClientGuard` y apagado ordenado · Etapa 7.
+- **Recursos estáticos del Panel web incrustados en tiempo de compilación (`src-tauri/build.rs` -> `EMBEDDED_UI_ASSETS`)** · cumple D28 con cero acceso al sistema de archivos en tiempo de ejecución y omite enlaces simbólicos en el escaneo de `ui/dist` · Etapa 7.
+- **Preferencias persistentes mínimas del Panel web y asistente en `engine.json` (`web_panel_enabled = false`, `web_panel_port = None`, `onboarding_completed = false` con `#[serde(default)]`)** · mantiene compatibilidad con `engine.json` previos, protege esquemas más nuevos (D18) y nunca persiste ni registra el token de 32 bytes · Etapa 7.
+- **`axe-core 4.14.1` directo en `ui/package.json` (`devDependencies`, `MPL-2.0`, 0 dependencias transitivas)** en lugar de `vitest-axe 0.1.0` (que arrastraba `axe-core ^4.4.2` antiguo + `lodash-es`) · mantiene `npm audit` en 0 vulnerabilidades, nunca se empaqueta en `ui/dist` ni en binarios compilados (documentado en `THIRD_PARTY_LICENSES.txt`) y se complementa con verificación matemática de contraste WCAG AA >= 4.5:1 sobre los tokens de `App.css` · Etapa 7.
+- **Glosario `docs/PARAMETERS.md` autogenerado desde `param_catalog.json` (`ParamCatalog::render_markdown_glossary` + `speedia-cli catalog --markdown`) y vigilado por test unitario en `speedia-core`** · garantiza que la documentación de parámetros nunca quede desincronizada respecto al catálogo · Etapa 7.
+- **Release `v0.2.0` preparada sin etiquetar ni subir (`Cargo.toml`, `src-tauri/tauri.conf.json`, `ui/package.json`, `ui/package-lock.json`, `Cargo.lock`, `CHANGELOG.md`)** · cumple §3.4 de Etapa 7 dejando listos metadatos, verificación de `release.yml` y artefactos locales en `dist/release/` (gitignored) sin crear tags ni hacer `push` · Etapa 7.
 
 ## Correcciones de auditoría
 
@@ -302,6 +314,29 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
   - Rust: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`, `cargo test --workspace` (**258/258**: `speedia-core` 110 unit + 2 `gguf_fixtures`, `speedia-engine` 40 unit + 6 `bench_integration` + 16 `lifecycle`, `speedia-platform` 39, `speedia-app` 33, `speedia-cli` 11 unit + 1 `cli_e2e`) y `cargo build --workspace` en verde.
 - **Estado global de auditoría:** Completadas las **7 fases** (`H-01`..`H3-15`, `V-01`..`V-15`, `W-01`..`W-03`, `T-01`..`T-08` y `E6-01`..`E6-04`) y documentadas en `docs/audit/CORRECCIONES_ESTADO.md`; el backlog en `docs/audit/BACKLOG_AUDITORIA.md` permanece sin cambios.
 
+### Etapa 7
+- **Dependencia HTTP y licencias verificadas:** `hyper 1.13.1` (`server`, `http1`), `hyper-util 0.1.21` (`tokio`), `http 1.6.0`, `http-body 1.1.0`, `http-body-util 0.1.5`, `bytes 1.12.2`, `subtle 2.6.1`, `getrandom 0.4.4`; único crate nuevo en `Cargo.lock`: `httpdate 1.0.4` (`MIT OR Apache-2.0`, 522 crates externos totales). En `ui/package.json` (`devDependencies`): `axe-core 4.14.1` (`MPL-2.0`, 0 dependencias transitivas, nunca incluido en `ui/dist`). Registrados ambos en `THIRD_PARTY_LICENSES.txt`.
+- **Verificación real en navegador del Panel web local (`127.0.0.1`):**
+  - **Navegador usado:** Chromium `152.0.7977.167` (User-Agent literal: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.167 Safari/537.36 Antigravity/2.42.0`).
+  - **Flujo probado contra el servidor real `WebPanelController` con `EMBEDDED_UI_ASSETS` (`ui/dist` v0.2.0) en `http://127.0.0.1:51147`:**
+    1. Acceso inicial a `http://127.0.0.1:51147/?t=<token>` redirigió automáticamente (`303`) a `http://127.0.0.1:51147/` eliminando `?t=` de la barra de direcciones y entregando la cookie `HttpOnly; SameSite=Strict; Path=/`.
+    2. La interfaz mostró `Local Web Panel`, `SpeedIA v0.2.0`, estado `Stopped`, selector/lista con los 4 modelos GGUF de `tests/fixtures` con IDs opacos y **cero rutas de archivo** visibles, 3 perfiles (`Fast`, `Long Context`, `Lightweight`), telemetría SSE en vivo avanzando (`6 / 300` -> `18 / 300` muestras con CPU y RAM reales) y caja de logs.
+    3. Confirmada ausencia total de funciones administrativas D22 (`Check Releases`, `Add Folder`, `Import JSON`, `System Safety`, `Optimize`).
+    4. Cambio de idioma `English` <-> `Español` verificó etiquetas localizadas y `<html lang="es">`/`<html lang="en">`.
+    5. **Rotación de token en vivo:** al rotar el token en el servidor, el flujo SSE se cerró de inmediato y la pestaña ya abierta pasó automáticamente a mostrar *"Sesión del panel web expirada"*; al recargar `http://127.0.0.1:51147/` el servidor respondió directamente HTTP `401 Unauthorized`.
+  - **Hallazgos reales corregidos a partir de la prueba en navegador:** (1) `App.tsx` tenía `currentLang` en el `useEffect` de `detectSpeediaTransport()`, causando una reconexión SSE innecesaria al cambiar de idioma en `WebPanelView` — separado a su propio `useEffect` solo en modo `tauri` + `tRef` estable en `WebPanelView.tsx`; (2) `.badge-row` en `App.css` recibió `align-items: center` para evitar que la insignia verde junto a `<h1>` se estirara verticalmente.
+- **Verificación de metadatos `release.yml`, empaquetado local `v0.2.0` y prueba portable:**
+  - Comprobadas las validaciones exactas de `.github/workflows/release.yml` para `0.2.0` (`Cargo.toml`, `src-tauri/tauri.conf.json`, `ui/package.json` y extracción de `## [0.2.0]` en `CHANGELOG.md`: 9,040 caracteres; sin crear etiquetas ni hacer `push`).
+  - `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` generó en `dist/release/`:
+    - `SpeedIA-0.2.0-windows-x64-setup.exe` (`5,122,399` B, SHA-256 `d692dec122e9e23d41fc27ad6dde36d3f270be8b370b439af720a2d8f880a1f0`)
+    - `SpeedIA-0.2.0-windows-x64.msi` (`7,401,472` B, SHA-256 `857cce8a54e0283b1a7fb28a7a4ade086e953822c718d8d436f61b59d390c5c4`)
+    - `SpeedIA-0.2.0-windows-x64-portable.zip` (`7,094,491` B, SHA-256 `6f54b8b7f15e52a8b5f73603cf9f592e77c57a12b63ef0aab7b3fc2e95145e72`)
+    - `SHA256SUMS.txt` (`303` B)
+  - Prueba en vivo del `.zip` portable `v0.2.0` extraído en carpeta temporal: `WindowTitle=SpeedIA — Local AI Tuner & Launcher | Responding=True | PortableDataDir=True | ExitedCleanly=True`.
+- **Resultados locales verificados (batería completa final de Etapa 7):**
+  - `ui/`: `npm run typecheck` (0 errores), `npm run test` (**52/52** en 13 archivos: `format.test.ts` 5, `profiles.test.ts` 2, `tuner.test.ts` 3, `safety.test.ts` 3, `a11y.test.ts` 4, `i18n/index.test.ts` 3, `i18n/catalog.test.ts` 1, `i18n/hardcodedStrings.test.ts` 3, `localize.test.ts` 4, `models.test.ts` 4, `telemetry.test.ts` 2, `Components.test.tsx` 12, `Accessibility.test.tsx` 6 con `axe-core` y contraste WCAG AA), `npm run build` limpio, `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+  - Rust y suministros: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`, `cargo test --workspace` (**267/267**: `speedia-core` 112 unit + 2 `gguf_fixtures`, `speedia-engine` 42 unit + 6 `bench_integration` + 16 `lifecycle`, `speedia-platform` 39, `speedia-app` 33 unit + 5 `web_panel_security`, `speedia-cli` 11 unit + 1 `cli_e2e`), `cargo build --workspace`, `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`) y `cargo audit --no-fetch` (`0 vulnerabilities`, 4 avisos permitidos `unmaintained` en transitivas `chrono`/`zbus_names`/`zvariant`/`zvariant_derive`) en verde.
+
 ## Pendientes y problemas abiertos
 
 - El repositorio en GitHub (`DAHL13/SpeedIA-local-AI-tuner-launcher`) fue creado como privado inicialmente; hacerlo público cuando corresponda para la primera release (`v0.1.0`).
@@ -328,3 +363,4 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 - **2026-12-18 — Auditoría Fase 6:** Completada la Fase 6 de hallazgos de pruebas reales (`T-01`..`T-08` — 8/8 corregidos; decisiones D10, D11 y D12 aplicadas; verificado `--no-op-offload` en `b13091-vulkan` y reproducción en vivo `Ctrl+C` vía ConPTY). Batería completa en verde (231/231 Rust, 29/29 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build`).
 - **2026-12-18 — Etapa 6:** Explorador de modelos (`speedia-core::models`, `model_scan_cache.v1`, D13–D15), estimador de velocidad calibrado con datos de `docs/pruebas/` (`0.79` eficiencia RAM, `0.15` fracción compartida MoE), telemetría en vivo (`speedia-core::telemetry`, `Platform::hardware_telemetry` con NVML seguro en `System32` + PDH Windows sin admin, `speedia-engine::telemetry::TelemetrySampler` de hilo único con cero sondeo en reposo y lectura `/metrics` en `127.0.0.1` vía flag `--metrics` del catálogo), mini indicador en tooltip de bandeja (`<= 120` chars, `>= 5 s`), subcomandos `models scan` y `telemetry` en CLI, 6 comandos IPC validados y paneles localizados (`en`/`es`) `ModelExplorerPanel` y `TelemetryPanel` (gráfica SVG acotada de 300 puntos sin estilos inline). Batería completa en verde (249/249 Rust, 36/36 UI, `cargo audit`, `cargo deny`, `npm audit` y humo de app de escritorio).
 - **2026-12-19 — Auditoría Fase 7:** Completada la Fase 7 de hallazgos de la revisión de la Etapa 6 (`E6-01`..`E6-04` — 4/4 corregidos; decisiones D18, D19 y D20 aplicadas). Preservación intacta y operación en memoria para esquemas más nuevos (respaldo `*.vN.bak` para anteriores), estimación deshabilitada ante descarga en GPU dedicada (`DedicatedGpuOffload`) con calibración documentada, visualización de mediciones completas de otro estado de energía con etiqueta explícita sin alterar la hidratación exacta de perfiles, y etiquetado explícito de la zona térmica ACPI del sistema sin mencionar CPU/GPU en la etiqueta. Batería completa en verde (258/258 Rust, 40/40 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build` y `npm audit` 0 vulnerabilidades).
+- **2026-12-20 — Etapa 7:** Experiencia completa de Modo Simple y asistente inicial de 3 pasos (`FirstRunWizard`, `ModelExplorerPanel` integrado, advertencias con alternativas accionables, enlace loopback seguro **Abrir interfaz de chat**, estados vacíos/error claros con causa y acción); Panel web local endurecido en `127.0.0.1` (`src-tauri/src/web_panel/` sobre `hyper 1.13`, D21–D30: desactivado por defecto, token 32 B en memoria -> cookie `HttpOnly; SameSite=Strict`, `Host`/`Origin`/`X-SpeedIA-CSRF`/`Sec-Fetch-Site`, cero CORS, lista cerrada con IDs opacos, SSE con cero sondeo inactivo, límites/timeouts/rate-limit, activos incrustados en `build.rs`, pruebas HTTP reales `web_panel_security.rs` y verificación en vivo en Chromium `152.0.7977.167`); capa de transporte intercambiable `ui/src/api/` (`DesktopTransport` / `WebPanelTransport`), `WebPanelSettingsPanel` y `WebPanelView`; tooltips de parámetros, resumen textual de gráficas, `prefers-reduced-motion`, pruebas automáticas `axe-core`, contraste WCAG AA, detector de textos fijos y completitud bilingüe del catálogo; glosario autogenerado `docs/PARAMETERS.md` (`speedia-cli catalog --markdown`) con test de sincronización, `README.md`/`README.es.md` (con resultados reales honestos y marcadores D31), `docs/GETTING_STARTED.md`, `docs/FAQ.md`, `docs/WEB_PANEL.md`, `docs/img/README.md`, `SECURITY.md` (modelo de amenazas D30), `CONTRIBUTING.md`, `docs/manual-testing.md` y `THIRD_PARTY_LICENSES.txt`; release `v0.2.0` preparada sin etiquetar ni subir y empaquetada localmente (`scripts/package-windows.ps1`). Batería completa en verde (267/267 Rust, 52/52 UI, `cargo fmt`/`clippy`/`clippy::unwrap_used`/`build`/`deny`/`audit` y `npm audit` 0 vulnerabilidades).

@@ -213,6 +213,130 @@ impl ParamCatalog {
     pub fn benchmarked_parameters(&self) -> Vec<&ParamDefinition> {
         self.parameters.iter().filter(|p| p.benchmarked).collect()
     }
+
+    /// Renders a deterministic bilingual Markdown glossary (`docs/PARAMETERS.md`)
+    /// directly from this catalog so documentation stays strictly in sync with `param_catalog.json`.
+    pub fn render_markdown_glossary(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        out.push_str("# SpeedIA — Parameter Glossary\n\n");
+        out.push_str(
+            "> **Auto-generated from [`crates/speedia-core/data/param_catalog.json`](../crates/speedia-core/data/param_catalog.json).** Do not edit by hand — regenerate with `cargo run -p speedia-cli -- catalog --markdown > docs/PARAMETERS.md` (verified automatically by `speedia-core` tests).\n\n",
+        );
+        let _ = writeln!(out, "- **Schema:** `{}`", self.schema);
+        let _ = writeln!(
+            out,
+            "- **Total parameters:** {} ({} editable in Advanced Mode, {} internal/runtime-managed)",
+            self.parameters.len(),
+            self.advanced_parameters().len(),
+            self.parameters
+                .len()
+                .saturating_sub(self.advanced_parameters().len()),
+        );
+        out.push_str(
+            "- **Runtime flag compatibility:** SpeedIA inspects `llama-server --help` and `llama-bench --help` at runtime. If a flag is absent on the installed `llama.cpp` build, SpeedIA omits or adapts it (for example `-lm` replacing `--no-mmap`/`--mlock`) and displays a warning.\n\n",
+        );
+        out.push_str("## Risk Levels\n\n");
+        out.push_str("| Risk | Meaning |\n");
+        out.push_str("| --- | --- |\n");
+        out.push_str("| `safe` | Safe to tune on any system without degrading output quality. |\n");
+        out.push_str("| `advanced` | Memory, offload, or hardware-specific tuning; may increase load time or fail if memory is tight. |\n");
+        out.push_str("| `may_reduce_quality` | Quantizes internal KV cache states to save memory at a possible minor accuracy trade-off. |\n\n");
+
+        let categories: &[(ParamCategory, &str)] = &[
+            (ParamCategory::Compute, "Compute & Offload"),
+            (ParamCategory::Memory, "Memory & Context"),
+            (ParamCategory::AttentionKv, "Attention & KV Cache"),
+            (ParamCategory::Moe, "Mixture of Experts (MoE)"),
+            (ParamCategory::Network, "Local Endpoint"),
+            (ParamCategory::Internal, "Internal & Runtime-Managed"),
+        ];
+
+        for (cat, heading) in categories {
+            let group: Vec<&ParamDefinition> = self
+                .parameters
+                .iter()
+                .filter(|p| p.category == *cat)
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "## {heading}\n");
+            for param in group {
+                let _ = writeln!(
+                    out,
+                    "### `{}` — {} / {}\n",
+                    param.flag, param.label.en, param.label.es
+                );
+                let aliases = param
+                    .aliases
+                    .iter()
+                    .map(|a| format!("`{a}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let type_str = match param.param_type {
+                    ParamType::Integer => "integer",
+                    ParamType::Boolean => "boolean",
+                    ParamType::Enum => "enum",
+                    ParamType::String => "string",
+                    ParamType::StringList => "string_list",
+                };
+                let risk_str = match param.risk {
+                    ParamRisk::Safe => "safe",
+                    ParamRisk::Advanced => "advanced",
+                    ParamRisk::MayReduceQuality => "may_reduce_quality",
+                };
+                let range_or_opts = if let Some(range) = &param.range {
+                    match range.step {
+                        Some(step) => format!("`{}..={}` (step `{step}`)", range.min, range.max),
+                        None => format!("`{}..={}`", range.min, range.max),
+                    }
+                } else if !param.options.is_empty() {
+                    param
+                        .options
+                        .iter()
+                        .map(|o| format!("`{}`", o.value))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    "—".to_owned()
+                };
+                let default_str = if param.default.is_null() {
+                    "`null` (auto)".to_owned()
+                } else {
+                    format!("`{}`", param.default)
+                };
+
+                out.push_str("| Property | Value |\n");
+                out.push_str("| --- | --- |\n");
+                let _ = writeln!(out, "| Internal ID | `{}` |", param.id);
+                let _ = writeln!(out, "| Primary flag & aliases | {aliases} |");
+                let _ = writeln!(
+                    out,
+                    "| Type / Nullable | `{type_str}` / `{}` |",
+                    param.nullable
+                );
+                let _ = writeln!(out, "| Range / Options | {range_or_opts} |");
+                let _ = writeln!(out, "| Default | {default_str} |");
+                let _ = writeln!(out, "| Risk level | `{risk_str}` |");
+                let _ = writeln!(
+                    out,
+                    "| Benchmarked by autotuner | `{}` |",
+                    param.benchmarked
+                );
+                let _ = writeln!(
+                    out,
+                    "| Editable in Advanced Mode | `{}` |\n",
+                    param.visible_in_advanced
+                );
+                let _ = writeln!(out, "- **EN:** {}", param.description.en);
+                let _ = writeln!(out, "- **ES:** {}\n", param.description.es);
+            }
+        }
+
+        out
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +401,71 @@ mod tests {
             .expect("mlock")
             .benchmarked = true;
         assert!(matches!(cloned.validate(), Err(CoreError::Validation(_))));
+    }
+
+    #[test]
+    fn every_catalog_parameter_has_non_empty_bilingual_labels_and_descriptions() {
+        let catalog = ParamCatalog::default_catalog();
+        for param in &catalog.parameters {
+            assert!(
+                !param.label.en.trim().is_empty(),
+                "missing English label for parameter '{}'",
+                param.id
+            );
+            assert!(
+                !param.label.es.trim().is_empty(),
+                "missing Spanish label for parameter '{}'",
+                param.id
+            );
+            assert!(
+                !param.description.en.trim().is_empty(),
+                "missing English description for parameter '{}'",
+                param.id
+            );
+            assert!(
+                !param.description.es.trim().is_empty(),
+                "missing Spanish description for parameter '{}'",
+                param.id
+            );
+            for opt in &param.options {
+                assert!(
+                    !opt.label.en.trim().is_empty() && !opt.label.es.trim().is_empty(),
+                    "missing localized option label for parameter '{}' option '{}'",
+                    param.id,
+                    opt.value
+                );
+            }
+        }
+        let md = catalog.render_markdown_glossary();
+        for param in &catalog.parameters {
+            assert!(
+                md.contains(&param.id),
+                "generated glossary missing parameter '{}'",
+                param.id
+            );
+            assert!(
+                md.contains(&param.description.en) && md.contains(&param.description.es),
+                "generated glossary missing bilingual descriptions for '{}'",
+                param.id
+            );
+        }
+    }
+
+    #[test]
+    fn docs_parameters_md_matches_generated_catalog_glossary() {
+        let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("PARAMETERS.md");
+        let on_disk = std::fs::read_to_string(&docs_path)
+            .expect("docs/PARAMETERS.md must exist")
+            .replace("\r\n", "\n");
+        let generated = ParamCatalog::default_catalog().render_markdown_glossary();
+        assert_eq!(
+            on_disk.trim_end(),
+            generated.trim_end(),
+            "docs/PARAMETERS.md is out of sync with param_catalog.json; regenerate with `cargo run -p speedia-cli -- catalog --markdown`"
+        );
     }
 }
