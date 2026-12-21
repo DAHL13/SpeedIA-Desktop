@@ -1,8 +1,22 @@
-use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
+//! macOS platform adapter (`pmset`, `system_profiler`, `sysctl`, `/bin/ps`, POSIX `setpriority`).
+//!
+//! SpeedIA runs without root (`sudo`) privileges on macOS:
+//! - Power source detection (`pmset -g batt`), hardware RAM/GPU inspection (`system_profiler`),
+//!   process liveness/identity, and non-realtime POSIX priority adjustment work unprivileged.
+//! - Mutating macOS power modes (`pmset -a lowpowermode`) and reading `powermetrics` require root,
+//!   so SpeedIA cleanly reports them as unsupported/unavailable rather than requesting `sudo`.
 
-use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessPriority};
+use std::collections::HashSet;
 
-/// macOS platform adapter (unsupported until Stage 8).
+use serde_json::Value;
+use speedia_core::hardware::{
+    Detected, GpuKind, RamHardwareDetails, SystemGpuInfo, classify_gpu_kind,
+};
+use speedia_core::telemetry::{HardwareTelemetrySample, TelemetryUnavailableCode};
+
+use crate::{Platform, PlatformError, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
+
+/// macOS platform adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacOsPlatform;
 
@@ -13,27 +27,338 @@ impl MacOsPlatform {
     }
 }
 
+/// Parses `/usr/bin/pmset -g batt` output into [`PowerSource`].
+pub fn parse_pmset_batt(output: &str) -> PowerSource {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("'ac power'") || lower.contains("ac power") {
+        PowerSource::Ac
+    } else if lower.contains("'battery power'") || lower.contains("battery power") {
+        PowerSource::Battery
+    } else {
+        PowerSource::Unknown
+    }
+}
+
+/// Parses human-readable macOS `system_profiler` memory sizes (e.g. `"16 GB"`, `"4096 MB"`).
+pub fn parse_macos_size_string(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let num: f64 = parts[0].replace(',', "").parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let multiplier: f64 = match parts[1].to_ascii_uppercase().as_str() {
+        "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "MB" | "MIB" => 1024.0 * 1024.0,
+        "KB" | "KIB" => 1024.0,
+        "B" | "BYTES" => 1.0,
+        _ => return None,
+    };
+    Some((num * multiplier).round().clamp(0.0, u64::MAX as f64) as u64)
+}
+
+fn parse_macos_speed_mts(raw: &str) -> Option<u32> {
+    let digits: String = raw
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let val = digits.parse::<u32>().ok()?;
+    (val > 0).then_some(val)
+}
+
+/// Parses `system_profiler SPMemoryDataType -json` output for both Intel DIMM and Apple Silicon UMA.
+pub fn parse_macos_memory_profiler_json(json_str: &str) -> RamHardwareDetails {
+    let Ok(root) = serde_json::from_str::<Value>(json_str) else {
+        return RamHardwareDetails::default();
+    };
+    let Some(items) = root.get("SPMemoryDataType").and_then(Value::as_array) else {
+        return RamHardwareDetails::default();
+    };
+
+    let mut speeds: Vec<u32> = Vec::new();
+    let mut mem_type: Option<String> = None;
+    let mut populated_dimms: u8 = 0;
+
+    for entry in items {
+        // Apple Silicon reports top-level `dimm_type` (e.g. "LPDDR5") without `_items` slots.
+        if let Some(t) = entry
+            .get("dimm_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("empty"))
+            && mem_type.is_none()
+        {
+            mem_type = Some(t.to_owned());
+        }
+        if let Some(s) = entry
+            .get("dimm_speed")
+            .and_then(Value::as_str)
+            .and_then(parse_macos_speed_mts)
+        {
+            speeds.push(s);
+        }
+
+        // Intel Macs expose physical DIMM slots inside `_items`.
+        if let Some(dimms) = entry.get("_items").and_then(Value::as_array) {
+            for dimm in dimms {
+                let size_str = dimm
+                    .get("dimm_size")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if size_str.is_empty() || size_str.eq_ignore_ascii_case("empty") {
+                    continue;
+                }
+                populated_dimms = populated_dimms.saturating_add(1);
+                if let Some(t) = dimm
+                    .get("dimm_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && mem_type.is_none()
+                {
+                    mem_type = Some(t.to_owned());
+                }
+                if let Some(s) = dimm
+                    .get("dimm_speed")
+                    .and_then(Value::as_str)
+                    .and_then(parse_macos_speed_mts)
+                {
+                    speeds.push(s);
+                }
+            }
+        }
+    }
+
+    let speed_mts = speeds.into_iter().min();
+    let module_count = (populated_dimms > 0).then_some(populated_dimms);
+    let is_lpddr = mem_type
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_uppercase().starts_with("LPDDR"));
+    let channels = match module_count {
+        Some(1) if !is_lpddr => Some(1),
+        Some(2) if !is_lpddr => Some(2),
+        _ => None,
+    };
+
+    RamHardwareDetails {
+        speed_mts,
+        channels,
+        memory_type: mem_type,
+        module_count,
+    }
+}
+
+fn parse_macos_hex_id(raw: Option<&str>) -> Option<u32> {
+    let trimmed = raw?.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn map_macos_vendor(raw_vendor: Option<&str>, model_name: &str) -> (Option<String>, Option<u32>) {
+    let combined =
+        format!("{} {}", raw_vendor.unwrap_or_default(), model_name).to_ascii_lowercase();
+    if combined.contains("apple") {
+        (Some("Apple".to_owned()), Some(0x106B))
+    } else if combined.contains("amd") || combined.contains("ati") || combined.contains("radeon") {
+        (Some("AMD".to_owned()), Some(0x1002))
+    } else if combined.contains("intel") {
+        (Some("Intel".to_owned()), Some(0x8086))
+    } else if combined.contains("nvidia") || combined.contains("geforce") {
+        (Some("NVIDIA".to_owned()), Some(0x10DE))
+    } else {
+        (
+            raw_vendor
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            None,
+        )
+    }
+}
+
+/// Parses `system_profiler SPDisplaysDataType -json` output into normalized [`SystemGpuInfo`] entries.
+pub fn parse_macos_displays_profiler_json(
+    json_str: &str,
+    total_ram_bytes: Option<u64>,
+) -> Vec<SystemGpuInfo> {
+    let Ok(root) = serde_json::from_str::<Value>(json_str) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("SPDisplaysDataType").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut gpus = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    for entry in items {
+        let name = entry
+            .get("sppci_model")
+            .or_else(|| entry.get("_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(name) = name else {
+            continue;
+        };
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+
+        let raw_vendor = entry.get("spdisplays_vendor").and_then(Value::as_str);
+        let (vendor, vendor_id) = map_macos_vendor(raw_vendor, &name);
+        let device_id =
+            parse_macos_hex_id(entry.get("spdisplays_device-id").and_then(Value::as_str));
+        let bus = entry
+            .get("sppci_bus")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        let dedicated_vram_bytes = entry
+            .get("spdisplays_vram")
+            .and_then(Value::as_str)
+            .and_then(parse_macos_size_string);
+        let shared_vram_explicit = entry
+            .get("spdisplays_vram_shared")
+            .and_then(Value::as_str)
+            .and_then(parse_macos_size_string);
+
+        let is_apple_silicon = vendor.as_deref() == Some("Apple")
+            && (bus.contains("builtin") || dedicated_vram_bytes.is_none());
+
+        let (kind, shared_memory_bytes) = if is_apple_silicon {
+            (
+                GpuKind::Integrated,
+                shared_vram_explicit.or(total_ram_bytes),
+            )
+        } else {
+            let shared = shared_vram_explicit;
+            let k = classify_gpu_kind(&name, vendor_id, dedicated_vram_bytes, shared);
+            (k, shared)
+        };
+
+        gpus.push(SystemGpuInfo {
+            name,
+            vendor,
+            vendor_id,
+            device_id,
+            kind,
+            dedicated_vram_bytes,
+            shared_memory_bytes,
+        });
+    }
+
+    gpus
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint from a process start timestamp string.
+fn fnv1a_u64(text: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Parses `/bin/ps -ww -o lstart=,comm= -p <pid>` output (run under `LC_ALL=C`) into [`ProcessIdentity`].
+///
+/// `lstart` under `LC_ALL=C` always occupies 5 whitespace-separated tokens:
+/// `Day Mon DD HH:MM:SS YYYY` (e.g. `Mon Dec 21 10:15:32 2026`), followed by the executable path.
+pub fn parse_macos_ps_identity(output: &str, pid: u32) -> Option<ProcessIdentity> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
+    let mut tokens = line.split_whitespace();
+    let mut lstart_parts = Vec::with_capacity(5);
+    for _ in 0..5 {
+        lstart_parts.push(tokens.next()?);
+    }
+    let lstart_norm = lstart_parts.join(" ");
+    let rest_comm: Vec<&str> = tokens.collect();
+    let image_name = if rest_comm.is_empty() {
+        None
+    } else {
+        Some(rest_comm.join(" "))
+    };
+    Some(ProcessIdentity {
+        pid,
+        created_at_100ns: fnv1a_u64(&lstart_norm),
+        image_name,
+    })
+}
+
+/// Builds a non-root macOS [`HardwareTelemetrySample`].
+///
+/// macOS GPU utilization and thermal telemetry (`powermetrics`) require root privileges, which
+/// SpeedIA never requests; unavailable sensors are reported explicitly as `Detected::Unknown`.
+pub fn build_macos_hardware_telemetry(gpu_name: Option<String>) -> HardwareTelemetrySample {
+    HardwareTelemetrySample {
+        gpu_name,
+        gpu_utilization_percent: Detected::unknown(
+            "macOS GPU utilization requires privileged powermetrics; SpeedIA runs without root.",
+        ),
+        gpu_utilization_unavailable_code: Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+        gpu_vram_used_bytes: Detected::unknown(
+            "macOS GPU memory usage telemetry is not exposed without elevated permissions.",
+        ),
+        gpu_vram_total_bytes: Detected::unknown(
+            "macOS live VRAM usage telemetry is not exposed without elevated permissions.",
+        ),
+        gpu_vram_unavailable_code: Some(TelemetryUnavailableCode::GpuTelemetryUnavailable),
+        gpu_temperature_celsius: Detected::unknown(
+            "macOS GPU temperature sensors are not exposed without elevated permissions.",
+        ),
+        gpu_temperature_unavailable_code: Some(TelemetryUnavailableCode::GpuTemperatureUnavailable),
+        system_temperature_celsius: Detected::unknown(
+            "macOS thermal sensors are not exposed without elevated permissions.",
+        ),
+        system_temperature_unavailable_code: Some(
+            TelemetryUnavailableCode::SystemTemperatureUnavailable,
+        ),
+        gpu_source: None,
+        temperature_source: None,
+    }
+}
+
 impl Platform for MacOsPlatform {
     fn name(&self) -> &'static str {
         "macos"
     }
 
     fn is_supported(&self) -> bool {
-        false
+        true
     }
 
     fn supports_tray(&self) -> bool {
-        false
+        true
     }
 
     fn power_source(&self) -> Result<PowerSource, PlatformError> {
-        Err(PlatformError::Unsupported {
-            platform: self.name(),
-            operation: "power_source",
-        })
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_power_source()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported {
+                platform: self.name(),
+                operation: "power_source",
+            })
+        }
     }
 
     fn active_power_plan(&self) -> Result<PowerPlan, PlatformError> {
+        // Switching macOS power modes (`pmset -a lowpowermode`) requires root (`sudo`).
         Err(PlatformError::Unsupported {
             platform: self.name(),
             operation: "active_power_plan",
@@ -63,37 +388,505 @@ impl Platform for MacOsPlatform {
 
     fn set_process_priority(
         &self,
-        _pid: u32,
-        _priority: ProcessPriority,
+        pid: u32,
+        priority: ProcessPriority,
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported {
-            platform: self.name(),
-            operation: "set_process_priority",
-        })
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::apply_process_priority(pid, priority)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, priority);
+            Err(PlatformError::Unsupported {
+                platform: self.name(),
+                operation: "set_process_priority",
+            })
+        }
     }
 
-    fn process_priority(&self, _pid: u32) -> Result<ProcessPriority, PlatformError> {
-        Err(PlatformError::Unsupported {
-            platform: self.name(),
-            operation: "process_priority",
-        })
+    fn process_priority(&self, pid: u32) -> Result<ProcessPriority, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_process_priority(pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            Err(PlatformError::Unsupported {
+                platform: self.name(),
+                operation: "process_priority",
+            })
+        }
     }
 
-    fn is_process_running(&self, _pid: u32) -> bool {
-        false
+    fn is_process_running(&self, pid: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::check_process_running(pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_process_identity(pid)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            None
+        }
     }
 
     fn ram_hardware_details(&self) -> Result<RamHardwareDetails, PlatformError> {
-        Err(PlatformError::Unsupported {
-            platform: self.name(),
-            operation: "ram_hardware_details",
-        })
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_ram_hardware_details()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported {
+                platform: self.name(),
+                operation: "ram_hardware_details",
+            })
+        }
     }
 
     fn system_gpus(&self) -> Result<Vec<SystemGpuInfo>, PlatformError> {
-        Err(PlatformError::Unsupported {
-            platform: self.name(),
-            operation: "system_gpus",
-        })
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_system_gpus()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported {
+                platform: self.name(),
+                operation: "system_gpus",
+            })
+        }
+    }
+
+    fn hardware_telemetry(&self) -> HardwareTelemetrySample {
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::query_hardware_telemetry()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            HardwareTelemetrySample::all_unavailable(
+                "macOS telemetry sensors are only available on macOS hosts.",
+                TelemetryUnavailableCode::PlatformUnsupported,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::io::Read;
+    use std::path::Path;
+    use std::process::{Command, ExitStatus, Stdio};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::linux::{priority_to_unix_nice, unix_nice_to_priority};
+
+    const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_CMD_OUTPUT_BYTES: usize = 512 * 1024;
+
+    static RAM_CACHE: OnceLock<RamHardwareDetails> = OnceLock::new();
+    static PRIMARY_GPU_NAME: OnceLock<Option<String>> = OnceLock::new();
+
+    fn read_bounded_pipe<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < max_bytes {
+                        let remaining = max_bytes - out.len();
+                        out.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn run_command_with_timeout(
+        program: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<(ExitStatus, String, String), PlatformError> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            PlatformError::CommandFailed(format!("failed to spawn '{}': {err}", program.display()))
+        })?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || {
+            stdout_pipe
+                .map(|r| read_bounded_pipe(r, MAX_CMD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            stderr_pipe
+                .map(|r| read_bounded_pipe(r, MAX_CMD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(PlatformError::CommandFailed(format!(
+                            "'{}' {} timed out after {} ms",
+                            program.display(),
+                            args.join(" "),
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(PlatformError::CommandFailed(format!(
+                        "failed waiting for '{}': {err}",
+                        program.display()
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        Ok((
+            status,
+            String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        ))
+    }
+
+    pub fn query_power_source() -> Result<PowerSource, PlatformError> {
+        let (status, stdout, stderr) = run_command_with_timeout(
+            Path::new("/usr/bin/pmset"),
+            &["-g", "batt"],
+            &[],
+            CMD_TIMEOUT,
+        )?;
+        if !status.success() {
+            return Err(PlatformError::CommandFailed(format!(
+                "pmset -g batt failed ({status}): {}",
+                stderr.trim()
+            )));
+        }
+        Ok(parse_pmset_batt(&stdout))
+    }
+
+    pub fn apply_process_priority(
+        pid: u32,
+        priority: ProcessPriority,
+    ) -> Result<(), PlatformError> {
+        if pid == 0 {
+            return Err(PlatformError::InvalidState(
+                "cannot adjust priority of PID 0".to_owned(),
+            ));
+        }
+        let nice = priority_to_unix_nice(priority);
+        // SAFETY: `setpriority(PRIO_PROCESS, pid, nice)` is a standard POSIX syscall.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(PlatformError::CommandFailed(format!(
+                "setpriority(PID {pid}, nice {nice}) failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn query_process_priority(pid: u32) -> Result<ProcessPriority, PlatformError> {
+        if pid == 0 {
+            return Err(PlatformError::InvalidState(
+                "cannot query priority of PID 0".to_owned(),
+            ));
+        }
+        // SAFETY: `__error()` returns the thread-local `errno` pointer on macOS/Darwin.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        // SAFETY: `getpriority(PRIO_PROCESS, pid)` is a standard POSIX syscall.
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        // SAFETY: Reading thread-local `errno` immediately after `getpriority`.
+        let errno_val = unsafe { *libc::__error() };
+        if nice == -1 && errno_val != 0 {
+            let err = std::io::Error::from_raw_os_error(errno_val);
+            return Err(PlatformError::CommandFailed(format!(
+                "getpriority(PID {pid}) failed: {err}"
+            )));
+        }
+        unix_nice_to_priority(nice)
+    }
+
+    pub fn check_process_running(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: `kill(pid, 0)` checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let errno_val = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        errno_val == libc::EPERM
+    }
+
+    pub fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
+        if !check_process_running(pid) {
+            return None;
+        }
+        let pid_str = pid.to_string();
+        let (status, stdout, _) = run_command_with_timeout(
+            Path::new("/bin/ps"),
+            &["-ww", "-o", "lstart=,comm=", "-p", &pid_str],
+            &[("LC_ALL", "C")],
+            Duration::from_secs(3),
+        )
+        .ok()?;
+        if !status.success() {
+            return None;
+        }
+        parse_macos_ps_identity(&stdout, pid)
+    }
+
+    fn query_total_ram_bytes() -> Option<u64> {
+        let (status, stdout, _) = run_command_with_timeout(
+            Path::new("/usr/sbin/sysctl"),
+            &["-n", "hw.memsize"],
+            &[],
+            Duration::from_secs(3),
+        )
+        .ok()?;
+        if !status.success() {
+            return None;
+        }
+        stdout.trim().parse::<u64>().ok().filter(|&v| v > 0)
+    }
+
+    pub fn query_ram_hardware_details() -> Result<RamHardwareDetails, PlatformError> {
+        if let Some(cached) = RAM_CACHE.get() {
+            return Ok(cached.clone());
+        }
+        let (status, stdout, stderr) = run_command_with_timeout(
+            Path::new("/usr/sbin/system_profiler"),
+            &["SPMemoryDataType", "-json"],
+            &[],
+            CMD_TIMEOUT,
+        )?;
+        if !status.success() {
+            return Err(PlatformError::CommandFailed(format!(
+                "system_profiler SPMemoryDataType failed ({status}): {}",
+                stderr.trim()
+            )));
+        }
+        let details = parse_macos_memory_profiler_json(&stdout);
+        let _ = RAM_CACHE.set(details.clone());
+        Ok(details)
+    }
+
+    pub fn query_system_gpus() -> Result<Vec<SystemGpuInfo>, PlatformError> {
+        let (status, stdout, stderr) = run_command_with_timeout(
+            Path::new("/usr/sbin/system_profiler"),
+            &["SPDisplaysDataType", "-json"],
+            &[],
+            CMD_TIMEOUT,
+        )?;
+        if !status.success() {
+            return Err(PlatformError::CommandFailed(format!(
+                "system_profiler SPDisplaysDataType failed ({status}): {}",
+                stderr.trim()
+            )));
+        }
+        let total_ram = query_total_ram_bytes();
+        Ok(parse_macos_displays_profiler_json(&stdout, total_ram))
+    }
+
+    pub fn query_hardware_telemetry() -> HardwareTelemetrySample {
+        let gpu_name = PRIMARY_GPU_NAME
+            .get_or_init(|| {
+                query_system_gpus()
+                    .ok()
+                    .and_then(|gpus| gpus.into_iter().next())
+                    .map(|g| g.name)
+            })
+            .clone();
+        build_macos_hardware_telemetry(gpu_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pmset_battery_and_ac_output() {
+        let ac = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1234567)\t100%; charged; 0:00 remaining present: true\n";
+        assert_eq!(parse_pmset_batt(ac), PowerSource::Ac);
+
+        let batt = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1234567)\t84%; discharging; 5:22 remaining present: true\n";
+        assert_eq!(parse_pmset_batt(batt), PowerSource::Battery);
+
+        assert_eq!(parse_pmset_batt(""), PowerSource::Unknown);
+    }
+
+    #[test]
+    fn parses_macos_memory_profiler_for_apple_silicon_and_intel() {
+        let apple_silicon = r#"{
+            "SPMemoryDataType": [
+                {
+                    "SPMemoryDataType": "24 GB",
+                    "dimm_manufacturer": "Apple",
+                    "dimm_type": "LPDDR5"
+                }
+            ]
+        }"#;
+        let as_ram = parse_macos_memory_profiler_json(apple_silicon);
+        assert_eq!(as_ram.memory_type.as_deref(), Some("LPDDR5"));
+        assert_eq!(as_ram.module_count, None);
+        assert_eq!(as_ram.channels, None);
+
+        let intel_mac = r#"{
+            "SPMemoryDataType": [
+                {
+                    "_items": [
+                        {
+                            "_name": "BANK 0/ChannelA-DIMM0",
+                            "dimm_size": "8 GB",
+                            "dimm_speed": "2667 MHz",
+                            "dimm_type": "DDR4"
+                        },
+                        {
+                            "_name": "BANK 2/ChannelB-DIMM0",
+                            "dimm_size": "8 GB",
+                            "dimm_speed": "2667 MHz",
+                            "dimm_type": "DDR4"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let intel_ram = parse_macos_memory_profiler_json(intel_mac);
+        assert_eq!(intel_ram.memory_type.as_deref(), Some("DDR4"));
+        assert_eq!(intel_ram.speed_mts, Some(2667));
+        assert_eq!(intel_ram.module_count, Some(2));
+        assert_eq!(intel_ram.channels, Some(2));
+    }
+
+    #[test]
+    fn parses_macos_displays_profiler_for_apple_silicon_and_discrete_gpu() {
+        let apple_silicon = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "_name": "Apple M3 Pro",
+                    "sppci_model": "Apple M3 Pro",
+                    "sppci_bus": "spdisplays_builtin",
+                    "spdisplays_vendor": "sppci_vendor_Apple",
+                    "sppci_cores": "18"
+                }
+            ]
+        }"#;
+        let total_ram = 36_u64 * 1024 * 1024 * 1024;
+        let as_gpus = parse_macos_displays_profiler_json(apple_silicon, Some(total_ram));
+        assert_eq!(as_gpus.len(), 1);
+        assert_eq!(as_gpus[0].name, "Apple M3 Pro");
+        assert_eq!(as_gpus[0].vendor.as_deref(), Some("Apple"));
+        assert_eq!(as_gpus[0].kind, GpuKind::Integrated);
+        assert_eq!(as_gpus[0].shared_memory_bytes, Some(total_ram));
+
+        let intel_dgpu = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "sppci_model": "AMD Radeon Pro 5500M",
+                    "sppci_bus": "spdisplays_pcie_device",
+                    "spdisplays_vendor": "AMD (0x1002)",
+                    "spdisplays_device-id": "0x7340",
+                    "spdisplays_vram": "8 GB"
+                }
+            ]
+        }"#;
+        let dgpus = parse_macos_displays_profiler_json(intel_dgpu, Some(16 * 1024 * 1024 * 1024));
+        assert_eq!(dgpus.len(), 1);
+        assert_eq!(dgpus[0].vendor.as_deref(), Some("AMD"));
+        assert_eq!(dgpus[0].kind, GpuKind::Dedicated);
+        assert_eq!(dgpus[0].dedicated_vram_bytes, Some(8 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn parses_macos_ps_identity_deterministically() {
+        let out =
+            "Mon Dec 21 10:15:32 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n";
+        let id = parse_macos_ps_identity(out, 777).expect("parse ps identity");
+        assert_eq!(id.pid, 777);
+        assert_ne!(id.created_at_100ns, 0);
+        assert_eq!(
+            id.image_name.as_deref(),
+            Some("/Applications/SpeedIA.app/Contents/MacOS/llama-server")
+        );
+
+        let id2 = parse_macos_ps_identity(
+            "Mon Dec 21 10:15:33 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n",
+            777,
+        )
+        .expect("parse second timestamp");
+        assert_ne!(
+            id.created_at_100ns, id2.created_at_100ns,
+            "different start times must yield distinct identity fingerprints"
+        );
+    }
+
+    #[test]
+    fn macos_telemetry_explicitly_reports_unavailable_without_sudo() {
+        let sample = build_macos_hardware_telemetry(Some("Apple M3 Pro".to_owned()));
+        assert_eq!(sample.gpu_name.as_deref(), Some("Apple M3 Pro"));
+        assert!(!sample.gpu_utilization_percent.is_known());
+        assert_eq!(
+            sample.gpu_utilization_unavailable_code,
+            Some(TelemetryUnavailableCode::GpuTelemetryUnavailable)
+        );
+        assert_eq!(
+            sample.system_temperature_unavailable_code,
+            Some(TelemetryUnavailableCode::SystemTemperatureUnavailable)
+        );
     }
 }

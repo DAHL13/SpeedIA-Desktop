@@ -39,6 +39,16 @@ pub fn is_valid_power_guid(id: &str) -> bool {
     true
 }
 
+/// Validates a Linux `power-profiles-daemon` (`powerprofilesctl`) profile identifier.
+pub fn is_valid_linux_power_profile(id: &str) -> bool {
+    matches!(id, "power-saver" | "balanced" | "performance")
+}
+
+/// Validates a supported OS power plan identifier (Windows GUID or Linux `powerprofilesctl` profile).
+pub fn is_valid_power_plan_id(id: &str) -> bool {
+    is_valid_power_guid(id) || is_valid_linux_power_profile(id)
+}
+
 /// Returns the current wall-clock timestamp in Unix milliseconds.
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -168,11 +178,11 @@ impl RestoreJournal {
                     target_plan_id,
                     ..
                 } => {
-                    if !is_valid_power_guid(original_plan_id)
-                        || !is_valid_power_guid(target_plan_id)
+                    if !is_valid_power_plan_id(original_plan_id)
+                        || !is_valid_power_plan_id(target_plan_id)
                     {
                         return Err(CoreError::Validation(
-                            "power plan restore entry GUIDs must be valid 8-4-4-4-12 hex GUIDs"
+                            "power plan restore entry IDs must be valid Windows GUIDs or Linux power-profiles-daemon profile names"
                                 .to_owned(),
                         ));
                     }
@@ -585,6 +595,30 @@ mod tests {
         assert!(
             bad_guid.validate().is_err(),
             "invalid GUID must fail validation"
+        );
+
+        let valid_linux = RestoreJournal {
+            schema: RESTORE_JOURNAL_SCHEMA_V1.to_owned(),
+            entries: vec![RestoreEntry {
+                id: "entry-linux-1".to_owned(),
+                created_at_unix_ms: 1,
+                owner_pid: 100,
+                session_id: None,
+                engine_pid: Some(200),
+                engine_process_created_at_100ns: None,
+                engine_image_name: None,
+                action: RestoreAction::PowerPlan {
+                    original_plan_id: "balanced".to_owned(),
+                    original_plan_name: "Balanced".to_owned(),
+                    target_plan_id: "performance".to_owned(),
+                    target_plan_name: Some("Performance".to_owned()),
+                },
+            }],
+        };
+        assert_eq!(
+            valid_linux.validate(),
+            Ok(()),
+            "Linux powerprofilesctl profile IDs must pass validation"
         );
 
         let zero_pid = RestoreJournal {

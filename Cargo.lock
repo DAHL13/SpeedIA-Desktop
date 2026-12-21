@@ -3683,6 +3683,7 @@ version = "0.2.0"
 dependencies = [
  "directories",
  "flate2",
+ "libc",
  "reqwest",
  "rustls",
  "serde",
@@ -3702,7 +3703,9 @@ dependencies = [
 name = "speedia-platform"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "serde",
+ "serde_json",
  "sha2",
  "speedia-core",
  "sysinfo",

@@ -124,6 +124,44 @@ impl MockPlatform {
         }
     }
 
+    /// Simulated Linux machine using `power-profiles-daemon` (`balanced` + `performance`).
+    pub fn linux_with_performance() -> Self {
+        let balanced = PowerPlan {
+            id: "balanced".to_owned(),
+            name: "Balanced".to_owned(),
+        };
+        let performance = PowerPlan {
+            id: "performance".to_owned(),
+            name: "Performance".to_owned(),
+        };
+        Self {
+            state: Arc::new(Mutex::new(MockPlatformState {
+                name: "linux",
+                supported: true,
+                supports_tray: true,
+                power_source: PowerSource::Ac,
+                active_plan_id: balanced.id.clone(),
+                plans: vec![balanced, performance.clone()],
+                high_performance_plan_id: Some(performance.id),
+                running_processes: HashMap::new(),
+                next_creation_tick: 1_000,
+                fail_active_plan: false,
+                fail_set_power_plan: false,
+                set_power_plan_delay_ms: 0,
+                fail_set_priority: false,
+                auto_register_pids: false,
+                calls: Vec::new(),
+                list_power_plans_calls: 0,
+                high_performance_plan_id_calls: 0,
+                hardware_telemetry: HardwareTelemetrySample::all_unavailable(
+                    "Mock GPU and temperature telemetry unavailable",
+                    TelemetryUnavailableCode::GpuTelemetryUnavailable,
+                ),
+                hardware_telemetry_calls: 0,
+            })),
+        }
+    }
+
     /// Simulated unsupported platform returning `PlatformError::Unsupported`.
     pub fn unsupported() -> Self {
         Self {

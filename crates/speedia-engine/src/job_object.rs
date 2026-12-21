@@ -1,30 +1,40 @@
-//! Windows Job Object guard ensuring child engine processes die if SpeedIA exits or crashes.
+//! Cross-platform process containment guard ensuring child engine processes die if SpeedIA exits or crashes.
+//!
+//! - **Windows:** Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached atomically via
+//!   `CREATE_SUSPENDED` -> `AssignProcessToJobObject` -> `ResumeThread`.
+//! - **Unix (Linux & macOS):** Isolated process group via `setpgid(0, 0)` in `pre_exec`, plus
+//!   `PR_SET_PDEATHSIG(SIGTERM)` + parent-PID race guard on Linux, and process-group termination
+//!   (`kill(-pgid, SIGTERM)` with bounded `SIGKILL` escalation) on [`Drop`].
 
 use std::process::{Child, Command};
 
 use crate::EngineError;
 
-/// Owns an OS process containment guard (Windows Job Object with `KILL_ON_JOB_CLOSE`).
+/// Owns an OS process containment guard (Windows Job Object or Unix process group).
 ///
-/// Dropping this guard closes the underlying Job Object handle, terminating all assigned
-/// child processes immediately on Windows.
+/// Dropping this guard terminates the child process and any descendants cleanly.
 #[derive(Debug)]
 pub struct ProcessJobGuard {
     #[cfg(target_os = "windows")]
     #[allow(dead_code)]
     handle: win32::SendHandle,
+    #[cfg(unix)]
+    pgid: Option<i32>,
 }
 
 impl ProcessJobGuard {
-    /// Spawns `cmd` and atomically assigns it to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-    /// Job Object before the child executes its first instruction (`CREATE_SUSPENDED` ->
-    /// `AssignProcessToJobObject` -> `ResumeThread` on Windows).
+    /// Spawns `cmd` and atomically places the child inside OS process containment before
+    /// it executes its first instruction.
     pub fn spawn_attached(cmd: &mut Command) -> Result<(Child, Self), EngineError> {
         #[cfg(target_os = "windows")]
         {
             win32::spawn_suspended_and_attach(cmd)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
+        {
+            unix_impl::spawn_in_process_group(cmd)
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
         {
             let child = cmd
                 .spawn()
@@ -33,15 +43,19 @@ impl ProcessJobGuard {
         }
     }
 
-    /// Creates a Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and
-    /// assigns `child` to it.
+    /// Attaches an already-spawned `child` to a containment guard.
     pub fn attach(child: &Child) -> Result<Self, EngineError> {
         #[cfg(target_os = "windows")]
         {
             let handle = win32::attach_kill_on_close_job(child)?;
             Ok(Self { handle })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(unix)]
+        {
+            let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
+            Ok(Self { pgid })
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
         {
             let _ = child;
             Ok(Self {})
@@ -49,9 +63,97 @@ impl ProcessJobGuard {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+impl Drop for ProcessJobGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            unix_impl::terminate_process_group(pgid);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 impl Drop for ProcessJobGuard {
     fn drop(&mut self) {}
+}
+
+#[cfg(unix)]
+mod unix_impl {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    pub(super) fn spawn_in_process_group(
+        cmd: &mut Command,
+    ) -> Result<(Child, ProcessJobGuard), EngineError> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `getpid` is async-signal-safe and takes no pointers.
+        let parent_pid = unsafe { libc::getpid() };
+
+        // SAFETY: The `pre_exec` closure runs between `fork` and `exec` and invokes only
+        // async-signal-safe syscalls (`setpgid`, Linux `prctl`, `getppid`, `_exit`) without allocating.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGTERM as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Close the fork/parent-death race window if parent exited before `prctl`.
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|err| EngineError::Runtime(format!("failed to spawn child process: {err}")))?;
+        let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
+        Ok((child, ProcessJobGuard { pgid }))
+    }
+
+    pub(super) fn terminate_process_group(pgid: i32) {
+        if pgid <= 1 {
+            return;
+        }
+        // SAFETY: Negative PID targets the dedicated child process group created by `setpgid(0, 0)`.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ESRCH {
+                return;
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            // SAFETY: Signal `0` probes whether any process remains in `-pgid`.
+            if unsafe { libc::kill(-pgid, 0) } != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::ESRCH {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // SAFETY: Escalate to `SIGKILL` for any remaining descendants in the isolated process group.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
 }
 
 #[cfg(target_os = "windows")]

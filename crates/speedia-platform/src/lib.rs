@@ -301,10 +301,110 @@ mod tests {
     }
 
     #[test]
-    fn linux_and_macos_platforms_return_unsupported() {
-        assert_all_unsupported(&LinuxPlatform::new(), "linux");
-        assert_all_unsupported(&MacOsPlatform::new(), "macos");
+    fn unsupported_platform_returns_unsupported() {
         assert_all_unsupported(&UnsupportedPlatform, "unsupported");
+    }
+
+    #[test]
+    fn linux_platform_supports_live_or_cross_target_fallback() {
+        let linux = LinuxPlatform::new();
+        assert_eq!(linux.name(), "linux");
+        assert!(linux.is_supported());
+        assert!(linux.supports_tray());
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(linux.power_source().is_ok());
+            assert!(linux.ram_hardware_details().is_ok());
+            assert!(linux.system_gpus().is_ok());
+            assert!(linux.is_process_running(std::process::id()));
+            assert!(linux.process_identity(std::process::id()).is_some());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(matches!(
+                linux.power_source(),
+                Err(PlatformError::Unsupported {
+                    platform: "linux",
+                    operation: "power_source"
+                })
+            ));
+            assert!(matches!(
+                linux.active_power_plan(),
+                Err(PlatformError::Unsupported {
+                    platform: "linux",
+                    operation: "active_power_plan"
+                })
+            ));
+            assert!(matches!(
+                linux.set_power_plan("performance"),
+                Err(PlatformError::Unsupported {
+                    platform: "linux",
+                    operation: "set_power_plan"
+                })
+            ));
+            assert!(matches!(
+                linux.set_process_priority(1234, ProcessPriority::AboveNormal),
+                Err(PlatformError::Unsupported {
+                    platform: "linux",
+                    operation: "set_process_priority"
+                })
+            ));
+            assert!(!linux.is_process_running(1234));
+            assert_eq!(linux.process_identity(1234), None);
+        }
+    }
+
+    #[test]
+    fn macos_platform_supports_live_or_cross_target_fallback() {
+        let mac = MacOsPlatform::new();
+        assert_eq!(mac.name(), "macos");
+        assert!(mac.is_supported());
+        assert!(mac.supports_tray());
+
+        // Power plan switching requires root (`sudo pmset`) on macOS, so it is explicitly unsupported.
+        assert!(matches!(
+            mac.active_power_plan(),
+            Err(PlatformError::Unsupported {
+                platform: "macos",
+                operation: "active_power_plan"
+            })
+        ));
+        assert!(matches!(
+            mac.set_power_plan("any"),
+            Err(PlatformError::Unsupported {
+                platform: "macos",
+                operation: "set_power_plan"
+            })
+        ));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(mac.power_source().is_ok());
+            assert!(mac.ram_hardware_details().is_ok());
+            assert!(mac.system_gpus().is_ok());
+            assert!(mac.is_process_running(std::process::id()));
+            assert!(mac.process_identity(std::process::id()).is_some());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(matches!(
+                mac.power_source(),
+                Err(PlatformError::Unsupported {
+                    platform: "macos",
+                    operation: "power_source"
+                })
+            ));
+            assert!(matches!(
+                mac.set_process_priority(1234, ProcessPriority::AboveNormal),
+                Err(PlatformError::Unsupported {
+                    platform: "macos",
+                    operation: "set_process_priority"
+                })
+            ));
+            assert!(!mac.is_process_running(1234));
+            assert_eq!(mac.process_identity(1234), None);
+        }
     }
 
     #[test]

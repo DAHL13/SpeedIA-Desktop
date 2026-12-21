@@ -2205,4 +2205,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn linux_power_profile_switches_journals_and_restores_cleanly() {
+        let (dir, journal_path) = temp_journal("linux_power_profile");
+        let platform = Arc::new(MockPlatform::linux_with_performance());
+        platform.add_running_pid(9001, ProcessPriority::Normal);
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+
+        let outcome = guard.apply_for_engine(9001, &SystemTuningOptions::default());
+        assert_eq!(
+            outcome.applied_power_plan.as_ref().map(|p| p.id.as_str()),
+            Some("performance")
+        );
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("performance")
+        );
+        assert!(
+            journal_path.is_file(),
+            "restore.json must be written on Linux"
+        );
+
+        let restored = guard.restore_all();
+        assert_eq!(restored.remaining_entries, 0);
+        assert_eq!(
+            platform.active_plan().map(|p| p.id).as_deref(),
+            Some("balanced"),
+            "Linux power profile must be restored back to balanced"
+        );
+        assert!(!journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
