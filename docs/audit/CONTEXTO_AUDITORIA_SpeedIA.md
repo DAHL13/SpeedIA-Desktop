@@ -143,6 +143,7 @@ El auditor debe comprobar cada una e indicar si se cumple, se incumple o no se p
 23. **Contención Unix:** solo se envían señales al grupo de procesos creado por SpeedIA para ese motor; no se puede alcanzar un PID o grupo ajeno.
 24. **Honestidad de las cifras:** toda velocidad mostrada indica si es medida, estimada o parcial, y frente a qué referencia se compara; la estimación no se muestra con GPU dedicada.
 25. **Pipeline de release:** acciones fijadas por SHA, sin interpolar entradas en scripts, sin sobrescribir releases, y checksums verificados antes de publicar.
+26. **Panel web y enlace de chat:** el panel web no lanza ni detiene un motor distinto del elegido, y el enlace de chat solo aparece con `llama.cpp` en marcha.
 
 ---
 
@@ -213,7 +214,7 @@ Para el detalle de versiones, verificaciones reales y decisiones, ver `docs/plan
 - **Código a auditar:** rama `main` tras la Etapa 8. Commit exacto: [COMPLETAR: resultado de `git rev-parse HEAD`]
 - **Versión:** `0.2.0` en los manifiestos, **sin etiquetar ni publicar**. Última publicada: `v0.1.2`.
 - **Etapas completadas:** 0 a 8. Pendiente: 9 (comunidad, posterior).
-- **Auditorías previas:** tres pasadas sobre el commit `5e36408` (43 hallazgos), dos verificaciones y las fases de corrección 4 a 7 (`docs/audit/`). Los hallazgos de severidad baja e informativa que no se corrigieron están en `docs/audit/BACKLOG_AUDITORIA.md`.
+- **Auditorías previas:** tres pasadas sobre el commit `5e36408` (43 hallazgos), dos verificaciones y las fases de corrección 4 a 8 (`docs/audit/`). La **Fase 8 (UX, D32–D37: `UX-01`..`UX-05`)** se aplicó tras la Etapa 8 antes de auditar las etapas 7 y 8 (enlace de chat según motor en marcha, guarda `llama.cpp` en el servidor del panel web, motivo `not_supported_by_ollama`, Ollama en el asistente con texto copiable, tarjetas/estimaciones por tamaño y recomendación determinista de tamaño sin modelos). Los hallazgos de severidad baja e informativa no corregidos están en `docs/audit/BACKLOG_AUDITORIA.md`.
 - **Sin auditar todavía (alcance de esta auditoría):** todo lo añadido en las etapas 7 y 8: panel web local, asistente de primer uso y modo simple unificado, capa de transporte de la interfaz, glosario autogenerado, integración con Ollama, Linux y macOS, contención Unix, empaquetado y `release.yml` en tres sistemas.
 - **Resultados de pruebas reportados por los agentes** (no verificados por el auditor): 289 tests de Rust y 54 de la interfaz; `clippy`, `cargo deny` y `cargo audit` limpios. Verificación independiente previa: la interfaz pasa 54 de 54 con `typecheck` limpio.
 - **Limitaciones de las pruebas:**

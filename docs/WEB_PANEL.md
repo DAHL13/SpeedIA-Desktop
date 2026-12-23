@@ -23,11 +23,13 @@ SpeedIA includes an optional, hardened **Local Web Panel** that lets you monitor
 
 To minimize the browser-exposed attack surface (Decisions **D21–D23**), the web panel enforces a **closed allowlist** on the server:
 
-### Allowed in the Local Web Panel (D21)
-- View engine status, active endpoint (`Open Chat UI` link on `127.0.0.1`), and recent engine logs (without revealing local log file paths).
+### Allowed in the Local Web Panel (D21, D32, D34)
+- View engine status (including both the running `engine_kind` and desktop `preferred_engine_kind`), active endpoint, and recent engine logs (without revealing local log file paths).
+  - The **Open Chat UI** link (`http://127.0.0.1:<port>`) appears **only** when `llama.cpp` is currently running (D32). If Ollama is running, the panel shows **Copy API URL** and the `ollama run <model>` hint (with `OLLAMA_HOST=127.0.0.1:<port>` for non-default ports).
 - View live telemetry (`CPU`, `RAM`, `GPU`, `tokens/s`, temperatures, and bounded history chart) streamed via Server-Sent Events (`GET /events`).
 - List indexed models (name, size, quantization, fit status, performance—**zero full filesystem paths**) and available profiles using opaque server-generated IDs (`m_<hex>` / `p_<hex>`).
-- **Start** (`POST /api/engine/start`) an indexed model with a profile using opaque IDs, and **Stop** (`POST /api/engine/stop`) the running server.
+- **Start** (`POST /api/engine/start`) an indexed `llama.cpp` model with a profile using opaque IDs, and **Stop** (`POST /api/engine/stop`) the running server.
+  - **Engine guard (D34):** The local web panel only starts `llama.cpp`. If Ollama is the selected engine in the desktop app or is currently running, the **Launch** button is disabled and `POST /api/engine/start` is rejected on the server with HTTP `409 Conflict` without switching engines or stopping Ollama.
 
 ### Never Exposed in the Web Panel (D22 — Desktop Only)
 - Downloading or accepting `llama.cpp` binaries

@@ -31,6 +31,13 @@ Power limits and thermal throttling strongly affect CPU/iGPU clocks and RAM band
 - **Estimated (`~N tok/s`):** Indicative RAM-bandwidth projection (calibrated on one reference DDR4-3200 device) shown for models that have not been benchmarked yet, or for derived profiles (`Long Context` / `Lightweight`) that were not individually re-benchmarked. Always labeled clearly as estimated.
 - **Cannot estimate:** Shown when RAM bandwidth cannot be read, MoE active experts are missing, or a dedicated GPU is used (run **Optimize** to measure real VRAM speed).
 
+### How do Ollama chat, parameter notices, and memory estimates work?
+
+- **No "Open Chat UI" button with Ollama:** Ollama's root URL (`http://127.0.0.1:<port>`) returns a status string rather than a chat web app. When Ollama is running, SpeedIA offers **Copy API URL** and shows the terminal command to chat (`ollama run <model>`, prefixed with `OLLAMA_HOST=127.0.0.1:<port>` when using a non-default port).
+- **Omitted parameters with Ollama:** SpeedIA labels parameters that Ollama does not expose via environment variables with the neutral reason *Ollama does not support this parameter directly* (`not_supported_by_ollama`)—it does not mean anything is wrong with your installation or `llama.cpp`.
+- **Size estimates for Ollama models:** Because Ollama local manifests do not carry full GGUF KV metadata, memory checks are labeled explicitly as **Size estimate** (*Fits*, *Tight*, or *May not fit*). If model file size or available RAM is unavailable, SpeedIA reports **Cannot determine** and never claims the model fits.
+- **Recommended size guidance when you have no models:** Computed deterministically from your current free RAM (and dedicated GPU VRAM if present) using the planner's OS reserve, KV cache, and buffer rules. It is indicative only—available memory changes as you open or close apps—and dedicated GPU systems never display estimated speeds.
+
 ---
 
 ## Autotune Cache, Partial Results & `--resume`
