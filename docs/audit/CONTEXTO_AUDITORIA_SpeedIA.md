@@ -1,6 +1,6 @@
-# SpeedIA — Contexto para auditoría
+# SpeedIA — Contexto para auditoría (v2, tras la Etapa 8)
 
-Documento para un auditor (humano o IA) que necesita entender qué es SpeedIA, qué hace y dónde están sus puntos sensibles antes de revisar el código.
+Documento para un auditor (humano o IA) que necesita entender qué es SpeedIA, qué hace y dónde están sus puntos sensibles antes de revisar el código. Sustituye a la versión anterior, que describía el proyecto antes de las etapas 6 a 8.
 
 ---
 
@@ -14,108 +14,98 @@ Tu trabajo como auditor es **contrastar este documento con el código real** y r
 - Cualquier invariante (sección 7) que el código incumpla.
 - Cualquier riesgo que este documento no haya considerado.
 
-La sección 12 indica qué partes están implementadas en este momento. Lo que no esté implementado no se audita como defecto, pero sí se puede revisar su diseño.
+Si un hallazgo coincide con uno de auditorías anteriores (`docs/audit/AUDITORIA_pasada_1.md` a `_3.md`, `AUDITORIA_verificacion*.md`), cita su ID y añade solo lo nuevo.
 
 ---
 
 ## 2. Qué es SpeedIA
 
-**SpeedIA (Local AI Tuner & Launcher)** es una aplicación de escritorio que detecta el hardware del equipo, mide el rendimiento real y configura el motor de inferencia local de IA (llama.cpp) para que cualquier modelo corra lo mejor posible en esa máquina. Sirve igual para un modelo pequeño en una laptop modesta que para uno grande en un equipo potente.
+**SpeedIA (Local AI Tuner & Launcher)** es una aplicación de escritorio que detecta el hardware, mide el rendimiento real y configura el motor de inferencia local (llama.cpp, y desde la Etapa 8 también Ollama) para que cualquier modelo corra lo mejor posible en esa máquina. Vale tanto para un modelo pequeño en una laptop modesta como para uno grande en un equipo potente.
 
-Tiene dos modos:
+Tiene dos modos de uso, **Simple** (elegir modelo, Optimizar, Lanzar, con un asistente de primer uso) y **Avanzado** (todos los parámetros editables, con el comando generado siempre visible). Desde la Etapa 7 incluye un **panel web local opcional**, de funciones limitadas, accesible solo desde el propio equipo.
 
-- **Simple:** el usuario elige un modelo y una meta (Rápido, Contexto largo o Ligero) y pulsa Optimizar.
-- **Avanzado:** todos los parámetros son editables, cada uno con una explicación, y siempre se muestra el comando generado.
-
-**Qué NO es**
-
-- No es un motor de inferencia: lanza y configura llama.cpp, no lo reemplaza.
-- No es un servicio en la nube ni envía datos a ningún servidor propio.
-- No entrena ni modifica modelos.
-- No es un chat ni un cliente de conversación.
+**Qué NO es:** no es un motor de inferencia (lanza y configura otros), no es un servicio en la nube, no envía telemetría de uso, no entrena ni modifica modelos y no es un cliente de chat.
 
 ---
 
 ## 3. Problema que resuelve y público
 
-Ajustar a mano hilos, capas en GPU, tamaño de contexto, caché KV, cuantización y planes de energía es lento y propenso a errores, y los valores óptimos cambian con cada modelo y cada computadora. Una mala configuración puede hacer que un modelo que sí cabe corra muy lento o ni arranque.
+Ajustar a mano hilos, capas en GPU, contexto, caché KV, cuantización y planes de energía es lento y propenso a errores, y los valores óptimos cambian con cada modelo y cada equipo. El público va desde principiantes hasta avanzados, en equipos muy distintos. El proyecto se distribuirá como código abierto en GitHub, por lo que el código será leído y ejecutado por terceros.
 
-**Público:** personas que corren modelos locales, desde principiantes hasta avanzados, en equipos muy distintos (solo CPU, gráficos integrados, GPU dedicada). El proyecto se distribuirá como código abierto en GitHub, por lo que el código será leído y ejecutado por terceros.
+**Resultados reales (informe de pruebas en `docs/pruebas/`).** En un Ryzen 5 7530U con gráficos integrados, SpeedIA no mejora un modelo denso de 3B (los valores por defecto de llama.cpp ya son óptimos) y mejora la generación de un MoE de ~20B entre un 7 % y un 21 % según la sesión, al evitar la descarga de capas a la GPU integrada. Una auditoría no debe suponer que la herramienta siempre acelera.
 
 ---
 
 ## 4. Cómo funciona (flujo de alto nivel)
 
 1. **Detecta el hardware:** CPU, RAM, GPUs, estado de energía.
-2. **Lee los metadatos del modelo** (archivo GGUF) sin cargar los pesos.
-3. **Planifica la memoria:** calcula si el modelo cabe y con qué contexto; propone alternativas si no.
-4. **(Opcional) Hace benchmark** con `llama-bench` y busca la mejor configuración por pasos.
-5. **Genera la configuración y el comando** de `llama-server`.
-6. **Lanza el motor** como proceso hijo, escuchando solo en `127.0.0.1`.
-7. **Aplica ajustes temporales de Windows** (plan de energía, prioridad del proceso), registrando antes cómo revertirlos.
-8. **Monitorea** estado, RAM, CPU, tokens por segundo y, si el sistema lo permite, GPU y temperatura.
-9. **Al detener el motor o cerrar la app, revierte** los ajustes del sistema.
+2. **Explora modelos:** escanea las carpetas elegidas por el usuario y lee solo los metadatos GGUF.
+3. **Planifica la memoria:** decide si el modelo cabe y con qué contexto.
+4. **Autoajuste (opcional):** busca por pasos con `llama-bench`, comparando contra los valores por defecto del motor; guarda el resultado en una caché (completo o parcial).
+5. **Genera el comando o las variables de entorno** del motor elegido.
+6. **Lanza el motor** como proceso hijo, solo en `127.0.0.1`.
+7. **Aplica ajustes temporales del sistema** (plan de energía, prioridad) anotando antes cómo revertirlos.
+8. **Monitorea** (CPU, RAM, tokens/s y, si el sistema lo permite, GPU y temperatura de la zona térmica).
+9. **Revierte** los ajustes al detener el motor o cerrar la app.
 
 ---
 
 ## 5. Arquitectura
 
-**Stack:** Tauri 2 con núcleo en Rust; interfaz en TypeScript + React + Vite. Windows primero; diseño preparado para Linux y macOS.
-
-**Estructura**
+**Stack:** Tauri 2 con núcleo en Rust; interfaz en TypeScript, React y Vite. Windows es la plataforma probada; Linux y macOS existen desde la Etapa 8 (ver sección 10).
 
 ```
 SpeedIA/
 ├─ crates/
-│  ├─ speedia-core/      # hardware, GGUF, planificador, tuner, perfiles, configuración (sin código de SO ni de UI)
-│  ├─ speedia-engine/    # descarga/descubrimiento de llama.cpp, detección de flags, ciclo de vida del proceso, driver de bench
-│  ├─ speedia-platform/  # trait Platform + adaptadores windows/ linux/ macos/ (energía, prioridad, batería, bandeja)
-│  └─ speedia-cli/       # CLI de desarrollo
-├─ src-tauri/            # app Tauri: comandos IPC, bandeja, ventana, servidor web local opcional
-└─ ui/                   # React + TypeScript
+│  ├─ speedia-core/      # hardware, GGUF, planificador, tuner, modelos, perfiles, telemetría (tipos y parsers)
+│  ├─ speedia-engine/    # llama.cpp y Ollama: descubrimiento, descarga, flags, ciclo de vida, bench, muestreador de telemetría
+│  ├─ speedia-platform/  # trait Platform + adaptadores windows/ linux/ macos/ (energía, prioridad, batería, sensores, bloqueo de instancia)
+│  └─ speedia-cli/       # CLI de desarrollo y verificación
+├─ src-tauri/            # app Tauri: ~57 comandos IPC, bandeja, ventana y panel web (src/web_panel/)
+├─ ui/                   # React + TypeScript (capa de transporte en ui/src/api/: Tauri y HTTP)
+└─ docs/                 # plan, auditorías, pruebas y documentación de usuario
 ```
 
 **Decisiones de diseño relevantes**
 
-- `speedia-core` es puro y testeable; todo lo dependiente del sistema operativo está detrás del trait `Platform`.
-- El motor se abstrae con un trait `Engine` (llama.cpp ahora; Ollama en una etapa posterior).
-- Un **catálogo de parámetros** en un archivo de datos es la única fuente de verdad para la interfaz, el tuner y el generador de comandos.
-- Los flags de llama.cpp se **detectan en tiempo de ejecución** (leyendo `--help`) porque cambian entre versiones.
+- `speedia-core` es puro y testeable; lo dependiente del sistema operativo va detrás de `Platform`; los motores van detrás del trait `Engine`.
+- Un **catálogo de parámetros** (`param_catalog.json`) es la fuente única de la interfaz, el tuner y el generador de comandos.
+- Los flags de llama.cpp se **detectan en tiempo de ejecución** (`--help`).
+- Los **archivos de estado** (caché de benchmarks, checkpoints, perfiles, ajustes, journal de restauración) llevan esquema versionado, límites de tamaño, escritura atómica y, desde la Fase 7, **protección de esquemas más nuevos** (no se mueven, borran ni sobrescriben).
+- El **panel web** es una lista cerrada de rutas sobre `hyper`, con recursos de la interfaz incrustados en el binario.
 
 **Procesos externos que SpeedIA lanza**
 
 | Proceso | Para qué |
 | --- | --- |
-| `llama-server` | Servir el modelo en `127.0.0.1` |
-| `llama-bench` | Medir rendimiento durante el autoajuste |
-| `powercfg` (Windows) | Leer y cambiar el plan de energía |
+| `llama-server` y `llama-bench` | Servir el modelo y medir rendimiento |
+| `ollama` / `ollama.exe` | Servir un modelo con Ollama (con variables de entorno `OLLAMA_*`) |
+| `powercfg` (Windows) | Plan de energía |
+| `powerprofilesctl` (Linux) | Perfil de energía, sin privilegios |
+| `pmset`, `system_profiler` y `/bin/ps` (macOS) | Batería, hardware e identidad de procesos |
 
-**Archivos que lee y escribe**
+**Red:** descargas de releases de llama.cpp y de modelos solo cuando el usuario lo pide; un cliente loopback hacia el motor (`/health`, `/slots`, `/metrics`, `/api/*` de Ollama); y el **servidor entrante** del panel web (opcional, `127.0.0.1`).
 
-- Lee: modelos `.gguf` (solo metadatos), configuración, perfiles, caché de resultados, `param_catalog.json`.
-- Escribe: configuración y perfiles, caché de benchmarks, logs del motor con rotación, y un **journal de restauración** (`restore.json`) del sistema. En modo portable (`portable.flag` junto al ejecutable) todo va a una carpeta `data/` junto al ejecutable.
-
-**Red:** solo para consultar y descargar releases de llama.cpp y para descargar modelos **cuando el usuario lo pide**. Sin telemetría de uso.
+**Archivos que lee y escribe:** modelos `.gguf` (solo metadatos), manifiestos locales de Ollama, archivos de estado propios, logs con rotación y el journal `restore.json`. Modo portable con `portable.flag`.
 
 ---
 
 ## 6. Superficie sensible
 
-Estas son las capacidades con más impacto potencial. Para cada una se indica el control previsto, que el auditor debe verificar.
-
 | Capacidad | Riesgo | Control previsto |
 | --- | --- | --- |
-| Lanza procesos externos con argumentos construidos por la app | Inyección de argumentos, problemas con rutas con espacios o caracteres especiales | Los argumentos se pasan como vector, nunca como cadena de shell; los valores salen del catálogo de parámetros con validación de tipo y rango |
-| Descarga binarios de GitHub releases y los ejecuta | Cadena de suministro (binario manipulado, asset equivocado) | HTTPS, verificación de tamaño y de checksum si el release lo publica, y confirmación explícita del usuario antes de ejecutar un binario descargado |
-| Cambia el plan de energía de Windows | Dejar el equipo en un plan no deseado si la app falla | Journal escrito **antes** de aplicar el cambio; restauración al detener, al cerrar y al iniciar tras un cierre inesperado |
-| Cambia la prioridad del proceso del motor | Degradar el resto del sistema | Solo `ABOVE_NORMAL` o `HIGH`; nunca `REALTIME` |
-| Servidor `llama-server` | Exposición en red local | Escucha solo en `127.0.0.1` |
-| Panel web local (opcional) | Acceso desde páginas web maliciosas (CSRF, DNS rebinding) o desde otros equipos | Desactivado por defecto; solo `127.0.0.1`; token aleatorio; validación de cabeceras `Host` y `Origin`; sin CORS abierto |
-| Lector GGUF | Parseo de archivos no confiables: desbordamientos, tamaños declarados absurdos, consumo excesivo de memoria | Lee solo encabezado y metadatos, nunca tensores; límites sobre conteos y longitudes; comprobación de límites en cada lectura |
-| Importación de perfiles y reportes (JSON) | Deserialización de datos no confiables; un perfil ajeno que inyecte flags peligrosos | Esquema versionado con validación; solo se aceptan parámetros del catálogo (lista permitida), nunca argumentos arbitrarios |
-| Journal de restauración | Que un `restore.json` manipulado provoque una acción distinta a la prevista | Acciones tipadas y valores validados (por ejemplo, GUID bien formado); nunca se ejecuta texto arbitrario del archivo |
-| Frontend Tauri ↔ núcleo (IPC) | Que la interfaz, o contenido web inyectado, acceda a más de lo necesario | Permisos mínimos por comando, CSP estricta, sin exponer shell ni acceso libre al sistema de archivos al frontend |
-| Logs del motor | Fuga de datos sensibles (rutas, nombre de usuario) | Solo se guardan localmente; nunca se envían |
+| **Panel web local** (servidor HTTP/1.1 y SSE entrante) | Acceso desde páginas web (CSRF, DNS rebinding), desde otros equipos o por agotamiento de recursos | Desactivado por defecto; solo `127.0.0.1`; token de 32 bytes en memoria; cookie `HttpOnly; SameSite=Strict`; `Host` exacto, `Origin`, cabecera `X-SpeedIA-CSRF` y `Sec-Fetch-Site` validados **antes** de leer cuerpos; sin CORS; límites de conexiones, sesiones, cabeceras, cuerpo y tiempos; bloqueo tras 5 fallos por minuto |
+| **Lista cerrada de operaciones web** | Que el panel exponga acciones peligrosas | 9 rutas: `/api/session`, `/api/status`, `/api/telemetry`, `/api/models`, `/api/profiles`, `/api/logs`, `/events` (lectura) y `/api/engine/start` y `/api/engine/stop` (acciones). Identificadores opacos; sin rutas locales en las respuestas |
+| **Inicio del motor desde el navegador** | Saltarse validaciones del escritorio | Debe usar las mismas funciones (`launch_with_profile_for_state`, `SystemGuard`) y los mismos bloqueos que la ventana |
+| **Integración con Ollama** | Ejecución de binarios arbitrarios, exposición en red, variables de entorno mal formadas | Host fijo `127.0.0.1`, `OLLAMA_NO_CLOUD=1`, binario validado como el de llama.cpp, cliente loopback acotado |
+| **Contención de procesos en Unix** (`setpgid`, `prctl`, `kill(-pgid)`) | Código `unsafe`; matar un grupo ajeno por reutilización de PID | Grupo propio creado por SpeedIA, `PDEATHSIG`, escalado SIGTERM a SIGKILL acotado |
+| **Cambios del sistema** (plan de energía, prioridad) | Dejar el equipo modificado si la app falla | Journal escrito antes de aplicar; restauración al detener, al cerrar y al reiniciar; si el journal no se puede leer o es de un esquema más nuevo, **no se aplican cambios** |
+| **Descarga y ejecución de binarios** | Cadena de suministro | HTTPS, tamaño y SHA-256, hosts permitidos, aceptación explícita y separada; backend como única fuente de verdad |
+| **Lectores de archivos no confiables** (GGUF, manifiestos de Ollama, perfiles JSON, archivos de estado) | Desbordes, DoS, inyección de parámetros | Límites de profundidad, tamaño y conteos; lista permitida de parámetros del catálogo |
+| **Escáner de carpetas de modelos** | Enlaces simbólicos, rutas UNC, lecturas masivas | No sigue enlaces ni junctions, rechaza UNC, límites de profundidad y archivos, solo cabeceras |
+| **Sensores** (PDH, `nvml.dll`, `libnvidia-ml.so.1`, sysfs, ACPI) | Carga de bibliotecas desde rutas inseguras | `nvml.dll` solo desde `System32`; `dlopen` con nombre fijo; todo es de mejor esfuerzo |
+| **IPC de Tauri** (~57 comandos) | Que el frontend alcance más de lo necesario | Capacidades mínimas, CSP estricta, entradas acotadas, ninguna ruta libre del frontend |
+| **Pipeline de release** (`ci.yml`, `release.yml` en 3 SO) | Inyección en el workflow, permisos excesivos, artefactos manipulados | Acciones fijadas por SHA, permisos mínimos por job, etiqueta por variable de entorno, sin sobrescritura, `sha256sum -c` antes de publicar |
 
 ---
 
@@ -123,53 +113,72 @@ Estas son las capacidades con más impacto potencial. Para cada una se indica el
 
 El auditor debe comprobar cada una e indicar si se cumple, se incumple o no se puede determinar.
 
+**Invariantes originales (1 a 12)**
+
 1. **Reversibilidad:** ningún cambio del sistema se aplica sin haber escrito antes su acción inversa en el journal.
-2. **Restauración tras fallo:** si la app muere con un cambio activo, al volver a abrirla se restaura el estado original y se avisa.
-3. **Sin procesos huérfanos:** si SpeedIA se cierra o falla, el motor termina también (en Windows, mediante Job Object con kill-on-close).
-4. **Solo local:** `llama-server` y el panel web escuchan únicamente en `127.0.0.1`.
-5. **Sin telemetría:** no hay red salvo las descargas indicadas en la sección 5, y solo cuando el usuario las inicia.
+2. **Restauración tras fallo:** si la app muere con un cambio activo, al reabrir se restaura el estado original y se avisa.
+3. **Sin procesos huérfanos:** si SpeedIA se cierra o falla, el motor termina también (Job Object en Windows; grupo de procesos con `PDEATHSIG` en Unix).
+4. **Solo local:** el motor y el panel web escuchan únicamente en `127.0.0.1`.
+5. **Sin telemetría:** no hay red salvo las descargas y los clientes loopback indicados.
 6. **Sin ejecución no confirmada:** un binario descargado no se ejecuta sin aceptación explícita.
 7. **Argumentos seguros:** ningún comando se construye concatenando texto para un shell.
-8. **Entradas no confiables:** GGUF, perfiles importados, respuestas de red y archivos del journal se validan antes de usarse.
-9. **Prioridad acotada:** nunca se usa prioridad `REALTIME`.
-10. **Degradación segura:** si un detector falla (RAM, GPU, temperatura, `mlock`, plan de energía ausente), la app continúa con un valor "desconocido" y avisa; no hace panic ni deja el sistema a medias.
-11. **Un motor activo a la vez:** no se acumulan varios modelos cargados.
-12. **Muestreo acotado:** la telemetría solo muestrea con el panel visible o el motor activo.
+8. **Entradas no confiables:** GGUF, perfiles importados, respuestas de red, manifiestos de Ollama y archivos de estado se validan antes de usarse.
+9. **Prioridad acotada:** nunca `REALTIME`.
+10. **Degradación segura:** si un detector falla, la app continúa con un valor "desconocido" y avisa; no hay `panic` ni estado a medias.
+11. **Un motor activo a la vez.**
+12. **Muestreo acotado:** la telemetría solo muestrea con el panel visible o el motor activo, y no hay sondeo en reposo.
+
+**Invariantes nuevas (13 a 25)**
+
+13. **Panel web desactivado por defecto**, solo se enlaza a `127.0.0.1` y **se niega a arrancar** con cualquier otra dirección.
+14. **Lista cerrada:** el panel solo responde a las 9 rutas de la sección 6, con el método esperado. Ninguna operación de D22 (descargas, aceptación de binarios, rutas, importaciones, ajustes del sistema, borrados, autoajuste) es alcanzable.
+15. **Toda petición** valida `Host` exacto (`127.0.0.1:<puerto>`); **todo `POST`** valida además `Origin`, `X-SpeedIA-CSRF` y `Content-Type` **antes** de leer el cuerpo.
+16. **Token y sesión:** token de 32 bytes del generador del sistema, solo en memoria, nunca en logs, errores ni disco, comparado en tiempo constante; rotar o desactivar invalida todas las sesiones.
+17. **Sin rutas locales** en ninguna respuesta del panel (identificadores opacos y redacción de rutas en los logs).
+18. **Paridad con el escritorio:** iniciar el motor desde el panel pasa por las mismas validaciones, el mismo `SystemGuard` y los mismos bloqueos (por ejemplo, con el autoajuste en marcha) que desde la ventana.
+19. **Límites del panel:** 8 conexiones, 4 clientes SSE, 16 sesiones, 8 KiB de cabeceras, 16 KiB de cuerpo, tiempos de espera y bloqueo temporal tras fallos repetidos.
+20. **Esquemas más nuevos:** un archivo de estado de un esquema posterior nunca se mueve, borra ni sobrescribe; la app trabaja en memoria y avisa.
+21. **Fail-safe del sistema:** si el journal de restauración no se puede leer o escribir con seguridad, **no se aplican cambios del sistema** y el motor sigue arrancando.
+22. **Ollama:** solo se lanza en `127.0.0.1`, con `OLLAMA_NO_CLOUD=1`; la ruta del binario no la fija el frontend con texto libre.
+23. **Contención Unix:** solo se envían señales al grupo de procesos creado por SpeedIA para ese motor; no se puede alcanzar un PID o grupo ajeno.
+24. **Honestidad de las cifras:** toda velocidad mostrada indica si es medida, estimada o parcial, y frente a qué referencia se compara; la estimación no se muestra con GPU dedicada.
+25. **Pipeline de release:** acciones fijadas por SHA, sin interpolar entradas en scripts, sin sobrescribir releases, y checksums verificados antes de publicar.
 
 ---
 
 ## 8. Qué conviene auditar con más atención (por prioridad)
 
-1. **Seguridad:** todo lo de la sección 6 y las invariantes 3 a 8.
-2. **Corrección de la restauración:** el flujo completo del journal, incluidos fallos a mitad de camino y concurrencia (dos instancias de la app, arranque con el motor ya corriendo).
-3. **Ciclo de vida de procesos:** arranque, parada, reinicio, tiempos de espera, lectura de stdout y stderr sin bloqueos, limpieza ante errores.
-4. **Exactitud del planificador de memoria:** fórmulas de KV cache, reserva para el sistema, casos límite (modelo que apenas cabe, MoE, cuantizaciones raras, contexto enorme).
-5. **Robustez ante hardware desconocido:** equipos sin GPU, con varias GPU, con RAM de velocidad no detectable, máquinas virtuales.
-6. **Autotuner:** que la búsqueda por pasos sea estable, maneje OOM, descarte mediciones ruidosas y no deje procesos colgados.
-7. **Compatibilidad entre versiones de llama.cpp:** detección de flags, comportamiento cuando un flag no existe.
-8. **Calidad del código y de las pruebas:** cobertura de las partes críticas, manejo de errores, ausencia de `unwrap` en rutas que pueden fallar.
-9. **Dependencias:** vulnerabilidades conocidas, mantenimiento y compatibilidad de licencias con MIT.
-10. **Experiencia y accesibilidad:** claridad de los mensajes, navegación por teclado, contraste, textos en español e inglés.
+1. **Panel web local:** autenticación, sesiones, CSRF, DNS rebinding, límites, SSE, parseo HTTP, recursos estáticos, redacción de rutas y paridad con el escritorio (invariantes 13 a 19).
+2. **Ollama y plataformas Unix:** descubrimiento y ejecución del binario, variables de entorno, escáner de manifiestos, cliente loopback, código `unsafe`, parsers de `powerprofilesctl`, `pmset`, `system_profiler` y `ps` (invariantes 22 y 23).
+3. **Restauración del sistema:** `restore.rs` y `safety.rs`, con los identificadores de energía de Linux y el comportamiento ante journals ilegibles o más nuevos (invariantes 1, 2, 20 y 21).
+4. **Ciclo de vida de procesos y concurrencia** entre escritorio, panel web, autoajuste y bandeja.
+5. **Pipeline de release en 3 sistemas** y los scripts de empaquetado.
+6. **Lectores de archivos no confiables y el escáner de modelos.**
+7. **Calidad de pruebas, accesibilidad y fidelidad de la documentación** (en especial `SECURITY.md` y `docs/WEB_PANEL.md` frente al código).
+8. **Mantenibilidad:** archivos de miles de líneas (`tuner.rs` ~7 400, `lib.rs` de la app ~5 300, `main.rs` de la CLI ~4 100).
 
 ---
 
-## 9. Fuera de alcance (no objetivos)
+## 9. Fuera de alcance
 
-- La seguridad y calidad interna de llama.cpp, de Tauri y de los modelos en sí.
+- La seguridad y calidad interna de llama.cpp, Ollama, Tauri y los modelos.
 - La calidad de las respuestas de los modelos.
-- Un modelo de amenazas de un atacante con acceso de administrador al equipo.
-- Funciones en la nube, cuentas de usuario y sincronización (no existen).
+- Un atacante con privilegios de administrador en el equipo.
+- Funciones en la nube, cuentas y sincronización (no existen).
 
 ---
 
 ## 10. Limitaciones conocidas y decisiones deliberadas
 
-- **Windows primero.** Linux y macOS se implementan después; hasta entonces sus adaptadores devuelven "no soportado".
-- **Sin firma de código al inicio:** Windows mostrará la advertencia de SmartScreen; está documentado en el README.
-- **Estimaciones orientativas:** la memoria del KV cache es una cota superior estimada (los modelos con ventana deslizante usan menos) y la estimación de rendimiento previa al bench es aproximada; el bench real tiene prioridad.
-- **Telemetría de GPU y temperatura de mejor esfuerzo:** depende del fabricante y del sistema; si no está disponible, se indica en la interfaz.
-- **El repositorio de resultados por hardware** (compartir resultados entre usuarios) está pospuesto; por ahora solo se exportan e importan archivos JSON.
-- **`mlock` puede fallar** por permisos o límites del sistema; la app continúa sin él y avisa.
+- **Windows es la única plataforma ejecutada y probada a mano.** El soporte de **Linux y macOS** se escribió desde Windows y solo se ha compilado y probado de forma automática en el CI; el empaquetado real (AppImage, `.deb`, `.dmg`) y el comportamiento en máquinas reales **no están verificados** y debe tratarse como **experimental**. En macOS no se cambia el plan de energía (requeriría privilegios).
+- **Sin firma de código:** Windows mostrará SmartScreen y macOS Gatekeeper.
+- **Ollama** solo se probó en vivo en Windows.
+- **Estimaciones de velocidad** orientativas, calibradas con un solo equipo; con GPU dedicada no se estiman.
+- **GPU y temperatura** son de mejor esfuerzo; la temperatura mostrada es la de una **zona térmica del sistema**, no de CPU ni de GPU.
+- **El panel web usa HTTP sin TLS** porque solo es accesible desde el propio equipo.
+- **El repositorio de resultados por hardware** (compartir resultados entre usuarios) sigue pospuesto (Etapa 9).
+- **La versión 0.2.0 está preparada en los manifiestos pero no se ha etiquetado ni publicado.**
+- Las versiones `v0.1.0`, `v0.1.1` y `v0.1.2` ya publicadas contienen hallazgos corregidos después; ver el historial de auditoría.
 
 ---
 
@@ -177,99 +186,73 @@ El auditor debe comprobar cada una e indicar si se cumple, se incumple o no se p
 
 Requisitos (Windows): Rust estable con `%USERPROFILE%\.cargo\bin` en el `PATH`, Microsoft C++ Build Tools, Node.js y npm, y WebView2 Runtime.
 
-**Interfaz (`ui/`)**
-
 ```powershell
-cd ui
-npm ci
-npm run typecheck
-npm run test
-npm run build
-cd ..
-```
+# Interfaz
+cd ui; npm ci; npm run typecheck; npm run test; npm run build; cd ..
 
-**Workspace de Rust** (requiere que `ui/dist` exista antes, porque `tauri::generate_context!()` lo valida al compilar)
-
-```powershell
+# Rust (requiere ui/dist antes de compilar)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
 cargo test --workspace
 cargo build --workspace
+cargo deny check
+cargo audit --no-fetch
 ```
 
-**Ejecución**
+- CLI de desarrollo: `cargo run -p speedia-cli -- <info|detect|plan|engine|run|bench|profile|models|telemetry|catalog|system>`.
+- App de escritorio: `cd ui; npm run tauri dev`.
+- Empaquetado Windows: `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`.
 
-- CLI de desarrollo (`speedia-cli`):
-  - `cargo run -p speedia-cli -- info`
-  - `cargo run -p speedia-cli -- detect` (acepta `--json`, `--engine-bin <ruta>`)
-  - `cargo run -p speedia-cli -- plan <modelo.gguf>`
-  - `cargo run -p speedia-cli -- engine {list|releases|download|accept|probe}`
-  - `cargo run -p speedia-cli -- run <modelo.gguf>` (acepta `--profile`, `--priority`, `--no-power-plan`, `--system-dry-run`, `--dry-run`, entre otros)
-  - `cargo run -p speedia-cli -- system {status|recover}`
-  - `cargo run -p speedia-cli -- profile {list|suggest|use|export|import}`
-  - `cargo run -p speedia-cli -- bench <modelo.gguf>`
-- App de escritorio (desarrollo): `cd ui; npm run tauri dev`
-- Empaquetado Windows: `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`
-
-Para más detalle y las versiones exactas de dependencias, ver `docs/plan/PROGRESO.md`.
+Para el detalle de versiones, verificaciones reales y decisiones, ver `docs/plan/PROGRESO.md`.
 
 ---
 
 ## 12. Estado actual del proyecto
 
-- **Código a auditar:** rama `main` tras completar la Etapa 5 (posterior a la release `v0.1.0`). Commit exacto: [COMPLETAR: resultado de `git rev-parse HEAD`]
-- **Etapas completadas:** 0 a 5.
-- **Implementado:**
-  - Detección de hardware, lector GGUF mínimo y planificador de memoria.
-  - Gestión del motor llama.cpp: descubrimiento y descarga verificada (HTTPS, tamaño y SHA-256) con aceptación explícita, detección de flags, ciclo de vida con Job Object, logs con rotación y descarga por inactividad.
-  - Integración con Windows: journal de restauración (`restore.json`), plan de energía, prioridad del proceso, recuperación tras cierre inesperado y bandeja del sistema.
-  - Catálogo de parámetros como datos, perfiles (Rápido, Contexto largo, Ligero) con exportación e importación JSON, modos Simple y Avanzado.
-  - Autoajuste con `llama-bench`: búsqueda por pasos, caché, checkpoints reanudables y generación de perfiles.
-  - Empaquetado y release `v0.1.0` (instalador NSIS, MSI, versión portable y `SHA256SUMS.txt`).
-- **Aún no implementado (se audita su diseño, no su código):**
-  - Etapa 6: explorador de modelos y telemetría completa.
-  - Etapa 7: panel web local, modo simple pulido y documentación final.
-  - Etapa 8: soporte de Linux y macOS (los adaptadores devuelven "no soportado") y de Ollama.
-  - Etapa 9: exportación e importación de reportes entre usuarios.
-  - Por eso la invariante 4 aplica por ahora solo a `llama-server`, y la 12 solo a lo que ya existe.
-- **Limitaciones de las pruebas realizadas (útiles para saber dónde mirar con más cuidado):**
-  - El autoajuste se probó con un `llama-bench` simulado y con la salida real de `--help` y `--version`, pero **nunca con un modelo real**.
-  - El equipo de pruebas solo tiene el plan de energía "Equilibrado", así que el cambio a "Alto rendimiento" no se ha ejercitado en vivo; sí se probaron la restauración, la prioridad y la recuperación tras un cierre simulado.
-  - Las pruebas de ejecución se hicieron en Windows 11. Linux y macOS solo compilan en CI.
-- **Pendientes y problemas conocidos:**
-  - `llama-server` no imprime el desglose de bytes del KV cache con el nivel de log por defecto, así que la validación del planificador contra logs requiere `--verbose` o `llama-fit-params`.
-  - El repositorio de GitHub se creó como privado y se hará público más adelante.
-  - Un job de CI en macOS falló por indisponibilidad del runner de GitHub, no por el código.
+- **Código a auditar:** rama `main` tras la Etapa 8. Commit exacto: [COMPLETAR: resultado de `git rev-parse HEAD`]
+- **Versión:** `0.2.0` en los manifiestos, **sin etiquetar ni publicar**. Última publicada: `v0.1.2`.
+- **Etapas completadas:** 0 a 8. Pendiente: 9 (comunidad, posterior).
+- **Auditorías previas:** tres pasadas sobre el commit `5e36408` (43 hallazgos), dos verificaciones y las fases de corrección 4 a 7 (`docs/audit/`). Los hallazgos de severidad baja e informativa que no se corrigieron están en `docs/audit/BACKLOG_AUDITORIA.md`.
+- **Sin auditar todavía (alcance de esta auditoría):** todo lo añadido en las etapas 7 y 8: panel web local, asistente de primer uso y modo simple unificado, capa de transporte de la interfaz, glosario autogenerado, integración con Ollama, Linux y macOS, contención Unix, empaquetado y `release.yml` en tres sistemas.
+- **Resultados de pruebas reportados por los agentes** (no verificados por el auditor): 289 tests de Rust y 54 de la interfaz; `clippy`, `cargo deny` y `cargo audit` limpios. Verificación independiente previa: la interfaz pasa 54 de 54 con `typecheck` limpio.
+- **Limitaciones de las pruebas:**
+  - Los tests de Windows (energía, DXGI, PDH, Job Object) no pueden ejecutarse en Linux o macOS.
+  - El código de Linux y macOS solo se ha ejercitado en el CI.
+  - El panel web se probó a mano con un solo navegador (Chromium) y con una batería de pruebas HTTP propia.
+  - La aplicación de escritorio se probó a mano de forma limitada.
+- **Pendientes conocidos:** capturas de pantalla del README (las aporta el usuario), el cambio de `tar` cuando exista `0.4.47`, una refactorización de los archivos muy grandes y la validación nativa de Linux y macOS.
 
-Etapas del proyecto, para referencia: 0 base del repositorio · 1 hardware, GGUF y planificador de memoria · 2 gestión del motor · 3 integración con Windows y seguridad · 4 perfiles y MVP · 5 autoajuste · 6 explorador de modelos y telemetría · 7 experiencia y panel web · 8 multiplataforma y Ollama · 9 comunidad.
+Etapas del proyecto, para referencia: 0 base · 1 hardware, GGUF y planificador · 2 motor · 3 Windows y seguridad · 4 perfiles y MVP · 5 autoajuste · 6 modelos y telemetría · 7 experiencia y panel web · 8 multiplataforma y Ollama · 9 comunidad.
 
 ---
 
 ## 13. Glosario
 
-- **llama.cpp:** motor de inferencia de modelos de lenguaje que corre en CPU y en varias GPU.
-- **llama-server / llama-bench:** el servidor HTTP del modelo y la herramienta de medición de llama.cpp.
-- **GGUF:** formato de archivo de los modelos de llama.cpp; contiene metadatos y pesos.
-- **Cuantización (Q4_K_M, Q8_0…):** reducción de la precisión de los pesos para que el modelo ocupe menos memoria.
-- **KV cache:** memoria que guarda el contexto de la conversación; crece con la longitud del contexto.
-- **MoE (Mixture of Experts):** modelo que activa solo parte de sus parámetros por cada token.
-- **pp / tg:** velocidad de lectura del prompt y de generación de tokens, respectivamente.
-- **mmap / mlock:** mapear el modelo en memoria y fijarlo en RAM física para que no pase al archivo de paginación.
-- **Flash Attention:** implementación más eficiente de la atención.
-- **Backend:** CPU, Vulkan o CUDA, según el hardware.
-- **iGPU:** gráficos integrados que comparten la RAM del sistema.
-- **Job Object (Windows):** mecanismo para que los procesos hijos terminen cuando termina el proceso padre.
-- **Journal de restauración:** archivo donde se anota cómo deshacer un cambio del sistema antes de aplicarlo.
+- **llama.cpp, `llama-server`, `llama-bench`:** motor de inferencia, su servidor HTTP y su herramienta de medición.
+- **Ollama:** otro motor local, gestionado por SpeedIA mediante variables de entorno `OLLAMA_*`.
+- **GGUF:** formato de modelo de llama.cpp (metadatos y pesos).
+- **Cuantización (Q4_K_M, MXFP4…):** compresión de los pesos para reducir memoria.
+- **KV cache:** memoria del contexto; crece con su longitud.
+- **MoE:** modelo que activa solo parte de sus parámetros por token.
+- **pp / tg:** velocidad de lectura del prompt y de generación.
+- **`-ngl`:** número de capas descargadas a la GPU.
+- **Panel web local:** servidor HTTP opcional de SpeedIA para ver el estado y iniciar o detener el motor desde un navegador del mismo equipo.
+- **SSE (Server-Sent Events):** flujo unidireccional de eventos que usa el panel para la telemetría en vivo.
+- **ID opaco:** identificador derivado (`m_…`, `p_…`) con el que el panel designa modelos y perfiles sin revelar rutas.
+- **CSRF / DNS rebinding:** ataques desde páginas web hacia servicios locales; se mitigan validando `Host`, `Origin` y una cabecera propia.
+- **Journal de restauración (`restore.json`):** archivo donde se anota cómo deshacer cada cambio del sistema antes de aplicarlo.
+- **Job Object / grupo de procesos:** mecanismos de Windows y Unix para que los procesos hijos terminen con el padre.
+- **Esquema más nuevo:** archivo de estado creado por una versión posterior de SpeedIA; las versiones antiguas no deben tocarlo.
 
 ---
 
 ## 14. Documentos relacionados
 
-Si tienes acceso al repositorio, estos archivos dan más detalle:
-
-- `docs/plan/00_CONTEXTO.md`: reglas, decisiones y arquitectura.
-- `docs/plan/ETAPA_N_*.md`: especificaciones técnicas por etapa.
-- `docs/plan/PROGRESO.md`: estado, verificaciones reales y pendientes.
+- `docs/plan/00_CONTEXTO.md`, `docs/plan/ETAPA_N_*.md` y `docs/plan/PROGRESO.md`
+- `docs/audit/` (auditorías, correcciones, estado y backlog)
+- `docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`
+- `docs/WEB_PANEL.md`, `SECURITY.md` y `docs/FAQ.md`
 
 ---
 
@@ -278,9 +261,8 @@ Si tienes acceso al repositorio, estos archivos dan más detalle:
 ```
 Eres un auditor de software y seguridad. Lee primero CONTEXTO_AUDITORIA_SpeedIA.md
 para entender qué es SpeedIA, su arquitectura, su superficie sensible y las
-invariantes que debe cumplir. Luego audita el código del repositorio.
-
-Alcance: las prioridades de la sección 8, dejando fuera lo de la sección 9.
+invariantes que debe cumplir. Luego audita el código del repositorio, dentro del
+alcance indicado en tu instrucción de pasada.
 
 Para cada hallazgo entrega:
 - Severidad (crítica, alta, media, baja o informativa)
