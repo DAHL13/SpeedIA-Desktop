@@ -11,6 +11,7 @@ import type {
   InstalledEngineEntry,
   LogSnapshot,
   ModelScanResult,
+  ModelSizeRecommendation,
   OllamaDiscoveryInfo,
   ParamCatalog,
   PlanModelResponse,
@@ -26,6 +27,8 @@ export function createTauriTransport(): DesktopTransport {
   return {
     getAppInfo: () => invoke<AppInfo>("get_app_info"),
     detectHardware: () => invoke<HardwareFingerprint>("detect_hardware"),
+    getModelSizeRecommendation: () =>
+      invoke<ModelSizeRecommendation>("get_model_size_recommendation"),
     planModel: (modelPath, targetCtx, kvCacheType) =>
       invoke<PlanModelResponse>("plan_model", {
         modelPath,

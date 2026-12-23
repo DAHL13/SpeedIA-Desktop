@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use speedia_core::engine_config::{
     EngineConfig, FlashAttnMode, OmittedFlagReasonCode, OmittedFlagWarning, format_command_line,
 };
-use speedia_core::planner::KvCacheType;
+use speedia_core::planner::{KvCacheType, SizeFitEstimate};
 
 use crate::EngineError;
 use crate::discovery::{matches_exe_name, validate_local_path};
@@ -413,6 +413,8 @@ pub struct OllamaModelInfo {
     pub family: Option<String>,
     pub modified_at: Option<String>,
     pub source: OllamaModelSource,
+    #[serde(default)]
+    pub size_fit_estimate: SizeFitEstimate,
 }
 
 /// Metadata for a currently loaded model reported by `GET /api/ps`.
@@ -525,6 +527,7 @@ pub fn parse_ollama_tags_json(body: &str) -> Result<Vec<OllamaModelInfo>, Engine
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             source: OllamaModelSource::LiveApi,
+            size_fit_estimate: SizeFitEstimate::Unknown,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -698,6 +701,7 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
                             family: None,
                             modified_at: None,
                             source: OllamaModelSource::LocalManifest,
+                            size_fit_estimate: SizeFitEstimate::Unknown,
                         });
                     }
                 }

@@ -196,6 +196,35 @@ export interface PlanModelResponse {
 export type EngineSource = "user_path" | "managed_download" | "system_path";
 export type EngineKind = "llama_cpp" | "ollama";
 export type OllamaModelSource = "live_api" | "local_manifest";
+export type SizeFitEstimate =
+  | "unknown"
+  | "fits"
+  | "fits_tight"
+  | "does_not_fit";
+
+export type ModelSizeRecommendationStatus =
+  | "recommended"
+  | "insufficient_memory"
+  | "unknown";
+
+export type ModelSizeUnknownReason =
+  | "memory_unknown"
+  | "insufficient_free_memory";
+
+export interface ModelSizeRecommendation {
+  status: ModelSizeRecommendationStatus;
+  reason: ModelSizeUnknownReason | null;
+  recommended_min_bytes: number | null;
+  recommended_max_bytes: number | null;
+  tight_max_bytes: number | null;
+  max_with_ram_offload_bytes: number | null;
+  ram_budget_bytes: number | null;
+  vram_budget_bytes: number | null;
+  reference_kv_bytes: number;
+  reference_context_tokens: number;
+  has_dedicated_gpu: boolean;
+  integrated_gpu_shared_memory: boolean;
+}
 
 export interface OllamaModelInfo {
   name: string;
@@ -204,6 +233,7 @@ export interface OllamaModelInfo {
   parameter_size: string | null;
   quantization_level: string | null;
   source: OllamaModelSource;
+  size_fit_estimate?: SizeFitEstimate;
 }
 
 export interface OllamaDiscoveryInfo {

@@ -236,6 +236,328 @@ pub fn plan_memory(
     plan_memory_with_overrides(hardware, model, request, None, None)
 }
 
+/// Computes OS reserve and safe RAM budget using the planner rules.
+///
+/// Returns `(os_reserve_bytes, ram_budget_bytes)`.
+pub fn compute_ram_budget_bytes(total_ram: u64, available_ram: u64) -> (u64, u64) {
+    let os_reserve = estimate_os_reserve_bytes(total_ram);
+    let available_cap = ((available_ram as f64) * 0.90).floor() as u64;
+    let available_with_floor = available_ram.saturating_sub(MIN_FREE_RAM_CUSHION_BYTES);
+    let ram_budget = if total_ram > 0 {
+        available_cap
+            .min(available_with_floor)
+            .min(total_ram.saturating_sub(os_reserve))
+    } else {
+        available_cap.min(available_with_floor)
+    };
+    (os_reserve, ram_budget)
+}
+
+/// Availability status for hardware-based file-size guidance (Decision D37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSizeRecommendationStatus {
+    Recommended,
+    InsufficientMemory,
+    Unknown,
+}
+
+/// Reason why a file-size recommendation range could not be produced without guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSizeUnknownReason {
+    MemoryUnknown,
+    InsufficientFreeMemory,
+}
+
+/// Deterministic, hardware-based model file-size recommendation (Decision D37).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSizeRecommendation {
+    pub status: ModelSizeRecommendationStatus,
+    pub reason: Option<ModelSizeUnknownReason>,
+    pub recommended_min_bytes: Option<u64>,
+    pub recommended_max_bytes: Option<u64>,
+    pub tight_max_bytes: Option<u64>,
+    pub max_with_ram_offload_bytes: Option<u64>,
+    pub ram_budget_bytes: Option<u64>,
+    pub vram_budget_bytes: Option<u64>,
+    pub reference_kv_bytes: u64,
+    pub reference_context_tokens: u32,
+    pub has_dedicated_gpu: bool,
+    pub integrated_gpu_shared_memory: bool,
+}
+
+/// Coarse fit verdict estimated strictly from a model's file size (Decision D36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeFitEstimate {
+    #[default]
+    Unknown,
+    Fits,
+    FitsTight,
+    DoesNotFit,
+}
+
+fn reference_kv_metadata() -> GgufMetadata {
+    GgufMetadata {
+        version: 3,
+        tensor_count: 0,
+        metadata_kv_count: 0,
+        architecture: "reference".to_owned(),
+        name: None,
+        size_label: None,
+        general_type: None,
+        file_type: None,
+        quantization: crate::gguf::QuantizationType::Unknown { file_type: None },
+        quantization_version: None,
+        n_layer: 32,
+        n_embd: 4096,
+        n_head: 32,
+        n_head_kv: 8,
+        key_length: Some(128),
+        value_length: Some(128),
+        context_length: DEFAULT_CONTEXT_CAP,
+        sliding_window: None,
+        expert_count: None,
+        expert_used_count: None,
+        split_count: None,
+        split_no: None,
+    }
+}
+
+fn max_model_file_bytes_for_pool(pool_budget: u64, kv_bytes: u64, is_vram: bool) -> u64 {
+    let fits_weights = |w: u64| {
+        let compute = if is_vram {
+            estimate_vram_compute_buffer_bytes(w, kv_bytes)
+        } else {
+            estimate_compute_buffer_bytes(w, kv_bytes)
+        };
+        w.saturating_add(kv_bytes).saturating_add(compute) <= pool_budget
+    };
+    if !fits_weights(1) {
+        return 0;
+    }
+    let mut lo = 1_u64;
+    let mut hi = pool_budget;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits_weights(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+fn round_down_256mib(bytes: u64) -> u64 {
+    const STEP: u64 = 256 * MIB;
+    (bytes / STEP) * STEP
+}
+
+fn comfortable_min_for_max(max_bytes: u64) -> u64 {
+    if max_bytes >= GIB {
+        round_down_256mib(((max_bytes as f64) * 0.40) as u64)
+            .max(512 * MIB)
+            .min(max_bytes)
+    } else if max_bytes >= 512 * MIB {
+        512 * MIB
+    } else {
+        max_bytes / 2
+    }
+}
+
+/// Recommends a safe model file-size range deterministically from hardware readings using
+/// the same OS reserve, RAM/VRAM budget, KV cache, and compute buffer formulas as [`plan_memory`].
+///
+/// Never invents a range when total or available RAM is unknown, and never suggests estimated
+/// speeds when a dedicated GPU is present (Decision D37).
+pub fn recommend_model_size(hardware: &HardwareFingerprint) -> ModelSizeRecommendation {
+    let ref_meta = reference_kv_metadata();
+    let reference_kv_bytes =
+        estimate_kv_cache_bytes(&ref_meta, DEFAULT_CONTEXT_CAP, KvCacheType::F16);
+    let dedicated_gpu = select_dedicated_gpu(hardware);
+    let has_dedicated_gpu = dedicated_gpu.is_some();
+    let integrated_gpu_shared_memory =
+        !has_dedicated_gpu && hardware.best_integrated_gpu().is_some();
+
+    let (Some(&total_ram), Some(&available_ram)) = (
+        hardware.ram.total_bytes.as_option(),
+        hardware.ram.available_bytes.as_option(),
+    ) else {
+        return ModelSizeRecommendation {
+            status: ModelSizeRecommendationStatus::Unknown,
+            reason: Some(ModelSizeUnknownReason::MemoryUnknown),
+            recommended_min_bytes: None,
+            recommended_max_bytes: None,
+            tight_max_bytes: None,
+            max_with_ram_offload_bytes: None,
+            ram_budget_bytes: None,
+            vram_budget_bytes: dedicated_gpu.as_ref().map(|g| g.vram_budget_bytes),
+            reference_kv_bytes,
+            reference_context_tokens: DEFAULT_CONTEXT_CAP,
+            has_dedicated_gpu,
+            integrated_gpu_shared_memory,
+        };
+    };
+
+    if total_ram == 0 {
+        return ModelSizeRecommendation {
+            status: ModelSizeRecommendationStatus::Unknown,
+            reason: Some(ModelSizeUnknownReason::MemoryUnknown),
+            recommended_min_bytes: None,
+            recommended_max_bytes: None,
+            tight_max_bytes: None,
+            max_with_ram_offload_bytes: None,
+            ram_budget_bytes: None,
+            vram_budget_bytes: dedicated_gpu.as_ref().map(|g| g.vram_budget_bytes),
+            reference_kv_bytes,
+            reference_context_tokens: DEFAULT_CONTEXT_CAP,
+            has_dedicated_gpu,
+            integrated_gpu_shared_memory,
+        };
+    }
+
+    let (_os_reserve, ram_budget) = compute_ram_budget_bytes(total_ram, available_ram);
+    // Stay strictly under the 80% FitsTight threshold so models in range return FitStatus::Fits.
+    let comfortable_ram = ((ram_budget as f64) * 0.78).floor() as u64;
+    let ram_comfort = max_model_file_bytes_for_pool(comfortable_ram, reference_kv_bytes, false);
+    let ram_tight = max_model_file_bytes_for_pool(ram_budget, reference_kv_bytes, false);
+
+    if let Some(pool) = dedicated_gpu.as_ref() {
+        let comfortable_vram = ((pool.vram_budget_bytes as f64) * 0.78).floor() as u64;
+        let gpu_comfort = max_model_file_bytes_for_pool(comfortable_vram, reference_kv_bytes, true);
+        let gpu_tight =
+            max_model_file_bytes_for_pool(pool.vram_budget_bytes, reference_kv_bytes, true);
+
+        let (rec_max, tight_max, max_offload) = if gpu_comfort > 0 {
+            let split_comfort = gpu_comfort.saturating_add(ram_comfort);
+            (
+                gpu_comfort,
+                gpu_tight,
+                (split_comfort > gpu_comfort).then_some(split_comfort),
+            )
+        } else {
+            (ram_comfort, ram_tight, None)
+        };
+
+        if rec_max == 0 {
+            return ModelSizeRecommendation {
+                status: ModelSizeRecommendationStatus::InsufficientMemory,
+                reason: Some(ModelSizeUnknownReason::InsufficientFreeMemory),
+                recommended_min_bytes: None,
+                recommended_max_bytes: None,
+                tight_max_bytes: None,
+                max_with_ram_offload_bytes: None,
+                ram_budget_bytes: Some(ram_budget),
+                vram_budget_bytes: Some(pool.vram_budget_bytes),
+                reference_kv_bytes,
+                reference_context_tokens: DEFAULT_CONTEXT_CAP,
+                has_dedicated_gpu,
+                integrated_gpu_shared_memory,
+            };
+        }
+
+        return ModelSizeRecommendation {
+            status: ModelSizeRecommendationStatus::Recommended,
+            reason: None,
+            recommended_min_bytes: Some(comfortable_min_for_max(rec_max)),
+            recommended_max_bytes: Some(rec_max),
+            tight_max_bytes: Some(tight_max),
+            max_with_ram_offload_bytes: max_offload,
+            ram_budget_bytes: Some(ram_budget),
+            vram_budget_bytes: Some(pool.vram_budget_bytes),
+            reference_kv_bytes,
+            reference_context_tokens: DEFAULT_CONTEXT_CAP,
+            has_dedicated_gpu,
+            integrated_gpu_shared_memory,
+        };
+    }
+
+    if ram_comfort == 0 {
+        return ModelSizeRecommendation {
+            status: ModelSizeRecommendationStatus::InsufficientMemory,
+            reason: Some(ModelSizeUnknownReason::InsufficientFreeMemory),
+            recommended_min_bytes: None,
+            recommended_max_bytes: None,
+            tight_max_bytes: None,
+            max_with_ram_offload_bytes: None,
+            ram_budget_bytes: Some(ram_budget),
+            vram_budget_bytes: None,
+            reference_kv_bytes,
+            reference_context_tokens: DEFAULT_CONTEXT_CAP,
+            has_dedicated_gpu,
+            integrated_gpu_shared_memory,
+        };
+    }
+
+    ModelSizeRecommendation {
+        status: ModelSizeRecommendationStatus::Recommended,
+        reason: None,
+        recommended_min_bytes: Some(comfortable_min_for_max(ram_comfort)),
+        recommended_max_bytes: Some(ram_comfort),
+        tight_max_bytes: Some(ram_tight),
+        max_with_ram_offload_bytes: None,
+        ram_budget_bytes: Some(ram_budget),
+        vram_budget_bytes: None,
+        reference_kv_bytes,
+        reference_context_tokens: DEFAULT_CONTEXT_CAP,
+        has_dedicated_gpu,
+        integrated_gpu_shared_memory,
+    }
+}
+
+/// Estimates coarse fit from a model's file size alone (used for Ollama models, Decision D36).
+///
+/// Always returns [`SizeFitEstimate::Unknown`] when file size or RAM capacity is unavailable;
+/// never claims a model fits without known measurements.
+pub fn estimate_fit_by_file_size(
+    hardware: &HardwareFingerprint,
+    file_size_bytes: Option<u64>,
+) -> SizeFitEstimate {
+    let Some(size_bytes) = file_size_bytes.filter(|&s| s > 0) else {
+        return SizeFitEstimate::Unknown;
+    };
+    let (Some(&total_ram), Some(&available_ram)) = (
+        hardware.ram.total_bytes.as_option(),
+        hardware.ram.available_bytes.as_option(),
+    ) else {
+        return SizeFitEstimate::Unknown;
+    };
+    if total_ram == 0 {
+        return SizeFitEstimate::Unknown;
+    }
+
+    let ref_meta = reference_kv_metadata();
+    let ref_kv = estimate_kv_cache_bytes(&ref_meta, DEFAULT_CONTEXT_CAP, KvCacheType::F16);
+    let (_os_reserve, ram_budget) = compute_ram_budget_bytes(total_ram, available_ram);
+    let comfortable_ram = ((ram_budget as f64) * 0.78).floor() as u64;
+    let ram_comfort = max_model_file_bytes_for_pool(comfortable_ram, ref_kv, false);
+    let ram_tight = max_model_file_bytes_for_pool(ram_budget, ref_kv, false);
+
+    let (comfort_limit, tight_limit) = if let Some(pool) = select_dedicated_gpu(hardware) {
+        let comfortable_vram = ((pool.vram_budget_bytes as f64) * 0.78).floor() as u64;
+        let gpu_comfort = max_model_file_bytes_for_pool(comfortable_vram, ref_kv, true);
+        let gpu_tight = max_model_file_bytes_for_pool(pool.vram_budget_bytes, ref_kv, true);
+        (
+            gpu_comfort.saturating_add(ram_comfort),
+            gpu_tight.saturating_add(ram_tight),
+        )
+    } else {
+        (ram_comfort, ram_tight)
+    };
+
+    if tight_limit == 0 {
+        SizeFitEstimate::DoesNotFit
+    } else if size_bytes <= comfort_limit {
+        SizeFitEstimate::Fits
+    } else if size_bytes <= tight_limit {
+        SizeFitEstimate::FitsTight
+    } else {
+        SizeFitEstimate::DoesNotFit
+    }
+}
+
 /// Computes a [`MemoryPlan`] with optional explicit `forced_gpu_layers` and `forced_cpu_moe`
 /// overrides (used by the autotuner to re-evaluate RAM headroom after OOM layer backoff).
 pub fn plan_memory_with_overrides(
@@ -252,16 +574,7 @@ pub fn plan_memory_with_overrides(
         None => (total_ram / 2, true),
     };
 
-    let os_reserve = estimate_os_reserve_bytes(total_ram);
-    let available_cap = ((available_ram as f64) * 0.90).floor() as u64;
-    let available_with_floor = available_ram.saturating_sub(MIN_FREE_RAM_CUSHION_BYTES);
-    let ram_budget = if total_ram > 0 {
-        available_cap
-            .min(available_with_floor)
-            .min(total_ram.saturating_sub(os_reserve))
-    } else {
-        available_cap.min(available_with_floor)
-    };
+    let (os_reserve, ram_budget) = compute_ram_budget_bytes(total_ram, available_ram);
 
     let dedicated_gpu = select_dedicated_gpu(hardware);
     let eval = evaluate_configuration(
@@ -1685,5 +1998,160 @@ llama_kv_cache_init: KV self size  =  448.00 MiB, K (f16):  224.00 MiB, V (f16):
 
         let extreme = compare_kv_estimate(u64::MAX / 4, 1);
         assert!(extreme.delta_percent.is_finite());
+    }
+
+    #[test]
+    fn recommend_model_size_and_size_fit_match_planner_across_sample_machines() {
+        let ref_req = PlanRequest {
+            target_ctx: Some(DEFAULT_CONTEXT_CAP),
+            kv_cache_type: KvCacheType::F16,
+            goal: None,
+        };
+
+        // 1. 8 GiB laptop (5 GiB available), no dedicated GPU.
+        let mut hw_8gb = laptop_32gb_igpu(5);
+        hw_8gb.ram.total_bytes = Detected::known(8 * GIB);
+        hw_8gb.gpus.clear();
+        let rec_8gb = recommend_model_size(&hw_8gb);
+        assert_eq!(rec_8gb.status, ModelSizeRecommendationStatus::Recommended);
+        assert!(!rec_8gb.has_dedicated_gpu);
+        assert!(!rec_8gb.integrated_gpu_shared_memory);
+        let min_8 = rec_8gb.recommended_min_bytes.expect("min 8gb");
+        let max_8 = rec_8gb.recommended_max_bytes.expect("max 8gb");
+        let tight_8 = rec_8gb.tight_max_bytes.expect("tight 8gb");
+        assert!(min_8 <= max_8 && max_8 < tight_8);
+        let model_8_max = make_model(
+            "ref_8",
+            max_8,
+            32,
+            4096,
+            32,
+            8,
+            DEFAULT_CONTEXT_CAP,
+            QuantizationType::Q4KM,
+            None,
+        );
+        let plan_8_max = plan_memory(&hw_8gb, &model_8_max, &ref_req);
+        assert_eq!(plan_8_max.status, FitStatus::Fits);
+        let model_8_tight = make_model(
+            "ref_8_t",
+            tight_8,
+            32,
+            4096,
+            32,
+            8,
+            DEFAULT_CONTEXT_CAP,
+            QuantizationType::Q4KM,
+            None,
+        );
+        assert_ne!(
+            plan_memory(&hw_8gb, &model_8_tight, &ref_req).status,
+            FitStatus::DoesNotFit
+        );
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_8gb, Some(max_8)),
+            SizeFitEstimate::Fits
+        );
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_8gb, Some(tight_8)),
+            SizeFitEstimate::FitsTight
+        );
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_8gb, Some(tight_8 + GIB)),
+            SizeFitEstimate::DoesNotFit
+        );
+
+        // 2. 32 GiB laptop (20 GiB available) with integrated GPU sharing RAM.
+        let hw_32gb = laptop_32gb_igpu(20);
+        let rec_32gb = recommend_model_size(&hw_32gb);
+        assert_eq!(rec_32gb.status, ModelSizeRecommendationStatus::Recommended);
+        assert!(!rec_32gb.has_dedicated_gpu);
+        assert!(rec_32gb.integrated_gpu_shared_memory);
+        let max_32 = rec_32gb.recommended_max_bytes.expect("max 32gb");
+        assert!(max_32 > max_8);
+        let model_32 = make_model(
+            "ref_32",
+            max_32,
+            32,
+            4096,
+            32,
+            8,
+            DEFAULT_CONTEXT_CAP,
+            QuantizationType::Q4KM,
+            None,
+        );
+        assert_eq!(
+            plan_memory(&hw_32gb, &model_32, &ref_req).status,
+            FitStatus::Fits
+        );
+
+        // 3. 64 GiB workstation with 8 GiB dedicated GPU (VRAM + RAM offload).
+        let hw_64gb = workstation_64gb_rtx_8gb();
+        let rec_64gb = recommend_model_size(&hw_64gb);
+        assert_eq!(rec_64gb.status, ModelSizeRecommendationStatus::Recommended);
+        assert!(rec_64gb.has_dedicated_gpu);
+        let max_gpu = rec_64gb.recommended_max_bytes.expect("gpu max");
+        let max_split = rec_64gb.max_with_ram_offload_bytes.expect("split max");
+        assert!(max_split > max_gpu);
+        let model_gpu = make_model(
+            "ref_gpu",
+            max_gpu,
+            32,
+            4096,
+            32,
+            8,
+            DEFAULT_CONTEXT_CAP,
+            QuantizationType::Q4KM,
+            None,
+        );
+        assert_eq!(
+            plan_memory(&hw_64gb, &model_gpu, &ref_req).status,
+            FitStatus::Fits
+        );
+        let model_split = make_model(
+            "ref_split",
+            max_split,
+            32,
+            4096,
+            32,
+            8,
+            DEFAULT_CONTEXT_CAP,
+            QuantizationType::Q4KM,
+            None,
+        );
+        assert_ne!(
+            plan_memory(&hw_64gb, &model_split, &ref_req).status,
+            FitStatus::DoesNotFit
+        );
+
+        // 4. Unknown RAM or missing file size never invents a range or claims "Fits".
+        let mut hw_unknown = laptop_32gb_igpu(16);
+        hw_unknown.ram.available_bytes = Detected::unknown("unavailable");
+        let rec_unknown = recommend_model_size(&hw_unknown);
+        assert_eq!(rec_unknown.status, ModelSizeRecommendationStatus::Unknown);
+        assert!(rec_unknown.recommended_min_bytes.is_none());
+        assert!(rec_unknown.recommended_max_bytes.is_none());
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_unknown, Some(2 * GIB)),
+            SizeFitEstimate::Unknown
+        );
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_32gb, None),
+            SizeFitEstimate::Unknown
+        );
+        assert_eq!(
+            estimate_fit_by_file_size(&hw_32gb, Some(0)),
+            SizeFitEstimate::Unknown
+        );
+
+        // 5. Very low free RAM reports InsufficientMemory without inventing a positive range.
+        let mut hw_low = laptop_32gb_igpu(1);
+        hw_low.ram.total_bytes = Detected::known(4 * GIB);
+        let rec_low = recommend_model_size(&hw_low);
+        assert_eq!(
+            rec_low.status,
+            ModelSizeRecommendationStatus::InsufficientMemory
+        );
+        assert!(rec_low.recommended_max_bytes.is_none());
     }
 }

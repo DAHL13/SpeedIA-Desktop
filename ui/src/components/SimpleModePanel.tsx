@@ -11,12 +11,14 @@ import type {
   InstalledEngineEntry,
   LogEntry,
   ModelScanResult,
+  ModelSizeRecommendation,
   OllamaDiscoveryInfo,
   OptimizationGoal,
   PlanModelResponse,
   ProfileCatalogResponse,
   ReleaseCatalog,
   ResolvedProfile,
+  SizeFitEstimate,
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
@@ -38,6 +40,7 @@ import {
 } from "../utils/localize";
 import { formatTokensPerSec } from "../utils/tuner";
 import { ModelExplorerPanel } from "./ModelExplorerPanel";
+import { ModelSizeGuidance } from "./ModelSizeGuidance";
 import { TunerPanel } from "./TunerPanel";
 
 export interface SimpleModelExplorerProps {
@@ -97,6 +100,33 @@ interface SimpleModePanelProps {
   refreshingOllama?: boolean;
   onRefreshOllama?: () => Promise<void>;
   onBrowseOllamaBinary?: () => Promise<void>;
+  sizeRecommendation?: ModelSizeRecommendation | null;
+}
+
+function sizeFitBadgeClass(estimate: SizeFitEstimate): string {
+  switch (estimate) {
+    case "fits":
+      return "badge badge-ok";
+    case "fits_tight":
+      return "badge badge-warn";
+    case "does_not_fit":
+      return "badge badge-err";
+    case "unknown":
+      return "badge badge-neutral";
+  }
+}
+
+function sizeFitLabelKey(estimate: SizeFitEstimate): string {
+  switch (estimate) {
+    case "fits":
+      return "ollama.sizeEstimateFits";
+    case "fits_tight":
+      return "ollama.sizeEstimateTight";
+    case "does_not_fit":
+      return "ollama.sizeEstimateDoesNotFit";
+    case "unknown":
+      return "ollama.sizeEstimateUnknown";
+  }
 }
 
 function statusBadgeClass(status: EngineStatus): string {
@@ -166,6 +196,7 @@ export function SimpleModePanel({
   refreshingOllama = false,
   onRefreshOllama,
   onBrowseOllamaBinary,
+  sizeRecommendation = null,
 }: SimpleModePanelProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -187,6 +218,13 @@ export function SimpleModePanel({
 
   const isOllama = engineKind === "ollama";
   const ollamaReady = Boolean(ollamaInfo?.installed);
+  const selectedOllamaModelInfo = useMemo(
+    () =>
+      ollamaInfo?.models.find((m) => m.name === ollamaModel.trim()) ?? null,
+    [ollamaInfo, ollamaModel],
+  );
+  const selectedOllamaFitEstimate: SizeFitEstimate =
+    selectedOllamaModelInfo?.size_fit_estimate ?? "unknown";
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
   const runningEngineKind: EngineKind = snapshot?.engine_kind ?? "llama_cpp";
   const safeRunningEndpoint =
@@ -580,14 +618,19 @@ export function SimpleModePanel({
                 onChange={(e) => onOllamaModelChange?.(e.target.value)}
               >
                 <option value="">{t("ollama.modelNoneOption")}</option>
-                {(ollamaInfo?.models ?? []).map((model) => (
-                  <option key={model.name} value={model.name}>
-                    {sanitizeDisplayText(model.name)}
-                    {model.size_bytes
-                      ? ` (${formatBytes(model.size_bytes)})`
-                      : ""}
-                  </option>
-                ))}
+                {(ollamaInfo?.models ?? []).map((model) => {
+                  const est: SizeFitEstimate =
+                    model.size_fit_estimate ?? "unknown";
+                  return (
+                    <option key={model.name} value={model.name}>
+                      {sanitizeDisplayText(model.name)}
+                      {model.size_bytes
+                        ? ` (${formatBytes(model.size_bytes)})`
+                        : ""}
+                      {` — ${t(sizeFitLabelKey(est))}`}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -621,8 +664,29 @@ export function SimpleModePanel({
             />
           </div>
 
+          {ollamaModel.trim().length > 0 && (
+            <div className="stack-sm">
+              <div className="badge-row">
+                <span className="note-muted">
+                  {t("ollama.sizeEstimateLabel")}:
+                </span>
+                <span className={sizeFitBadgeClass(selectedOllamaFitEstimate)}>
+                  {t(sizeFitLabelKey(selectedOllamaFitEstimate))}
+                </span>
+              </div>
+              {selectedOllamaFitEstimate === "unknown" && (
+                <p className="note-muted">
+                  {t("ollama.sizeEstimateUnknownNote")}
+                </p>
+              )}
+            </div>
+          )}
+
           {(!ollamaInfo || ollamaInfo.models.length === 0) && (
-            <p className="note-muted">{t("ollama.noLocalModelsHint")}</p>
+            <div className="stack-sm">
+              <p className="note-muted">{t("ollama.noLocalModelsHint")}</p>
+              <ModelSizeGuidance recommendation={sizeRecommendation} />
+            </div>
           )}
         </section>
       ) : (
@@ -650,6 +714,7 @@ export function SimpleModePanel({
             selectedModelPath={modelPath}
             busyAction={busyAction}
             tunerRunning={tunerSnapshot?.state === "running"}
+            sizeRecommendation={sizeRecommendation}
             onAddFolder={modelExplorer.onAddFolder}
             onRemoveFolder={modelExplorer.onRemoveFolder}
             onRescan={modelExplorer.onRescan}
@@ -657,6 +722,10 @@ export function SimpleModePanel({
             onOptimizeModel={modelExplorer.onOptimizeModel}
             onLaunchModel={modelExplorer.onLaunchModel}
           />
+        )}
+
+        {!modelExplorer && modelPath.trim().length === 0 && (
+          <ModelSizeGuidance recommendation={sizeRecommendation} />
         )}
 
         <div className={modelExplorer ? "subsection" : ""}>
@@ -805,7 +874,7 @@ export function SimpleModePanel({
           </button>
         </div>
 
-        {profilesResponse?.partial_cache && (
+        {!isOllama && profilesResponse?.partial_cache && (
           <p className="warning-banner" role="status">
             {t("profiles.partialCacheNotice", {
               done: profilesResponse.partial_cache.steps_done,
@@ -814,7 +883,8 @@ export function SimpleModePanel({
           </p>
         )}
 
-        {profilesResponse?.model &&
+        {!isOllama &&
+          profilesResponse?.model &&
           !profilesResponse.partial_cache &&
           builtinProfiles.length > 0 &&
           builtinProfiles.every((entry) => entry.profile.bench_result === null) && (
@@ -855,64 +925,90 @@ export function SimpleModePanel({
               >
                 <div className="profile-card-top">
                   <strong>{getProfileTitle(entry)}</strong>
-                  <div className="badge-row">
-                    {entry.profile.bench_result && (
-                      <span
-                        className={
-                          entry.profile.bench_result.is_estimated
-                            ? "badge badge-neutral"
-                            : "badge badge-ok"
-                        }
-                      >
-                        {t("simple.profileSpeedBadge", {
-                          prefix: entry.profile.bench_result.is_estimated
-                            ? "~"
-                            : "",
-                          tg: formatTokensPerSec(
-                            entry.profile.bench_result.tg_tokens_per_sec,
-                          ),
-                          tag: entry.profile.bench_result.is_estimated
-                            ? t("tuner.estimatedTag")
-                            : t("tuner.measuredTag"),
-                        })}
-                      </span>
-                    )}
-                    {entry.plan && (
-                      <span className={fitBadgeClass(entry.plan.status)}>
-                        {t(`planner.verdict.${entry.plan.status}`)}
-                      </span>
-                    )}
-                  </div>
+                  {!isOllama && (
+                    <div className="badge-row">
+                      {entry.profile.bench_result && (
+                        <span
+                          className={
+                            entry.profile.bench_result.is_estimated
+                              ? "badge badge-neutral"
+                              : "badge badge-ok"
+                          }
+                        >
+                          {t("simple.profileSpeedBadge", {
+                            prefix: entry.profile.bench_result.is_estimated
+                              ? "~"
+                              : "",
+                            tg: formatTokensPerSec(
+                              entry.profile.bench_result.tg_tokens_per_sec,
+                            ),
+                            tag: entry.profile.bench_result.is_estimated
+                              ? t("tuner.estimatedTag")
+                              : t("tuner.measuredTag"),
+                          })}
+                        </span>
+                      )}
+                      {entry.plan && (
+                        <span className={fitBadgeClass(entry.plan.status)}>
+                          {t(`planner.verdict.${entry.plan.status}`)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <p className="profile-card-desc">{getProfileDesc(entry)}</p>
-                <div className="profile-card-metrics mono-text">
-                  <span>
-                    {t("simple.metricThreads", {
-                      value:
-                        entry.profile.config.threads ??
-                        t("engine.autoPlaceholder"),
-                    })}
-                  </span>
-                  <span>
-                    {t("simple.metricCtx", {
-                      value: entry.profile.config.ctx_size
-                        ? formatTokens(entry.profile.config.ctx_size)
-                        : t("engine.autoPlaceholder"),
-                    })}
-                  </span>
-                  <span>
-                    {t("simple.metricNgl", {
-                      value:
-                        entry.profile.config.gpu_layers ??
-                        t("engine.autoPlaceholder"),
-                    })}
-                  </span>
-                  <span>
-                    {t("simple.metricKv", {
-                      value: entry.profile.config.cache_type_k ?? "f16",
-                    })}
-                  </span>
-                </div>
+                {isOllama ? (
+                  <div className="profile-card-metrics mono-text">
+                    <span>
+                      {t("ollama.ollamaProfileCtx", {
+                        value: entry.profile.config.ctx_size
+                          ? formatTokens(entry.profile.config.ctx_size)
+                          : t("engine.autoPlaceholder"),
+                      })}
+                    </span>
+                    <span>
+                      {t("simple.metricKv", {
+                        value: entry.profile.config.cache_type_k ?? "f16",
+                      })}
+                    </span>
+                    <span>
+                      {t("ollama.ollamaProfileFa", {
+                        value:
+                          entry.profile.config.flash_attn ??
+                          t("engine.autoPlaceholder"),
+                      })}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="profile-card-metrics mono-text">
+                    <span>
+                      {t("simple.metricThreads", {
+                        value:
+                          entry.profile.config.threads ??
+                          t("engine.autoPlaceholder"),
+                      })}
+                    </span>
+                    <span>
+                      {t("simple.metricCtx", {
+                        value: entry.profile.config.ctx_size
+                          ? formatTokens(entry.profile.config.ctx_size)
+                          : t("engine.autoPlaceholder"),
+                      })}
+                    </span>
+                    <span>
+                      {t("simple.metricNgl", {
+                        value:
+                          entry.profile.config.gpu_layers ??
+                          t("engine.autoPlaceholder"),
+                      })}
+                    </span>
+                    <span>
+                      {t("simple.metricKv", {
+                        value: entry.profile.config.cache_type_k ?? "f16",
+                      })}
+                    </span>
+                  </div>
+                )}
               </button>
             );
           })}
@@ -942,7 +1038,7 @@ export function SimpleModePanel({
           </div>
         )}
 
-        {activeResolved && activeResolved.notes.length > 0 && (
+        {!isOllama && activeResolved && activeResolved.notes.length > 0 && (
           <ul className="warning-list heuristic-notes-list">
             {activeResolved.notes.map((note, idx) => (
               <li key={`${note.code}-${idx}`}>

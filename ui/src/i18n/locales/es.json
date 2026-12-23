@@ -278,7 +278,15 @@
     "modelsCountLabel": "Modelos locales: {{count}}",
     "copyApiUrl": "Copiar URL de la API",
     "chatHint": "Para chatear con este modelo en una terminal, ejecuta: {{command}}",
-    "runCommandModelFallback": "<modelo>"
+    "runCommandModelFallback": "<modelo>",
+    "sizeEstimateLabel": "Comprobación de memoria (estimación por tamaño)",
+    "sizeEstimateFits": "Estimación por tamaño: Cabe",
+    "sizeEstimateTight": "Estimación por tamaño: Justo",
+    "sizeEstimateDoesNotFit": "Estimación por tamaño: Puede no caber",
+    "sizeEstimateUnknown": "No se puede saber",
+    "sizeEstimateUnknownNote": "El tamaño del archivo del modelo o la memoria disponible no están disponibles, así que SpeedIA no puede confirmar si cabe.",
+    "ollamaProfileCtx": "Contexto: {{value}}",
+    "ollamaProfileFa": "FA: {{value}}"
   },
   "recovery": {
     "title": "Ajustes del sistema restaurados tras un cierre inesperado",
@@ -788,5 +796,16 @@
     "rateLimitedMessage": "Demasiados intentos fallidos de autenticación. Espera 60 segundos y abre la URL de acceso actual desde la ventana de escritorio de SpeedIA.",
     "sessionExpiredTitle": "Sesión del panel web expirada",
     "sessionExpiredMessage": "Tu sesión ya no es válida (el token pudo haberse rotado o SpeedIA se reinició). Copia la URL de acceso actual desde la ventana de escritorio de SpeedIA."
+  },
+  "guidance": {
+    "heading": "Tamaño de modelo recomendado para este equipo",
+    "ramRange": "Según tu RAM libre actual (reservando espacio para el sistema, caché de contexto y búferes), un tamaño de archivo cómodo ronda entre {{min}} y {{max}}.",
+    "dedicatedGpuRange": "Según la VRAM libre de tu GPU dedicada (reservando espacio para contexto y búferes), un tamaño de archivo de entre {{min}} y {{max}} cabe con holgura en la GPU.",
+    "dedicatedGpuOffloadNote": "Modelos más grandes, hasta unos {{maxOffload}}, también pueden caber repartiéndose entre VRAM y RAM (no se estima la velocidad para GPUs dedicadas).",
+    "integratedGpuNote": "Tu GPU integrada comparte la RAM del sistema, así que la memoria RAM disponible determina lo que cabe.",
+    "insufficientMemory": "La memoria libre actual es demasiado baja para recomendar un tamaño de archivo seguro. Cierra aplicaciones pesadas en segundo plano y vuelve a comprobar.",
+    "memoryUnknown": "No se pudo determinar la memoria disponible, así que SpeedIA no inventará un rango de tamaño.",
+    "quantizationExplanation": "¿Qué es la cuantización? Es reducir la precisión de los pesos de un modelo para que ocupe menos memoria (por ejemplo, Q4 ocupa bastante menos RAM que Q8 o F16, a cambio de una ligera pérdida de precisión).",
+    "disclaimer": "Esta orientación es solo aproximada: la memoria disponible cambia según los programas que tengas abiertos y un contexto más grande consume más memoria."
   }
 }

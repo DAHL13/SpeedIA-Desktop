@@ -922,6 +922,20 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
           ollamaInfo={missingOllama}
           onRefreshOllama={onRefreshOllama}
           onBrowseOllamaBinary={onBrowseOllamaBinary}
+          sizeRecommendation={{
+            status: "unknown",
+            reason: "memory_unknown",
+            recommended_min_bytes: null,
+            recommended_max_bytes: null,
+            tight_max_bytes: null,
+            max_with_ram_offload_bytes: null,
+            ram_budget_bytes: null,
+            vram_budget_bytes: null,
+            reference_kv_bytes: 536_870_912,
+            reference_context_tokens: 4096,
+            has_dedicated_gpu: false,
+            integrated_gpu_shared_memory: true,
+          }}
         />
       </I18nextProvider>,
     );
@@ -937,12 +951,14 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     fireEvent.click(screen.getByRole("button", { name: /Actualizar Ollama/i }));
     expect(onRefreshOllama).toHaveBeenCalledTimes(1);
     await expectNoAxeViolations(view2.container);
-    // Step 3 with Ollama & 0 models shows Ollama empty-model hint (not GGUF folder button)
+    // Step 3 with Ollama & 0 models shows Ollama empty-model hint + unknown-memory guidance (not GGUF folder button)
     fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
     expect(
       screen.queryByRole("button", { name: /Añadir carpeta/i }),
     ).not.toBeInTheDocument();
     expect(screen.getByText(/ollama pull/i)).toBeInTheDocument();
+    expect(screen.getByText(/no inventará un rango/i)).toBeInTheDocument();
+    await expectNoAxeViolations(view2.container);
     view2.unmount();
 
     // 3. Ollama installed with local models (English parity check)

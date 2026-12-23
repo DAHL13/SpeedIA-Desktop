@@ -278,7 +278,15 @@
     "modelsCountLabel": "Local models: {{count}}",
     "copyApiUrl": "Copy API URL",
     "chatHint": "To chat with this model in a terminal, run: {{command}}",
-    "runCommandModelFallback": "<model>"
+    "runCommandModelFallback": "<model>",
+    "sizeEstimateLabel": "Memory check (estimate by file size)",
+    "sizeEstimateFits": "Size estimate: Fits",
+    "sizeEstimateTight": "Size estimate: Tight",
+    "sizeEstimateDoesNotFit": "Size estimate: May not fit",
+    "sizeEstimateUnknown": "Cannot determine",
+    "sizeEstimateUnknownNote": "Model file size or available memory is unavailable, so SpeedIA cannot confirm whether this model fits.",
+    "ollamaProfileCtx": "Context: {{value}}",
+    "ollamaProfileFa": "FA: {{value}}"
   },
   "recovery": {
     "title": "Recovered system settings after unexpected shutdown",
@@ -788,5 +796,16 @@
     "rateLimitedMessage": "Too many failed authentication attempts. Wait 60 seconds and open the current access URL from the SpeedIA desktop application.",
     "sessionExpiredTitle": "Web panel session expired",
     "sessionExpiredMessage": "Your session is no longer valid (the token may have been rotated or SpeedIA restarted). Copy the current access URL from the SpeedIA desktop window."
+  },
+  "guidance": {
+    "heading": "Recommended model size for this PC",
+    "ramRange": "Based on your current free RAM (leaving room for the OS, context cache, and buffers), a comfortable model file size is roughly {{min}} to {{max}}.",
+    "dedicatedGpuRange": "Based on your dedicated GPU VRAM (leaving room for context cache and buffers), a model file size of roughly {{min}} to {{max}} fits comfortably on GPU memory.",
+    "dedicatedGpuOffloadNote": "Larger models up to about {{maxOffload}} can still fit by splitting across GPU memory and system RAM (speed depends on your hardware and is not estimated).",
+    "integratedGpuNote": "Your integrated GPU shares system RAM, so total memory headroom governs what fits.",
+    "insufficientMemory": "Available memory is currently too low to recommend a safe model file size. Try closing heavy background apps and refresh.",
+    "memoryUnknown": "Available memory could not be determined, so SpeedIA will not guess a recommended size range.",
+    "quantizationExplanation": "What is quantization? It reduces the precision of a model's weights so the file uses less memory (for example, Q4 uses far less RAM than Q8 or F16, with a modest trade-off in precision).",
+    "disclaimer": "This range is indicative only: available memory changes depending on the programs you have open, and larger context windows need more memory."
   }
 }

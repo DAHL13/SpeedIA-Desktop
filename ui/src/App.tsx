@@ -36,6 +36,7 @@ import type {
   KvCacheType,
   LogEntry,
   ModelScanResult,
+  ModelSizeRecommendation,
   OllamaDiscoveryInfo,
   OptimizationGoal,
   ParamCatalog,
@@ -142,6 +143,8 @@ function App() {
   const [mode, setMode] = useState<AppMode>("simple");
   const [backend, setBackend] = useState<BackendState>({ kind: "loading" });
   const [hardware, setHardware] = useState<HardwareState>({ kind: "loading" });
+  const [sizeRecommendation, setSizeRecommendation] =
+    useState<ModelSizeRecommendation | null>(null);
   const [modelPath, setModelPath] = useState("");
   const [ctxOption, setCtxOption] = useState<string>("auto");
   const [kvType, setKvType] = useState<KvCacheType>("f16");
@@ -272,6 +275,12 @@ function App() {
     try {
       const data = await desktop.detectHardware();
       setHardware({ kind: "ready", data });
+      try {
+        const rec = await desktop.getModelSizeRecommendation();
+        setSizeRecommendation(rec);
+      } catch {
+        setSizeRecommendation(null);
+      }
     } catch (err) {
       setHardware({
         kind: "error",
@@ -1690,6 +1699,7 @@ function App() {
           modelScan={modelScan}
           modelsScanning={modelsScanning}
           onAddModelFolder={handleAddModelFolder}
+          sizeRecommendation={sizeRecommendation}
           errorMsg={engineError ?? modelsError}
           onComplete={handleCompleteWizard}
           onSkip={handleCompleteWizard}
@@ -1761,6 +1771,7 @@ function App() {
             refreshingOllama={refreshingOllama}
             onRefreshOllama={handleRefreshOllama}
             onBrowseOllamaBinary={handleBrowseOllamaBinary}
+            sizeRecommendation={sizeRecommendation}
           />
 
           <TelemetryPanel
@@ -1789,6 +1800,7 @@ function App() {
             selectedModelPath={modelPath}
             busyAction={busyAction}
             tunerRunning={tunerSnapshot?.state === "running"}
+            sizeRecommendation={sizeRecommendation}
             onAddFolder={handleAddModelFolder}
             onRemoveFolder={handleRemoveModelFolder}
             onRescan={async () => {

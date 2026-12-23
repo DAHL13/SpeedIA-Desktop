@@ -21,7 +21,10 @@ use speedia_core::models::{
     ModelScanOptions, ModelScanResult, is_symlink_or_junction, scan_model_folders,
     validate_local_scan_path,
 };
-use speedia_core::planner::{KvCacheType, MemoryPlan, PlanRequest, plan_memory};
+use speedia_core::planner::{
+    KvCacheType, MemoryPlan, ModelSizeRecommendation, PlanRequest, estimate_fit_by_file_size,
+    plan_memory, recommend_model_size,
+};
 use speedia_core::profile::{
     BUILTIN_PROFILE_LIGHTWEIGHT_ID, MAX_PROFILE_STORE_BYTES, PROFILE_SCHEMA_V1, Profile,
     ProfileStore, ResolvedProfile, builtin_goal_for_id, builtin_id_for_goal, is_valid_profile_id,
@@ -1217,13 +1220,21 @@ pub fn build_ollama_discovery_info(
     }
 }
 
+fn populate_ollama_size_estimates(info: &mut OllamaDiscoveryInfo, hardware: &HardwareFingerprint) {
+    for model in &mut info.models {
+        model.size_fit_estimate = estimate_fit_by_file_size(hardware, model.size_bytes);
+    }
+}
+
 fn build_engine_list_response(
     state: &AppEngineState,
     settings: EngineSettings,
     probe_live_ollama: bool,
 ) -> EngineListResponse {
     let engines = discover_engines(&state.paths, &settings);
-    let ollama = build_ollama_discovery_info(&settings, probe_live_ollama);
+    let mut ollama = build_ollama_discovery_info(&settings, probe_live_ollama);
+    let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
+    populate_ollama_size_estimates(&mut ollama, &hw);
     EngineListResponse {
         engines,
         settings,
@@ -1456,6 +1467,20 @@ async fn detect_hardware() -> Result<HardwareFingerprint, String> {
 }
 
 #[tauri::command]
+async fn get_model_size_recommendation(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<ModelSizeRecommendation, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let hw =
+            collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
+        Ok(recommend_model_size(&hw))
+    })
+    .await
+    .map_err(|err| format!("Model size recommendation task failed: {err}"))?
+}
+
+#[tauri::command]
 async fn plan_model(
     model_path: String,
     target_ctx: Option<u32>,
@@ -1506,7 +1531,11 @@ async fn get_ollama_status(
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let settings = temp_state.load_settings_checked();
-        Ok(build_ollama_discovery_info(&settings, true))
+        let mut info = build_ollama_discovery_info(&settings, true);
+        let hw =
+            collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
+        populate_ollama_size_estimates(&mut info, &hw);
+        Ok(info)
     })
     .await
     .map_err(|err| format!("Ollama status check failed: {err}"))?
@@ -3693,6 +3722,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             detect_hardware,
+            get_model_size_recommendation,
             plan_model,
             pick_model_file,
             list_engines,

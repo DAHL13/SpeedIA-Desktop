@@ -7,6 +7,7 @@ import type {
   ModelEntry,
   ModelPerformance,
   ModelScanResult,
+  ModelSizeRecommendation,
 } from "../types/speedia";
 import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
 import {
@@ -18,6 +19,7 @@ import {
   type ModelSortKey,
   type SortDirection,
 } from "../utils/models";
+import { ModelSizeGuidance } from "./ModelSizeGuidance";
 
 interface ModelExplorerPanelProps {
   embedded?: boolean;
@@ -27,6 +29,7 @@ interface ModelExplorerPanelProps {
   selectedModelPath: string;
   busyAction: boolean;
   tunerRunning: boolean;
+  sizeRecommendation?: ModelSizeRecommendation | null;
   onAddFolder: () => Promise<void>;
   onRemoveFolder: (folder: string) => Promise<void>;
   onRescan: () => Promise<void>;
@@ -68,6 +71,7 @@ export function ModelExplorerPanel({
   selectedModelPath,
   busyAction,
   tunerRunning,
+  sizeRecommendation = null,
   onAddFolder,
   onRemoveFolder,
   onRescan,
@@ -405,6 +409,10 @@ export function ModelExplorerPanel({
       {/* Results list */}
       {folders.length > 0 && allModels.length === 0 && !scanning && (
         <p className="note-muted">{t("models.noModelsFound")}</p>
+      )}
+
+      {!scanning && allModels.length === 0 && (
+        <ModelSizeGuidance recommendation={sizeRecommendation} />
       )}
 
       {allModels.length > 0 && visibleModels.length === 0 && (

@@ -7,12 +7,14 @@ import type {
   HardwareFingerprint,
   InstalledEngineEntry,
   ModelScanResult,
+  ModelSizeRecommendation,
   OllamaDiscoveryInfo,
   ReleaseCatalog,
 } from "../types/speedia";
 import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
 import { formatUserError } from "../utils/localize";
+import { ModelSizeGuidance } from "./ModelSizeGuidance";
 
 const OLLAMA_DOWNLOAD_URL_TEXT = "https://ollama.com/download";
 
@@ -32,6 +34,7 @@ interface FirstRunWizardProps {
   modelScan: ModelScanResult | null;
   modelsScanning: boolean;
   onAddModelFolder: () => Promise<void>;
+  sizeRecommendation?: ModelSizeRecommendation | null;
   errorMsg?: string | null;
   onComplete: () => Promise<void>;
   onSkip: () => Promise<void>;
@@ -58,6 +61,7 @@ export function FirstRunWizard({
   modelScan,
   modelsScanning,
   onAddModelFolder,
+  sizeRecommendation = null,
   errorMsg = null,
   onComplete,
   onSkip,
@@ -643,7 +647,12 @@ export function FirstRunWizard({
                 )}
 
                 {ollamaModels.length === 0 ? (
-                  <p className="note-muted">{t("wizard.step3OllamaNoModels")}</p>
+                  <div className="stack-sm">
+                    <p className="note-muted">
+                      {t("wizard.step3OllamaNoModels")}
+                    </p>
+                    <ModelSizeGuidance recommendation={sizeRecommendation} />
+                  </div>
                 ) : (
                   <div className="stack-sm">
                     <p className="note-muted">
@@ -686,7 +695,12 @@ export function FirstRunWizard({
                 </div>
 
                 {folders.length === 0 ? (
-                  <p className="note-muted">{t("wizard.step3NoFoldersHint")}</p>
+                  <div className="stack-sm">
+                    <p className="note-muted">
+                      {t("wizard.step3NoFoldersHint")}
+                    </p>
+                    <ModelSizeGuidance recommendation={sizeRecommendation} />
+                  </div>
                 ) : (
                   <div className="stack-sm">
                     <p className="note-muted">
@@ -707,6 +721,9 @@ export function FirstRunWizard({
                         </li>
                       ))}
                     </ul>
+                    {discoveredCount === 0 && (
+                      <ModelSizeGuidance recommendation={sizeRecommendation} />
+                    )}
                   </div>
                 )}
               </>

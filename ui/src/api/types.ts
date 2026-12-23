@@ -18,6 +18,7 @@ import type {
   ModelArchitectureKind,
   ModelPerformance,
   ModelScanResult,
+  ModelSizeRecommendation,
   MultipartStatus,
   OllamaDiscoveryInfo,
   OptimizationGoal,
@@ -156,6 +157,7 @@ export interface WebPanelTransport {
 export interface DesktopTransport {
   getAppInfo(): Promise<AppInfo>;
   detectHardware(): Promise<HardwareFingerprint>;
+  getModelSizeRecommendation(): Promise<ModelSizeRecommendation>;
   planModel(
     modelPath: string,
     targetCtx: number | null,

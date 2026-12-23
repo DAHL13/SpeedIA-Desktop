@@ -1776,4 +1776,185 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(screen.getByRole("button", { name: "Lanzar" })).toBeDisabled();
     first.unmount();
   });
+
+  it("UX-04: Ollama profile cards hide -t/-ngl, label size estimates honestly, and empty states show deterministic guidance", async () => {
+    await i18n.changeLanguage("es");
+    const guidanceDedicated = {
+      status: "recommended" as const,
+      reason: null,
+      recommended_min_bytes: 1_500_000_000,
+      recommended_max_bytes: 4_500_000_000,
+      tight_max_bytes: 6_000_000_000,
+      max_with_ram_offload_bytes: 36_000_000_000,
+      ram_budget_bytes: 43_000_000_000,
+      vram_budget_bytes: 7_200_000_000,
+      reference_kv_bytes: 536_870_912,
+      reference_context_tokens: 4096,
+      has_dedicated_gpu: true,
+      integrated_gpu_shared_memory: false,
+    };
+
+    const ollamaInfo = {
+      installed: true,
+      binary_path: "C:\\Ollama\\ollama.exe",
+      version: "0.33.2",
+      port: 11434,
+      selected_model: "model-a:tag",
+      server_running: false,
+      models: [
+        {
+          name: "model-a:tag",
+          size_bytes: 2_000_000_000,
+          family: null,
+          parameter_size: null,
+          quantization_level: null,
+          source: "local_manifest" as const,
+          size_fit_estimate: "fits" as const,
+        },
+        {
+          name: "model-unknown:tag",
+          size_bytes: null,
+          family: null,
+          parameter_size: null,
+          quantization_level: null,
+          source: "local_manifest" as const,
+          size_fit_estimate: "unknown" as const,
+        },
+      ],
+    };
+
+    const view1 = render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          modelPath=""
+          onModelPathChange={vi.fn()}
+          onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+          onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+          plannerLoading={false}
+          plannerError={null}
+          plannerResult={null}
+          selectedEngine={null}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          preview={null}
+          snapshot={null}
+          logs={[]}
+          busyAction={false}
+          errorMsg={null}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          onSwitchToAdvanced={vi.fn()}
+          tunerSnapshot={null}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+          ollamaInfo={ollamaInfo}
+          ollamaModel="model-a:tag"
+          sizeRecommendation={guidanceDedicated}
+        />
+      </I18nextProvider>,
+    );
+
+    // Ollama cards show Context/KV/FA only — never -t or -ngl.
+    expect(screen.queryByText(/-t 8/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/-ngl 32/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/Contexto:/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/FA:/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Estimación por tamaño: Cabe/i).length).toBeGreaterThan(0);
+    view1.unmount();
+
+    // Unknown size model must say "No se puede saber" and NEVER "Cabe".
+    const view2 = render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          modelPath=""
+          onModelPathChange={vi.fn()}
+          onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+          onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+          plannerLoading={false}
+          plannerError={null}
+          plannerResult={null}
+          selectedEngine={null}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          preview={null}
+          snapshot={null}
+          logs={[]}
+          busyAction={false}
+          errorMsg={null}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          onSwitchToAdvanced={vi.fn()}
+          tunerSnapshot={null}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+          ollamaInfo={{ ...ollamaInfo, models: [ollamaInfo.models[1]] }}
+          ollamaModel="model-unknown:tag"
+          sizeRecommendation={guidanceDedicated}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getAllByText(/No se puede saber/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Estimación por tamaño: Cabe/i)).not.toBeInTheDocument();
+    view2.unmount();
+
+    // Empty ModelExplorerPanel renders D37 guidance with range, quantization note, disclaimer, no links, no tok/s.
+    const view3 = render(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={{
+            folders: [],
+            models: [],
+            folder_errors: [],
+            warnings: [],
+            scanned_at_unix_ms: 1,
+            scanned_files: 0,
+            timed_out: false,
+            truncated_file_limit: false,
+            cancelled: false,
+          }}
+          scanning={false}
+          errorMsg={null}
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          sizeRecommendation={guidanceDedicated}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    const region = screen.getByRole("region", {
+      name: /Tamaño de modelo recomendado/i,
+    });
+    expect(region.textContent).toMatch(/cuantización/i);
+    expect(region.textContent).toMatch(/programas que tengas abiertos/i);
+    expect(region.textContent).toMatch(/no se estima la velocidad/i);
+    expect(region.textContent).not.toMatch(/tok\/s/i);
+    expect(region.querySelector("a")).toBeNull();
+    view3.unmount();
+  });
 });
