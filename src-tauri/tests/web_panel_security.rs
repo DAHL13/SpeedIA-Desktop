@@ -1056,8 +1056,10 @@ fn web_panel_rejects_start_when_ollama_preferred_or_running() {
     assert_eq!(state.manager.snapshot().status, EngineStatus::Stopped);
 
     // Case B: Ollama IS running, even if preference was switched to llama.cpp -> must reject 409 without stopping Ollama.
-    let mut ollama_cfg = speedia_core::engine_config::EngineConfig::default();
-    ollama_cfg.port = ollama_port;
+    let ollama_cfg = speedia_core::engine_config::EngineConfig {
+        port: ollama_port,
+        ..speedia_core::engine_config::EngineConfig::default()
+    };
     let mut opts = LifecycleOptions::default();
     opts.system_tuning.dry_run = true;
     state
