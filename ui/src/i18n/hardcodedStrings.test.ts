@@ -398,7 +398,11 @@ describe("hardcoded visible UI strings & core warning code i18n coverage", () =>
       {
         enObj: en.engine.omittedReasons,
         esObj: es.engine.omittedReasons,
-        codes: ["unsupported_by_build", "boolean_flash_attn_only"],
+        codes: [
+          "unsupported_by_build",
+          "boolean_flash_attn_only",
+          "not_supported_by_ollama",
+        ],
       },
       {
         enObj: en.hardware.gpuNoteCodes,

@@ -278,7 +278,7 @@ pub fn build_ollama_env(
                     k.llama_flag_value(),
                     v.llama_flag_value(),
                 ),
-                reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+                reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
             });
             Some(chosen)
         }
@@ -313,7 +313,7 @@ pub fn build_ollama_env(
             param: "ubatch_size".to_owned(),
             flag: "-ub".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if config.no_mmap {
@@ -321,7 +321,7 @@ pub fn build_ollama_env(
             param: "no_mmap".to_owned(),
             flag: "--no-mmap".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if config.mlock {
@@ -329,7 +329,7 @@ pub fn build_ollama_env(
             param: "mlock".to_owned(),
             flag: "--mlock".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if config.no_op_offload {
@@ -337,7 +337,7 @@ pub fn build_ollama_env(
             param: "no_op_offload".to_owned(),
             flag: "--no-op-offload".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if config.cpu_moe {
@@ -345,7 +345,7 @@ pub fn build_ollama_env(
             param: "cpu_moe".to_owned(),
             flag: "--cpu-moe".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if config.n_cpu_moe.is_some() {
@@ -353,7 +353,7 @@ pub fn build_ollama_env(
             param: "n_cpu_moe".to_owned(),
             flag: "--n-cpu-moe".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
     if !config.override_tensors.is_empty() {
@@ -361,7 +361,7 @@ pub fn build_ollama_env(
             param: "override_tensors".to_owned(),
             flag: "-ot".to_owned(),
             reason: "Not exposed as an Ollama environment variable.".to_owned(),
-            reason_code: OmittedFlagReasonCode::UnsupportedByBuild,
+            reason_code: OmittedFlagReasonCode::NotSupportedByOllama,
         });
     }
 
@@ -1129,6 +1129,10 @@ mod tests {
         assert!(built.omitted_flags.iter().any(|w| w.param == "mlock"));
         assert!(built.omitted_flags.iter().any(|w| w.param == "cpu_moe"));
         assert!(built.omitted_flags.iter().any(|w| w.param == "ubatch_size"));
+        assert!(built.omitted_flags.iter().all(|w| {
+            w.reason_code == OmittedFlagReasonCode::NotSupportedByOllama
+                && !w.reason.to_ascii_lowercase().contains("llama.cpp")
+        }));
         assert!(built.command_line.contains("OLLAMA_HOST=127.0.0.1:11434"));
         assert!(built.command_line.ends_with("ollama serve"));
 
@@ -1141,12 +1145,10 @@ mod tests {
                 .env_vars
                 .contains(&("OLLAMA_KV_CACHE_TYPE".to_owned(), "f16".to_owned()))
         );
-        assert!(
-            mixed
-                .omitted_flags
-                .iter()
-                .any(|w| w.flag == "OLLAMA_KV_CACHE_TYPE")
-        );
+        assert!(mixed.omitted_flags.iter().any(|w| {
+            w.flag == "OLLAMA_KV_CACHE_TYPE"
+                && w.reason_code == OmittedFlagReasonCode::NotSupportedByOllama
+        }));
 
         // Non-loopback hosts and port 0 must be rejected strictly (Decision D3).
         for bad_host in ["0.0.0.0", "localhost", "::1", "192.168.1.10"] {

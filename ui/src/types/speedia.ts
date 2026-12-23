@@ -483,7 +483,8 @@ export interface EngineConfig {
 
 export type OmittedFlagReasonCode =
   | "unsupported_by_build"
-  | "boolean_flash_attn_only";
+  | "boolean_flash_attn_only"
+  | "not_supported_by_ollama";
 
 export interface OmittedFlagWarning {
   param: string;

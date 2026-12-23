@@ -230,7 +230,8 @@
     "omittedFlag": "Omitted {{flag}} ({{param}}): {{reason}}",
     "omittedReasons": {
       "unsupported_by_build": "flag is not supported by the installed llama.cpp build",
-      "boolean_flash_attn_only": "this build only supports boolean -fa without 'auto'"
+      "boolean_flash_attn_only": "this build only supports boolean -fa without 'auto'",
+      "not_supported_by_ollama": "Ollama does not support this parameter directly"
     },
     "notes": {
       "retryingWithoutMlock": "Retrying without --mlock",

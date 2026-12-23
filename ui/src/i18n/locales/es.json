@@ -230,7 +230,8 @@
     "omittedFlag": "Omitido {{flag}} ({{param}}): {{reason}}",
     "omittedReasons": {
       "unsupported_by_build": "el binario llama.cpp instalado no soporta este flag",
-      "boolean_flash_attn_only": "esta compilación solo admite -fa booleano sin 'auto'"
+      "boolean_flash_attn_only": "esta compilación solo admite -fa booleano sin 'auto'",
+      "not_supported_by_ollama": "Ollama no admite este parámetro directamente"
     },
     "notes": {
       "retryingWithoutMlock": "Reintentando sin --mlock",

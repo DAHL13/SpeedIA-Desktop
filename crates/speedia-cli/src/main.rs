@@ -1946,7 +1946,7 @@ fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> ExitCode {
     println!("Command: {}", format_command_line(&built.args));
     for omitted in &built.omitted_flags {
         eprintln!(
-            "Warning: omitted unsupported flag '{}' ({}): {}",
+            "Note: parameter '{}' ({}) not applied with Ollama: {}",
             omitted.flag, omitted.param, omitted.reason
         );
     }

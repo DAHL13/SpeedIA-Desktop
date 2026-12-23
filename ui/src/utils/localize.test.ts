@@ -65,6 +65,34 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
     expect(
       formatQuantization({ unknown: { file_type: 99 } }, t("common.unknown").toUpperCase()),
     ).toBe("DESCONOCIDO (99)");
+
+    const ollamaEs = formatOmittedFlagReason(
+      {
+        param: "mlock",
+        flag: "--mlock",
+        reason: "Not exposed as an Ollama environment variable.",
+        reason_code: "not_supported_by_ollama",
+      },
+      t,
+    );
+    expect(ollamaEs).toBe("Ollama no admite este parámetro directamente");
+    expect(ollamaEs.toLowerCase()).not.toContain("llama.cpp");
+    expect(ollamaEs.toLowerCase()).not.toContain("instalad");
+
+    await i18n.changeLanguage("en");
+    const ollamaEn = formatOmittedFlagReason(
+      {
+        param: "mlock",
+        flag: "--mlock",
+        reason: "Not exposed as an Ollama environment variable.",
+        reason_code: "not_supported_by_ollama",
+      },
+      i18n.t.bind(i18n),
+    );
+    expect(ollamaEn).toBe("Ollama does not support this parameter directly");
+    expect(ollamaEn.toLowerCase()).not.toContain("llama.cpp");
+    expect(ollamaEn.toLowerCase()).not.toContain("installed");
+    await i18n.changeLanguage("es");
   });
 
   it("localizes tuner candidate labels, alternatives, and warnings in Spanish", async () => {

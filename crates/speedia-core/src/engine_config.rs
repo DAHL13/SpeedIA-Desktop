@@ -198,6 +198,7 @@ pub enum OmittedFlagReasonCode {
     #[default]
     UnsupportedByBuild,
     BooleanFlashAttnOnly,
+    NotSupportedByOllama,
 }
 
 /// Warning emitted when a configured parameter has no matching flag in the target binary.
