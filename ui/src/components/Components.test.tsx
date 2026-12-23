@@ -24,6 +24,8 @@ import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
 import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
+import { WebPanelView } from "./WebPanelView";
+import type { WebPanelTransport, WebStatusResponse } from "../api/types";
 
 afterEach(() => {
   cleanup();
@@ -1451,5 +1453,217 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(launchBtn).toBeEnabled();
     fireEvent.click(launchBtn);
     expect(onLaunch).toHaveBeenCalledTimes(1);
+  });
+
+  it("UX-01: hides Chat UI link when Ollama is running, shows Copy API URL and ollama run hint, and uses running engine over preference", async () => {
+    await i18n.changeLanguage("es");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const baseSnapshot: EngineRuntimeSnapshot = {
+      engine_kind: "ollama",
+      status: {
+        state: "running",
+        pid: 4242,
+        endpoint: "http://127.0.0.1:11435",
+      },
+      binary_path: "C:\\Ollama\\ollama.exe",
+      active_model: "qwen2.5:3b",
+      endpoint: "http://127.0.0.1:11435",
+      pid: 4242,
+      command_args: ["ollama.exe", "serve"],
+      command_line: "OLLAMA_HOST=127.0.0.1:11435 ollama.exe serve",
+      omitted_flags: [],
+      restart_attempts: 0,
+      max_restart_attempts: 0,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      log_file_path: "C:\\logs\\engine.log",
+    };
+
+    const renderSimple = (
+      prefKind: "llama_cpp" | "ollama",
+      snap: EngineRuntimeSnapshot,
+    ) =>
+      render(
+        <I18nextProvider i18n={i18n}>
+          <SimpleModePanel
+            modelPath=""
+            onModelPathChange={vi.fn()}
+            onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+            onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+            plannerLoading={false}
+            plannerError={null}
+            plannerResult={null}
+            selectedEngine={null}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            profilesResponse={SAMPLE_PROFILES}
+            activeProfileId="builtin:fast"
+            onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+            preview={null}
+            snapshot={snap}
+            logs={[]}
+            busyAction={false}
+            errorMsg={null}
+            onLaunch={vi.fn().mockResolvedValue(undefined)}
+            onStop={vi.fn().mockResolvedValue(undefined)}
+            onRestart={vi.fn().mockResolvedValue(undefined)}
+            onClearLogs={vi.fn().mockResolvedValue(undefined)}
+            onSwitchToAdvanced={vi.fn()}
+            tunerSnapshot={null}
+            onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+            onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+            onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+            onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+            engineKind={prefKind}
+          />
+        </I18nextProvider>,
+      );
+
+    // 1. Ollama running on custom port (11435) even with llama_cpp preference -> no Chat UI link, Copy API URL + OLLAMA_HOST hint
+    const first = renderSimple("llama_cpp", baseSnapshot);
+    expect(
+      screen.queryByRole("link", { name: /Abrir interfaz de chat/i }),
+    ).not.toBeInTheDocument();
+    const copyApiBtn = screen.getByRole("button", {
+      name: /Copiar URL de la API/i,
+    });
+    fireEvent.click(copyApiBtn);
+    expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:11435");
+    expect(
+      screen.getByText(/OLLAMA_HOST=127\.0\.0\.1:11435 ollama run qwen2\.5:3b/),
+    ).toBeInTheDocument();
+    first.unmount();
+
+    // 2. Preference is Ollama, but llama.cpp is actually running -> Chat UI link MUST appear
+    const llamaRunning: EngineRuntimeSnapshot = {
+      ...baseSnapshot,
+      engine_kind: "llama_cpp",
+      active_model: "C:\\models\\demo.gguf",
+      endpoint: "http://127.0.0.1:8080",
+      status: {
+        state: "running",
+        pid: 1234,
+        endpoint: "http://127.0.0.1:8080",
+      },
+    };
+    const second = renderSimple("ollama", llamaRunning);
+    expect(
+      screen.getByRole("link", { name: /Abrir interfaz de chat/i }),
+    ).toHaveAttribute("href", "http://127.0.0.1:8080");
+    second.unmount();
+
+    // 3. Invalid non-loopback endpoint -> neither chat link nor copy button
+    const badEndpoint: EngineRuntimeSnapshot = {
+      ...baseSnapshot,
+      status: {
+        state: "running",
+        pid: 4242,
+        endpoint: "http://0.0.0.0:11434",
+      },
+      endpoint: "http://0.0.0.0:11434",
+    };
+    const third = renderSimple("ollama", badEndpoint);
+    expect(
+      screen.queryByRole("link", { name: /Abrir interfaz de chat/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Copiar URL/i }),
+    ).not.toBeInTheDocument();
+    third.unmount();
+
+    // 4. WebPanelView with Ollama running on default port 11434 -> no chat link, Copy API URL, plain `ollama run` without OLLAMA_HOST
+    const webStatusOllama: WebStatusResponse = {
+      engine_kind: "ollama",
+      status: {
+        state: "running",
+        pid: 7777,
+        endpoint: "http://127.0.0.1:11434",
+      },
+      endpoint: "http://127.0.0.1:11434",
+      pid: 7777,
+      active_model_name: "qwen2.5:3b",
+      active_model_id: null,
+      active_profile_id: "p_0123456789abcdef01234567",
+      restart_attempts: 0,
+      max_restart_attempts: 0,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      last_note_code: null,
+      safety_warnings: [],
+      metrics_enabled: false,
+      tuner_running: false,
+    };
+    const makeTransport = (st: WebStatusResponse): WebPanelTransport => ({
+      getSession: vi.fn().mockResolvedValue({
+        mode: "web",
+        csrf_token: "a".repeat(64),
+        app_info: {
+          name: "SpeedIA",
+          version: "0.2.0",
+          platform: "windows",
+          platform_supported: true,
+        },
+        active_profile_id: "p_0123456789abcdef01234567",
+      }),
+      getStatus: vi.fn().mockResolvedValue(st),
+      getTelemetry: vi.fn().mockResolvedValue({
+        panel_visible: true,
+        web_clients: 1,
+        engine_active: true,
+        metrics_available: false,
+        metrics_error: null,
+        latest: null,
+        history: [],
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        models: [],
+        scanned_at_unix_ms: 1,
+      }),
+      getProfiles: vi.fn().mockResolvedValue({
+        active_profile_id: "p_0123456789abcdef01234567",
+        profiles: [],
+      }),
+      getLogs: vi.fn().mockResolvedValue({ lines: [], next_seq: 1 }),
+      startEngine: vi.fn().mockResolvedValue(st),
+      stopEngine: vi.fn().mockResolvedValue(st),
+      subscribeEvents: vi.fn().mockReturnValue(() => undefined),
+    });
+
+    const fourth = render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={makeTransport(webStatusOllama)}
+          session={{
+            mode: "web",
+            csrf_token: "a".repeat(64),
+            app_info: {
+              name: "SpeedIA",
+              version: "0.2.0",
+              platform: "windows",
+              platform_supported: true,
+            },
+            active_profile_id: "p_0123456789abcdef01234567",
+          }}
+        />
+      </I18nextProvider>,
+    );
+    await screen.findByRole("button", { name: /Copiar URL de la API/i });
+    expect(
+      screen.queryByRole("link", { name: /Abrir interfaz de chat/i }),
+    ).not.toBeInTheDocument();
+    const hintText = screen.getByText(/ollama run qwen2\.5:3b/);
+    expect(hintText.textContent).not.toContain("OLLAMA_HOST=");
+    fourth.unmount();
   });
 });

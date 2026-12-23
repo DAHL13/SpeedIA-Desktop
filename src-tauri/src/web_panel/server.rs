@@ -20,7 +20,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use speedia_core::restore::SafetyWarning;
-use speedia_engine::{EngineRuntimeSnapshot, EngineStatus, LogEntry, TelemetrySample};
+use speedia_engine::{EngineKind, EngineRuntimeSnapshot, EngineStatus, LogEntry, TelemetrySample};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -281,16 +281,26 @@ impl SharedServerState {
     }
 
     pub fn sanitize_status(&self, snap: &EngineRuntimeSnapshot) -> WebStatusResponse {
-        let active_model_name = snap
-            .active_model
-            .as_deref()
-            .and_then(|p| p.file_stem().or_else(|| p.file_name()))
-            .map(|s| s.to_string_lossy().into_owned());
+        let active_model_name = match snap.engine_kind {
+            EngineKind::Ollama => snap
+                .active_model
+                .as_deref()
+                .map(|p| self.sanitize_text(&p.to_string_lossy())),
+            EngineKind::LlamaCpp => snap
+                .active_model
+                .as_deref()
+                .and_then(|p| p.file_stem().or_else(|| p.file_name()))
+                .map(|s| s.to_string_lossy().into_owned()),
+        };
 
-        let active_model_id = snap.active_model.as_deref().map(|p| {
-            let mut reg = lock_unpoisoned(&self.opaque_ids);
-            reg.register_model(p)
-        });
+        let active_model_id = if snap.engine_kind == EngineKind::Ollama {
+            None
+        } else {
+            snap.active_model.as_deref().map(|p| {
+                let mut reg = lock_unpoisoned(&self.opaque_ids);
+                reg.register_model(p)
+            })
+        };
 
         let active_profile_real = self
             .app_state
@@ -322,6 +332,7 @@ impl SharedServerState {
             .collect();
 
         WebStatusResponse {
+            engine_kind: snap.engine_kind,
             status,
             endpoint: snap.endpoint.clone(),
             pid: snap.pid,

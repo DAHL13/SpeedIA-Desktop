@@ -274,7 +274,10 @@
     "statusInstalledUnknown": "Instalado",
     "statusMissing": "No encontrado",
     "serverRunningBadge": "API accesible",
-    "modelsCountLabel": "Modelos locales: {{count}}"
+    "modelsCountLabel": "Modelos locales: {{count}}",
+    "copyApiUrl": "Copiar URL de la API",
+    "chatHint": "Para chatear con este modelo en una terminal, ejecuta: {{command}}",
+    "runCommandModelFallback": "<modelo>"
   },
   "recovery": {
     "title": "Ajustes del sistema restaurados tras un cierre inesperado",

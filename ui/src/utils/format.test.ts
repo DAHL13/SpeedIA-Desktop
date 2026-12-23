@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   formatBytes,
+  formatOllamaRunCommand,
   formatPercent,
   formatQuantization,
   formatTokens,
   isSafeLoopbackEndpoint,
+  parseLoopbackPort,
   sanitizeDisplayText,
 } from "./format";
 
@@ -57,5 +59,19 @@ describe("format utilities", () => {
     expect(isSafeLoopbackEndpoint("http://127.0.0.1:70000")).toBe(false);
     expect(isSafeLoopbackEndpoint("http://127.0.0.1:8080/evil")).toBe(false);
     expect(isSafeLoopbackEndpoint(null)).toBe(false);
+  });
+
+  it("formats Ollama run commands with OLLAMA_HOST only for non-default ports", () => {
+    expect(parseLoopbackPort("http://127.0.0.1:11434")).toBe(11434);
+    expect(parseLoopbackPort("http://0.0.0.0:11434")).toBeNull();
+    expect(
+      formatOllamaRunCommand("http://127.0.0.1:11434", "qwen2.5:3b"),
+    ).toBe("ollama run qwen2.5:3b");
+    expect(
+      formatOllamaRunCommand("http://127.0.0.1:11435", "qwen2.5:3b"),
+    ).toBe("OLLAMA_HOST=127.0.0.1:11435 ollama run qwen2.5:3b");
+    expect(
+      formatOllamaRunCommand("http://127.0.0.1:11435", null, "<modelo>"),
+    ).toBe("OLLAMA_HOST=127.0.0.1:11435 ollama run <modelo>");
   });
 });

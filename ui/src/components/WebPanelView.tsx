@@ -11,6 +11,7 @@ import {
 } from "../api/types";
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "../i18n";
 import type {
+  EngineKind,
   EngineStatus,
   FitStatus,
   LogEntry,
@@ -19,6 +20,7 @@ import type {
 } from "../types/speedia";
 import {
   formatBytes,
+  formatOllamaRunCommand,
   formatTokens,
   isSafeLoopbackEndpoint,
   sanitizeDisplayText,
@@ -178,12 +180,13 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
   }, [transport, sessionExpired]);
 
   const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };
+  const runningEngineKind: EngineKind = status?.engine_kind ?? "llama_cpp";
   const isActive =
     currentStatus.state === "running" ||
     currentStatus.state === "starting" ||
     currentStatus.state === "unhealthy";
 
-  const safeChatEndpoint = useMemo(() => {
+  const safeRunningEndpoint = useMemo(() => {
     if (
       currentStatus.state === "running" &&
       isSafeLoopbackEndpoint(currentStatus.endpoint)
@@ -340,57 +343,59 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
           </span>
         </div>
 
-        {models.length === 0 && !loading ? (
+        {models.length === 0 && !isActive && !loading ? (
           <p className="note-muted">{t("webPanel.emptyModelsNotice")}</p>
         ) : (
           <div className="stack-md">
-            <div className="controls-row">
-              <div className="control-field control-grow">
-                <label className="field-label" htmlFor="web-model-select">
-                  {t("webPanel.selectModelLabel")}
-                </label>
-                <select
-                  id="web-model-select"
-                  className="select-input"
-                  disabled={busyAction || models.length === 0}
-                  value={selectedModelId}
-                  onChange={(e) => setSelectedModelId(e.target.value)}
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {sanitizeDisplayText(m.name)} ·{" "}
-                      {sanitizeDisplayText(m.quantization_label)} ·{" "}
-                      {formatBytes(m.total_size_bytes)}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            {models.length > 0 && (
+              <div className="controls-row">
+                <div className="control-field control-grow">
+                  <label className="field-label" htmlFor="web-model-select">
+                    {t("webPanel.selectModelLabel")}
+                  </label>
+                  <select
+                    id="web-model-select"
+                    className="select-input"
+                    disabled={busyAction || models.length === 0}
+                    value={selectedModelId}
+                    onChange={(e) => setSelectedModelId(e.target.value)}
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {sanitizeDisplayText(m.name)} ·{" "}
+                        {sanitizeDisplayText(m.quantization_label)} ·{" "}
+                        {formatBytes(m.total_size_bytes)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-              <div className="control-field control-grow">
-                <label className="field-label" htmlFor="web-profile-select">
-                  {t("webPanel.selectProfileLabel")}
-                </label>
-                <select
-                  id="web-profile-select"
-                  className="select-input"
-                  disabled={busyAction || profiles.length === 0}
-                  value={selectedProfileId}
-                  onChange={(e) => setSelectedProfileId(e.target.value)}
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.bench_tg_tps !== null
-                        ? t("webPanel.profileOptionSpeed", {
-                            name: getProfileTitle(p),
-                            prefix: p.is_estimated ? "~" : "",
-                            tg: formatTokensPerSec(p.bench_tg_tps),
-                          })
-                        : getProfileTitle(p)}
-                    </option>
-                  ))}
-                </select>
+                <div className="control-field control-grow">
+                  <label className="field-label" htmlFor="web-profile-select">
+                    {t("webPanel.selectProfileLabel")}
+                  </label>
+                  <select
+                    id="web-profile-select"
+                    className="select-input"
+                    disabled={busyAction || profiles.length === 0}
+                    value={selectedProfileId}
+                    onChange={(e) => setSelectedProfileId(e.target.value)}
+                  >
+                    {profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.bench_tg_tps !== null
+                          ? t("webPanel.profileOptionSpeed", {
+                              name: getProfileTitle(p),
+                              prefix: p.is_estimated ? "~" : "",
+                              tg: formatTokensPerSec(p.bench_tg_tps),
+                            })
+                          : getProfileTitle(p)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="engine-actions-bar">
               <button
@@ -416,34 +421,52 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 {t("engine.stop")}
               </button>
 
-              {safeChatEndpoint && (
+              {safeRunningEndpoint && (
                 <div className="endpoint-chip">
                   <span className="mono-text">
-                    {safeChatEndpoint}
+                    {safeRunningEndpoint}
                     {currentStatus.state === "running" && currentStatus.pid
                       ? ` · ${t("telemetry.pidValue", { pid: currentStatus.pid })}`
                       : ""}
                   </span>
-                  <a
-                    className="btn btn-secondary"
-                    href={safeChatEndpoint}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {t("simple.openChatLink")}
-                  </a>
+                  {runningEngineKind === "llama_cpp" && (
+                    <a
+                      className="btn btn-secondary"
+                      href={safeRunningEndpoint}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t("simple.openChatLink")}
+                    </a>
+                  )}
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    onClick={() => void handleCopyEndpoint(safeChatEndpoint)}
+                    onClick={() => void handleCopyEndpoint(safeRunningEndpoint)}
                   >
                     {copiedEndpoint
                       ? t("engine.copied")
-                      : t("simple.copyEndpoint")}
+                      : runningEngineKind === "ollama"
+                        ? t("ollama.copyApiUrl")
+                        : t("simple.copyEndpoint")}
                   </button>
                 </div>
               )}
             </div>
+
+            {currentStatus.state === "running" &&
+              runningEngineKind === "ollama" &&
+              safeRunningEndpoint && (
+                <p className="note-muted mono-text">
+                  {t("ollama.chatHint", {
+                    command: formatOllamaRunCommand(
+                      safeRunningEndpoint,
+                      status?.active_model_name,
+                      t("ollama.runCommandModelFallback"),
+                    ),
+                  })}
+                </p>
+              )}
           </div>
         )}
 

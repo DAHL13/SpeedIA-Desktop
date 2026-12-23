@@ -274,7 +274,10 @@
     "statusInstalledUnknown": "Installed",
     "statusMissing": "Not found",
     "serverRunningBadge": "API reachable",
-    "modelsCountLabel": "Local models: {{count}}"
+    "modelsCountLabel": "Local models: {{count}}",
+    "copyApiUrl": "Copy API URL",
+    "chatHint": "To chat with this model in a terminal, run: {{command}}",
+    "runCommandModelFallback": "<model>"
   },
   "recovery": {
     "title": "Recovered system settings after unexpected shutdown",

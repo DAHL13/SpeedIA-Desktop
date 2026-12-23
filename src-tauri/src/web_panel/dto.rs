@@ -10,7 +10,7 @@ use speedia_core::OptimizationGoal;
 use speedia_core::models::{ModelArchitectureKind, ModelPerformance, MultipartStatus};
 use speedia_core::planner::{FitStatus, KvCacheType};
 use speedia_core::restore::SafetyWarning;
-use speedia_engine::{EngineNoteCode, EngineStatus, LogEntry};
+use speedia_engine::{EngineKind, EngineNoteCode, EngineStatus, LogEntry};
 
 use crate::AppInfo;
 
@@ -60,6 +60,7 @@ pub struct WebSessionResponse {
 /// Intentionally omits all local filesystem paths (`binary_path`, `active_model`, `log_file_path`, `command_line`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebStatusResponse {
+    pub engine_kind: EngineKind,
     pub status: EngineStatus,
     pub endpoint: Option<String>,
     pub pid: Option<u32>,

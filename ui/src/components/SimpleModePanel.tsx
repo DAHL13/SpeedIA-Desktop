@@ -23,6 +23,7 @@ import type {
 import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import {
   formatBytes,
+  formatOllamaRunCommand,
   formatTokens,
   isSafeLoopbackEndpoint,
   sanitizeDisplayText,
@@ -187,6 +188,12 @@ export function SimpleModePanel({
   const isOllama = engineKind === "ollama";
   const ollamaReady = Boolean(ollamaInfo?.installed);
   const currentStatus: EngineStatus = snapshot?.status ?? { state: "stopped" };
+  const runningEngineKind: EngineKind = snapshot?.engine_kind ?? "llama_cpp";
+  const safeRunningEndpoint =
+    currentStatus.state === "running" &&
+    isSafeLoopbackEndpoint(currentStatus.endpoint)
+      ? currentStatus.endpoint
+      : null;
   const isActive =
     currentStatus.state === "running" ||
     currentStatus.state === "starting" ||
@@ -1029,25 +1036,29 @@ export function SimpleModePanel({
                   pid: currentStatus.pid ?? "?",
                 })}
               </span>
-              {isSafeLoopbackEndpoint(currentStatus.endpoint) && (
+              {safeRunningEndpoint && runningEngineKind === "llama_cpp" && (
                 <a
                   className="btn btn-secondary"
-                  href={currentStatus.endpoint}
+                  href={safeRunningEndpoint}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
                   {t("simple.openChatLink")}
                 </a>
               )}
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() =>
-                  void handleCopy(currentStatus.endpoint, "endpoint")
-                }
-              >
-                {copiedEndpoint ? t("engine.copied") : t("simple.copyEndpoint")}
-              </button>
+              {safeRunningEndpoint && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleCopy(safeRunningEndpoint, "endpoint")}
+                >
+                  {copiedEndpoint
+                    ? t("engine.copied")
+                    : runningEngineKind === "ollama"
+                      ? t("ollama.copyApiUrl")
+                      : t("simple.copyEndpoint")}
+                </button>
+              )}
             </div>
           )}
 
@@ -1058,6 +1069,20 @@ export function SimpleModePanel({
             </span>
           )}
         </div>
+
+        {currentStatus.state === "running" &&
+          runningEngineKind === "ollama" &&
+          safeRunningEndpoint && (
+            <p className="note-muted mono-text">
+              {t("ollama.chatHint", {
+                command: formatOllamaRunCommand(
+                  safeRunningEndpoint,
+                  snapshot?.active_model,
+                  t("ollama.runCommandModelFallback"),
+                ),
+              })}
+            </p>
+          )}
 
         {isOllama && !ollamaReady && (
           <p className="note-muted">{t("ollama.launchDisabledNoBinary")}</p>

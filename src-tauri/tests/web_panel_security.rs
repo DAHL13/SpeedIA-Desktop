@@ -820,7 +820,7 @@ fn live_web_panel_lists_opaque_models_profiles_streams_sse_and_starts_stops_fake
         "expected Running engine after web start, got {running_status:?}"
     );
 
-    // Verify GET /api/status reflects running state without leaking filesystem paths.
+    // Verify GET /api/status reflects running state and engine_kind without leaking filesystem paths.
     let status_resp = send_raw_http(
         port,
         &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
@@ -828,6 +828,13 @@ fn live_web_panel_lists_opaque_models_profiles_streams_sse_and_starts_stops_fake
     .expect("get status while running");
     assert_eq!(status_resp.status, 200);
     assert!(status_resp.body.contains("\"running\""));
+    let status_json: serde_json::Value =
+        serde_json::from_str(&status_resp.body).expect("parse status json");
+    assert_eq!(
+        status_json["engine_kind"], "llama_cpp",
+        "GET /api/status must report running engine_kind: {}",
+        status_resp.body
+    );
     assert!(!status_resp.body.contains(root.to_string_lossy().as_ref()));
 
     // Verify GET /api/logs omits log_file_path and does not leak local paths (checked both raw and JSON-decoded
