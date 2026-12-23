@@ -3,13 +3,18 @@ import { useTranslation } from "react-i18next";
 
 import type {
   DiscoveredEngine,
+  EngineKind,
   HardwareFingerprint,
   InstalledEngineEntry,
   ModelScanResult,
+  OllamaDiscoveryInfo,
   ReleaseCatalog,
 } from "../types/speedia";
+import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
 import { formatUserError } from "../utils/localize";
+
+const OLLAMA_DOWNLOAD_URL_TEXT = "https://ollama.com/download";
 
 interface FirstRunWizardProps {
   open: boolean;
@@ -30,6 +35,12 @@ interface FirstRunWizardProps {
   errorMsg?: string | null;
   onComplete: () => Promise<void>;
   onSkip: () => Promise<void>;
+  engineKind?: EngineKind;
+  onEngineKindChange?: (kind: EngineKind) => Promise<void>;
+  ollamaInfo?: OllamaDiscoveryInfo | null;
+  refreshingOllama?: boolean;
+  onRefreshOllama?: () => Promise<void>;
+  onBrowseOllamaBinary?: () => Promise<void>;
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -50,6 +61,12 @@ export function FirstRunWizard({
   errorMsg = null,
   onComplete,
   onSkip,
+  engineKind = "llama_cpp",
+  onEngineKindChange,
+  ollamaInfo = null,
+  refreshingOllama = false,
+  onRefreshOllama,
+  onBrowseOllamaBinary,
 }: FirstRunWizardProps) {
   const { t } = useTranslation();
   const [step, setStep] = useState<WizardStep>(1);
@@ -58,7 +75,9 @@ export function FirstRunWizard({
   const [checkingReleases, setCheckingReleases] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [confirmAccept, setConfirmAccept] = useState(false);
+  const [copiedOllamaUrl, setCopiedOllamaUrl] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const engineRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     setConfirmAccept(false);
@@ -104,10 +123,25 @@ export function FirstRunWizard({
   }
 
   const unknownText = t("common.unknown");
+  const isOllama = engineKind === "ollama";
+  const ollamaReady = Boolean(ollamaInfo?.installed);
+  const ollamaModels = ollamaInfo?.models ?? [];
+  const engineOptions: EngineKind[] = ["llama_cpp", "ollama"];
+  const selectedEngineIdx = engineOptions.indexOf(engineKind);
   const selectedReleaseAsset =
     releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
   const folders = modelScan?.folders ?? [];
   const discoveredCount = modelScan?.models.length ?? 0;
+
+  const handleCopyOllamaUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(OLLAMA_DOWNLOAD_URL_TEXT);
+      setCopiedOllamaUrl(true);
+      setTimeout(() => setCopiedOllamaUrl(false), 1800);
+    } catch {
+      // Ignore clipboard failure in restricted environments.
+    }
+  };
 
   const handleCheck = async () => {
     setCheckingReleases(true);
@@ -274,7 +308,152 @@ export function FirstRunWizard({
             <h3 className="subsection-title">{t("wizard.step2Heading")}</h3>
             <p className="card-muted">{t("wizard.step2Description")}</p>
 
-            {selectedEngine?.accepted ? (
+            {onEngineKindChange && (
+              <div
+                className="profile-card-grid"
+                role="radiogroup"
+                aria-label={t("wizard.engineChoiceAriaLabel")}
+              >
+                {engineOptions.map((option, idx) => {
+                  const selected = option === engineKind;
+                  const title =
+                    option === "llama_cpp"
+                      ? t("engine.backendLlamaCpp")
+                      : t("engine.backendOllama");
+                  const line1 =
+                    option === "llama_cpp"
+                      ? t("wizard.engineChoiceLlamaLine1")
+                      : t("wizard.engineChoiceOllamaLine1");
+                  const line2 =
+                    option === "llama_cpp"
+                      ? t("wizard.engineChoiceLlamaLine2")
+                      : t("wizard.engineChoiceOllamaLine2");
+                  return (
+                    <button
+                      key={option}
+                      ref={(el) => {
+                        engineRadioRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      tabIndex={getRadioTabIndex(idx, selectedEngineIdx)}
+                      className={
+                        selected
+                          ? "profile-card profile-card-active"
+                          : "profile-card"
+                      }
+                      onClick={() => void onEngineKindChange(option)}
+                      onKeyDown={(e) => {
+                        const nextIdx = getNextRadioIndex(
+                          idx,
+                          engineOptions.length,
+                          e.key,
+                        );
+                        if (nextIdx === null) return;
+                        e.preventDefault();
+                        const nextOption = engineOptions[nextIdx];
+                        if (nextOption) {
+                          engineRadioRefs.current[nextIdx]?.focus();
+                          void onEngineKindChange(nextOption);
+                        }
+                      }}
+                    >
+                      <span className="profile-card-top">
+                        <strong>{title}</strong>
+                      </span>
+                      <span className="profile-card-desc">{line1}</span>
+                      <span className="profile-card-desc">{line2}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {isOllama ? (
+              ollamaReady ? (
+                <div className="stack-sm">
+                  <div className="active-session-banner" role="status">
+                    <strong>{t("simple.engineReadyBadge")}</strong>
+                    <p className="recovery-banner-body">
+                      {ollamaInfo?.version
+                        ? t("ollama.readyDescription", {
+                            version: sanitizeDisplayText(ollamaInfo.version),
+                            count: ollamaModels.length,
+                            port: String(ollamaInfo.port),
+                          })
+                        : t("ollama.readyUnknownVersion", {
+                            count: ollamaModels.length,
+                            port: String(ollamaInfo?.port ?? 11434),
+                          })}
+                    </p>
+                  </div>
+                  <div className="engine-actions-bar">
+                    {onBrowseOllamaBinary && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void onBrowseOllamaBinary()}
+                      >
+                        {t("ollama.browseBinaryAction")}
+                      </button>
+                    )}
+                    {onRefreshOllama && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={refreshingOllama}
+                        onClick={() => void onRefreshOllama()}
+                      >
+                        {refreshingOllama
+                          ? t("ollama.refreshingStatus")
+                          : t("ollama.refreshStatusAction")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="stack-sm engine-onboarding-box">
+                  <p className="note-muted">{t("ollama.missingDescription")}</p>
+                  <p className="note-muted">{t("wizard.ollamaManualHint")}</p>
+                  <div className="endpoint-chip">
+                    <span className="mono-text">{OLLAMA_DOWNLOAD_URL_TEXT}</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => void handleCopyOllamaUrl()}
+                    >
+                      {copiedOllamaUrl
+                        ? t("engine.copied")
+                        : t("wizard.copyOllamaUrl")}
+                    </button>
+                  </div>
+                  <div className="engine-actions-bar">
+                    {onBrowseOllamaBinary && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void onBrowseOllamaBinary()}
+                      >
+                        {t("ollama.browseBinaryAction")}
+                      </button>
+                    )}
+                    {onRefreshOllama && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={refreshingOllama}
+                        onClick={() => void onRefreshOllama()}
+                      >
+                        {refreshingOllama
+                          ? t("ollama.refreshingStatus")
+                          : t("ollama.refreshStatusAction")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            ) : selectedEngine?.accepted ? (
               <div className="active-session-banner" role="status">
                 <strong>{t("simple.engineReadyBadge")}</strong>
                 <p className="recovery-banner-body">
@@ -439,43 +618,98 @@ export function FirstRunWizard({
 
         {step === 3 && (
           <div className="stack-md">
-            <h3 className="subsection-title">{t("wizard.step3Heading")}</h3>
-            <p className="card-muted">{t("wizard.step3Description")}</p>
-
-            <div className="engine-actions-bar">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={modelsScanning}
-                onClick={() => void onAddModelFolder()}
-              >
-                {modelsScanning ? t("models.scanning") : t("models.addFolder")}
-              </button>
-            </div>
-
-            {folders.length === 0 ? (
-              <p className="note-muted">{t("wizard.step3NoFoldersHint")}</p>
-            ) : (
-              <div className="stack-sm">
-                <p className="note-muted">
-                  {t("wizard.step3FoundSummary", {
-                    folders: folders.length,
-                    models: discoveredCount,
-                  })}
+            {isOllama ? (
+              <>
+                <h3 className="subsection-title">
+                  {t("wizard.step3OllamaHeading")}
+                </h3>
+                <p className="card-muted">
+                  {t("wizard.step3OllamaDescription")}
                 </p>
-                <ul
-                  className="folder-chip-list"
-                  aria-label={t("models.foldersHeading")}
-                >
-                  {folders.map((folder) => (
-                    <li key={folder} className="folder-chip">
-                      <span className="mono-text">
-                        {sanitizeDisplayText(folder)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+
+                {onRefreshOllama && (
+                  <div className="engine-actions-bar">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={refreshingOllama}
+                      onClick={() => void onRefreshOllama()}
+                    >
+                      {refreshingOllama
+                        ? t("ollama.refreshingStatus")
+                        : t("ollama.refreshStatusAction")}
+                    </button>
+                  </div>
+                )}
+
+                {ollamaModels.length === 0 ? (
+                  <p className="note-muted">{t("wizard.step3OllamaNoModels")}</p>
+                ) : (
+                  <div className="stack-sm">
+                    <p className="note-muted">
+                      {t("ollama.modelsCountLabel", {
+                        count: ollamaModels.length,
+                      })}
+                    </p>
+                    <ul
+                      className="folder-chip-list"
+                      aria-label={t("ollama.modelSelectLabel")}
+                    >
+                      {ollamaModels.map((model) => (
+                        <li key={model.name} className="folder-chip">
+                          <span className="mono-text">
+                            {sanitizeDisplayText(model.name)}
+                            {model.size_bytes
+                              ? ` (${formatBytes(model.size_bytes)})`
+                              : ""}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <h3 className="subsection-title">{t("wizard.step3Heading")}</h3>
+                <p className="card-muted">{t("wizard.step3Description")}</p>
+
+                <div className="engine-actions-bar">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={modelsScanning}
+                    onClick={() => void onAddModelFolder()}
+                  >
+                    {modelsScanning ? t("models.scanning") : t("models.addFolder")}
+                  </button>
+                </div>
+
+                {folders.length === 0 ? (
+                  <p className="note-muted">{t("wizard.step3NoFoldersHint")}</p>
+                ) : (
+                  <div className="stack-sm">
+                    <p className="note-muted">
+                      {t("wizard.step3FoundSummary", {
+                        folders: folders.length,
+                        models: discoveredCount,
+                      })}
+                    </p>
+                    <ul
+                      className="folder-chip-list"
+                      aria-label={t("models.foldersHeading")}
+                    >
+                      {folders.map((folder) => (
+                        <li key={folder} className="folder-chip">
+                          <span className="mono-text">
+                            {sanitizeDisplayText(folder)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </>
             )}
 
             <div className="engine-actions-bar">

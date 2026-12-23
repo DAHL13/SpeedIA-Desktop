@@ -809,7 +809,7 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
 
     // Step 1 -> Step 2 -> Step 3 -> Finish
     fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
-    expect(screen.getByText(/Configurar el motor llama\.cpp/i)).toBeInTheDocument();
+    expect(screen.getByText(/Elegir y configurar el motor/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
     expect(screen.getByText(/Añadir carpeta de modelos/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Empezar a usar SpeedIA/i }));
@@ -818,6 +818,187 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     // Escape closes/skips the dialog.
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it("UX-03: FirstRunWizard supports llama.cpp (explicit acceptance) and Ollama (installed, missing with copyable text, empty models) with axe-core", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await i18n.changeLanguage("es");
+    const onEngineKindChange = vi.fn().mockResolvedValue(undefined);
+    const onAcceptEngine = vi.fn().mockResolvedValue(undefined);
+    const onRefreshOllama = vi.fn().mockResolvedValue(undefined);
+    const onBrowseOllamaBinary = vi.fn().mockResolvedValue(undefined);
+
+    const unacceptedLlama = {
+      id: "managed:b13091",
+      source: "managed_download" as const,
+      label: "llama.cpp b13091",
+      backend: "vulkan",
+      binary_path: "C:\\engines\\llama-server.exe",
+      accepted: false,
+      selected: true,
+      tag: "b13091",
+      asset_name: "llama-b13091-bin-win-vulkan-x64.zip",
+      sha256: "a".repeat(64),
+      sha256_verified: true,
+      companion_asset_name: null,
+      companion_sha256: null,
+    };
+
+    // 1. llama.cpp unaccepted -> requires checkbox before Accept button enables
+    const view1 = render(
+      <I18nextProvider i18n={i18n}>
+        <FirstRunWizard
+          open={true}
+          hardware={SAMPLE_HW}
+          hardwareLoading={false}
+          onRefreshHardware={vi.fn().mockResolvedValue(undefined)}
+          selectedEngine={unacceptedLlama}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          onAcceptEngine={onAcceptEngine}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          modelScan={SAMPLE_SCAN}
+          modelsScanning={false}
+          onAddModelFolder={vi.fn().mockResolvedValue(undefined)}
+          onComplete={vi.fn().mockResolvedValue(undefined)}
+          onSkip={vi.fn().mockResolvedValue(undefined)}
+          engineKind="llama_cpp"
+          onEngineKindChange={onEngineKindChange}
+        />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
+    const llamaRadio = screen.getByRole("radio", { name: /llama\.cpp/i });
+    const ollamaRadio = screen.getByRole("radio", { name: /Ollama/i });
+    expect(llamaRadio).toHaveAttribute("aria-checked", "true");
+    expect(ollamaRadio).toHaveAttribute("aria-checked", "false");
+    const acceptBtn = screen.getByRole("button", {
+      name: /Aceptar binario descargado/i,
+    });
+    expect(acceptBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(acceptBtn).toBeEnabled();
+    fireEvent.click(acceptBtn);
+    expect(onAcceptEngine).toHaveBeenCalledWith("managed:b13091");
+    await expectNoAxeViolations(view1.container);
+    fireEvent.click(ollamaRadio);
+    expect(onEngineKindChange).toHaveBeenCalledWith("ollama");
+    view1.unmount();
+
+    // 2. Ollama not installed -> plain text URL with Copy button (no clickable external link), browse & refresh
+    const missingOllama = {
+      installed: false,
+      binary_path: null,
+      version: null,
+      port: 11434,
+      selected_model: null,
+      server_running: false,
+      models: [],
+    };
+    const view2 = render(
+      <I18nextProvider i18n={i18n}>
+        <FirstRunWizard
+          open={true}
+          hardware={SAMPLE_HW}
+          hardwareLoading={false}
+          onRefreshHardware={vi.fn().mockResolvedValue(undefined)}
+          selectedEngine={null}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          modelScan={null}
+          modelsScanning={false}
+          onAddModelFolder={vi.fn().mockResolvedValue(undefined)}
+          onComplete={vi.fn().mockResolvedValue(undefined)}
+          onSkip={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+          onEngineKindChange={onEngineKindChange}
+          ollamaInfo={missingOllama}
+          onRefreshOllama={onRefreshOllama}
+          onBrowseOllamaBinary={onBrowseOllamaBinary}
+        />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByText("https://ollama.com/download")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Copiar enlace/i }));
+    expect(writeText).toHaveBeenCalledWith("https://ollama.com/download");
+    fireEvent.click(
+      screen.getByRole("button", { name: /Seleccionar ejecutable ollama/i }),
+    );
+    expect(onBrowseOllamaBinary).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Actualizar Ollama/i }));
+    expect(onRefreshOllama).toHaveBeenCalledTimes(1);
+    await expectNoAxeViolations(view2.container);
+    // Step 3 with Ollama & 0 models shows Ollama empty-model hint (not GGUF folder button)
+    fireEvent.click(screen.getByRole("button", { name: /Siguiente/i }));
+    expect(
+      screen.queryByRole("button", { name: /Añadir carpeta/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/ollama pull/i)).toBeInTheDocument();
+    view2.unmount();
+
+    // 3. Ollama installed with local models (English parity check)
+    await i18n.changeLanguage("en");
+    const installedOllama = {
+      installed: true,
+      binary_path: "C:\\Ollama\\ollama.exe",
+      version: "0.33.2",
+      port: 11434,
+      selected_model: null,
+      server_running: false,
+      models: [
+        {
+          name: "sample:tag",
+          size_bytes: 2_000_000_000,
+          family: null,
+          parameter_size: null,
+          quantization_level: null,
+          source: "local_manifest" as const,
+        },
+      ],
+    };
+    const view3 = render(
+      <I18nextProvider i18n={i18n}>
+        <FirstRunWizard
+          open={true}
+          hardware={SAMPLE_HW}
+          hardwareLoading={false}
+          onRefreshHardware={vi.fn().mockResolvedValue(undefined)}
+          selectedEngine={null}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          modelScan={null}
+          modelsScanning={false}
+          onAddModelFolder={vi.fn().mockResolvedValue(undefined)}
+          onComplete={vi.fn().mockResolvedValue(undefined)}
+          onSkip={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+          onEngineKindChange={onEngineKindChange}
+          ollamaInfo={installedOllama}
+          onRefreshOllama={onRefreshOllama}
+          onBrowseOllamaBinary={onBrowseOllamaBinary}
+        />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
+    expect(screen.getByText(/Ollama v0\.33\.2/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
+    expect(screen.getByText(/sample:tag/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Add Folder/i }),
+    ).not.toBeInTheDocument();
+    await expectNoAxeViolations(view3.container);
+    view3.unmount();
   });
 
   it("WebPanelSettingsPanel validates ports, displays token URL/rotate controls, and passes axe-core", async () => {

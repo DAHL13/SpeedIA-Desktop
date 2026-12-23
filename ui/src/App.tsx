@@ -1693,6 +1693,12 @@ function App() {
           errorMsg={engineError ?? modelsError}
           onComplete={handleCompleteWizard}
           onSkip={handleCompleteWizard}
+          engineKind={engineKind}
+          onEngineKindChange={handleEngineKindChange}
+          ollamaInfo={ollamaInfo}
+          refreshingOllama={refreshingOllama}
+          onRefreshOllama={handleRefreshOllama}
+          onBrowseOllamaBinary={handleBrowseOllamaBinary}
         />
       )}
 
