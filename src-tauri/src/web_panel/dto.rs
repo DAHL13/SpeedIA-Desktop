@@ -61,6 +61,7 @@ pub struct WebSessionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebStatusResponse {
     pub engine_kind: EngineKind,
+    pub preferred_engine_kind: EngineKind,
     pub status: EngineStatus,
     pub endpoint: Option<String>,
     pub pid: Option<u32>,

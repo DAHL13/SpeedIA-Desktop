@@ -20,7 +20,9 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use speedia_core::restore::SafetyWarning;
-use speedia_engine::{EngineKind, EngineRuntimeSnapshot, EngineStatus, LogEntry, TelemetrySample};
+use speedia_engine::{
+    EngineKind, EngineRuntimeSnapshot, EngineSettings, EngineStatus, LogEntry, TelemetrySample,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -333,6 +335,7 @@ impl SharedServerState {
 
         WebStatusResponse {
             engine_kind: snap.engine_kind,
+            preferred_engine_kind: self.app_state.load_settings_checked().active_engine_kind,
             status,
             endpoint: snap.endpoint.clone(),
             pid: snap.pid,
@@ -1143,6 +1146,36 @@ async fn read_bounded_body(
     }
 }
 
+enum WebStartError {
+    Policy(&'static str),
+    Launch(String),
+}
+
+/// Enforces Decision D34 on the server side: the local web panel only starts `llama.cpp`
+/// and never switches engines or stops a running Ollama instance to launch another engine.
+fn validate_web_panel_start_engine(
+    state: &AppEngineState,
+    settings: &EngineSettings,
+) -> Result<(), &'static str> {
+    if settings.active_engine_kind == EngineKind::Ollama {
+        return Err(
+            "Ollama is currently selected, and the local web panel only starts llama.cpp. Switch the active engine to llama.cpp in the SpeedIA desktop app first.",
+        );
+    }
+    let snap = state.manager.snapshot();
+    let ollama_active = snap.engine_kind == EngineKind::Ollama
+        && matches!(
+            snap.status,
+            EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
+        );
+    if ollama_active {
+        return Err(
+            "Ollama is currently running. Stop Ollama in the SpeedIA desktop app before starting llama.cpp from the local web panel.",
+        );
+    }
+    Ok(())
+}
+
 async fn handle_post_engine_start(
     req: Request<Incoming>,
     shared: Arc<SharedServerState>,
@@ -1197,6 +1230,9 @@ async fn handle_post_engine_start(
     let shared_for_launch = Arc::clone(&shared);
     let launch_res = tokio::task::spawn_blocking(move || {
         let settings = shared_for_launch.app_state.load_settings_checked();
+        if let Err(msg) = validate_web_panel_start_engine(&shared_for_launch.app_state, &settings) {
+            return Err(WebStartError::Policy(msg));
+        }
         let options =
             lifecycle_options_from_settings(&settings, &shared_for_launch.app_state.system_guard);
         launch_with_profile_for_state(
@@ -1206,6 +1242,7 @@ async fn handle_post_engine_start(
             None,
             options,
         )
+        .map_err(WebStartError::Launch)
     })
     .await;
 
@@ -1214,7 +1251,11 @@ async fn handle_post_engine_start(
             let status_dto = shared.sanitize_status(&snap);
             json_ok_response(&status_dto)
         }
-        Ok(Err(err)) => {
+        Ok(Err(WebStartError::Policy(msg))) => {
+            tracing::warn!("Web panel engine start rejected by engine policy: {msg}");
+            json_error_response(StatusCode::CONFLICT, msg)
+        }
+        Ok(Err(WebStartError::Launch(err))) => {
             tracing::warn!("Web panel engine start rejected/failed: {err}");
             // Never leak local file paths or tokens in HTTP error responses.
             json_error_response(

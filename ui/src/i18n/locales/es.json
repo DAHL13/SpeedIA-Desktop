@@ -769,6 +769,8 @@
     "selectModelLabel": "Modelo",
     "selectProfileLabel": "Perfil",
     "tunerBusyNotice": "La optimización automática está ejecutándose en la aplicación de escritorio. El inicio del motor está pausado hasta que termine.",
+    "ollamaPreferredStartNotice": "El panel web local solo inicia llama.cpp. Cambia el motor elegido a llama.cpp en la aplicación de escritorio de SpeedIA para iniciar desde aquí.",
+    "ollamaRunningStartNotice": "Ollama está en marcha actualmente. Detén Ollama desde la aplicación de escritorio de SpeedIA antes de iniciar llama.cpp desde este panel web.",
     "profileOptionSpeed": "{{name}} ({{prefix}}{{tg}} tok/s)",
     "authRequiredTitle": "Autenticación requerida para el Panel web local",
     "authRequiredMessage": "Abre la URL con token mostrada en la sección Panel web local de la aplicación de escritorio de SpeedIA para iniciar sesión.",

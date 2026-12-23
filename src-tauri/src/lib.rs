@@ -1243,6 +1243,9 @@ pub fn set_engine_kind_for_state(
         state.save_settings_checked(&settings)?;
         settings
     };
+    state
+        .web_panel
+        .broadcast_engine_status(&state.manager.snapshot());
     Ok(build_engine_list_response(
         state,
         settings,

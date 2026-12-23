@@ -98,6 +98,12 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | `E6-03` | Baja | E3 | Corregido | `79a7918` | Aplicada D19: añadido `BenchCacheKey::matches_environment_ignoring_power_state`, `BenchCacheStore::find_for_environment_any_power_state`, variante `ModelPerformance::MeasuredOtherPowerState` y precedencia completa mismo estado > completa otro estado > parcial > estimado en `resolve_model_performance_for_plan`; etiquetas `Medido con batería`/`Medido con corriente` (`Measured on battery`/`Measured on AC power`) en CLI y `ModelExplorerPanel`; verificado por test que `resolve_builtin_profiles_with_cache` conserva coincidencia exacta de `power_state`. |
 | `E6-04` | Baja | E4 | Corregido | `8140268` | Etiquetado el sensor ACPI como «Temperatura de zona térmica del sistema» (`System thermal zone temperature`) sin incluir CPU ni GPU en la etiqueta y con explicación breve de que no es un sensor dedicado de CPU ni GPU en `TelemetryPanel.tsx` (`en`/`es`) y en `speedia-cli telemetry` (`format_telemetry_sample_text`), conservando «No disponible en este equipo» con motivo cuando no hay sensor fiable; verificado que el tooltip de la bandeja (`tray.rs`) no muestra temperatura. |
 
+## Fase 8 (UX)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `UX-01` | Media | D32 | Corregido | `3bb691e` | Enlace «Abrir interfaz de chat» condicionado estrictamente a `engine_kind === "llama_cpp"` del estado en ejecución (añadido `engine_kind` a `WebStatusResponse`; preservado tag completo y `active_model_id: None` para Ollama en `sanitize_status`); con Ollama se muestra «Copiar URL de la API» y nota `ollama run <modelo>` (con `OLLAMA_HOST=127.0.0.1:<puerto>` fuera de `11434`); ambos botones validan `isSafeLoopbackEndpoint`, y `WebPanelView` mantiene controles activos aunque no haya modelos GGUF indexados. |
+
 ## Hallazgos de otras fases anotados durante el trabajo
 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.

@@ -181,10 +181,15 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
 
   const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };
   const runningEngineKind: EngineKind = status?.engine_kind ?? "llama_cpp";
+  const preferredEngineKind: EngineKind =
+    status?.preferred_engine_kind ?? "llama_cpp";
   const isActive =
     currentStatus.state === "running" ||
     currentStatus.state === "starting" ||
     currentStatus.state === "unhealthy";
+  const ollamaRunning = runningEngineKind === "ollama" && isActive;
+  const ollamaPreferred = preferredEngineKind === "ollama";
+  const ollamaBlocksStart = ollamaRunning || ollamaPreferred;
 
   const safeRunningEndpoint = useMemo(() => {
     if (
@@ -404,6 +409,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 disabled={
                   busyAction ||
                   isActive ||
+                  ollamaBlocksStart ||
                   Boolean(status?.tuner_running) ||
                   !selectedModelId ||
                   !selectedProfileId
@@ -468,6 +474,14 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 </p>
               )}
           </div>
+        )}
+
+        {ollamaBlocksStart && (
+          <p className="warning-banner" role="status">
+            {ollamaRunning
+              ? t("webPanel.ollamaRunningStartNotice")
+              : t("webPanel.ollamaPreferredStartNotice")}
+          </p>
         )}
 
         {status?.tuner_running && (

@@ -56,6 +56,7 @@ export interface WebSessionResponse {
 
 export interface WebStatusResponse {
   engine_kind: EngineKind;
+  preferred_engine_kind: EngineKind;
   status: EngineStatus;
   endpoint: string | null;
   pid: number | null;

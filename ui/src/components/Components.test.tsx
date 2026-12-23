@@ -1583,6 +1583,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     // 4. WebPanelView with Ollama running on default port 11434 -> no chat link, Copy API URL, plain `ollama run` without OLLAMA_HOST
     const webStatusOllama: WebStatusResponse = {
       engine_kind: "ollama",
+      preferred_engine_kind: "ollama",
       status: {
         state: "running",
         pid: 7777,
@@ -1665,5 +1666,114 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     const hintText = screen.getByText(/ollama run qwen2\.5:3b/);
     expect(hintText.textContent).not.toContain("OLLAMA_HOST=");
     fourth.unmount();
+  });
+
+  it("UX-05: WebPanelView disables Launch and shows notice when Ollama is preferred or running", async () => {
+    await i18n.changeLanguage("es");
+    const appInfo = {
+      name: "SpeedIA",
+      version: "0.2.0",
+      platform: "windows",
+      platform_supported: true,
+    };
+    const model = {
+      id: "m_0123456789abcdef01234567",
+      name: "Demo 3B",
+      total_size_bytes: 2_000_000_000,
+      architecture: "llama",
+      quantization_label: "Q4_K_M",
+      parameter_label: "3B",
+      architecture_kind: "dense" as const,
+      max_context_tokens: 8192,
+      fit_max_context_tokens: 8192,
+      multipart: { kind: "single" as const },
+      fit_status: "fits" as const,
+      fits: true,
+      performance: {
+        kind: "unavailable" as const,
+        reason: "no_hardware_bandwidth" as const,
+      },
+    };
+    const profile = {
+      id: "p_0123456789abcdef01234567",
+      name: "Fast",
+      goal: "fast" as const,
+      builtin: true,
+      description: null,
+      bench_tg_tps: null,
+      bench_pp_tps: null,
+      is_estimated: false,
+      ctx_size: 4096,
+      threads: 6,
+      gpu_layers: 0,
+      cache_type_k: null,
+    };
+    const makeTransport = (st: WebStatusResponse): WebPanelTransport => ({
+      getSession: vi.fn().mockResolvedValue({
+        mode: "web",
+        csrf_token: "b".repeat(64),
+        app_info: appInfo,
+        active_profile_id: profile.id,
+      }),
+      getStatus: vi.fn().mockResolvedValue(st),
+      getTelemetry: vi.fn().mockResolvedValue({
+        panel_visible: true,
+        web_clients: 1,
+        engine_active: false,
+        metrics_available: false,
+        metrics_error: null,
+        latest: null,
+        history: [],
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        models: [model],
+        scanned_at_unix_ms: 1,
+      }),
+      getProfiles: vi.fn().mockResolvedValue({
+        active_profile_id: profile.id,
+        profiles: [profile],
+      }),
+      getLogs: vi.fn().mockResolvedValue({ lines: [], next_seq: 1 }),
+      startEngine: vi.fn().mockResolvedValue(st),
+      stopEngine: vi.fn().mockResolvedValue(st),
+      subscribeEvents: vi.fn().mockReturnValue(() => undefined),
+    });
+
+    const preferredStatus: WebStatusResponse = {
+      engine_kind: "llama_cpp",
+      preferred_engine_kind: "ollama",
+      status: { state: "stopped" },
+      endpoint: null,
+      pid: null,
+      active_model_name: null,
+      active_model_id: null,
+      active_profile_id: profile.id,
+      restart_attempts: 0,
+      max_restart_attempts: 0,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      last_note_code: null,
+      safety_warnings: [],
+      metrics_enabled: false,
+      tuner_running: false,
+    };
+    const first = render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={makeTransport(preferredStatus)}
+          session={{
+            mode: "web",
+            csrf_token: "b".repeat(64),
+            app_info: appInfo,
+            active_profile_id: profile.id,
+          }}
+        />
+      </I18nextProvider>,
+    );
+    await screen.findByText(/El panel web local solo inicia llama\.cpp/i);
+    expect(screen.getByRole("button", { name: "Lanzar" })).toBeDisabled();
+    first.unmount();
   });
 });
