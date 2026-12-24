@@ -990,28 +990,13 @@ fn validate_loopback_ollama_endpoint(host: &str, port: u16) -> Result<String, En
 }
 
 fn build_loopback_ollama_client(timeout: Duration) -> Result<Client, EngineError> {
-    crate::download::ensure_rustls_provider();
-    Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
+    crate::loopback_http::build_loopback_http_client(Some(timeout))
         .map_err(|err| EngineError::Runtime(format!("failed to build Ollama HTTP client: {err}")))
 }
 
 fn read_bounded_http_body(resp: reqwest::blocking::Response) -> Result<String, EngineError> {
-    let mut buf = Vec::new();
-    resp.take((MAX_OLLAMA_API_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            EngineError::Runtime(format!("failed reading Ollama API response: {err}"))
-        })?;
-    if buf.len() > MAX_OLLAMA_API_BYTES {
-        return Err(EngineError::Runtime(format!(
-            "Ollama API response exceeded {MAX_OLLAMA_API_BYTES} byte limit"
-        )));
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    crate::loopback_http::read_bounded_http_body(resp, MAX_OLLAMA_API_BYTES)
+        .map_err(|err| EngineError::Runtime(format!("failed reading Ollama API response: {err}")))
 }
 
 /// Polls Ollama's `GET /api/version` endpoint on strict loopback `127.0.0.1:<port>`.

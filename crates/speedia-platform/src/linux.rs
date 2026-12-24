@@ -736,9 +736,9 @@ mod linux_impl {
     use std::fs;
     use std::io::Read;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus, Stdio};
+    use std::process::ExitStatus;
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
 
@@ -746,8 +746,6 @@ mod linux_impl {
     const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
     const MAX_SYSFS_READ_BYTES: usize = 8 * 1024;
     const MAX_SYSFS_ENTRIES: usize = 64;
-    const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
-    const GROUP_KILL_GRACE: Duration = Duration::from_millis(100);
 
     fn read_small_text(path: &Path) -> Option<String> {
         let mut file = fs::File::open(path).ok()?;
@@ -765,60 +763,13 @@ mod linux_impl {
         envs: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<(ExitStatus, String, String), PlatformError> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        crate::unix_proc::configure_isolated_group(&mut cmd);
-
-        let mut child = cmd.spawn().map_err(|err| {
-            PlatformError::CommandFailed(format!("failed to spawn '{}': {err}", program.display()))
-        })?;
-
-        let stdout_rx = crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
-        let stderr_rx = crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
-
-        let start = Instant::now();
-        let status = loop {
-            match crate::unix_proc::poll_exit_and_cleanup_group(&mut child, GROUP_KILL_GRACE) {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        crate::unix_proc::terminate_and_reap(&mut child, GROUP_KILL_GRACE);
-                        let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
-                        let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
-                        return Err(PlatformError::CommandFailed(format!(
-                            "'{}' {} timed out after {} ms",
-                            program.display(),
-                            args.join(" "),
-                            timeout.as_millis()
-                        )));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    crate::unix_proc::terminate_and_reap(&mut child, GROUP_KILL_GRACE);
-                    let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
-                    let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
-                    return Err(PlatformError::CommandFailed(format!(
-                        "failed waiting for '{}': {err}",
-                        program.display()
-                    )));
-                }
-            }
-        };
-
-        let stdout_bytes = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
-        let stderr_bytes = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
-        Ok((
-            status,
-            String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        ))
+        crate::unix_proc::run_unix_command_with_timeout(
+            program,
+            args,
+            envs,
+            timeout,
+            MAX_CMD_OUTPUT_BYTES,
+        )
     }
 
     fn resolve_powerprofilesctl_path() -> Option<PathBuf> {

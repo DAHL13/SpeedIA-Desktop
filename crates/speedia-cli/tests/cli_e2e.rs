@@ -135,3 +135,44 @@ fn cli_info_detect_plan_system_status_and_profile_list_end_to_end() {
         "expected heuristic source label in profile list text output: {prof_text}"
     );
 }
+
+#[test]
+fn cli_plan_compare_log_rejects_oversized_file() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("speedia_cli_compare_log_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let gguf_path = temp_dir.join("small-Q4_K_M.gguf");
+    let blob = GgufFixtureBuilder::new()
+        .string("general.architecture", "llama")
+        .string("general.name", "Log Cap Test")
+        .u32("general.file_type", 15)
+        .u32("llama.block_count", 8)
+        .u32("llama.embedding_length", 1024)
+        .u32("llama.attention.head_count", 8)
+        .u32("llama.attention.head_count_kv", 4)
+        .u32("llama.context_length", 4096)
+        .build();
+    std::fs::write(&gguf_path, &blob).expect("write gguf fixture");
+
+    let oversized_log = temp_dir.join("huge.log");
+    let f = std::fs::File::create(&oversized_log).expect("create oversized log");
+    f.set_len(8 * 1024 * 1024 + 1)
+        .expect("set oversized length");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "plan",
+            gguf_path.to_str().expect("utf8 gguf path"),
+            "--compare-log",
+            oversized_log.to_str().expect("utf8 log path"),
+        ])
+        .output()
+        .expect("run speedia-cli plan --compare-log");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        !out.status.success(),
+        "oversized --compare-log file must be rejected"
+    );
+}

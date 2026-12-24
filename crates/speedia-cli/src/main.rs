@@ -610,7 +610,8 @@ fn run_command(cli: Cli) -> ExitCode {
             let plan = plan_memory(&hardware, &model_info, &request);
 
             let kv_validation = if let Some(log_path) = compare_log {
-                match std::fs::read_to_string(&log_path) {
+                const MAX_COMPARE_LOG_BYTES: u64 = 8 * 1024 * 1024;
+                match speedia_core::read_bounded_utf8_file(&log_path, MAX_COMPARE_LOG_BYTES) {
                     Ok(content) => match parse_llama_kv_cache_log(&content) {
                         Some(reported) => {
                             let estimated = plan

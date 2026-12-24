@@ -25,7 +25,6 @@ pub use windows::WindowsPlatform;
 
 /// Reads bytes from a background pipe-reader channel with a strict upper bound on wait time so
 /// a descendant process holding an inherited stdout/stderr fd can never stall the caller forever.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(crate) fn recv_pipe_bytes_with_timeout(
     rx: &std::sync::mpsc::Receiver<Vec<u8>>,
     timeout: std::time::Duration,
@@ -35,7 +34,6 @@ pub(crate) fn recv_pipe_bytes_with_timeout(
 
 /// Spawns a daemon thread that drains `reader` up to `max_bytes` and sends the buffer to the
 /// returned channel.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(crate) fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
     reader: Option<R>,
     max_bytes: usize,
@@ -179,6 +177,78 @@ pub(crate) mod unix_proc {
         terminate_process_group_bounded(child.id(), grace);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// Runs a Unix helper command in an isolated process group with bounded stdout/stderr pipes
+    /// and a strict wall-clock timeout.
+    pub(crate) fn run_unix_command_with_timeout(
+        program: &std::path::Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> Result<(ExitStatus, String, String), crate::PlatformError> {
+        use std::process::Stdio;
+        const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+        const GROUP_KILL_GRACE: Duration = Duration::from_millis(100);
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        configure_isolated_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            crate::PlatformError::CommandFailed(format!(
+                "failed to spawn '{}': {err}",
+                program.display()
+            ))
+        })?;
+
+        let stdout_rx = crate::spawn_bounded_pipe_reader(child.stdout.take(), max_output_bytes);
+        let stderr_rx = crate::spawn_bounded_pipe_reader(child.stderr.take(), max_output_bytes);
+
+        let start = Instant::now();
+        let status = loop {
+            match poll_exit_and_cleanup_group(&mut child, GROUP_KILL_GRACE) {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        terminate_and_reap(&mut child, GROUP_KILL_GRACE);
+                        let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+                        let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
+                        return Err(crate::PlatformError::CommandFailed(format!(
+                            "'{}' {} timed out after {} ms",
+                            program.display(),
+                            args.join(" "),
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    terminate_and_reap(&mut child, GROUP_KILL_GRACE);
+                    let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+                    let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
+                    return Err(crate::PlatformError::CommandFailed(format!(
+                        "failed waiting for '{}': {err}",
+                        program.display()
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+        let stderr_bytes = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
+        Ok((
+            status,
+            String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        ))
     }
 }
 

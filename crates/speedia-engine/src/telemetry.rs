@@ -5,7 +5,6 @@
 //! the sampler thread blocks indefinitely on a [`Condvar`] with zero CPU, OS, or HTTP polling.
 
 use std::collections::VecDeque;
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -321,12 +320,7 @@ fn new_minimal_sysinfo() -> Option<System> {
 }
 
 fn build_loopback_metrics_client() -> Option<Client> {
-    Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(METRICS_HTTP_TIMEOUT)
-        .build()
-        .ok()
+    crate::loopback_http::build_loopback_http_client(Some(METRICS_HTTP_TIMEOUT)).ok()
 }
 
 struct TelemetryWorkerCtx {
@@ -666,16 +660,8 @@ fn fetch_bounded_metrics_body(client: &Client, url: &str) -> Result<String, Stri
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    let mut buf = Vec::new();
-    resp.take((MAX_METRICS_RESPONSE_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
-    if buf.len() > MAX_METRICS_RESPONSE_BYTES {
-        return Err(format!(
-            "metrics payload exceeds limit of {MAX_METRICS_RESPONSE_BYTES} bytes"
-        ));
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    crate::loopback_http::read_bounded_http_body(resp, MAX_METRICS_RESPONSE_BYTES)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ pub mod error;
 pub mod job_object;
 pub mod llama_cpp;
 pub mod logs;
+pub(crate) mod loopback_http;
 pub mod manager;
 pub mod ollama;
 pub mod paths;

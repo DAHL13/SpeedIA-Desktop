@@ -953,11 +953,7 @@ fn supervisor_loop(
     let _release_instance_lock = ClearInstanceLockOnExit {
         state: Arc::clone(&state),
     };
-    let http_client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok();
+    let http_client = crate::loopback_http::build_loopback_http_client(None).ok();
 
     let mut last_health_check: Option<Instant> = None;
     let mut last_slots_check: Option<Instant> = None;
@@ -1879,30 +1875,9 @@ fn format_endpoint(host: &str, port: u16) -> String {
 const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_SLOTS_BODY_BYTES: usize = 512 * 1024;
 
-fn read_bounded_loopback_body(
-    resp: reqwest::blocking::Response,
-    max_bytes: usize,
-) -> Option<String> {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    resp.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
 /// Polls `llama-server`'s `/health` endpoint on loopback.
 pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthCheckResult {
-    crate::download::ensure_rustls_provider();
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-    else {
+    let Ok(client) = crate::loopback_http::build_loopback_http_client(Some(timeout)) else {
         return HealthCheckResult::Unhealthy {
             reason: "failed to build loopback HTTP client".to_owned(),
         };
@@ -1924,7 +1899,8 @@ fn check_llama_health_with_client(
                 HealthCheckResult::Ready
             } else if code.as_u16() == 503 {
                 let body =
-                    read_bounded_loopback_body(resp, MAX_HEALTH_BODY_BYTES).unwrap_or_default();
+                    crate::loopback_http::read_bounded_http_body(resp, MAX_HEALTH_BODY_BYTES)
+                        .unwrap_or_default();
                 let msg =
                     parse_health_message(&body).unwrap_or_else(|| "model is loading".to_owned());
                 HealthCheckResult::Loading { message: msg }
@@ -1949,12 +1925,8 @@ enum SlotsPollResult {
 }
 
 fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
-    crate::download::ensure_rustls_provider();
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(300))
-        .build()
+    let Ok(client) =
+        crate::loopback_http::build_loopback_http_client(Some(Duration::from_millis(300)))
     else {
         return SlotsPollResult::TransientError;
     };
@@ -1973,7 +1945,7 @@ fn poll_llama_slots_with_client(client: &Client, host: &str, port: u16) -> Slots
     if !status.is_success() {
         return SlotsPollResult::TransientError;
     }
-    let Some(body) = read_bounded_loopback_body(resp, MAX_SLOTS_BODY_BYTES) else {
+    let Ok(body) = crate::loopback_http::read_bounded_http_body(resp, MAX_SLOTS_BODY_BYTES) else {
         return SlotsPollResult::TransientError;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
