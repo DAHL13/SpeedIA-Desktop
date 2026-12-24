@@ -54,6 +54,9 @@ use crate::{
 };
 
 const MAX_WEB_LOG_LINES: usize = 200;
+const MAX_WEB_LOG_LINE_BYTES: usize = 4 * 1024;
+const MAX_WEB_LOGS_TOTAL_BYTES: usize = 256 * 1024;
+const WEB_LOG_TRUNCATION_SUFFIX: &str = "… [truncated]";
 const MAX_CONCURRENT_503_REJECTS: usize = 16;
 const MAX_SSE_CONSECUTIVE_FULL_DROPS: u8 = 3;
 const SSE_CHANNEL_CAPACITY: usize = 32;
@@ -476,11 +479,12 @@ impl SharedServerState {
     }
 
     pub fn sanitize_log_entry(&self, entry: &LogEntry) -> LogEntry {
+        let redacted = self.sanitize_text(&entry.line);
         LogEntry {
             seq: entry.seq,
             timestamp_unix_ms: entry.timestamp_unix_ms,
             stream: entry.stream,
-            line: self.sanitize_text(&entry.line),
+            line: truncate_utf8_with_marker(&redacted, MAX_WEB_LOG_LINE_BYTES),
         }
     }
 
@@ -497,7 +501,7 @@ impl SharedServerState {
                 .map(|s| s.to_string_lossy().into_owned()),
         };
 
-        let preferred_engine_settings = self.app_state.load_settings_checked();
+        let preferred_engine_settings = self.app_state.load_settings_synchronized();
         let active_model_id = if snap.engine_kind == EngineKind::Ollama {
             None
         } else {
@@ -514,7 +518,7 @@ impl SharedServerState {
 
         let active_profile_real = self
             .app_state
-            .load_profiles_checked()
+            .load_profiles_synchronized()
             .resolve_active_profile_id();
         let active_profile_id = {
             let mut reg = lock_unpoisoned(&self.opaque_ids);
@@ -601,6 +605,37 @@ impl SharedServerState {
             self.broadcast_event("profile_changed", json);
         }
     }
+}
+
+fn truncate_utf8_with_marker(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + WEB_LOG_TRUNCATION_SUFFIX.len());
+    out.push_str(&s[..end]);
+    out.push_str(WEB_LOG_TRUNCATION_SUFFIX);
+    out
+}
+
+fn build_bounded_web_logs(shared: &SharedServerState, entries: &[LogEntry]) -> Vec<LogEntry> {
+    let mut total_bytes = 0usize;
+    let mut rev_out = Vec::with_capacity(entries.len());
+    for entry in entries.iter().rev() {
+        let sanitized = shared.sanitize_log_entry(entry);
+        let approx_bytes = sanitized.line.len().saturating_add(64);
+        if !rev_out.is_empty() && total_bytes.saturating_add(approx_bytes) > MAX_WEB_LOGS_TOTAL_BYTES
+        {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(approx_bytes);
+        rev_out.push(sanitized);
+    }
+    rev_out.reverse();
+    rev_out
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -770,7 +805,7 @@ impl RunningWebPanel {
         let (generation_tx, _) = watch::channel(0u64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let initial_settings = app_state.load_settings_checked();
+        let initial_settings = app_state.load_settings_synchronized();
         let redaction_roots =
             collect_redaction_roots_with_settings(&app_state.paths, &initial_settings);
         let shared = Arc::new(SharedServerState {
@@ -1050,14 +1085,13 @@ async fn handle_request(
             if method != Method::GET {
                 return method_not_allowed("GET");
             }
-            handle_get_session(&shared, &session)
+            handle_get_session(shared, session).await
         }
         "/api/status" => {
             if method != Method::GET {
                 return method_not_allowed("GET");
             }
-            let snap = shared.app_state.manager.snapshot();
-            json_ok_response(&shared.sanitize_status(&snap))
+            handle_get_status(shared).await
         }
         "/api/telemetry" => {
             if method != Method::GET {
@@ -1082,22 +1116,13 @@ async fn handle_request(
             if method != Method::GET {
                 return method_not_allowed("GET");
             }
-            let snap = shared.app_state.manager.logs_since(None, MAX_WEB_LOG_LINES);
-            let lines = snap
-                .lines
-                .iter()
-                .map(|entry| shared.sanitize_log_entry(entry))
-                .collect();
-            json_ok_response(&WebLogsResponse {
-                lines,
-                next_seq: snap.next_seq,
-            })
+            handle_get_logs(shared).await
         }
         "/events" => {
             if method != Method::GET {
                 return method_not_allowed("GET");
             }
-            handle_sse_events(shared, session)
+            handle_sse_events(shared, session).await
         }
         "/api/engine/start" => {
             if method != Method::POST {
@@ -1210,21 +1235,71 @@ fn authenticate_cookie(
     ))
 }
 
-fn handle_get_session(shared: &SharedServerState, session: &WebSession) -> Response<PanelBody> {
-    let active_real = shared
-        .app_state
-        .load_profiles_checked()
-        .resolve_active_profile_id();
-    let active_opaque = {
-        let mut reg = lock_unpoisoned(&shared.opaque_ids);
-        reg.register_profile(&active_real)
-    };
-    json_ok_response(&WebSessionResponse {
-        mode: "web",
-        csrf_token: session.csrf_token.expose_secret().to_owned(),
-        app_info: build_app_info(),
-        active_profile_id: Some(active_opaque),
+async fn handle_get_session(
+    shared: Arc<SharedServerState>,
+    session: WebSession,
+) -> Response<PanelBody> {
+    let shared_for_blocking = Arc::clone(&shared);
+    let res = tokio::task::spawn_blocking(move || {
+        let active_real = shared_for_blocking
+            .app_state
+            .load_profiles_synchronized()
+            .resolve_active_profile_id();
+        let active_opaque = {
+            let mut reg = lock_unpoisoned(&shared_for_blocking.opaque_ids);
+            reg.register_profile(&active_real)
+        };
+        WebSessionResponse {
+            mode: "web",
+            csrf_token: session.csrf_token.expose_secret().to_owned(),
+            app_info: build_app_info(),
+            active_profile_id: Some(active_opaque),
+        }
     })
+    .await;
+    match res {
+        Ok(dto) => json_ok_response(&dto),
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Session lookup task interrupted.",
+        ),
+    }
+}
+
+async fn handle_get_status(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    let res = tokio::task::spawn_blocking(move || {
+        let snap = shared.app_state.manager.snapshot();
+        shared.sanitize_status(&snap)
+    })
+    .await;
+    match res {
+        Ok(dto) => json_ok_response(&dto),
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Status lookup task interrupted.",
+        ),
+    }
+}
+
+async fn handle_get_logs(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    let res = tokio::task::spawn_blocking(move || {
+        let settings = shared.app_state.load_settings_synchronized();
+        shared.refresh_redaction_roots(&settings);
+        let snap = shared.app_state.manager.logs_since(None, MAX_WEB_LOG_LINES);
+        let lines = build_bounded_web_logs(&shared, &snap.lines);
+        WebLogsResponse {
+            lines,
+            next_seq: snap.next_seq,
+        }
+    })
+    .await;
+    match res {
+        Ok(dto) => json_ok_response(&dto),
+        Err(_) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Log retrieval task interrupted.",
+        ),
+    }
 }
 
 async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody> {
@@ -1242,7 +1317,7 @@ async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody
     };
     let shared_for_blocking = Arc::clone(&shared);
     let scan_res = tokio::task::spawn_blocking(move || {
-        let settings = shared_for_blocking.app_state.load_settings_checked();
+        let settings = shared_for_blocking.app_state.load_settings_synchronized();
         shared_for_blocking.refresh_redaction_roots(&settings);
         scan_models_for_state(
             &shared_for_blocking.app_state,
@@ -1567,7 +1642,7 @@ async fn handle_post_engine_start(
     let model_path_for_check = model_path.clone();
     let profile_id_for_check = real_profile_id.clone();
     let launch_res = tokio::task::spawn_blocking(move || {
-        let settings = shared_for_launch.app_state.load_settings_checked();
+        let settings = shared_for_launch.app_state.load_settings_synchronized();
         shared_for_launch.refresh_redaction_roots(&settings);
         let options =
             lifecycle_options_from_settings(&settings, &shared_for_launch.app_state.system_guard);
@@ -1707,7 +1782,10 @@ async fn handle_post_engine_stop(
     }
 }
 
-fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Response<PanelBody> {
+async fn handle_sse_events(
+    shared: Arc<SharedServerState>,
+    session: WebSession,
+) -> Response<PanelBody> {
     let mut session_revoked_rx = session.revoked_tx.subscribe();
     let expires_at = session.expires_at;
     if Instant::now() >= expires_at || *session_revoked_rx.borrow() {
@@ -1739,13 +1817,19 @@ fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Res
     let (tx, rx) = mpsc::channel::<Bytes>(SSE_CHANNEL_CAPACITY);
     let mut event_rx = shared.sse_tx.subscribe();
     let mut gen_rx = shared.generation_tx.subscribe();
-    let initial_status = shared.sanitize_status(&shared.app_state.manager.snapshot());
+    let shared_for_init = Arc::clone(&shared);
+    let initial_status = tokio::task::spawn_blocking(move || {
+        shared_for_init.sanitize_status(&shared_for_init.app_state.manager.snapshot())
+    })
+    .await
+    .ok();
     let expiry_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at));
 
     tokio::spawn(async move {
         tokio::pin!(expiry_sleep);
         let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
-        if let Ok(json) = serde_json::to_string(&initial_status)
+        if let Some(status) = initial_status
+            && let Ok(json) = serde_json::to_string(&status)
             && json.len() <= MAX_SSE_EVENT_BYTES
         {
             let frame = format!("event: engine_status\ndata: {json}\n\n");
@@ -1814,4 +1898,74 @@ fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Res
     )
     .body(PanelBody::Stream(SseStreamBody { rx, _guard: guard }))
     .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h4_09_web_log_redaction_truncates_oversized_lines() {
+        let root = std::env::temp_dir().join(format!("speedia_h4_09_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = speedia_engine::SpeediaPaths::from_base_dir(&root);
+        let _ = paths.ensure_dirs();
+        let platform: Arc<dyn speedia_platform::Platform> =
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance());
+        let app_state = AppEngineState::with_platform(paths, platform);
+        let panel = RunningWebPanel::start(app_state.clone(), WebPanelConfig::default())
+            .expect("start panel");
+
+        let huge_line = format!(
+            r"loading C:\Users\Alice\secret.gguf {}",
+            "a".repeat(60 * 1024)
+        );
+        let entry = LogEntry {
+            seq: 1,
+            timestamp_unix_ms: 1,
+            stream: speedia_engine::LogStream::Stdout,
+            line: huge_line,
+        };
+        let sanitized = panel.shared.sanitize_log_entry(&entry);
+        assert!(
+            !sanitized.line.contains("Alice"),
+            "log line leaked local path"
+        );
+        assert!(
+            sanitized.line.len() <= 4 * 1024 + 32,
+            "oversized web log line must be capped near 4 KiB, got {} bytes",
+            sanitized.line.len()
+        );
+
+        let entries: Vec<LogEntry> = (1..=200u64)
+            .map(|seq| LogEntry {
+                seq,
+                timestamp_unix_ms: seq,
+                stream: speedia_engine::LogStream::Stdout,
+                line: format!(
+                    r"seq={seq} C:\Users\Alice\secret.gguf {}",
+                    "b".repeat(60 * 1024)
+                ),
+            })
+            .collect();
+        let bounded = build_bounded_web_logs(&panel.shared, &entries);
+        let total_json = serde_json::to_vec(&WebLogsResponse {
+            lines: bounded.clone(),
+            next_seq: 201,
+        })
+        .expect("serialize bounded logs");
+        assert!(
+            total_json.len() < 320 * 1024,
+            "total bounded logs JSON must stay < 320 KiB, got {} bytes",
+            total_json.len()
+        );
+        assert_eq!(bounded.last().map(|l| l.seq), Some(200));
+        for line in &bounded {
+            assert!(!line.line.contains("Alice"));
+        }
+
+        panel.stop();
+        app_state.telemetry.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

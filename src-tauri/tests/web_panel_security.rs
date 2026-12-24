@@ -2033,3 +2033,60 @@ fn h4_08_opaque_ids_revalidate_folders_avoid_implicit_register_and_reset_on_rota
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_09_concurrent_settings_writes_and_status_reads_never_quarantine() {
+    let (root, state) = make_test_state("h4_09_sync_io");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    let writer_state = state.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..25u16 {
+            let s = EngineSettings {
+                port: 18000 + i,
+                ..EngineSettings::default()
+            };
+            let _guard = writer_state
+                .settings_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            save_settings(&writer_state.paths, &s).expect("save settings");
+        }
+    });
+
+    let reader = std::thread::spawn(move || {
+        for _ in 0..25 {
+            let resp = send_raw_http(
+                port,
+                &format!(
+                    "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .expect("get status");
+            assert_eq!(resp.status, 200);
+        }
+    });
+
+    writer.join().expect("writer finished");
+    reader.join().expect("reader finished");
+
+    let cfg_entries: Vec<_> = std::fs::read_dir(&state.paths.config_dir)
+        .expect("read config_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !cfg_entries.iter().any(|name| name.contains(".corrupt.")),
+        "synchronized reads/writes must never quarantine engine.json: {cfg_entries:?}"
+    );
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -225,6 +225,11 @@ impl AppEngineState {
         }
     }
 
+    pub(crate) fn load_settings_synchronized(&self) -> EngineSettings {
+        let _guard = lock_unpoisoned(&self.settings_io_lock);
+        self.load_settings_checked()
+    }
+
     pub(crate) fn load_settings_checked(&self) -> EngineSettings {
         if let Some(mem) = lock_unpoisoned(&self.in_memory_settings).clone() {
             return mem;
@@ -265,6 +270,11 @@ impl AppEngineState {
             }
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    pub(crate) fn load_profiles_synchronized(&self) -> ProfileStore {
+        let _guard = lock_unpoisoned(&self.profiles_io_lock);
+        self.load_profiles_checked()
     }
 
     pub(crate) fn load_profiles_checked(&self) -> ProfileStore {
