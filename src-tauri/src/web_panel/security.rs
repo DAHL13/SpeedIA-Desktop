@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
-use speedia_engine::SpeediaPaths;
+use speedia_engine::{EngineSettings, SpeediaPaths};
 use subtle::ConstantTimeEq;
 
 /// Strictly allowed bind host for the local web panel (Decision D24, aligned with D3).
@@ -527,6 +527,26 @@ const LOCAL_FILE_EXTENSIONS: &[&str] = &[
     ".modelfile",
     ".lock",
     ".tmp",
+    ".bak",
+    ".safetensors",
+    ".mmproj",
+    ".part",
+    ".ggml",
+    ".pt",
+    ".pth",
+    ".onnx",
+    ".conf",
+    ".cfg",
+    ".ini",
+    ".env",
+    ".key",
+    ".pem",
+    ".crt",
+    ".db",
+    ".sqlite",
+    ".zip",
+    ".tar",
+    ".gz",
 ];
 
 /// Collects normalized local directory roots (including canonicalized forms where available)
@@ -549,6 +569,30 @@ pub fn collect_redaction_roots(paths: &SpeediaPaths) -> Vec<PathBuf> {
     for env_key in ["HOME", "USERPROFILE"] {
         if let Some(val) = std::env::var_os(env_key) {
             push_root_and_canonical(&mut candidates, Path::new(&val));
+        }
+    }
+    candidates
+}
+
+/// Extends [`collect_redaction_roots`] with user-configured model folders and binary/model parent
+/// directories from [`EngineSettings`] (H4-02).
+pub fn collect_redaction_roots_with_settings(
+    paths: &SpeediaPaths,
+    settings: &EngineSettings,
+) -> Vec<PathBuf> {
+    let mut candidates = collect_redaction_roots(paths);
+    for folder in &settings.model_folders {
+        push_root_and_canonical(&mut candidates, folder);
+    }
+    for file_opt in [
+        settings.custom_binary_path.as_deref(),
+        settings.ollama_binary_path.as_deref(),
+        settings.last_model_path.as_deref(),
+    ] {
+        if let Some(file_path) = file_opt
+            && let Some(parent) = file_path.parent()
+        {
+            push_root_and_canonical(&mut candidates, parent);
         }
     }
     candidates
@@ -626,7 +670,9 @@ fn replace_root_needle(text: &str, needle: &str) -> String {
             } else {
                 slice == needle
             };
-            eq && is_root_prev_boundary(&text[..i]) && is_root_next_boundary(&text[end..])
+            eq && is_root_prev_boundary(&text[..i])
+                && is_root_next_boundary(&text[end..])
+                && !is_inside_file_url(&text[..i])
         } else {
             false
         };
@@ -644,12 +690,42 @@ fn replace_root_needle(text: &str, needle: &str) -> String {
     out
 }
 
+fn is_inside_file_url(prefix: &str) -> bool {
+    let token_start = prefix
+        .rfind(|ch: char| {
+            matches!(
+                ch,
+                ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '`' | '=' | '(' | '[' | '{' | '<' | ',' | ';'
+            )
+        })
+        .map_or(0, |idx| {
+            prefix[idx..]
+                .chars()
+                .next()
+                .map_or(idx, |c| idx + c.len_utf8())
+        });
+    starts_with_file_url(&prefix[token_start..])
+}
+
 fn is_root_prev_boundary(prefix: &str) -> bool {
     match prefix.chars().next_back() {
         None => true,
         Some(ch) => matches!(
             ch,
-            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '=' | '(' | '[' | '{' | '<' | ',' | ';' | ':'
+            ' ' | '\t'
+                | '\r'
+                | '\n'
+                | '\''
+                | '"'
+                | '`'
+                | '='
+                | '('
+                | '['
+                | '{'
+                | '<'
+                | ','
+                | ';'
+                | ':'
         ),
     }
 }
@@ -666,6 +742,7 @@ fn is_root_next_boundary(suffix: &str) -> bool {
                 | '\n'
                 | '\''
                 | '"'
+                | '`'
                 | ')'
                 | ']'
                 | '}'
@@ -687,14 +764,17 @@ fn redact_path_tokens(text: &str) -> String {
             break;
         };
 
-        // Handle quoted paths (which may contain spaces, e.g. `"C:\Program Files\...\llama-server.exe"`).
-        if matches!(ch, '"' | '\'') {
+        // Handle quoted paths (including backticks and shell-escaped single quotes).
+        if matches!(ch, '"' | '\'' | '`') {
             let inner_start = i + ch.len_utf8();
             if let Some(rel_close) = find_quote_on_same_line(&text[inner_start..], ch) {
                 let inner = &text[inner_start..inner_start + rel_close];
-                if is_local_filesystem_path(inner) {
+                let trimmed = trim_trailing_path_punct(inner);
+                if is_local_filesystem_path(trimmed) {
+                    let suffix = &inner[trimmed.len()..];
                     out.push(ch);
-                    out.push_str(&collapse_to_redacted_basename(inner));
+                    out.push_str(&collapse_to_redacted_basename(trimmed));
+                    out.push_str(suffix);
                     out.push(ch);
                     i = inner_start + rel_close + ch.len_utf8();
                     continue;
@@ -706,10 +786,12 @@ fn redact_path_tokens(text: &str) -> String {
         }
 
         // Handle unquoted path tokens starting at a token boundary.
-        if is_token_prev_boundary(&text[..i]) {
-            let token_end = find_unquoted_token_end(&text[i..]);
+        if is_token_prev_boundary(&text[..i])
+            && !(text[..i].ends_with(':') && text[i..].starts_with("//"))
+        {
+            let token_end = find_unquoted_path_end(&text[i..]);
             let raw_token = &text[i..i + token_end];
-            let token = raw_token.trim_end_matches(':');
+            let token = trim_trailing_path_punct(raw_token);
             if !token.is_empty() && is_local_filesystem_path(token) {
                 out.push_str(&collapse_to_redacted_basename(token));
                 i += token.len();
@@ -725,13 +807,34 @@ fn redact_path_tokens(text: &str) -> String {
 }
 
 fn find_quote_on_same_line(rest: &str, quote: char) -> Option<usize> {
-    for (idx, ch) in rest.char_indices() {
+    let mut idx = 0;
+    while idx < rest.len() {
+        let Some(ch) = rest[idx..].chars().next() else {
+            break;
+        };
         if ch == '\n' || ch == '\r' {
             return None;
         }
         if ch == quote {
+            if quote == '\'' {
+                let tail = &rest[idx..];
+                // POSIX escaped single quote inside single-quoted string: `'\''`
+                if tail.starts_with("'\\''") {
+                    idx += 4;
+                    continue;
+                }
+                // Windows PowerShell/format_command_line escaped single quote: `''`
+                if idx > 0
+                    && tail.starts_with("''")
+                    && rest[idx + 2..].chars().take_while(|&c| c != '\n' && c != '\r').any(|c| c == '\'')
+                {
+                    idx += 2;
+                    continue;
+                }
+            }
             return Some(idx);
         }
+        idx += ch.len_utf8();
     }
     None
 }
@@ -741,7 +844,20 @@ fn is_token_prev_boundary(prefix: &str) -> bool {
         None => true,
         Some(ch) => matches!(
             ch,
-            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '=' | '(' | '[' | '{' | '<' | ',' | ';' | ':'
+            ' ' | '\t'
+                | '\r'
+                | '\n'
+                | '\''
+                | '"'
+                | '`'
+                | '='
+                | '('
+                | '['
+                | '{'
+                | '<'
+                | ','
+                | ';'
+                | ':'
         ),
     }
 }
@@ -755,12 +871,72 @@ fn find_unquoted_token_end(rest: &str) -> usize {
     for (rel_idx, ch) in rest[start..].char_indices() {
         if matches!(
             ch,
-            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | ')' | ']' | '}' | '>' | ',' | ';'
+            ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '`' | ')' | ']' | '}' | '>' | ',' | ';'
         ) {
             return start + rel_idx;
         }
     }
     rest.len()
+}
+
+fn trim_trailing_path_punct(s: &str) -> &str {
+    s.trim_end_matches(['.', ',', ':', ';', '!', '?'])
+}
+
+fn has_known_file_extension(s: &str) -> bool {
+    let lower_tail = s
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    LOCAL_FILE_EXTENSIONS
+        .iter()
+        .any(|ext| lower_tail.ends_with(ext))
+}
+
+fn find_unquoted_path_end(rest: &str) -> usize {
+    let first_end = find_unquoted_token_end(rest);
+    let first_trimmed = trim_trailing_path_punct(&rest[..first_end]);
+    if !starts_local_path_prefix(first_trimmed) {
+        return first_end;
+    }
+
+    let mut best_end = first_end;
+    let mut cursor = first_end;
+    let max_lookahead_words = 12usize;
+    for _ in 0..max_lookahead_words {
+        if cursor >= rest.len() || rest.as_bytes()[cursor] != b' ' {
+            break;
+        }
+        let next_start = cursor + 1;
+        if next_start >= rest.len() {
+            break;
+        }
+        let word_rel_end = find_unquoted_token_end(&rest[next_start..]);
+        if word_rel_end == 0 {
+            break;
+        }
+        let word_end = next_start + word_rel_end;
+        let word = &rest[next_start..word_end];
+        if word.starts_with('-')
+            || word.starts_with("http://")
+            || word.starts_with("https://")
+        {
+            break;
+        }
+        let trimmed_word = trim_trailing_path_punct(word);
+        if trimmed_word.contains(['/', '\\']) || has_known_file_extension(trimmed_word) {
+            best_end = word_end;
+        }
+        cursor = word_end;
+    }
+    best_end
+}
+
+fn starts_with_file_url(s: &str) -> bool {
+    s.as_bytes()
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"file://"))
 }
 
 fn starts_with_windows_drive(s: &str) -> bool {
@@ -772,14 +948,51 @@ fn starts_with_windows_drive(s: &str) -> bool {
 }
 
 fn is_windows_unc_path(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("\\\\") else {
-        return false;
-    };
-    !rest.is_empty() && rest.contains('\\')
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        return !rest.is_empty() && rest.contains('\\');
+    }
+    if let Some(rest) = s.strip_prefix("//") {
+        return !rest.starts_with('/') && !rest.is_empty() && rest.contains('/');
+    }
+    false
+}
+
+fn starts_with_unix_root_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    UNIX_FS_ROOT_PREFIXES.iter().any(|prefix| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
+fn starts_with_relative_prefix(s: &str) -> bool {
+    s.starts_with("./")
+        || s.starts_with(".\\")
+        || s.starts_with("../")
+        || s.starts_with("..\\")
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+}
+
+fn starts_local_path_prefix(s: &str) -> bool {
+    starts_with_file_url(s)
+        || s.starts_with("[redacted]/")
+        || s.starts_with("[redacted]\\")
+        || starts_with_windows_drive(s)
+        || is_windows_unc_path(s)
+        || starts_with_relative_prefix(s)
+        || starts_with_unix_root_prefix(s)
 }
 
 fn is_local_filesystem_path(s: &str) -> bool {
-    if s.is_empty() || s.contains("://") {
+    if s.is_empty() {
+        return false;
+    }
+    if starts_with_file_url(s) {
+        return s.len() > 7;
+    }
+    if s.contains("://") {
         return false;
     }
     if s.starts_with("[redacted]/") || s.starts_with("[redacted]\\") {
@@ -788,28 +1001,32 @@ fn is_local_filesystem_path(s: &str) -> bool {
     if starts_with_windows_drive(s) || is_windows_unc_path(s) {
         return true;
     }
+    if starts_with_relative_prefix(s) {
+        return s.len() > 2;
+    }
     if s.starts_with('/') && !s.starts_with("//") {
         // Must have at least two slashes (so `/setactive` or `/health` are never touched).
         if !s[1..].contains('/') {
             return false;
         }
-        if UNIX_FS_ROOT_PREFIXES
-            .iter()
-            .any(|prefix| s.starts_with(prefix))
-        {
+        if starts_with_unix_root_prefix(s) {
             return true;
         }
         if s.contains("/../") || s.ends_with("/..") {
             return true;
         }
-        let lower_tail = s
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if LOCAL_FILE_EXTENSIONS
-            .iter()
-            .any(|ext| lower_tail.ends_with(ext))
+        if has_known_file_extension(s) {
+            return true;
+        }
+    }
+    // Backslash-separated relative paths (e.g. `subcarpeta\privado\a.gguf`).
+    if s.contains('\\') && !s.starts_with('\\') {
+        let mut parts = s.split('\\').filter(|p| !p.is_empty());
+        let first = parts.next();
+        let second = parts.next();
+        if first.is_some()
+            && second.is_some()
+            && (parts.next().is_some() || has_known_file_extension(s))
         {
             return true;
         }
@@ -891,5 +1108,112 @@ mod tests {
             out,
             "Español: OLLAMA_MODELS=[redacted]/modelos raíz=[redacted]"
         );
+    }
+
+    #[test]
+    fn h4_02_redact_local_paths_table_covers_all_bypasses() {
+        let roots = vec![PathBuf::from(r"C:\Users\Alice")];
+        let cases: &[(&str, &str)] = &[
+            // file:// URLs
+            (
+                "Error opening file:///C:/Users/Alice/secret.gguf",
+                "Error opening [redacted]/secret.gguf",
+            ),
+            (
+                "Error opening file:///home/alice/secret.gguf",
+                "Error opening [redacted]/secret.gguf",
+            ),
+            (
+                "Error opening FILE://localhost/Users/Alice/models/m.gguf",
+                "Error opening [redacted]/m.gguf",
+            ),
+            (
+                "Error opening file://server/share/private/m.gguf",
+                "Error opening [redacted]/m.gguf",
+            ),
+            // Forward-slash UNC
+            (
+                "Rejected //fileserver/private/model.gguf",
+                "Rejected [redacted]/model.gguf",
+            ),
+            // Unquoted paths with spaces (Windows, redacted root, Unix)
+            (
+                r"Loading C:\Program Files\Acme\llama-server.exe now",
+                "Loading [redacted]/llama-server.exe now",
+            ),
+            (
+                r"Failed C:\Users\Alice\My Models\Private Client\m.gguf",
+                "Failed [redacted]/m.gguf",
+            ),
+            (
+                "loading /Volumes/External Drive/Private/m.gguf",
+                "loading [redacted]/m.gguf",
+            ),
+            // Case-insensitive macOS prefixes
+            (
+                "loading /users/alice/models/m.gguf",
+                "loading [redacted]/m.gguf",
+            ),
+            (
+                "loading /volumes/usb/models/m.gguf",
+                "loading [redacted]/m.gguf",
+            ),
+            // Extra extensions and trailing punctuation
+            (
+                "quarantined /custom/dir/engine.json.bak",
+                "quarantined [redacted]/engine.json.bak",
+            ),
+            (
+                "loaded /custom/dir/model.safetensors",
+                "loaded [redacted]/model.safetensors",
+            ),
+            (
+                "loaded /custom/dir/mmproj.mmproj",
+                "loaded [redacted]/mmproj.mmproj",
+            ),
+            (
+                "downloading /custom/dir/archive.part",
+                "downloading [redacted]/archive.part",
+            ),
+            (
+                "missing /custom/dir/model.gguf.",
+                "missing [redacted]/model.gguf.",
+            ),
+            // Relative & home-relative paths
+            ("load ./privado/model.gguf", "load [redacted]/model.gguf"),
+            (
+                "load ../secret_project/a.gguf",
+                "load [redacted]/a.gguf",
+            ),
+            ("load ~/Models/secret.gguf", "load [redacted]/secret.gguf"),
+            (
+                r"load subcarpeta\privado\a.gguf",
+                "load [redacted]/a.gguf",
+            ),
+            // Escaped single quotes from format_command_line (`''` and `'\''`)
+            (
+                r"cmd: 'D:\My Models\Bob''s Model\a.gguf'",
+                "cmd: '[redacted]/a.gguf'",
+            ),
+            (
+                r"cmd: '/home/bob/Bob'\''s Model/a.gguf'",
+                "cmd: '[redacted]/a.gguf'",
+            ),
+            // Backticks
+            (
+                r"Error in `C:\Users\Alice\secret.gguf`",
+                "Error in `[redacted]/secret.gguf`",
+            ),
+            // Preserved non-path text, URLs, routes, and CLI switches
+            (
+                "Engine healthy at http://127.0.0.1:8080/health; POST /v1/chat/completions; /setactive",
+                "Engine healthy at http://127.0.0.1:8080/health; POST /v1/chat/completions; /setactive",
+            ),
+        ];
+
+        for &(input, expected) in cases {
+            let actual = redact_local_paths(input, &roots);
+            assert_eq!(actual, expected, "input: {input}");
+        }
     }
 }

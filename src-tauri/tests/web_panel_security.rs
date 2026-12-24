@@ -1227,3 +1227,93 @@ fn h4_01_cross_site_and_absent_cookie_never_lockout_and_rotate_resets_limiter() 
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_02_telemetry_http_and_sse_redact_local_paths() {
+    let (root, state) = make_test_state("h4_02_telemetry_redact");
+    let secret_path = r"C:\Users\Alice\AppData\Local\SpeedIA\engines\llama-server.exe";
+    let secret_reason = format!("auto-restart failed: missing binary at {secret_path}");
+
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    // Connect SSE stream first to verify telemetry_sample broadcast redaction.
+    let mut sse_stream = TcpStream::connect(("127.0.0.1", port)).expect("connect sse");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set timeout");
+    sse_stream
+        .write_all(
+            format!(
+                "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write sse");
+    let mut init_buf = [0u8; 2048];
+    let _ = sse_stream.read(&mut init_buf);
+
+    let fake_sample = speedia_engine::TelemetrySample {
+        timestamp_unix_ms: 1_700_000_000_000,
+        engine_status: EngineStatus::Failed {
+            reason: secret_reason.clone(),
+        },
+        engine_pid: None,
+        system_cpu_percent: speedia_core::hardware::Detected::unknown(format!(
+            "probe failed reading {secret_path}"
+        )),
+        system_ram_used_bytes: speedia_core::hardware::Detected::known(1024),
+        system_ram_total_bytes: speedia_core::hardware::Detected::known(4096),
+        engine_cpu_percent: None,
+        engine_ram_bytes: None,
+        tokens_per_sec: speedia_core::hardware::Detected::unknown("stopped"),
+        prompt_tokens_per_sec: speedia_core::hardware::Detected::unknown("stopped"),
+        tokens_unavailable_code: None,
+        requests_processing: None,
+        hardware: speedia_core::telemetry::HardwareTelemetrySample::all_unavailable(
+            format!("sensor error at {secret_path}"),
+            speedia_core::telemetry::TelemetryUnavailableCode::GpuTelemetryUnavailable,
+        ),
+    };
+
+    state.web_panel.broadcast_telemetry(&fake_sample);
+    let mut sse_payload = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !sse_payload.contains("telemetry_sample") && std::time::Instant::now() < deadline {
+        let mut sse_ev_buf = [0u8; 4096];
+        match sse_stream.read(&mut sse_ev_buf) {
+            Ok(0) => break,
+            Ok(n) => sse_payload.push_str(&String::from_utf8_lossy(&sse_ev_buf[..n])),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        sse_payload.contains("telemetry_sample"),
+        "expected telemetry_sample SSE frame: {sse_payload}"
+    );
+    assert!(
+        !sse_payload.contains("Alice") && !sse_payload.contains("AppData"),
+        "SSE telemetry_sample leaked local path: {sse_payload}"
+    );
+
+    // Also verify GET /api/telemetry returns 200 without leaking local paths.
+    let tel_resp = send_raw_http(
+        port,
+        &format!(
+            "GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("get telemetry");
+    assert_eq!(tel_resp.status, 200);
+    assert!(!tel_resp.body.contains("Alice") && !tel_resp.body.contains("AppData"));
+
+    drop(sse_stream);
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -19,9 +19,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use speedia_core::hardware::Detected;
 use speedia_core::restore::SafetyWarning;
+use speedia_core::telemetry::HardwareTelemetrySample;
 use speedia_engine::{
     EngineKind, EngineRuntimeSnapshot, EngineSettings, EngineStatus, LogEntry, TelemetrySample,
+    TelemetrySnapshot,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,10 +40,10 @@ use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
     MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, SessionCookiePresence,
-    WEB_PANEL_BIND_HOST, apply_security_headers, collect_redaction_roots, derive_opaque_id,
-    extract_query_token, format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id,
-    redact_local_paths, validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
-    validate_json_content_type, validate_mutating_headers,
+    WEB_PANEL_BIND_HOST, apply_security_headers, collect_redaction_roots_with_settings,
+    derive_opaque_id, extract_query_token, format_session_set_cookie, inspect_session_cookie,
+    is_valid_opaque_id, redact_local_paths, validate_bind_host, validate_fetch_site_before_auth,
+    validate_host_header, validate_json_content_type, validate_mutating_headers,
 };
 use crate::{
     AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
@@ -213,7 +216,7 @@ pub(crate) struct SharedServerState {
     pub app_state: AppEngineState,
     pub port: u16,
     pub body_read_timeout: Duration,
-    redaction_roots: Vec<PathBuf>,
+    redaction_roots: Mutex<Vec<PathBuf>>,
     sessions: Mutex<SessionStore>,
     opaque_ids: Mutex<OpaqueIdRegistry>,
     sse_clients: AtomicUsize,
@@ -270,8 +273,101 @@ impl SharedServerState {
         });
     }
 
+    pub fn refresh_redaction_roots(&self, settings: &EngineSettings) {
+        let roots = collect_redaction_roots_with_settings(&self.app_state.paths, settings);
+        *lock_unpoisoned(&self.redaction_roots) = roots;
+    }
+
     pub fn sanitize_text(&self, text: &str) -> String {
-        redact_local_paths(text, &self.redaction_roots)
+        let roots = lock_unpoisoned(&self.redaction_roots);
+        redact_local_paths(text, &roots)
+    }
+
+    fn sanitize_detected<T: Clone>(&self, val: &Detected<T>) -> Detected<T> {
+        match val {
+            Detected::Known { value } => Detected::Known {
+                value: value.clone(),
+            },
+            Detected::Unknown { reason } => Detected::Unknown {
+                reason: self.sanitize_text(reason),
+            },
+        }
+    }
+
+    fn sanitize_engine_status(&self, status: &EngineStatus) -> EngineStatus {
+        match status {
+            EngineStatus::Unhealthy { reason } => EngineStatus::Unhealthy {
+                reason: self.sanitize_text(reason),
+            },
+            EngineStatus::Failed { reason } => EngineStatus::Failed {
+                reason: self.sanitize_text(reason),
+            },
+            other => other.clone(),
+        }
+    }
+
+    pub fn sanitize_telemetry_sample(&self, sample: &TelemetrySample) -> TelemetrySample {
+        TelemetrySample {
+            timestamp_unix_ms: sample.timestamp_unix_ms,
+            engine_status: self.sanitize_engine_status(&sample.engine_status),
+            engine_pid: sample.engine_pid,
+            system_cpu_percent: self.sanitize_detected(&sample.system_cpu_percent),
+            system_ram_used_bytes: self.sanitize_detected(&sample.system_ram_used_bytes),
+            system_ram_total_bytes: self.sanitize_detected(&sample.system_ram_total_bytes),
+            engine_cpu_percent: sample.engine_cpu_percent,
+            engine_ram_bytes: sample.engine_ram_bytes,
+            tokens_per_sec: self.sanitize_detected(&sample.tokens_per_sec),
+            prompt_tokens_per_sec: self.sanitize_detected(&sample.prompt_tokens_per_sec),
+            tokens_unavailable_code: sample.tokens_unavailable_code,
+            requests_processing: sample.requests_processing,
+            hardware: HardwareTelemetrySample {
+                gpu_name: sample.hardware.gpu_name.as_deref().map(|s| self.sanitize_text(s)),
+                gpu_utilization_percent: self
+                    .sanitize_detected(&sample.hardware.gpu_utilization_percent),
+                gpu_utilization_unavailable_code: sample.hardware.gpu_utilization_unavailable_code,
+                gpu_vram_used_bytes: self.sanitize_detected(&sample.hardware.gpu_vram_used_bytes),
+                gpu_vram_total_bytes: self
+                    .sanitize_detected(&sample.hardware.gpu_vram_total_bytes),
+                gpu_vram_unavailable_code: sample.hardware.gpu_vram_unavailable_code,
+                gpu_temperature_celsius: self
+                    .sanitize_detected(&sample.hardware.gpu_temperature_celsius),
+                gpu_temperature_unavailable_code: sample.hardware.gpu_temperature_unavailable_code,
+                system_temperature_celsius: self
+                    .sanitize_detected(&sample.hardware.system_temperature_celsius),
+                system_temperature_unavailable_code: sample
+                    .hardware
+                    .system_temperature_unavailable_code,
+                gpu_source: sample
+                    .hardware
+                    .gpu_source
+                    .as_deref()
+                    .map(|s| self.sanitize_text(s)),
+                temperature_source: sample
+                    .hardware
+                    .temperature_source
+                    .as_deref()
+                    .map(|s| self.sanitize_text(s)),
+            },
+        }
+    }
+
+    pub fn sanitize_telemetry_snapshot(&self, snap: &TelemetrySnapshot) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            sampling_active: snap.sampling_active,
+            panel_visible: snap.panel_visible,
+            engine_active: snap.engine_active,
+            web_clients: snap.web_clients,
+            sample_count: snap.sample_count,
+            history: snap
+                .history
+                .iter()
+                .map(|s| self.sanitize_telemetry_sample(s))
+                .collect(),
+            latest: snap
+                .latest
+                .as_ref()
+                .map(|s| self.sanitize_telemetry_sample(s)),
+        }
     }
 
     pub fn sanitize_log_entry(&self, entry: &LogEntry) -> LogEntry {
@@ -314,15 +410,7 @@ impl SharedServerState {
             Some(reg.register_profile(&active_profile_real))
         };
 
-        let status = match &snap.status {
-            EngineStatus::Unhealthy { reason } => EngineStatus::Unhealthy {
-                reason: self.sanitize_text(reason),
-            },
-            EngineStatus::Failed { reason } => EngineStatus::Failed {
-                reason: self.sanitize_text(reason),
-            },
-            other => other.clone(),
-        };
+        let status = self.sanitize_engine_status(&snap.status);
 
         let last_note = snap.last_note.as_deref().map(|s| self.sanitize_text(s));
         let safety_warnings = snap
@@ -370,7 +458,8 @@ impl SharedServerState {
         if self.sse_clients.load(Ordering::SeqCst) == 0 {
             return;
         }
-        if let Ok(json) = serde_json::to_string(sample) {
+        let sanitized = self.sanitize_telemetry_sample(sample);
+        if let Ok(json) = serde_json::to_string(&sanitized) {
             self.broadcast_event("telemetry_sample", json);
         }
     }
@@ -570,12 +659,14 @@ impl RunningWebPanel {
         let (generation_tx, _) = watch::channel(0u64);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let redaction_roots = collect_redaction_roots(&app_state.paths);
+        let initial_settings = app_state.load_settings_checked();
+        let redaction_roots =
+            collect_redaction_roots_with_settings(&app_state.paths, &initial_settings);
         let shared = Arc::new(SharedServerState {
             app_state,
             port: actual_port,
             body_read_timeout: config.body_read_timeout,
-            redaction_roots,
+            redaction_roots: Mutex::new(redaction_roots),
             sessions: Mutex::new(SessionStore::new(
                 access_token,
                 config.auth_max_failures,
@@ -844,7 +935,7 @@ async fn handle_request(
                 return method_not_allowed("GET");
             }
             let snap = shared.app_state.telemetry.snapshot();
-            json_ok_response(&snap)
+            json_ok_response(&shared.sanitize_telemetry_snapshot(&snap))
         }
         "/api/models" => {
             if method != Method::GET {
@@ -1005,6 +1096,8 @@ fn handle_get_session(shared: &SharedServerState, session: &WebSession) -> Respo
 async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody> {
     let shared_for_blocking = Arc::clone(&shared);
     let scan_res = tokio::task::spawn_blocking(move || {
+        let settings = shared_for_blocking.app_state.load_settings_checked();
+        shared_for_blocking.refresh_redaction_roots(&settings);
         let cancel = AtomicBool::new(false);
         scan_models_for_state(&shared_for_blocking.app_state, &cancel)
     })

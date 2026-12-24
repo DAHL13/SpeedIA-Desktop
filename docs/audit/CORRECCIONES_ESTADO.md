@@ -112,7 +112,8 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 
 | ID | Severidad | Origen | Estado | Commit | Nota |
 | --- | --- | --- | --- | --- | --- |
-| `H4-01` | Alta | D39 | Corregido | pendiente | Rechazo `403` previo a auth para `Sec-Fetch-Site: cross-site`/`same-site` (y `none` no-navigate) sin contar en `AuthRateLimiter`; `inspect_session_cookie` no contabiliza cookie ausente; `SessionStore::rotate()` reinicia `rate_limiter`; `WebPanelView` cierra el `EventSource` al recibir `WebSessionExpiredError`. |
+| `H4-01` | Alta | D39 | Corregido | `1944eee` | Rechazo `403` previo a auth para `Sec-Fetch-Site: cross-site`/`same-site` (y `none` no-navigate) sin contar en `AuthRateLimiter`; `inspect_session_cookie` no contabiliza cookie ausente; `SessionStore::rotate()` reinicia `rate_limiter`; `WebPanelView` cierra el `EventSource` al recibir `WebSessionExpiredError`. |
+| `H4-02` | Alta | Pasada 4 | Corregido | pendiente | Sanitizados `GET /api/telemetry` y SSE `telemetry_sample` (`engine_status` y `Detected::Unknown`); ampliadas raíces de redacción con `model_folders` y padres de binarios/último modelo; endurecido `redact_local_paths` (`file://`, UNC con `//`, rutas sin comillas con espacios, relativas/`~`, prefijos Unix insensibles a mayúsculas, `.bak`/`.safetensors`/`.mmproj`/`.part`, puntuación final, comillas simples escapadas `''`/`'\''` y backticks) con tabla de 23 casos y verificación UTF-8. |
 
 ## Hallazgos de otras fases anotados durante el trabajo
 
