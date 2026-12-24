@@ -1440,7 +1440,8 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
             && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
         {
             let mut opts = options;
-            if let Some(prio) = resolve_lightweight_priority_override(&state, &canonical, model, bin)
+            if let Some(prio) =
+                resolve_lightweight_priority_override(&state, &canonical, model, bin)
             {
                 opts.system_tuning.process_priority = prio;
             }
@@ -6337,7 +6338,10 @@ fn main() {
             safety_warnings: Vec::new(),
             metrics_enabled: false,
         };
-        assert!(!tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
+        assert!(!tray_should_restart_last_engine(
+            &snap,
+            EngineKind::LlamaCpp
+        ));
 
         snap.binary_path = Some(PathBuf::from("llama-server"));
         assert!(tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
@@ -6345,6 +6349,9 @@ fn main() {
 
         snap.engine_kind = EngineKind::Ollama;
         assert!(tray_should_restart_last_engine(&snap, EngineKind::Ollama));
-        assert!(!tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
+        assert!(!tray_should_restart_last_engine(
+            &snap,
+            EngineKind::LlamaCpp
+        ));
     }
 }

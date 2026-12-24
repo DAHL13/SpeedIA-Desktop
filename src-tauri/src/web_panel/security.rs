@@ -738,7 +738,19 @@ fn is_inside_file_url(prefix: &str) -> bool {
         .rfind(|ch: char| {
             matches!(
                 ch,
-                ' ' | '\t' | '\r' | '\n' | '\'' | '"' | '`' | '=' | '(' | '[' | '{' | '<' | ',' | ';'
+                ' ' | '\t'
+                    | '\r'
+                    | '\n'
+                    | '\''
+                    | '"'
+                    | '`'
+                    | '='
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | ','
+                    | ';'
             )
         })
         .map_or(0, |idx| {
@@ -869,7 +881,10 @@ fn find_quote_on_same_line(rest: &str, quote: char) -> Option<usize> {
                 // Windows PowerShell/format_command_line escaped single quote: `''`
                 if idx > 0
                     && tail.starts_with("''")
-                    && rest[idx + 2..].chars().take_while(|&c| c != '\n' && c != '\r').any(|c| c == '\'')
+                    && rest[idx + 2..]
+                        .chars()
+                        .take_while(|&c| c != '\n' && c != '\r')
+                        .any(|c| c == '\'')
                 {
                     idx += 2;
                     continue;
@@ -961,10 +976,7 @@ fn find_unquoted_path_end(rest: &str) -> usize {
         }
         let word_end = next_start + word_rel_end;
         let word = &rest[next_start..word_end];
-        if word.starts_with('-')
-            || word.starts_with("http://")
-            || word.starts_with("https://")
-        {
+        if word.starts_with('-') || word.starts_with("http://") || word.starts_with("https://") {
             break;
         }
         let trimmed_word = trim_trailing_path_punct(word);
@@ -1224,15 +1236,9 @@ mod tests {
             ),
             // Relative & home-relative paths
             ("load ./privado/model.gguf", "load [redacted]/model.gguf"),
-            (
-                "load ../secret_project/a.gguf",
-                "load [redacted]/a.gguf",
-            ),
+            ("load ../secret_project/a.gguf", "load [redacted]/a.gguf"),
             ("load ~/Models/secret.gguf", "load [redacted]/secret.gguf"),
-            (
-                r"load subcarpeta\privado\a.gguf",
-                "load [redacted]/a.gguf",
-            ),
+            (r"load subcarpeta\privado\a.gguf", "load [redacted]/a.gguf"),
             // Escaped single quotes from format_command_line (`''` and `'\''`)
             (
                 r"cmd: 'D:\My Models\Bob''s Model\a.gguf'",
