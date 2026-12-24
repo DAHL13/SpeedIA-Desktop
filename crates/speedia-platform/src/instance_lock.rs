@@ -51,7 +51,10 @@ impl JournalFileLock {
     }
 
     /// Acquires the exclusive lock file next to `journal_path` within `timeout`.
-    pub fn acquire_with_timeout(journal_path: &Path, timeout: Duration) -> Result<Self, PlatformError> {
+    pub fn acquire_with_timeout(
+        journal_path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, PlatformError> {
         let lock_path = journal_lock_path(journal_path);
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()

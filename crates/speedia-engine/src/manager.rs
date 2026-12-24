@@ -17,9 +17,7 @@ use speedia_platform::{InstanceLock, SystemGuard, SystemTuningOutcome, current_p
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS};
-use crate::job_object::{
-    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
-};
+use crate::job_object::{ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard};
 use crate::logs::{
     EngineLogStore, LogEntry, LogSnapshot, LogStream, PipeReaderHandles, spawn_pipe_readers,
 };
@@ -1925,8 +1923,8 @@ fn check_llama_health_with_client(
             if code.is_success() {
                 HealthCheckResult::Ready
             } else if code.as_u16() == 503 {
-                let body = read_bounded_loopback_body(resp, MAX_HEALTH_BODY_BYTES)
-                    .unwrap_or_default();
+                let body =
+                    read_bounded_loopback_body(resp, MAX_HEALTH_BODY_BYTES).unwrap_or_default();
                 let msg =
                     parse_health_message(&body).unwrap_or_else(|| "model is loading".to_owned());
                 HealthCheckResult::Loading { message: msg }

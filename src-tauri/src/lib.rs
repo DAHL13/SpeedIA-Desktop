@@ -6432,10 +6432,8 @@ fn main() {
 
     #[test]
     fn h5_06_caches_ollama_version_probe_by_path_size_and_mtime() {
-        let dir = std::env::temp_dir().join(format!(
-            "speedia_h5_06_ollama_cache_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("speedia_h5_06_ollama_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = SpeediaPaths::from_base_dir(&dir);
         let state = AppEngineState::with_platform(

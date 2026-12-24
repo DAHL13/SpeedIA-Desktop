@@ -666,14 +666,17 @@ mod common_tests {
             .join("..");
         let security_md =
             std::fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md");
-        let context_md = std::fs::read_to_string(root.join("docs/audit/CONTEXTO_AUDITORIA_SpeedIA.md"))
-            .expect("read CONTEXTO_AUDITORIA_SpeedIA.md");
+        let context_md =
+            std::fs::read_to_string(root.join("docs/audit/CONTEXTO_AUDITORIA_SpeedIA.md"))
+                .expect("read CONTEXTO_AUDITORIA_SpeedIA.md");
         assert!(
             security_md.contains("macOS") && security_md.contains("SIGKILL"),
             "SECURITY.md must document macOS SIGKILL limitation (D43)"
         );
         assert!(
-            context_md.contains("macOS") && context_md.contains("SIGKILL") && context_md.contains("D43"),
+            context_md.contains("macOS")
+                && context_md.contains("SIGKILL")
+                && context_md.contains("D43"),
             "CONTEXTO_AUDITORIA_SpeedIA.md must document macOS SIGKILL limitation (D43)"
         );
     }

@@ -2293,7 +2293,10 @@ mod tests {
             !journal_path.exists(),
             "restore.json must not be created when elevation is skipped upfront"
         );
-        assert_eq!(platform.recorded_priority(9002), Some(ProcessPriority::Normal));
+        assert_eq!(
+            platform.recorded_priority(9002),
+            Some(ProcessPriority::Normal)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

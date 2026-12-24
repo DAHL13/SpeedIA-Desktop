@@ -779,10 +779,8 @@ mod linux_impl {
             PlatformError::CommandFailed(format!("failed to spawn '{}': {err}", program.display()))
         })?;
 
-        let stdout_rx =
-            crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
-        let stderr_rx =
-            crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
+        let stdout_rx = crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
+        let stderr_rx = crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
 
         let start = Instant::now();
         let status = loop {
@@ -1492,12 +1490,36 @@ mod tests {
         assert!(unix_nice_to_priority(-19).is_err());
 
         // RLIMIT_NICE thresholds (H5-07 / D44).
-        assert!(linux_rlimit_allows_priority(0, false, ProcessPriority::Normal));
-        assert!(!linux_rlimit_allows_priority(0, false, ProcessPriority::AboveNormal));
-        assert!(!linux_rlimit_allows_priority(24, false, ProcessPriority::AboveNormal));
-        assert!(linux_rlimit_allows_priority(25, false, ProcessPriority::AboveNormal));
-        assert!(!linux_rlimit_allows_priority(29, false, ProcessPriority::High));
-        assert!(linux_rlimit_allows_priority(30, false, ProcessPriority::High));
+        assert!(linux_rlimit_allows_priority(
+            0,
+            false,
+            ProcessPriority::Normal
+        ));
+        assert!(!linux_rlimit_allows_priority(
+            0,
+            false,
+            ProcessPriority::AboveNormal
+        ));
+        assert!(!linux_rlimit_allows_priority(
+            24,
+            false,
+            ProcessPriority::AboveNormal
+        ));
+        assert!(linux_rlimit_allows_priority(
+            25,
+            false,
+            ProcessPriority::AboveNormal
+        ));
+        assert!(!linux_rlimit_allows_priority(
+            29,
+            false,
+            ProcessPriority::High
+        ));
+        assert!(linux_rlimit_allows_priority(
+            30,
+            false,
+            ProcessPriority::High
+        ));
         assert!(linux_rlimit_allows_priority(0, true, ProcessPriority::High));
     }
 

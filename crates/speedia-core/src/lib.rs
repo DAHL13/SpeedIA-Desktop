@@ -706,10 +706,8 @@ mod tests {
         assert!(!is_nonfatal_unix_chmod_error(std::io::ErrorKind::NotFound));
         assert!(!is_nonfatal_unix_chmod_error(std::io::ErrorKind::Other));
 
-        let dir = std::env::temp_dir().join(format!(
-            "speedia_ensure_priv_warn_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("speedia_ensure_priv_warn_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let res = ensure_private_dir_with_warning(&dir).expect("ensure private dir");
         assert!(dir.is_dir());
@@ -740,7 +738,8 @@ mod tests {
         );
 
         let nested_newer = dir.join("nested_only.json");
-        let mut nested_content = String::from("{\"meta\":{\"schema\":\"speedia.restore.v2\"},\"pad\":\"");
+        let mut nested_content =
+            String::from("{\"meta\":{\"schema\":\"speedia.restore.v2\"},\"pad\":\"");
         nested_content.push_str(&"y".repeat(4096));
         nested_content.push_str("\"}");
         fs::write(&nested_newer, nested_content.as_bytes()).expect("write nested");

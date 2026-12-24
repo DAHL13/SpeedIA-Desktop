@@ -13,9 +13,7 @@ use speedia_core::hardware::{EngineDeviceInfo, parse_llama_list_devices};
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, discover_engines, load_settings_or_quarantine};
-use crate::job_object::{
-    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
-};
+use crate::job_object::{ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard};
 use crate::paths::SpeediaPaths;
 
 /// Maximum time allowed for short engine probe commands (`--version`, `--help`, `--list-devices`).
@@ -365,8 +363,12 @@ pub(crate) fn run_probe_command(
     };
 
     job_guard.terminate_and_disarm();
-    let stdout_bytes = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
-    let stderr_bytes = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
+    let stdout_bytes = stdout_rx
+        .recv_timeout(PIPE_JOIN_TIMEOUT)
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .recv_timeout(PIPE_JOIN_TIMEOUT)
+        .unwrap_or_default();
     Ok((
         status,
         String::from_utf8_lossy(&stdout_bytes).into_owned(),

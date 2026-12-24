@@ -30,9 +30,7 @@ use crate::discovery::{
     ApprovedEngineBinary, discover_engines, load_settings_or_quarantine,
     resolve_active_server_binary,
 };
-use crate::job_object::{
-    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
-};
+use crate::job_object::{ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard};
 use crate::paths::SpeediaPaths;
 use crate::probe::{
     DEFAULT_PROBE_TIMEOUT, EngineProbeResult, configure_background_command, run_probe_command,
@@ -543,14 +541,15 @@ impl LlamaBenchDriver {
         }
         configure_background_command(&mut cmd);
 
-        let (mut child, mut job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
-            BenchFailureKind::ProcessError {
-                detail: format!(
-                    "failed to spawn '{}' inside Job Object: {err}",
-                    self.binary.as_path().display()
-                ),
-            }
-        })?;
+        let (mut child, mut job_guard) =
+            ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
+                BenchFailureKind::ProcessError {
+                    detail: format!(
+                        "failed to spawn '{}' inside Job Object: {err}",
+                        self.binary.as_path().display()
+                    ),
+                }
+            })?;
 
         let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
         let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
@@ -593,8 +592,12 @@ impl LlamaBenchDriver {
         };
 
         job_guard.terminate_and_disarm();
-        let stdout = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
-        let stderr = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
+        let stdout = stdout_rx
+            .recv_timeout(PIPE_JOIN_TIMEOUT)
+            .unwrap_or_default();
+        let stderr = stderr_rx
+            .recv_timeout(PIPE_JOIN_TIMEOUT)
+            .unwrap_or_default();
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if !exit_status.success() {

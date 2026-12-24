@@ -623,10 +623,8 @@ mod macos_impl {
             PlatformError::CommandFailed(format!("failed to spawn '{}': {err}", program.display()))
         })?;
 
-        let stdout_rx =
-            crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
-        let stderr_rx =
-            crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
+        let stdout_rx = crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
+        let stderr_rx = crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
 
         let start = Instant::now();
         let status = loop {
@@ -1022,7 +1020,11 @@ mod tests {
             ]
         }"#;
         let gpus = parse_macos_displays_profiler_json(dual_gpu, None);
-        assert_eq!(gpus.len(), 2, "identical GPUs in different slots must be kept");
+        assert_eq!(
+            gpus.len(),
+            2,
+            "identical GPUs in different slots must be kept"
+        );
 
         assert_eq!(
             parse_macos_size_string("1,5 GB"),
@@ -1034,7 +1036,8 @@ mod tests {
         );
 
         let cache = MacOsGpuCache::new();
-        let err_res = cache.get_or_try_fetch(|| Err(PlatformError::CommandFailed("boom".to_owned())));
+        let err_res =
+            cache.get_or_try_fetch(|| Err(PlatformError::CommandFailed("boom".to_owned())));
         assert!(err_res.is_err());
 
         let mut calls = 0_usize;
@@ -1052,6 +1055,9 @@ mod tests {
             .expect("cached ok");
         assert_eq!(first_ok.len(), 2);
         assert_eq!(second_ok.len(), 2);
-        assert_eq!(calls, 1, "cache must memorize Ok result without re-running fetch");
+        assert_eq!(
+            calls, 1,
+            "cache must memorize Ok result without re-running fetch"
+        );
     }
 }

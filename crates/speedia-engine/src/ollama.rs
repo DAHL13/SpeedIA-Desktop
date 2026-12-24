@@ -679,9 +679,7 @@ pub fn parse_ollama_tags_json(body: &str) -> Result<Vec<OllamaModelInfo>, Engine
                     .and_then(serde_json::Value::as_str),
             ),
             modified_at: sanitize_ollama_metadata_field(
-                entry
-                    .get("modified_at")
-                    .and_then(serde_json::Value::as_str),
+                entry.get("modified_at").and_then(serde_json::Value::as_str),
             ),
             source: OllamaModelSource::LiveApi,
             size_fit_estimate: SizeFitEstimate::Unknown,
@@ -1573,14 +1571,13 @@ mod tests {
             "PATH"
         )));
 
-        let dir = std::env::temp_dir().join(format!(
-            "speedia_ollama_models_env_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("speedia_ollama_models_env_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp models dir");
 
-        let valid = sanitized_inherited_ollama_models_from_env(Some(dir.as_os_str().to_os_string()));
+        let valid =
+            sanitized_inherited_ollama_models_from_env(Some(dir.as_os_str().to_os_string()));
         assert_eq!(valid, Some(dir.to_string_lossy().into_owned()));
 
         assert_eq!(
@@ -1620,9 +1617,19 @@ mod tests {
         let payload = serde_json::json!({ "models": entries }).to_string();
         let parsed = parse_ollama_tags_json(&payload).expect("parse tags");
         assert!(parsed.len() <= MAX_OLLAMA_API_MODELS);
-        assert!(parsed.iter().all(|m| validate_ollama_model_name(&m.name).is_ok()));
-        let valid = parsed.iter().find(|m| m.name == "valid:1b").expect("valid entry");
-        assert_eq!(valid.family.as_deref().map(str::len), Some(MAX_OLLAMA_FIELD_LEN));
+        assert!(
+            parsed
+                .iter()
+                .all(|m| validate_ollama_model_name(&m.name).is_ok())
+        );
+        let valid = parsed
+            .iter()
+            .find(|m| m.name == "valid:1b")
+            .expect("valid entry");
+        assert_eq!(
+            valid.family.as_deref().map(str::len),
+            Some(MAX_OLLAMA_FIELD_LEN)
+        );
         assert_eq!(valid.parameter_size.as_deref(), Some("1B"));
 
         let ps_payload = serde_json::json!({
@@ -1677,7 +1684,10 @@ mod tests {
             }
         }
         assert_eq!(explicit_res, None, "explicit missing path must fail closed");
-        assert!(auto_res.is_some(), "auto discovery should find binary on PATH");
+        assert!(
+            auto_res.is_some(),
+            "auto discovery should find binary on PATH"
+        );
 
         #[cfg(target_os = "windows")]
         {

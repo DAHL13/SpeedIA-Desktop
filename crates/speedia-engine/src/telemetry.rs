@@ -864,7 +864,10 @@ mod tests {
         };
         let mut prev = None;
         let (gen_tps, _pp, code, _req) = poll_server_metrics(&snap, None, &mut prev);
-        assert_eq!(code, Some(TelemetryUnavailableCode::MetricsNotExposedByOllama));
+        assert_eq!(
+            code,
+            Some(TelemetryUnavailableCode::MetricsNotExposedByOllama)
+        );
         assert!(matches!(
             gen_tps,
             Detected::Unknown { ref reason } if !reason.to_ascii_lowercase().contains("llama.cpp")
