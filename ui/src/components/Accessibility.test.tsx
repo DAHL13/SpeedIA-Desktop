@@ -482,6 +482,7 @@ function createMockWebTransport(): WebPanelTransport {
           bench_tg_tps: 20.4,
           bench_pp_tps: 126.5,
           is_estimated: false,
+          speed_source: "measured" as const,
           ctx_size: 4096,
           threads: 6,
           gpu_layers: 0,

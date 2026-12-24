@@ -15,6 +15,7 @@ import type {
   EngineStatus,
   FitStatus,
   LogEntry,
+  PartialCacheNotice,
   TelemetrySample,
   TelemetrySnapshot,
 } from "../types/speedia";
@@ -65,6 +66,9 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
   const [status, setStatus] = useState<WebStatusResponse | null>(null);
   const [models, setModels] = useState<WebModelEntry[]>([]);
   const [profiles, setProfiles] = useState<WebProfileEntry[]>([]);
+  const [partialCache, setPartialCache] = useState<PartialCacheNotice | null>(
+    null,
+  );
   const [selectedModelId, setSelectedModelId] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState(
     session.active_profile_id ?? "",
@@ -120,6 +124,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       setStatus(statusRes);
       setModels(modelsRes.models);
       setProfiles(profilesRes.profiles);
+      setPartialCache(profilesRes.partial_cache ?? null);
       setLogs(logsRes.lines);
       setTelemetrySnapshot(telRes);
       setTelemetrySamples(telRes.history.slice(-300));
@@ -186,6 +191,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
           .then((profilesRes) => {
             if (!active) return;
             setProfiles(profilesRes.profiles);
+            setPartialCache(profilesRes.partial_cache ?? null);
             setSelectedProfileId((prev) => {
               if (
                 ev.active_profile_id &&
@@ -300,6 +306,26 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
         ? t(`profiles.builtinNames.${p.goal}`, { defaultValue: p.name })
         : p.name,
     );
+
+  const getProfileSpeedLabel = (p: WebProfileEntry): string => {
+    switch (p.speed_source) {
+      case "estimated":
+        return t("webPanel.speedBadgeEstimated");
+      case "partial":
+        return partialCache
+          ? t("webPanel.speedBadgePartialSteps", {
+              done: partialCache.steps_done,
+              total: partialCache.steps_total,
+            })
+          : t("webPanel.speedBadgePartial");
+      case "measured":
+        return t("webPanel.speedBadgeMeasured");
+      case "none":
+        return p.is_estimated
+          ? t("webPanel.speedBadgeEstimated")
+          : t("webPanel.speedBadgeMeasured");
+    }
+  };
 
   const formattedLastNote = formatEngineNote(
     status?.last_note,
@@ -450,8 +476,12 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                         {p.bench_tg_tps !== null
                           ? t("webPanel.profileOptionSpeed", {
                               name: getProfileTitle(p),
-                              prefix: p.is_estimated ? "~" : "",
+                              prefix:
+                                p.is_estimated || p.speed_source === "estimated"
+                                  ? "~"
+                                  : "",
                               tg: formatTokensPerSec(p.bench_tg_tps),
+                              label: getProfileSpeedLabel(p),
                             })
                           : getProfileTitle(p)}
                       </option>

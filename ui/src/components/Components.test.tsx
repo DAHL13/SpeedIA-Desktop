@@ -1710,6 +1710,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       bench_tg_tps: null,
       bench_pp_tps: null,
       is_estimated: false,
+      speed_source: "none" as const,
       ctx_size: 4096,
       threads: 6,
       gpu_layers: 0,
@@ -2110,6 +2111,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       bench_tg_tps: null,
       bench_pp_tps: null,
       is_estimated: false,
+      speed_source: "none" as const,
       ctx_size: 4096,
       threads: 8,
       gpu_layers: 32,
@@ -2124,6 +2126,7 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       bench_tg_tps: null,
       bench_pp_tps: null,
       is_estimated: false,
+      speed_source: "none" as const,
       ctx_size: 8192,
       threads: 8,
       gpu_layers: 32,
@@ -2272,6 +2275,153 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
         screen.queryByText(/Live updates.*disconnected|stream.*unavailable/i),
       ).not.toBeInTheDocument();
     });
+
+    view.unmount();
+  });
+
+  it("H6-07: WebPanelView profile options explicitly label Measured, Estimated, and Partial speeds", async () => {
+    await i18n.changeLanguage("es");
+    const appInfo = {
+      name: "SpeedIA",
+      version: "0.2.0",
+      platform: "windows",
+      platform_supported: true,
+    };
+    const statusRes: WebStatusResponse = {
+      engine_kind: "llama_cpp",
+      preferred_engine_kind: "llama_cpp",
+      status: { state: "stopped" },
+      endpoint: null,
+      pid: null,
+      active_model_name: null,
+      active_model_id: null,
+      active_profile_id: "p_000000000000000000000001",
+      restart_attempts: 0,
+      max_restart_attempts: 2,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      last_note_code: null,
+      safety_warnings: [],
+      metrics_enabled: false,
+      tuner_running: false,
+    };
+    const transport: WebPanelTransport = {
+      getSession: vi.fn().mockResolvedValue({
+        mode: "web",
+        csrf_token: "d".repeat(64),
+        app_info: appInfo,
+        active_profile_id: "p_000000000000000000000001",
+      }),
+      getStatus: vi.fn().mockResolvedValue(statusRes),
+      getTelemetry: vi.fn().mockResolvedValue({
+        panel_visible: true,
+        web_clients: 1,
+        engine_active: false,
+        metrics_available: false,
+        metrics_error: null,
+        latest: null,
+        history: [],
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        models: [
+          {
+            id: "m_000000000000000000000001",
+            name: "demo.gguf",
+            total_size_bytes: 1_000_000_000,
+            architecture: "llama",
+            quantization_label: "Q4_K_M",
+            parameter_label: "3B",
+            architecture_kind: "dense",
+            max_context_tokens: 4096,
+            fit_max_context_tokens: 4096,
+            multipart: "single",
+            fit_status: "fits",
+            fits: true,
+            performance: { kind: "unavailable", reason: "no_data" },
+          },
+        ],
+        scanned_at_unix_ms: 1,
+      }),
+      getProfiles: vi.fn().mockResolvedValue({
+        active_profile_id: "p_000000000000000000000001",
+        partial_cache: { steps_done: 3, steps_total: 6 },
+        profiles: [
+          {
+            id: "p_000000000000000000000001",
+            name: "Fast Measured",
+            goal: "fast",
+            builtin: false,
+            description: null,
+            bench_tg_tps: 42.5,
+            bench_pp_tps: 300.0,
+            is_estimated: false,
+            speed_source: "measured",
+            ctx_size: 4096,
+            threads: 8,
+            gpu_layers: 32,
+            cache_type_k: null,
+          },
+          {
+            id: "p_000000000000000000000002",
+            name: "Balanced Est",
+            goal: "balanced",
+            builtin: false,
+            description: null,
+            bench_tg_tps: 24.5,
+            bench_pp_tps: 180.0,
+            is_estimated: true,
+            speed_source: "estimated",
+            ctx_size: 4096,
+            threads: 8,
+            gpu_layers: 32,
+            cache_type_k: null,
+          },
+          {
+            id: "p_000000000000000000000003",
+            name: "Partial Run",
+            goal: "long_context",
+            builtin: true,
+            description: null,
+            bench_tg_tps: 31.0,
+            bench_pp_tps: 200.0,
+            is_estimated: false,
+            speed_source: "partial",
+            ctx_size: 8192,
+            threads: 8,
+            gpu_layers: 32,
+            cache_type_k: null,
+          },
+        ],
+      }),
+      getLogs: vi.fn().mockResolvedValue({ lines: [], next_seq: 1 }),
+      startEngine: vi.fn().mockResolvedValue(statusRes),
+      stopEngine: vi.fn().mockResolvedValue(statusRes),
+      subscribeEvents: () => () => {},
+    };
+
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={transport}
+          session={{
+            mode: "web",
+            csrf_token: "d".repeat(64),
+            app_info: appInfo,
+            active_profile_id: "p_000000000000000000000001",
+          }}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findByRole("option", { name: /Fast Measured.*42\.5 tok\/s.*Medido/i });
+    expect(
+      screen.getByRole("option", { name: /Balanced Est.*~24\.5 tok\/s.*Estimado/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: /Contexto largo.*31\.0 tok\/s.*Parcial 3\/6/i }),
+    ).toBeInTheDocument();
 
     view.unmount();
   });

@@ -35,7 +35,8 @@ use tokio::time::Sleep;
 use crate::web_panel::assets::lookup_embedded_asset;
 use crate::web_panel::dto::{
     WebErrorBody, WebLogsResponse, WebModelEntry, WebModelsResponse, WebProfileEntry,
-    WebProfilesResponse, WebSessionResponse, WebStartEngineRequest, WebStatusResponse,
+    WebProfileSpeedSource, WebProfilesResponse, WebSessionResponse, WebStartEngineRequest,
+    WebStatusResponse,
 };
 use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
@@ -429,13 +430,16 @@ impl SharedServerState {
             tokens_unavailable_code: sample.tokens_unavailable_code,
             requests_processing: sample.requests_processing,
             hardware: HardwareTelemetrySample {
-                gpu_name: sample.hardware.gpu_name.as_deref().map(|s| self.sanitize_text(s)),
+                gpu_name: sample
+                    .hardware
+                    .gpu_name
+                    .as_deref()
+                    .map(|s| self.sanitize_text(s)),
                 gpu_utilization_percent: self
                     .sanitize_detected(&sample.hardware.gpu_utilization_percent),
                 gpu_utilization_unavailable_code: sample.hardware.gpu_utilization_unavailable_code,
                 gpu_vram_used_bytes: self.sanitize_detected(&sample.hardware.gpu_vram_used_bytes),
-                gpu_vram_total_bytes: self
-                    .sanitize_detected(&sample.hardware.gpu_vram_total_bytes),
+                gpu_vram_total_bytes: self.sanitize_detected(&sample.hardware.gpu_vram_total_bytes),
                 gpu_vram_unavailable_code: sample.hardware.gpu_vram_unavailable_code,
                 gpu_temperature_celsius: self
                     .sanitize_detected(&sample.hardware.gpu_temperature_celsius),
@@ -627,7 +631,8 @@ fn build_bounded_web_logs(shared: &SharedServerState, entries: &[LogEntry]) -> V
     for entry in entries.iter().rev() {
         let sanitized = shared.sanitize_log_entry(entry);
         let approx_bytes = sanitized.line.len().saturating_add(64);
-        if !rev_out.is_empty() && total_bytes.saturating_add(approx_bytes) > MAX_WEB_LOGS_TOTAL_BYTES
+        if !rev_out.is_empty()
+            && total_bytes.saturating_add(approx_bytes) > MAX_WEB_LOGS_TOTAL_BYTES
         {
             break;
         }
@@ -1387,6 +1392,19 @@ async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody
     })
 }
 
+fn compute_profile_speed_source(
+    bench: Option<&speedia_core::profile::BenchResult>,
+    builtin: bool,
+    has_partial_cache: bool,
+) -> WebProfileSpeedSource {
+    match bench {
+        None => WebProfileSpeedSource::None,
+        Some(b) if b.is_estimated => WebProfileSpeedSource::Estimated,
+        Some(_) if builtin && has_partial_cache => WebProfileSpeedSource::Partial,
+        Some(_) => WebProfileSpeedSource::Measured,
+    }
+}
+
 async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBody> {
     let shared_for_blocking = Arc::clone(&shared);
     let catalog_res = tokio::task::spawn_blocking(move || {
@@ -1420,6 +1438,7 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
         }
     };
 
+    let has_partial_cache = catalog.partial_cache.is_some();
     let mut reg = lock_unpoisoned(&shared.opaque_ids);
     let mut valid_profiles = HashSet::with_capacity(catalog.profiles.len() + 1);
     valid_profiles.insert(catalog.active_profile_id.clone());
@@ -1432,6 +1451,8 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
             valid_profiles.insert(p.id.clone());
             let opaque_id = reg.register_profile(&p.id);
             let bench = p.bench_result;
+            let speed_source =
+                compute_profile_speed_source(bench.as_ref(), p.builtin, has_partial_cache);
             WebProfileEntry {
                 id: opaque_id,
                 name: p.name,
@@ -1441,6 +1462,7 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
                 bench_tg_tps: bench.as_ref().map(|b| b.tg_tokens_per_sec),
                 bench_pp_tps: bench.as_ref().map(|b| b.pp_tokens_per_sec),
                 is_estimated: bench.as_ref().is_some_and(|b| b.is_estimated),
+                speed_source,
                 ctx_size: p.config.ctx_size,
                 threads: p.config.threads,
                 gpu_layers: p.config.gpu_layers,
@@ -1453,6 +1475,7 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
     json_ok_response(&WebProfilesResponse {
         active_profile_id,
         profiles,
+        partial_cache: catalog.partial_cache,
     })
 }
 
@@ -1760,17 +1783,19 @@ async fn handle_post_engine_stop(
             shared_for_stop.app_state.load_settings_checked()
         };
         let mut policy_err: Option<&'static str> = None;
-        let res = shared_for_stop.app_state.manager.stop_if_allowed(
-            |engine_kind, engine_status| {
-                if let Err(msg) =
-                    validate_web_panel_stop_engine(engine_kind, engine_status, &settings)
-                {
-                    policy_err = Some(msg);
-                    return Err(msg.to_owned());
-                }
-                Ok(())
-            },
-        );
+        let res =
+            shared_for_stop
+                .app_state
+                .manager
+                .stop_if_allowed(|engine_kind, engine_status| {
+                    if let Err(msg) =
+                        validate_web_panel_stop_engine(engine_kind, engine_status, &settings)
+                    {
+                        policy_err = Some(msg);
+                        return Err(msg.to_owned());
+                    }
+                    Ok(())
+                });
         match (policy_err, res) {
             (Some(msg), _) => Err(WebPanelLaunchError::Policy(msg)),
             (None, Ok(snap)) => Ok(snap),
@@ -1986,5 +2011,65 @@ mod tests {
         panel.stop();
         app_state.telemetry.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h6_07_profile_speed_source_and_partial_cache_serialization() {
+        let cfg = speedia_core::engine_config::EngineConfig::default();
+        let measured = speedia_core::profile::BenchResult {
+            schema: speedia_core::profile::BENCH_RESULT_SCHEMA_V1.to_owned(),
+            config: cfg.clone(),
+            pp_tokens_per_sec: 200.0,
+            tg_tokens_per_sec: 30.0,
+            repetitions: 3,
+            power_state: None,
+            engine_version: None,
+            is_estimated: false,
+        };
+        let estimated = speedia_core::profile::BenchResult {
+            is_estimated: true,
+            ..measured.clone()
+        };
+
+        assert_eq!(
+            compute_profile_speed_source(None, true, true),
+            WebProfileSpeedSource::None
+        );
+        assert_eq!(
+            compute_profile_speed_source(Some(&estimated), true, true),
+            WebProfileSpeedSource::Estimated
+        );
+        assert_eq!(
+            compute_profile_speed_source(Some(&measured), true, true),
+            WebProfileSpeedSource::Partial
+        );
+        assert_eq!(
+            compute_profile_speed_source(Some(&measured), false, true),
+            WebProfileSpeedSource::Measured
+        );
+        assert_eq!(
+            compute_profile_speed_source(Some(&measured), true, false),
+            WebProfileSpeedSource::Measured
+        );
+
+        let without_notice = serde_json::to_value(WebProfilesResponse {
+            active_profile_id: "p_000000000000000000000001".to_owned(),
+            profiles: Vec::new(),
+            partial_cache: None,
+        })
+        .expect("serialize without partial_cache");
+        assert!(without_notice.get("partial_cache").is_none());
+
+        let with_notice = serde_json::to_value(WebProfilesResponse {
+            active_profile_id: "p_000000000000000000000001".to_owned(),
+            profiles: Vec::new(),
+            partial_cache: Some(speedia_engine::PartialCacheNotice {
+                steps_done: 3,
+                steps_total: 6,
+            }),
+        })
+        .expect("serialize with partial_cache");
+        assert_eq!(with_notice["partial_cache"]["steps_done"], 3);
+        assert_eq!(with_notice["partial_cache"]["steps_total"], 6);
     }
 }

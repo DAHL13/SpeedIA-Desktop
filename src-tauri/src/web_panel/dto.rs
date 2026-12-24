@@ -10,7 +10,7 @@ use speedia_core::OptimizationGoal;
 use speedia_core::models::{ModelArchitectureKind, ModelPerformance, MultipartStatus};
 use speedia_core::planner::{FitStatus, KvCacheType};
 use speedia_core::restore::SafetyWarning;
-use speedia_engine::{EngineKind, EngineNoteCode, EngineStatus, LogEntry};
+use speedia_engine::{EngineKind, EngineNoteCode, EngineStatus, LogEntry, PartialCacheNotice};
 
 use crate::AppInfo;
 
@@ -105,6 +105,16 @@ pub struct WebModelsResponse {
     pub scanned_at_unix_ms: u64,
 }
 
+/// Explicit provenance of a profile's displayed token speed (Invariant 24 / H6-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebProfileSpeedSource {
+    None,
+    Measured,
+    Partial,
+    Estimated,
+}
+
 /// Sanitized profile entry for `GET /api/profiles` (Decision D23: opaque ID, zero paths).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebProfileEntry {
@@ -116,6 +126,7 @@ pub struct WebProfileEntry {
     pub bench_tg_tps: Option<f64>,
     pub bench_pp_tps: Option<f64>,
     pub is_estimated: bool,
+    pub speed_source: WebProfileSpeedSource,
     pub ctx_size: Option<u32>,
     pub threads: Option<u32>,
     pub gpu_layers: Option<u32>,
@@ -127,6 +138,8 @@ pub struct WebProfileEntry {
 pub struct WebProfilesResponse {
     pub active_profile_id: String,
     pub profiles: Vec<WebProfileEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_cache: Option<PartialCacheNotice>,
 }
 
 /// Response for `GET /api/logs` (bounded recent lines, omitting local `log_file_path`).

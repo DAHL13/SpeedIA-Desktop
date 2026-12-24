@@ -1338,9 +1338,7 @@ fn h4_06_one_time_token_is_consumed_and_evicted_or_expired_sessions_close_sse() 
     // Reusing the same token must return 401 Unauthorized.
     let reuse = send_raw_http(
         port,
-        &format!(
-            "GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        ),
+        &format!("GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     )
     .expect("reuse token");
     assert_eq!(reuse.status, 401, "one-time token must not be reusable");
@@ -1579,7 +1577,10 @@ fn h4_04_web_panel_refuses_stop_when_ollama_preferred_or_running() {
         ),
     )
     .expect("stop A");
-    assert_eq!(stop_a.status, 409, "stop must return 409 when Ollama is preferred: {stop_a:?}");
+    assert_eq!(
+        stop_a.status, 409,
+        "stop must return 409 when Ollama is preferred: {stop_a:?}"
+    );
 
     // Case B: Ollama IS running, even after preference flipped to llama.cpp -> POST /api/engine/stop returns 409 and Ollama stays running!
     let ollama_cfg = speedia_core::engine_config::EngineConfig {
@@ -1598,8 +1599,10 @@ fn h4_04_web_panel_refuses_stop_when_ollama_preferred_or_running() {
         )
         .expect("start fake ollama");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !matches!(state.manager.snapshot().status, EngineStatus::Running { .. })
-        && std::time::Instant::now() < deadline
+    while !matches!(
+        state.manager.snapshot().status,
+        EngineStatus::Running { .. }
+    ) && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -1616,7 +1619,10 @@ fn h4_04_web_panel_refuses_stop_when_ollama_preferred_or_running() {
         ),
     )
     .expect("stop B");
-    assert_eq!(stop_b.status, 409, "stop must return 409 when Ollama is running: {stop_b:?}");
+    assert_eq!(
+        stop_b.status, 409,
+        "stop must return 409 when Ollama is running: {stop_b:?}"
+    );
 
     let after = state.manager.snapshot();
     assert_eq!(after.engine_kind, EngineKind::Ollama);
@@ -1767,7 +1773,8 @@ fn h4_07_concurrent_controller_lifecycle_and_broadcast_never_deadlock() {
         let snap = st_c.manager.snapshot();
         for _ in 0..20 {
             st_c.web_panel.broadcast_engine_status(&snap);
-            st_c.web_panel.broadcast_profile_changed("builtin:fast", false);
+            st_c.web_panel
+                .broadcast_profile_changed("builtin:fast", false);
         }
     });
 
@@ -2193,9 +2200,7 @@ fn h4_10_http_protocol_details_503_405_chunked_query_and_port_80() {
     std::thread::sleep(Duration::from_millis(80));
     let r503 = send_raw_http(
         port,
-        &format!(
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        ),
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     )
     .expect("503 response");
     assert_eq!(r503.status, 503);
@@ -2214,6 +2219,112 @@ fn h4_10_http_protocol_details_503_405_chunked_query_and_port_80() {
     for s in held_sockets {
         let _ = s.shutdown(Shutdown::Both);
     }
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn h6_07_profiles_api_exposes_speed_source_and_partial_cache() {
+    let (root, state) = make_test_state("h6_07_speed_source");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    let resp = send_raw_http(
+        port,
+        &format!(
+            "GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("get profiles");
+    assert_eq!(resp.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&resp.body).expect("parse profiles json");
+    assert!(
+        json.get("partial_cache").is_none(),
+        "partial_cache must be omitted when None: {json}"
+    );
+    let first = &json["profiles"][0];
+    assert_eq!(
+        first["speed_source"].as_str(),
+        Some("none"),
+        "profile without benchmark must report speed_source='none': {first}"
+    );
+
+    // Seed custom profiles with measured and estimated benchmarks.
+    let mut store = speedia_core::profile::ProfileStore::default();
+    let custom_cfg = speedia_core::engine_config::EngineConfig::default();
+    let custom = speedia_core::profile::Profile {
+        schema: speedia_core::profile::PROFILE_SCHEMA_V1.to_owned(),
+        id: "custom:measured-demo".to_owned(),
+        name: "Measured Demo".to_owned(),
+        goal: speedia_core::OptimizationGoal::Fast,
+        builtin: false,
+        description: None,
+        config: custom_cfg.clone(),
+        bench_result: Some(speedia_core::profile::BenchResult {
+            schema: speedia_core::profile::BENCH_RESULT_SCHEMA_V1.to_owned(),
+            config: custom_cfg.clone(),
+            pp_tokens_per_sec: 310.0,
+            tg_tokens_per_sec: 42.5,
+            repetitions: 3,
+            power_state: None,
+            engine_version: None,
+            is_estimated: false,
+        }),
+        updated_at_unix_ms: 1,
+    };
+    store.upsert_custom(custom).expect("insert custom");
+    let est_custom = speedia_core::profile::Profile {
+        schema: speedia_core::profile::PROFILE_SCHEMA_V1.to_owned(),
+        id: "custom:estimated-demo".to_owned(),
+        name: "Estimated Demo".to_owned(),
+        goal: speedia_core::OptimizationGoal::LongContext,
+        builtin: false,
+        description: None,
+        config: custom_cfg.clone(),
+        bench_result: Some(speedia_core::profile::BenchResult {
+            schema: speedia_core::profile::BENCH_RESULT_SCHEMA_V1.to_owned(),
+            config: custom_cfg,
+            pp_tokens_per_sec: 180.0,
+            tg_tokens_per_sec: 24.5,
+            repetitions: 1,
+            power_state: None,
+            engine_version: None,
+            is_estimated: true,
+        }),
+        updated_at_unix_ms: 2,
+    };
+    store.upsert_custom(est_custom).expect("insert estimated");
+    store
+        .save_to_path(&state.paths.config_dir.join("profiles.json"))
+        .expect("save profiles");
+
+    let resp2 = send_raw_http(
+        port,
+        &format!(
+            "GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("get profiles 2");
+    assert_eq!(resp2.status, 200);
+    let json2: serde_json::Value = serde_json::from_str(&resp2.body).expect("parse profiles 2");
+    let profiles = json2["profiles"].as_array().expect("profiles array");
+    let measured = profiles
+        .iter()
+        .find(|p| p["name"] == "Measured Demo")
+        .expect("measured profile");
+    assert_eq!(measured["speed_source"].as_str(), Some("measured"));
+    let estimated = profiles
+        .iter()
+        .find(|p| p["name"] == "Estimated Demo")
+        .expect("estimated profile");
+    assert_eq!(estimated["speed_source"].as_str(), Some("estimated"));
 
     state.web_panel.stop();
     state.telemetry.shutdown();

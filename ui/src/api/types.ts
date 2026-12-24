@@ -23,6 +23,7 @@ import type {
   OllamaDiscoveryInfo,
   OptimizationGoal,
   ParamCatalog,
+  PartialCacheNotice,
   PlanModelResponse,
   ProcessPriority,
   ProfileCatalogResponse,
@@ -97,6 +98,12 @@ export interface WebModelsResponse {
   scanned_at_unix_ms: number;
 }
 
+export type WebProfileSpeedSource =
+  | "none"
+  | "measured"
+  | "partial"
+  | "estimated";
+
 export interface WebProfileEntry {
   id: string;
   name: string;
@@ -106,6 +113,7 @@ export interface WebProfileEntry {
   bench_tg_tps: number | null;
   bench_pp_tps: number | null;
   is_estimated: boolean;
+  speed_source: WebProfileSpeedSource;
   ctx_size: number | null;
   threads: number | null;
   gpu_layers: number | null;
@@ -115,6 +123,7 @@ export interface WebProfileEntry {
 export interface WebProfilesResponse {
   active_profile_id: string;
   profiles: WebProfileEntry[];
+  partial_cache?: PartialCacheNotice | null;
 }
 
 export interface WebLogsResponse {
