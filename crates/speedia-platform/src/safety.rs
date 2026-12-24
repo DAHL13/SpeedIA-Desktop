@@ -63,12 +63,18 @@ pub struct RecoveryReport {
     pub journal_error: Option<String>,
 }
 
+const fn default_true_bool() -> bool {
+    true
+}
+
 /// Complete serializable snapshot of system integration & safety state for the UI and CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemSafetySnapshot {
     pub platform_name: String,
     pub platform_supported: bool,
     pub supports_tray: bool,
+    #[serde(default = "default_true_bool")]
+    pub can_elevate_process_priority: bool,
     pub active_power_plan: Option<PowerPlan>,
     pub available_power_plans: Vec<PowerPlan>,
     pub high_performance_plan_id: Option<String>,
@@ -142,6 +148,11 @@ impl SystemGuard {
                 message,
             });
         }
+        let default_priority = if platform.can_elevate_process_priority() {
+            ProcessPriority::AboveNormal
+        } else {
+            ProcessPriority::Normal
+        };
         Self {
             journal_path,
             session_id,
@@ -149,7 +160,7 @@ impl SystemGuard {
             state: Mutex::new(GuardState {
                 switch_power_plan: true,
                 switch_power_plan_on_battery: false,
-                process_priority: ProcessPriority::AboveNormal,
+                process_priority: default_priority,
                 dry_run,
                 next_seq: 1,
                 simulated_pending: Vec::new(),
@@ -496,7 +507,12 @@ impl SystemGuard {
 
         // 2. Engine process priority adjustment (reversible, never REALTIME).
         if options.process_priority != ProcessPriority::Normal {
-            if self.journal_and_apply_priority(
+            if !self.platform.can_elevate_process_priority() {
+                outcome.warnings.push(SafetyWarning {
+                    code: SafetyWarningCode::ProcessPriorityUnsupported,
+                    message: "Raising process priority above Normal requires elevated permissions on this OS; keeping Normal priority (Decision D44).".to_owned(),
+                });
+            } else if self.journal_and_apply_priority(
                 &mut journal,
                 engine_pid,
                 engine_created_at_100ns,
@@ -1368,6 +1384,7 @@ impl SystemGuard {
             platform_name: self.platform.name().to_owned(),
             platform_supported: self.platform.is_supported(),
             supports_tray: self.platform.supports_tray(),
+            can_elevate_process_priority: self.platform.can_elevate_process_priority(),
             active_power_plan,
             available_power_plans,
             high_performance_plan_id,
@@ -2235,6 +2252,46 @@ mod tests {
             "Linux power profile must be restored back to balanced"
         );
         assert!(!journal_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unprivileged_platform_defaults_to_normal_and_skips_journal_write_for_elevation() {
+        let (dir, journal_path) = temp_journal("unprivileged_priority_d44");
+        let platform = Arc::new(MockPlatform::linux_with_performance());
+        platform.set_can_elevate_priority(false);
+        platform.add_running_pid(9002, ProcessPriority::Normal);
+        let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
+
+        let snap = guard.snapshot();
+        assert!(!snap.can_elevate_process_priority);
+        assert_eq!(snap.process_priority, ProcessPriority::Normal);
+
+        // Requesting AboveNormal without privilege warns cleanly and never writes restore.json
+        // for the priority entry.
+        let outcome = guard.apply_for_engine(
+            9002,
+            &SystemTuningOptions {
+                switch_power_plan: false,
+                switch_power_plan_on_battery: false,
+                process_priority: ProcessPriority::AboveNormal,
+                dry_run: false,
+            },
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == SafetyWarningCode::ProcessPriorityUnsupported),
+            "expected ProcessPriorityUnsupported warning, got {:?}",
+            outcome.warnings
+        );
+        assert!(
+            !journal_path.exists(),
+            "restore.json must not be created when elevation is skipped upfront"
+        );
+        assert_eq!(platform.recorded_priority(9002), Some(ProcessPriority::Normal));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1341,6 +1341,11 @@ fn handle_system_command(action: SystemCommand) -> ExitCode {
                         println!("  - {} ({})", plan.name, plan.id);
                     }
                 }
+                if !snap.can_elevate_process_priority {
+                    println!(
+                        "Process priority: Normal (elevating priority requires RLIMIT_NICE/CAP_SYS_NICE or root on this OS)"
+                    );
+                }
                 println!("Restore journal: {}", snap.journal_path.display());
                 if let Some(err) = &snap.journal_error {
                     eprintln!("Restore journal error: {err}");

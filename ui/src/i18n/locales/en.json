@@ -339,6 +339,7 @@
       "high": "High"
     },
     "priorityRealtimeNote": "Realtime priority is intentionally disabled to protect OS stability.",
+    "priorityUnprivilegedNote": "On Linux and macOS, raising priority above Normal requires system permissions (RLIMIT_NICE/CAP_SYS_NICE or root). SpeedIA defaults to Normal without privileges.",
     "switchPlanLabel": "Switch to High Performance power plan while running",
     "switchPlanOnBatteryLabel": "Also allow switching power plan while on battery",
     "dryRunLabel": "Dry-run mode (log changes without modifying Windows)",

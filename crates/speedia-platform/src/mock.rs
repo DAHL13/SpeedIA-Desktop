@@ -37,6 +37,7 @@ struct MockPlatformState {
     fail_set_power_plan: bool,
     set_power_plan_delay_ms: u64,
     fail_set_priority: bool,
+    can_elevate_priority: bool,
     auto_register_pids: bool,
     calls: Vec<MockPlatformCall>,
     list_power_plans_calls: usize,
@@ -77,6 +78,7 @@ impl MockPlatform {
                 fail_set_power_plan: false,
                 set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
+                can_elevate_priority: true,
                 auto_register_pids: false,
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
@@ -111,6 +113,7 @@ impl MockPlatform {
                 fail_set_power_plan: false,
                 set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
+                can_elevate_priority: true,
                 auto_register_pids: false,
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
@@ -149,6 +152,7 @@ impl MockPlatform {
                 fail_set_power_plan: false,
                 set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
+                can_elevate_priority: true,
                 auto_register_pids: false,
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
@@ -179,6 +183,7 @@ impl MockPlatform {
                 fail_set_power_plan: false,
                 set_power_plan_delay_ms: 0,
                 fail_set_priority: false,
+                can_elevate_priority: false,
                 auto_register_pids: false,
                 calls: Vec::new(),
                 list_power_plans_calls: 0,
@@ -250,6 +255,12 @@ impl MockPlatform {
                     image_name,
                 },
             );
+        }
+    }
+
+    pub fn set_can_elevate_priority(&self, allowed: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.can_elevate_priority = allowed;
         }
     }
 
@@ -451,6 +462,13 @@ impl Platform for MockPlatform {
             .lock()
             .ok()
             .and_then(|g| g.high_performance_plan_id.clone())
+    }
+
+    fn can_elevate_process_priority(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.can_elevate_priority)
+            .unwrap_or(false)
     }
 
     fn set_process_priority(

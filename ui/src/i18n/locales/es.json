@@ -339,6 +339,7 @@
       "high": "Alta"
     },
     "priorityRealtimeNote": "La prioridad en tiempo real está deshabilitada por seguridad para proteger la estabilidad del sistema.",
+    "priorityUnprivilegedNote": "En Linux y macOS, subir la prioridad por encima de Normal requiere permisos del sistema (RLIMIT_NICE/CAP_SYS_NICE o root). SpeedIA usa Normal por defecto sin privilegios.",
     "switchPlanLabel": "Cambiar al plan de Alto rendimiento mientras el motor está activo",
     "switchPlanOnBatteryLabel": "Permitir también el cambio de plan de energía con batería",
     "dryRunLabel": "Modo dry-run (registrar cambios sin modificar Windows)",

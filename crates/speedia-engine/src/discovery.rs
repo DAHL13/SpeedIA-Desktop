@@ -87,7 +87,14 @@ const fn default_switch_power_plan() -> bool {
 }
 
 const fn default_process_priority() -> ProcessPriority {
-    ProcessPriority::AboveNormal
+    #[cfg(target_os = "windows")]
+    {
+        ProcessPriority::AboveNormal
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ProcessPriority::Normal
+    }
 }
 
 const fn default_ollama_port() -> u16 {

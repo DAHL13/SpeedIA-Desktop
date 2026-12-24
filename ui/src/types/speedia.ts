@@ -369,6 +369,7 @@ export interface SystemSafetySnapshot {
   platform_name: string;
   platform_supported: boolean;
   supports_tray: boolean;
+  can_elevate_process_priority?: boolean;
   active_power_plan: PowerPlan | null;
   available_power_plans: PowerPlan[];
   high_performance_plan_id: string | null;

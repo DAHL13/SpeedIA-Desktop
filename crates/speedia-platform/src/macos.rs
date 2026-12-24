@@ -411,6 +411,18 @@ impl Platform for MacOsPlatform {
         })
     }
 
+    fn can_elevate_process_priority(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `geteuid` takes no arguments and cannot fail.
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn set_process_priority(
         &self,
         pid: u32,
@@ -624,6 +636,13 @@ mod macos_impl {
         let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if nice < 0 && (raw == libc::EACCES || raw == libc::EPERM) {
+                return Err(PlatformError::Unsupported {
+                    platform: "macos",
+                    operation: "set_process_priority",
+                });
+            }
             return Err(PlatformError::CommandFailed(format!(
                 "setpriority(PID {pid}, nice {nice}) failed: {err}"
             )));

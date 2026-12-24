@@ -384,8 +384,15 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_above_normal() -> ProcessPriority {
-    ProcessPriority::AboveNormal
+const fn default_process_priority_for_os() -> ProcessPriority {
+    #[cfg(target_os = "windows")]
+    {
+        ProcessPriority::AboveNormal
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ProcessPriority::Normal
+    }
 }
 
 /// User-configurable OS integration preferences applied while the engine runs.
@@ -395,7 +402,7 @@ pub struct SystemTuningOptions {
     pub switch_power_plan: bool,
     #[serde(default)]
     pub switch_power_plan_on_battery: bool,
-    #[serde(default = "default_above_normal")]
+    #[serde(default = "default_process_priority_for_os")]
     pub process_priority: ProcessPriority,
     #[serde(default)]
     pub dry_run: bool,
@@ -406,7 +413,7 @@ impl Default for SystemTuningOptions {
         Self {
             switch_power_plan: true,
             switch_power_plan_on_battery: false,
-            process_priority: ProcessPriority::AboveNormal,
+            process_priority: default_process_priority_for_os(),
             dry_run: false,
         }
     }

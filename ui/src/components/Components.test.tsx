@@ -2425,4 +2425,45 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
 
     view.unmount();
   });
+
+  it("H5-07: SystemSafetyPanel surfaces unprivileged priority note on Linux/macOS", async () => {
+    await i18n.changeLanguage("es");
+    const safety: SystemSafetySnapshot = {
+      platform_name: "linux",
+      platform_supported: true,
+      supports_tray: true,
+      can_elevate_process_priority: false,
+      active_power_plan: { id: "balanced", name: "Balanced" },
+      available_power_plans: [{ id: "balanced", name: "Balanced" }],
+      high_performance_plan_id: null,
+      switch_power_plan: true,
+      switch_power_plan_on_battery: false,
+      process_priority: "normal",
+      dry_run: false,
+      journal_path: "/home/user/.config/speedia/restore.json",
+      pending_journal_entries: [],
+      journal_error: null,
+      last_applied: null,
+      last_recovery: null,
+      recovery_dismissed: false,
+      dry_run_log: [],
+      runtime_warnings: [],
+    };
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <SystemSafetyPanel
+          safety={safety}
+          engineActive={false}
+          onSafetyChange={vi.fn()}
+          onRefresh={vi.fn().mockResolvedValue(undefined)}
+          onUpdateSettings={vi.fn().mockResolvedValue(safety)}
+          onClearDryRunLog={vi.fn().mockResolvedValue(safety)}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/En Linux y macOS, subir la prioridad por encima de Normal requiere permisos/i),
+    ).toBeInTheDocument();
+    view.unmount();
+  });
 });

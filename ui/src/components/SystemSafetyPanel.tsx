@@ -286,6 +286,11 @@ export function SystemSafetyPanel({
           </div>
 
           <p className="note-muted">{t("safety.priorityRealtimeNote")}</p>
+          {safety.can_elevate_process_priority === false && (
+            <p className="note-muted" role="note">
+              {t("safety.priorityUnprivilegedNote")}
+            </p>
+          )}
         </div>
 
         {safety.pending_journal_entries.length > 0 && (

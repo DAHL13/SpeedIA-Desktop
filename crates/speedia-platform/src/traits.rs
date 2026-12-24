@@ -83,6 +83,12 @@ pub trait Platform: Send + Sync {
         self.high_performance_plan_id().ok().flatten()
     }
 
+    /// Returns whether the current process has OS permission to elevate engine scheduling priority
+    /// above `Normal` (e.g., always `true` on Windows; checks `geteuid == 0` / `RLIMIT_NICE` on Unix).
+    fn can_elevate_process_priority(&self) -> bool {
+        true
+    }
+
     /// Adjusts the scheduling priority of a running process.
     fn set_process_priority(
         &self,

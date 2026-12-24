@@ -204,6 +204,23 @@ pub fn unix_kill_zero_indicates_owned_process(rc: i32, _errno: i32) -> bool {
     rc == 0
 }
 
+/// Returns whether Linux `RLIMIT_NICE` (or `root` UID) allows raising process priority to `priority`.
+///
+/// Linux maps `nice` values via `rlim_cur >= 20 - nice`, so `-5` (`AboveNormal`) needs `>= 25`
+/// and `-10` (`High`) needs `>= 30`.
+pub fn linux_rlimit_allows_priority(
+    rlim_cur: u64,
+    is_root: bool,
+    priority: ProcessPriority,
+) -> bool {
+    match priority {
+        ProcessPriority::Normal => true,
+        _ if is_root => true,
+        ProcessPriority::AboveNormal => rlim_cur >= 25,
+        ProcessPriority::High => rlim_cur >= 30,
+    }
+}
+
 /// Maps SpeedIA's non-realtime [`ProcessPriority`] levels to POSIX `nice` values.
 pub fn priority_to_unix_nice(priority: ProcessPriority) -> i32 {
     match priority {
@@ -547,6 +564,17 @@ impl Platform for LinuxPlatform {
         select_linux_high_performance_plan_id(plans)
     }
 
+    fn can_elevate_process_priority(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux_impl::can_elevate_priority()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn set_process_priority(
         &self,
         pid: u32,
@@ -847,6 +875,23 @@ mod linux_impl {
         Ok(())
     }
 
+    pub fn can_elevate_priority() -> bool {
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if is_root {
+            return true;
+        }
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rlim` is a valid mutable pointer to `libc::rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut rlim) } != 0 {
+            return false;
+        }
+        linux_rlimit_allows_priority(rlim.rlim_cur as u64, false, ProcessPriority::AboveNormal)
+    }
+
     pub fn apply_process_priority(
         pid: u32,
         priority: ProcessPriority,
@@ -861,6 +906,13 @@ mod linux_impl {
         let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if nice < 0 && (raw == libc::EACCES || raw == libc::EPERM) {
+                return Err(PlatformError::Unsupported {
+                    platform: "linux",
+                    operation: "set_process_priority",
+                });
+            }
             return Err(PlatformError::CommandFailed(format!(
                 "setpriority(PID {pid}, nice {nice}) failed: {err}"
             )));
@@ -1356,6 +1408,15 @@ mod tests {
         assert_eq!(unix_nice_to_priority(-10), Ok(ProcessPriority::High));
         assert!(unix_nice_to_priority(10).is_err());
         assert!(unix_nice_to_priority(-19).is_err());
+
+        // RLIMIT_NICE thresholds (H5-07 / D44).
+        assert!(linux_rlimit_allows_priority(0, false, ProcessPriority::Normal));
+        assert!(!linux_rlimit_allows_priority(0, false, ProcessPriority::AboveNormal));
+        assert!(!linux_rlimit_allows_priority(24, false, ProcessPriority::AboveNormal));
+        assert!(linux_rlimit_allows_priority(25, false, ProcessPriority::AboveNormal));
+        assert!(!linux_rlimit_allows_priority(29, false, ProcessPriority::High));
+        assert!(linux_rlimit_allows_priority(30, false, ProcessPriority::High));
+        assert!(linux_rlimit_allows_priority(0, true, ProcessPriority::High));
     }
 
     #[test]
