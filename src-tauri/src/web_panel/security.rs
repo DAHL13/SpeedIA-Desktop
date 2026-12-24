@@ -267,6 +267,27 @@ pub enum SessionCookiePresence {
     Malformed,
 }
 
+/// Requires `Sec-Fetch-Site: same-origin` when the header is present (rejecting `same-site`,
+/// `cross-site`, `none`, duplicates, or malformed values). Used for `/api/*`, `/events`, and
+/// static subresources before authentication (Decision D41 / H4-05).
+pub fn validate_same_origin_fetch_site(headers: &HeaderMap) -> Result<(), &'static str> {
+    let sfs_name = HeaderName::from_static("sec-fetch-site");
+    let mut sfs_vals = headers.get_all(&sfs_name).iter();
+    let Some(first_sfs) = sfs_vals.next() else {
+        return Ok(());
+    };
+    if sfs_vals.next().is_some() {
+        return Err("duplicate Sec-Fetch-Site header");
+    }
+    let Ok(sfs_str) = first_sfs.to_str() else {
+        return Err("invalid Sec-Fetch-Site header");
+    };
+    if sfs_str != "same-origin" {
+        return Err("Sec-Fetch-Site must be same-origin");
+    }
+    Ok(())
+}
+
 /// Validates `Sec-Fetch-Site` (and `Sec-Fetch-Mode` when `Sec-Fetch-Site: none`) before
 /// authentication so cross-site/same-site requests are rejected with `403` without touching
 /// [`AuthRateLimiter`] (Decision D39).

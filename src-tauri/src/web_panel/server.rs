@@ -44,7 +44,7 @@ use crate::web_panel::security::{
     collect_redaction_roots_with_settings, derive_opaque_id, extract_query_token,
     format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id, redact_local_paths,
     validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
-    validate_json_content_type, validate_mutating_headers,
+    validate_json_content_type, validate_mutating_headers, validate_same_origin_fetch_site,
 };
 use crate::{
     AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
@@ -942,9 +942,15 @@ async fn handle_request(
     let raw_path = req.uri().path().to_owned();
     let raw_query = req.uri().query().map(str::to_owned);
     let is_handshake = raw_path == "/" && raw_query.is_some();
+    let is_top_level_root = raw_path == "/" && method == Method::GET;
 
-    // 1b. Reject cross-site/same-site requests BEFORE authentication without counting against the rate limiter (Decision D39).
-    if validate_fetch_site_before_auth(req.headers(), is_handshake).is_err() {
+    // 1b. Reject non-same-origin requests BEFORE authentication without counting against the rate limiter (Decisions D39 & D41).
+    let fetch_site_res = if is_top_level_root || is_handshake {
+        validate_fetch_site_before_auth(req.headers(), is_handshake)
+    } else {
+        validate_same_origin_fetch_site(req.headers())
+    };
+    if fetch_site_res.is_err() {
         return json_error_response(StatusCode::FORBIDDEN, "Cross-site request rejected.");
     }
 

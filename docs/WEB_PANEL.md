@@ -56,6 +56,7 @@ Even if someone crafts direct HTTP requests to non-allowlisted paths or sends fi
 The Local Web Panel intentionally uses **plain HTTP over `127.0.0.1` without TLS** because traffic never leaves your machine's loopback interface.
 
 - **Do NOT** place a reverse proxy (nginx, Caddy, Cloudflare Tunnel, ngrok, SSH remote port-forward, etc.) in front of the web panel to expose it on your LAN or the internet.
+- **Cookie sharing across `127.0.0.1` ports (Decision D41):** Browsers do not isolate HTTP cookies by port (RFC 6265bis). If you visit another local web server on `127.0.0.1:<other_port>` (such as `llama-server`, a dev server, or a forwarded container port), the browser will also send the `speedia_session` cookie to that port. SpeedIA rejects `Sec-Fetch-Site: same-site`/`cross-site` requests to `/api/*` and `/events` with `403 Forbidden`, and you should rotate the token after finishing or avoid untrusted local servers on `127.0.0.1`.
 - SpeedIA enforces exact `Host: 127.0.0.1:<port>` and `Origin: http://127.0.0.1:<port>` headers, zero CORS headers, per-session `X-SpeedIA-CSRF`, `Sec-Fetch-Site: same-origin`, `Cache-Control: no-store`, strict CSP, max 8 concurrent connections, header/body size caps, read/write timeouts, and a 60-second lockout after 5 failed auth attempts per minute.
 
 For the full threat model and engineering details, see [SECURITY.md](../SECURITY.md).

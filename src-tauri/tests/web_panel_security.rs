@@ -1472,3 +1472,56 @@ fn h4_06_one_time_token_is_consumed_and_evicted_or_expired_sessions_close_sse() 
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_05_get_api_and_events_require_same_origin_sec_fetch_site() {
+    let (root, state) = make_test_state("h4_05_sfs_get");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    // Non-same-origin Sec-Fetch-Site on GET /api/* and /events must be rejected with 403 (even with valid cookie).
+    for path in ["/api/status", "/api/models", "/events"] {
+        for sfs in ["same-site", "cross-site", "none"] {
+            let resp = send_raw_http(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: {sfs}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .expect("sfs get req");
+            assert_eq!(
+                resp.status, 403,
+                "GET {path} with Sec-Fetch-Site: {sfs} must return 403, got {resp:?}"
+            );
+        }
+    }
+
+    // Same-origin Sec-Fetch-Site succeeds (and prior 403s did not trip the rate limiter).
+    let ok_status = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("same-origin status");
+    assert_eq!(ok_status.status, 200);
+
+    // Top-level navigation GET / with Sec-Fetch-Site: none and Sec-Fetch-Mode: navigate remains allowed.
+    let ok_nav = send_raw_http(
+        port,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nSec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("nav get /");
+    assert_eq!(ok_nav.status, 200);
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

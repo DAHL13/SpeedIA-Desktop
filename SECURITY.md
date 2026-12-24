@@ -31,7 +31,8 @@ The Local Web Panel (`src-tauri/src/web_panel/`) is **disabled by default** and 
 - Clicking **Rotate Token** (or disabling the panel / quitting SpeedIA) immediately invalidates all active sessions and disconnects open SSE streams.
 
 ### 3. Anti-DNS-Rebinding, Anti-CSRF & Strict Headers (D26, D28)
-- **Host validation:** Every request must carry exactly one `Host` header matching `127.0.0.1:<active_port>` verbatim; any other hostname or port is rejected with `403 Forbidden` before reading bodies or executing handlers.
+- **Trust limitation — cookies on `127.0.0.1` are shared across ports (Decision D41):** Browsers do not isolate HTTP cookies by port (RFC 6265bis), so the `speedia_session` cookie for `127.0.0.1` is automatically sent by the browser to other local HTTP services you visit on `127.0.0.1:<other_port>` (including `llama-server`, local development servers, or forwarded Docker/WSL2 ports). Browser requests from another port (`Sec-Fetch-Site: same-site`) to `/api/*`, `/events`, and subresources are rejected with `403 Forbidden`, and you should avoid visiting untrusted web apps hosted on `127.0.0.1` and rotate the token when done.
+- **Anti-DNS-rebinding & CSRF:** Every request must carry exact `Host: 127.0.0.1:<active_port>`; `/api/*`, `/events`, and subresources require `Sec-Fetch-Site: same-origin` whenever the header is present; top-level `GET /` navigation allows `same-origin` or `none` (`navigate`).
 - **State-changing requests (`POST`):** Must carry:
   1. Valid `HttpOnly` session cookie.
   2. Exact `Origin: http://127.0.0.1:<active_port>`.
