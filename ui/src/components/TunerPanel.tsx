@@ -10,6 +10,7 @@ import {
   formatTunerAlternativeLabel,
   formatTunerCandidateLabel,
   formatTunerWarning,
+  formatUserError,
 } from "../utils/localize";
 import {
   formatDeltaPercent,
@@ -300,7 +301,7 @@ export function TunerPanel({
 
       {snapshot?.state === "failed" && snapshot.error && (
         <p className="error-banner" role="alert">
-          {t("tuner.failedError")} {snapshot.error}
+          {t("tuner.failedError")} {formatUserError(snapshot.error, t)}
         </p>
       )}
 

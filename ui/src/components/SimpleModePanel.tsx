@@ -447,15 +447,21 @@ export function SimpleModePanel({
           <div className="stack-sm engine-onboarding-box">
             <p className="note-muted mono-text">
               {t("engine.acceptDetails", {
-                tag: selectedEngine.tag ?? t("common.unknown"),
-                asset: selectedEngine.asset_name ?? t("common.unknown"),
+                tag: selectedEngine.tag
+                  ? sanitizeDisplayText(selectedEngine.tag)
+                  : t("common.unknown"),
+                asset: selectedEngine.asset_name
+                  ? sanitizeDisplayText(selectedEngine.asset_name)
+                  : t("common.unknown"),
                 sha256: selectedEngine.sha256 ?? t("common.unknown"),
               })}
             </p>
             {selectedEngine.companion_asset_name && (
               <p className="note-muted mono-text">
                 {t("engine.companionAcceptDetails", {
-                  asset: selectedEngine.companion_asset_name,
+                  asset: sanitizeDisplayText(
+                    selectedEngine.companion_asset_name,
+                  ),
                   sha256:
                     selectedEngine.companion_sha256 ?? t("common.unknown"),
                 })}
@@ -507,7 +513,9 @@ export function SimpleModePanel({
             {releases && (
               <div className="stack-sm">
                 <p className="note-muted">
-                  {t("engine.releaseTag", { tag: releases.tag })}
+                  {t("engine.releaseTag", {
+                    tag: sanitizeDisplayText(releases.tag),
+                  })}
                 </p>
                 <div className="controls-row">
                   <div className="control-field control-grow">
@@ -525,8 +533,9 @@ export function SimpleModePanel({
                     >
                       {releases.assets.map((opt) => (
                         <option key={opt.asset_name} value={opt.asset_name}>
-                          {opt.backend_detail.toUpperCase()} — {opt.asset_name}{" "}
-                          ({formatBytes(opt.size_bytes)})
+                          {opt.backend_detail.toUpperCase()} —{" "}
+                          {sanitizeDisplayText(opt.asset_name)} (
+                          {formatBytes(opt.size_bytes)})
                         </option>
                       ))}
                     </select>
@@ -558,7 +567,11 @@ export function SimpleModePanel({
                           selectedReleaseAsset.sha256 ?? t("common.unknown"),
                       })}
                     </p>
-                    {!selectedReleaseAsset.sha256 && (
+                    {(!selectedReleaseAsset.sha256 ||
+                      Boolean(
+                        selectedReleaseAsset.companion_asset &&
+                          !selectedReleaseAsset.companion_asset.sha256,
+                      )) && (
                       <p className="warning-banner" role="status">
                         {t("engine.missingSha256Warning")}
                       </p>
@@ -566,8 +579,9 @@ export function SimpleModePanel({
                     {selectedReleaseAsset.companion_asset && (
                       <p className="note-muted mono-text">
                         {t("engine.companionDownloadDetails", {
-                          asset:
+                          asset: sanitizeDisplayText(
                             selectedReleaseAsset.companion_asset.asset_name,
+                          ),
                           size: formatBytes(
                             selectedReleaseAsset.companion_asset.size_bytes,
                           ),

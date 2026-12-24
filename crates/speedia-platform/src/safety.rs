@@ -882,7 +882,7 @@ impl SystemGuard {
     /// Restores all pending changes from `restore.json` in reverse order on normal stop/exit.
     ///
     /// Always restores any real journal entries owned by this session even if `dry_run` was
-    /// toggled on after applying changes, preventing Windows from being left altered.
+    /// toggled on after applying changes, preventing OS settings from being left altered.
     pub fn restore_all(&self) -> RestoreReport {
         let _io = self.io_lock.lock();
         let simulated = if let Ok(mut guard) = self.state.lock() {

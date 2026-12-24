@@ -2597,4 +2597,119 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     );
     advView.unmount();
   });
+
+  it("H6-08: localizes and sanitizes raw backend errors and flags missing companion SHA-256", async () => {
+    await i18n.changeLanguage("es");
+
+    const tunerView = render(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          modelPath="models/demo.gguf"
+          hasAcceptedEngine
+          goal="fast"
+          snapshot={{
+            state: "failed",
+            model_path: "models/demo.gguf",
+            goal: "fast",
+            progress: null,
+            report: null,
+            error: "permission denied\u202e secret",
+            cached_report_available: false,
+            checkpoint: null,
+          }}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(tunerView.getByRole("alert").textContent).toContain("Permiso denegado");
+    expect(tunerView.getByRole("alert").textContent).not.toContain("\u202e");
+    tunerView.unmount();
+
+    const explorerView = render(
+      <I18nextProvider i18n={i18n}>
+        <ModelExplorerPanel
+          scanResult={null}
+          scanning={false}
+          errorMsg="permission denied\u202e folder"
+          selectedModelPath=""
+          busyAction={false}
+          tunerRunning={false}
+          onAddFolder={vi.fn().mockResolvedValue(undefined)}
+          onRemoveFolder={vi.fn().mockResolvedValue(undefined)}
+          onRescan={vi.fn().mockResolvedValue(undefined)}
+          onSelectModel={vi.fn()}
+          onOptimizeModel={vi.fn().mockResolvedValue(undefined)}
+          onLaunchModel={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(explorerView.getByRole("alert").textContent).toContain("Permiso denegado");
+    expect(explorerView.getByRole("alert").textContent).not.toContain("\u202e");
+    explorerView.unmount();
+
+    const engineView = render(
+      <I18nextProvider i18n={i18n}>
+        <EnginePanel
+          engines={[]}
+          selectedEngine={null}
+          customPathInput=""
+          onSelectEngine={vi.fn().mockResolvedValue(undefined)}
+          onClearCustomPath={vi.fn().mockResolvedValue(undefined)}
+          onBrowseBinary={vi.fn().mockResolvedValue(undefined)}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          probe={null}
+          probing={false}
+          onProbe={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue({
+            tag: "b13091\u202e",
+            published_at: "2026-01-01T00:00:00Z",
+            assets: [
+              {
+                asset_name: "llama-b13091-bin-win-cuda-x64.zip",
+                backend_detail: "cuda",
+                backend: "cuda",
+                size_bytes: 1000,
+                sha256: "a".repeat(64),
+                companion_asset: {
+                  asset_name: "cudart-llama-b13091.zip\u202e",
+                  size_bytes: 500,
+                  sha256: null,
+                },
+              },
+            ],
+          })}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          idleMinutes="0"
+          onIdleMinutesChange={vi.fn()}
+          autoRestart={false}
+          onAutoRestartChange={vi.fn()}
+          maxRestarts="2"
+          onMaxRestartsChange={vi.fn()}
+          snapshot={null}
+          logs={[]}
+          logFilePath=""
+          onRefreshLogs={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          errorMsg={null}
+        />
+      </I18nextProvider>,
+    );
+    fireEvent.click(
+      engineView.getByRole("button", { name: /Buscar releases/i }),
+    );
+    await waitFor(() => {
+      expect(
+        engineView.getByText(/Último release compatible: b13091/i),
+      ).toBeInTheDocument();
+    });
+    expect(engineView.container.textContent).not.toContain("\u202e");
+    expect(
+      engineView.getByText(/no publica suma SHA-256 y no se puede descargar/i),
+    ).toBeInTheDocument();
+    engineView.unmount();
+  });
 });

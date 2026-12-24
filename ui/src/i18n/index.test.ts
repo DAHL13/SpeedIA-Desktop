@@ -61,4 +61,30 @@ describe("i18n configuration", () => {
     await i18n.changeLanguage("es");
     expect(i18n.t("app.subtitle")).toBe("Optimizador y lanzador de IA local");
   });
+
+  it("H6-08: keeps cross-platform UI strings free of hardcoded Windows/.exe/C:\\ references", () => {
+    const keysToCheck = [
+      "errors.engineNotFound",
+      "model.pathPlaceholder",
+      "engine.customPathPlaceholder",
+      "recovery.corruptMessage",
+      "recovery.dryRunMessage",
+      "safety.description",
+      "safety.activeBannerPowerModifiedNote",
+      "safety.dryRunLabel",
+      "simple.browseEngineAction",
+    ];
+    for (const [langName, dict] of [
+      ["en", en],
+      ["es", es],
+    ] as const) {
+      const flat = new Map(flattenKeys(dict));
+      for (const key of keysToCheck) {
+        const value = flat.get(key) ?? "";
+        expect(value, `${langName}:${key}`).not.toContain("Windows");
+        expect(value, `${langName}:${key}`).not.toContain("llama-server.exe");
+        expect(value, `${langName}:${key}`).not.toContain("C:\\");
+      }
+    }
+  });
 });

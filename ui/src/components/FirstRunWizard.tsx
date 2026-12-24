@@ -507,15 +507,21 @@ export function FirstRunWizard({
               <div className="stack-sm engine-onboarding-box">
                 <p className="note-muted mono-text">
                   {t("engine.acceptDetails", {
-                    tag: selectedEngine.tag ?? unknownText,
-                    asset: selectedEngine.asset_name ?? unknownText,
+                    tag: selectedEngine.tag
+                      ? sanitizeDisplayText(selectedEngine.tag)
+                      : unknownText,
+                    asset: selectedEngine.asset_name
+                      ? sanitizeDisplayText(selectedEngine.asset_name)
+                      : unknownText,
                     sha256: selectedEngine.sha256 ?? unknownText,
                   })}
                 </p>
                 {selectedEngine.companion_asset_name && (
                   <p className="note-muted mono-text">
                     {t("engine.companionAcceptDetails", {
-                      asset: selectedEngine.companion_asset_name,
+                      asset: sanitizeDisplayText(
+                        selectedEngine.companion_asset_name,
+                      ),
                       sha256: selectedEngine.companion_sha256 ?? unknownText,
                     })}
                   </p>
@@ -564,7 +570,9 @@ export function FirstRunWizard({
                 {releases && (
                   <div className="stack-sm engine-onboarding-box">
                     <p className="note-muted">
-                      {t("engine.releaseTag", { tag: releases.tag })}
+                      {t("engine.releaseTag", {
+                        tag: sanitizeDisplayText(releases.tag),
+                      })}
                     </p>
                     <div className="controls-row">
                       <div className="control-field control-grow">
@@ -583,7 +591,8 @@ export function FirstRunWizard({
                           {releases.assets.map((opt) => (
                             <option key={opt.asset_name} value={opt.asset_name}>
                               {opt.backend_detail.toUpperCase()} —{" "}
-                              {opt.asset_name} ({formatBytes(opt.size_bytes)})
+                              {sanitizeDisplayText(opt.asset_name)} (
+                              {formatBytes(opt.size_bytes)})
                             </option>
                           ))}
                         </select>
@@ -614,7 +623,11 @@ export function FirstRunWizard({
                             sha256: selectedReleaseAsset.sha256 ?? unknownText,
                           })}
                         </p>
-                        {!selectedReleaseAsset.sha256 && (
+                        {(!selectedReleaseAsset.sha256 ||
+                          Boolean(
+                            selectedReleaseAsset.companion_asset &&
+                              !selectedReleaseAsset.companion_asset.sha256,
+                          )) && (
                           <p className="warning-banner" role="status">
                             {t("engine.missingSha256Warning")}
                           </p>
@@ -622,8 +635,9 @@ export function FirstRunWizard({
                         {selectedReleaseAsset.companion_asset && (
                           <p className="note-muted mono-text">
                             {t("engine.companionDownloadDetails", {
-                              asset:
+                              asset: sanitizeDisplayText(
                                 selectedReleaseAsset.companion_asset.asset_name,
+                              ),
                               size: formatBytes(
                                 selectedReleaseAsset.companion_asset.size_bytes,
                               ),

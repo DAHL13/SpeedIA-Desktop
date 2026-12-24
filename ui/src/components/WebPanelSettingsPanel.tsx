@@ -163,7 +163,9 @@ export function WebPanelSettingsPanel({
 
       {(errorMsg || status?.last_error) && (
         <p className="error-banner" role="alert">
-          {sanitizeDisplayText(errorMsg ?? status?.last_error ?? "")}
+          {errorMsg
+            ? sanitizeDisplayText(errorMsg)
+            : formatUserError(status?.last_error ?? "", t)}
         </p>
       )}
 

@@ -10,6 +10,7 @@ import type {
   ModelSizeRecommendation,
 } from "../types/speedia";
 import { formatBytes, formatTokens, sanitizeDisplayText } from "../utils/format";
+import { formatUserError } from "../utils/localize";
 import {
   collectQuantizationOptions,
   filterModels,
@@ -241,7 +242,7 @@ export function ModelExplorerPanel({
 
       {errorMsg && (
         <p className="error-banner" role="alert">
-          {sanitizeDisplayText(errorMsg)}
+          {formatUserError(errorMsg, t)}
         </p>
       )}
 

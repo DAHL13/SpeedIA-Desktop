@@ -1885,7 +1885,7 @@ function App() {
 
             {hardware.kind === "error" && (
               <p className="error-banner" role="alert">
-                {t("hardware.error")} {hardware.message}
+                {t("hardware.error")} {formatUserError(hardware.message, t)}
               </p>
             )}
 
