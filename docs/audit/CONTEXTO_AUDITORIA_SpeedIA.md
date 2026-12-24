@@ -98,7 +98,7 @@ SpeedIA/
 | **Lista cerrada de operaciones web** | Que el panel exponga acciones peligrosas | 9 rutas: `/api/session`, `/api/status`, `/api/telemetry`, `/api/models`, `/api/profiles`, `/api/logs`, `/events` (lectura) y `/api/engine/start` y `/api/engine/stop` (acciones). Identificadores opacos; sin rutas locales en las respuestas |
 | **Inicio del motor desde el navegador** | Saltarse validaciones del escritorio | Debe usar las mismas funciones (`launch_with_profile_for_state`, `SystemGuard`) y los mismos bloqueos que la ventana |
 | **Integración con Ollama** | Ejecución de binarios arbitrarios, exposición en red, variables de entorno mal formadas | Host fijo `127.0.0.1`, `OLLAMA_NO_CLOUD=1`, binario validado como el de llama.cpp, cliente loopback acotado |
-| **Contención de procesos en Unix** (`setpgid`, `prctl`, `kill(-pgid)`) | Código `unsafe`; matar un grupo ajeno por reutilización de PID | Grupo propio creado por SpeedIA, `PDEATHSIG`, escalado SIGTERM a SIGKILL acotado |
+| **Contención de procesos en Unix** (`setpgid`, `prctl`, `kill(-pgid)`) | Código `unsafe`; matar un grupo ajeno por reutilización de PID; huérfanos tras `SIGKILL` | Grupo propio creado por SpeedIA, `waitid(WNOWAIT)` antes de cosechar; `PDEATHSIG` en Linux (hijo directo, no nietos como `ollama runner`); en **macOS** no existe `PDEATHSIG`, por lo que ante `SIGKILL`/crash el motor puede seguir vivo (Decisión D43) |
 | **Cambios del sistema** (plan de energía, prioridad) | Dejar el equipo modificado si la app falla | Journal escrito antes de aplicar; restauración al detener, al cerrar y al reiniciar; si el journal no se puede leer o es de un esquema más nuevo, **no se aplican cambios** |
 | **Descarga y ejecución de binarios** | Cadena de suministro | HTTPS, tamaño y SHA-256, hosts permitidos, aceptación explícita y separada; backend como única fuente de verdad |
 | **Lectores de archivos no confiables** (GGUF, manifiestos de Ollama, perfiles JSON, archivos de estado) | Desbordes, DoS, inyección de parámetros | Límites de profundidad, tamaño y conteos; lista permitida de parámetros del catálogo |
@@ -117,7 +117,7 @@ El auditor debe comprobar cada una e indicar si se cumple, se incumple o no se p
 
 1. **Reversibilidad:** ningún cambio del sistema se aplica sin haber escrito antes su acción inversa en el journal.
 2. **Restauración tras fallo:** si la app muere con un cambio activo, al reabrir se restaura el estado original y se avisa.
-3. **Sin procesos huérfanos:** si SpeedIA se cierra o falla, el motor termina también (Job Object en Windows; grupo de procesos con `PDEATHSIG` en Unix).
+3. **Sin procesos huérfanos:** si SpeedIA se cierra o falla, el motor termina también (Job Object en Windows; en Linux `setpgid` + `PR_SET_PDEATHSIG` al hijo directo — no se hereda a nietos como `ollama runner`; **en macOS** no existe `PDEATHSIG`, por lo que si SpeedIA recibe `SIGKILL`/falla abruptamente el motor puede quedar vivo — limitación documentada por Decisión D43).
 4. **Solo local:** el motor y el panel web escuchan únicamente en `127.0.0.1`.
 5. **Sin telemetría:** no hay red salvo las descargas y los clientes loopback indicados.
 6. **Sin ejecución no confirmada:** un binario descargado no se ejecuta sin aceptación explícita.

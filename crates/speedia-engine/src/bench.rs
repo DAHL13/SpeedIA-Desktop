@@ -552,23 +552,30 @@ impl LlamaBenchDriver {
             }
         })?;
 
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let stdout_handle = thread::spawn(move || read_pipe_all(stdout_pipe));
-        let stderr_handle = thread::spawn(move || read_pipe_all(stderr_pipe));
+        thread::spawn(move || {
+            let _ = stdout_tx.send(read_pipe_all(stdout_pipe));
+        });
+        thread::spawn(move || {
+            let _ = stderr_tx.send(read_pipe_all(stderr_pipe));
+        });
 
+        const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
         let exit_status = loop {
             if self.cancel_flag.load(Ordering::SeqCst) {
                 terminate_child_and_guard(&mut child, Some(&mut job_guard));
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+                let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
                 return Err(BenchFailureKind::Cancelled);
             }
             if Instant::now() >= deadline {
                 terminate_child_and_guard(&mut child, Some(&mut job_guard));
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+                let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
                 return Err(BenchFailureKind::Timeout);
             }
             match poll_child_exit_and_cleanup(&mut child, Some(&mut job_guard)) {
@@ -576,8 +583,8 @@ impl LlamaBenchDriver {
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 Err(err) => {
                     terminate_child_and_guard(&mut child, Some(&mut job_guard));
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+                    let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
                     return Err(BenchFailureKind::ProcessError {
                         detail: format!("failed polling llama-bench: {err}"),
                     });
@@ -586,8 +593,8 @@ impl LlamaBenchDriver {
         };
 
         job_guard.terminate_and_disarm();
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
+        let stdout = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
+        let stderr = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if !exit_status.success() {

@@ -9,7 +9,8 @@ SpeedIA is designed to keep your hardware data, models, prompts, and benchmark r
 - **Minimal network access:** Network requests are limited to checking and downloading official `ggml-org/llama.cpp` releases when explicitly requested by the user.
 - **Verified downloads:** Release downloads enforce HTTPS with an explicit GitHub host/redirect allowlist, verify exact byte size and published SHA-256 checksums before extraction, and require separate explicit user confirmation before executing downloaded binaries.
 - **Minimal Tauri capabilities & strict CSP:** The desktop WebView grants only `core:event:allow-listen` and `core:event:allow-unlisten`, runs file/folder pickers strictly in Rust, and enforces `default-src 'none'` with no `'unsafe-inline'`.
-- **Reversible OS changes:** Temporary Windows adjustments (power plan and engine process priority) are persisted atomically to a locked restoration journal (`restore.json`) before applying and reverted on stop, exit, or crash recovery.
+- **Reversible OS changes:** Temporary OS adjustments (power plan and engine process priority) are persisted atomically to a locked restoration journal (`restore.json`) before applying and reverted on stop, exit, or crash recovery.
+- **Process containment (Decision D43):** On Windows, engines and helpers run inside a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). On Linux, children run in an isolated process group (`setpgid(0, 0)`) with `PR_SET_PDEATHSIG(SIGTERM)` (which covers direct children only and is not inherited by grandchildren such as `ollama runner`). On **macOS**, `PR_SET_PDEATHSIG` does not exist; SpeedIA cleanly terminates the isolated process group on normal stop/exit, but **if SpeedIA is force-killed (`SIGKILL`) or crashes abruptly, the child engine process may remain running**.
 
 ---
 

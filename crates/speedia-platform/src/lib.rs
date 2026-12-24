@@ -23,6 +23,165 @@ pub use safety::{
 pub use traits::{Platform, PowerPlan, PowerSource, ProcessIdentity, ProcessPriority};
 pub use windows::WindowsPlatform;
 
+/// Reads bytes from a background pipe-reader channel with a strict upper bound on wait time so
+/// a descendant process holding an inherited stdout/stderr fd can never stall the caller forever.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn recv_pipe_bytes_with_timeout(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    timeout: std::time::Duration,
+) -> Vec<u8> {
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
+/// Spawns a daemon thread that drains `reader` up to `max_bytes` and sends the buffer to the
+/// returned channel.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut r) = reader {
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() < max_bytes {
+                            let remaining = max_bytes - out.len();
+                            out.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = tx.send(out);
+    });
+    rx
+}
+
+#[cfg(unix)]
+pub(crate) mod unix_proc {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, ExitStatus};
+    use std::time::{Duration, Instant};
+
+    /// Configures `cmd` to run in its own isolated process group (`setpgid(0, 0)`) and, on Linux,
+    /// attaches `PR_SET_PDEATHSIG(SIGTERM)` with a parent-PID race check.
+    pub(crate) fn configure_isolated_group(cmd: &mut Command) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `getpid` is async-signal-safe and takes no pointers.
+        let parent_pid = unsafe { libc::getpid() };
+
+        // SAFETY: Closure invokes only async-signal-safe syscalls between `fork` and `exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGTERM as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                    ) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    fn child_has_exited_nowait(pid: u32) -> std::io::Result<bool> {
+        let raw_pid = i32::try_from(pid).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "child PID out of range")
+        })?;
+        loop {
+            // SAFETY: `siginfo_t` is plain C data valid when zero-initialized.
+            let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `WNOWAIT` checks exit status while keeping the zombie PID/PGID reserved.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    raw_pid as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(siginfo.si_signo != 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    /// Terminates an isolated child process group (`SIGTERM`, brief bounded wait, `SIGKILL`),
+    /// stopping immediately on `ESRCH` or `EPERM`.
+    pub(crate) fn terminate_process_group_bounded(pid: u32, grace: Duration) {
+        let Ok(pgid) = i32::try_from(pid) else {
+            return;
+        };
+        if pgid <= 1 {
+            return;
+        }
+        // SAFETY: Targets only the isolated process group created by `setpgid(0, 0)`.
+        if unsafe { libc::kill(-pgid, libc::SIGTERM) } != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ESRCH || err == libc::EPERM {
+                return;
+            }
+        }
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            // SAFETY: Signal 0 probes whether any member remains in `-pgid`.
+            if unsafe { libc::kill(-pgid, 0) } != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::ESRCH || err == libc::EPERM {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: Escalate to `SIGKILL` for stubborn descendants in the isolated group.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+
+    /// Non-blocking poll that terminates the child's process group before reaping its PID.
+    pub(crate) fn poll_exit_and_cleanup_group(
+        child: &mut Child,
+        grace: Duration,
+    ) -> std::io::Result<Option<ExitStatus>> {
+        if !child_has_exited_nowait(child.id())? {
+            return Ok(None);
+        }
+        terminate_process_group_bounded(child.id(), grace);
+        child.try_wait()
+    }
+
+    /// Terminates the child's process group before killing and reaping the child itself.
+    pub(crate) fn terminate_and_reap(child: &mut Child, grace: Duration) {
+        terminate_process_group_bounded(child.id(), grace);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 use speedia_core::hardware::{RamHardwareDetails, SystemGpuInfo};
 
 /// Fallback adapter for operating systems other than Windows, Linux, and macOS.
@@ -416,5 +575,21 @@ mod tests {
         assert_eq!(current.name(), "linux");
         #[cfg(target_os = "macos")]
         assert_eq!(current.name(), "macos");
+    }
+
+    #[test]
+    fn bounded_pipe_reader_returns_data_and_times_out_when_stalled() {
+        let cursor = std::io::Cursor::new(b"hello-pipe".to_vec());
+        let rx = spawn_bounded_pipe_reader(Some(cursor), 1024);
+        assert_eq!(
+            recv_pipe_bytes_with_timeout(&rx, std::time::Duration::from_secs(2)),
+            b"hello-pipe"
+        );
+
+        let (_tx, stalled_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let start = std::time::Instant::now();
+        let empty = recv_pipe_bytes_with_timeout(&stalled_rx, std::time::Duration::from_millis(60));
+        assert!(empty.is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

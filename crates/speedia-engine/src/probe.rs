@@ -307,25 +307,30 @@ pub(crate) fn run_probe_command(
         ))
     })?;
 
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        stdout_pipe
+    std::thread::spawn(move || {
+        let bytes = stdout_pipe
             .map(|r| read_bounded_bytes(r, MAX_PROBE_PIPE_BYTES))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = stdout_tx.send(bytes);
     });
-    let stderr_handle = std::thread::spawn(move || {
-        stderr_pipe
+    std::thread::spawn(move || {
+        let bytes = stderr_pipe
             .map(|r| read_bounded_bytes(r, MAX_PROBE_PIPE_BYTES))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = stderr_tx.send(bytes);
     });
 
+    const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
     let started = Instant::now();
     let status = loop {
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             terminate_child_and_guard(&mut child, Some(&mut job_guard));
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+            let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
             return Err(EngineError::Runtime(format!(
                 "probe '{}' {:?} cancelled",
                 binary_path.display(),
@@ -334,8 +339,8 @@ pub(crate) fn run_probe_command(
         }
         if started.elapsed() >= timeout {
             terminate_child_and_guard(&mut child, Some(&mut job_guard));
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+            let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
             return Err(EngineError::Runtime(format!(
                 "probe '{}' {:?} timed out after {} ms",
                 binary_path.display(),
@@ -348,8 +353,8 @@ pub(crate) fn run_probe_command(
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(err) => {
                 terminate_child_and_guard(&mut child, Some(&mut job_guard));
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let _ = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
+                let _ = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT);
                 return Err(EngineError::Runtime(format!(
                     "failed waiting for '{}' {:?}: {err}",
                     binary_path.display(),
@@ -360,8 +365,8 @@ pub(crate) fn run_probe_command(
     };
 
     job_guard.terminate_and_disarm();
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let stdout_bytes = stdout_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
+    let stderr_bytes = stderr_rx.recv_timeout(PIPE_JOIN_TIMEOUT).unwrap_or_default();
     Ok((
         status,
         String::from_utf8_lossy(&stdout_bytes).into_owned(),

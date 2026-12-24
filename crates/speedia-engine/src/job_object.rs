@@ -2,10 +2,15 @@
 //!
 //! - **Windows:** Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached atomically via
 //!   `CREATE_SUSPENDED` -> `AssignProcessToJobObject` -> `ResumeThread`.
-//! - **Unix (Linux & macOS):** Isolated process group via `setpgid(0, 0)` in `pre_exec`, plus
-//!   `PR_SET_PDEATHSIG(SIGTERM)` + parent-PID race guard on Linux (executed from a dedicated
+//! - **Linux:** Isolated process group via `setpgid(0, 0)` in `pre_exec`, plus
+//!   `PR_SET_PDEATHSIG(SIGTERM)` + parent-PID race guard (executed from a dedicated
 //!   process-lifetime spawner thread so ephemeral worker-thread exits never kill live children),
-//!   and process-group termination (`kill(-pgid, SIGTERM)` with bounded `SIGKILL` escalation) on [`Drop`].
+//!   and process-group termination (`kill(-pgid, SIGTERM)` with bounded `SIGKILL` escalation) on
+//!   explicit stop or [`Drop`]. Note: `PR_SET_PDEATHSIG` applies to the direct child only and is
+//!   not inherited across `fork()` to grandchildren (such as `ollama runner`).
+//! - **macOS (Decision D43):** Isolated process group via `setpgid(0, 0)` and group termination on
+//!   explicit stop or [`Drop`]. macOS does not provide `PR_SET_PDEATHSIG`, so **if SpeedIA is
+//!   force-killed (`SIGKILL`) or crashes abruptly, the child engine process may remain running**.
 
 use std::process::{Child, Command};
 
@@ -652,6 +657,25 @@ mod common_tests {
         assert!(should_stop_group_signaling_errno(EPERM, ESRCH, EPERM));
         assert!(!should_stop_group_signaling_errno(EINTR, ESRCH, EPERM));
         assert!(!should_stop_group_signaling_errno(0, ESRCH, EPERM));
+    }
+
+    #[test]
+    fn docs_document_macos_sigkill_containment_limit_d43() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let security_md =
+            std::fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md");
+        let context_md = std::fs::read_to_string(root.join("docs/audit/CONTEXTO_AUDITORIA_SpeedIA.md"))
+            .expect("read CONTEXTO_AUDITORIA_SpeedIA.md");
+        assert!(
+            security_md.contains("macOS") && security_md.contains("SIGKILL"),
+            "SECURITY.md must document macOS SIGKILL limitation (D43)"
+        );
+        assert!(
+            context_md.contains("macOS") && context_md.contains("SIGKILL") && context_md.contains("D43"),
+            "CONTEXTO_AUDITORIA_SpeedIA.md must document macOS SIGKILL limitation (D43)"
+        );
     }
 }
 

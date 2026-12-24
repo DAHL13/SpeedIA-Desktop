@@ -489,7 +489,6 @@ impl Platform for MacOsPlatform {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use std::io::Read;
     use std::path::Path;
     use std::process::{Command, ExitStatus, Stdio};
     use std::sync::OnceLock;
@@ -500,28 +499,11 @@ mod macos_impl {
 
     const CMD_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_CMD_OUTPUT_BYTES: usize = 512 * 1024;
+    const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+    const GROUP_KILL_GRACE: Duration = Duration::from_millis(100);
 
     static RAM_CACHE: OnceLock<RamHardwareDetails> = OnceLock::new();
     static PRIMARY_GPU_NAME: OnceLock<Option<String>> = OnceLock::new();
-
-    fn read_bounded_pipe<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len() < max_bytes {
-                        let remaining = max_bytes - out.len();
-                        out.extend_from_slice(&chunk[..n.min(remaining)]);
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
-        out
-    }
 
     fn run_command_with_timeout(
         program: &Path,
@@ -537,34 +519,26 @@ mod macos_impl {
         for (k, v) in envs {
             cmd.env(k, v);
         }
+        crate::unix_proc::configure_isolated_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|err| {
             PlatformError::CommandFailed(format!("failed to spawn '{}': {err}", program.display()))
         })?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_handle = std::thread::spawn(move || {
-            stdout_pipe
-                .map(|r| read_bounded_pipe(r, MAX_CMD_OUTPUT_BYTES))
-                .unwrap_or_default()
-        });
-        let stderr_handle = std::thread::spawn(move || {
-            stderr_pipe
-                .map(|r| read_bounded_pipe(r, MAX_CMD_OUTPUT_BYTES))
-                .unwrap_or_default()
-        });
+        let stdout_rx =
+            crate::spawn_bounded_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
+        let stderr_rx =
+            crate::spawn_bounded_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
 
         let start = Instant::now();
         let status = loop {
-            match child.try_wait() {
+            match crate::unix_proc::poll_exit_and_cleanup_group(&mut child, GROUP_KILL_GRACE) {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
+                        crate::unix_proc::terminate_and_reap(&mut child, GROUP_KILL_GRACE);
+                        let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+                        let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
                         return Err(PlatformError::CommandFailed(format!(
                             "'{}' {} timed out after {} ms",
                             program.display(),
@@ -575,10 +549,9 @@ mod macos_impl {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    crate::unix_proc::terminate_and_reap(&mut child, GROUP_KILL_GRACE);
+                    let _ = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+                    let _ = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
                     return Err(PlatformError::CommandFailed(format!(
                         "failed waiting for '{}': {err}",
                         program.display()
@@ -587,8 +560,8 @@ mod macos_impl {
             }
         };
 
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        let stdout_bytes = crate::recv_pipe_bytes_with_timeout(&stdout_rx, PIPE_JOIN_TIMEOUT);
+        let stderr_bytes = crate::recv_pipe_bytes_with_timeout(&stderr_rx, PIPE_JOIN_TIMEOUT);
         Ok((
             status,
             String::from_utf8_lossy(&stdout_bytes).into_owned(),
