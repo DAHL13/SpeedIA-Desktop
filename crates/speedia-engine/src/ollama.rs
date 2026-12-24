@@ -121,45 +121,89 @@ pub fn validate_ollama_model_name(name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Normalizes a canonicalized path so Windows `\\?\C:\...` verbatim disk prefixes pass local
+/// path validation while `UNC`, `VerbatimUNC`, and `DeviceNS` targets are strictly rejected.
+pub(crate) fn normalize_canonical_local_path(canonical: PathBuf) -> Result<PathBuf, EngineError> {
+    use std::path::{Component, Prefix};
+
+    let mut is_verbatim_disk = false;
+    for component in canonical.components() {
+        if let Component::Prefix(prefix) = component {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) => {
+                    is_verbatim_disk = true;
+                }
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "network (UNC) or Windows device paths are not allowed: '{}'",
+                        canonical.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let normalized = if is_verbatim_disk {
+        let raw = canonical.to_string_lossy();
+        match raw.strip_prefix(r"\\?\") {
+            Some(stripped) => PathBuf::from(stripped),
+            None => canonical,
+        }
+    } else {
+        canonical
+    };
+
+    validate_local_path(&normalized)?;
+    Ok(normalized)
+}
+
 /// Resolves a user-supplied local file or directory path to an `ollama(.exe)` binary if valid.
+///
+/// Canonicalizes the resolved target so symlinks pointing to UNC shares or unrelated executables
+/// are rejected fail-closed (H5-05).
 pub fn resolve_ollama_binary(path: &Path) -> Option<PathBuf> {
     if validate_local_path(path).is_err() {
         return None;
     }
     let exe_name = ollama_exe_name();
-    if path.is_file() {
-        return matches_exe_name(path, exe_name).then(|| path.to_path_buf());
+    let candidate = if path.is_file() {
+        path.to_path_buf()
+    } else if path.is_dir() {
+        path.join(exe_name)
+    } else {
+        return None;
+    };
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    let normalized = normalize_canonical_local_path(canonical).ok()?;
+    if !normalized.is_file() || !matches_exe_name(&normalized, exe_name) {
+        return None;
     }
-    if path.is_dir() {
-        let direct = path.join(exe_name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
-    None
+    Some(normalized)
 }
 
 /// Discovers an installed `ollama` executable from an optional custom path, `PATH`, or standard OS locations.
+///
+/// When `custom_path` is `Some`, discovery is fail-closed and never falls back to `PATH` or
+/// standard install locations (H5-05).
 pub fn discover_ollama_binary(custom_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(custom) = custom_path
-        && let Some(resolved) = resolve_ollama_binary(custom)
-    {
-        return Some(resolved);
+    if let Some(custom) = custom_path {
+        return resolve_ollama_binary(custom);
     }
 
     let exe_name = ollama_exe_name();
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() && validate_local_path(&candidate).is_ok() {
-                return Some(candidate);
+            if let Some(resolved) = resolve_ollama_binary(&candidate) {
+                return Some(resolved);
             }
         }
     }
 
     standard_ollama_candidates()
         .into_iter()
-        .find(|candidate| candidate.is_file() && validate_local_path(candidate).is_ok())
+        .find_map(|candidate| resolve_ollama_binary(&candidate))
 }
 
 fn standard_ollama_candidates() -> Vec<PathBuf> {
@@ -1532,5 +1576,56 @@ mod tests {
         let truncated = truncate_and_sanitize_error_body(&huge_err);
         assert!(truncated.len() <= MAX_OLLAMA_ERROR_BODY_BYTES + "…".len());
         assert!(!truncated.contains('\n'));
+    }
+
+    #[test]
+    fn discover_ollama_binary_is_fail_closed_for_explicit_path_and_checks_canonical_name() {
+        let root = std::env::temp_dir().join(format!(
+            "speedia_ollama_explicit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+
+        // Wrong executable name must be rejected.
+        let wrong_bin = root.join("not-ollama.exe");
+        std::fs::write(&wrong_bin, b"stub").expect("write wrong bin");
+        assert!(resolve_ollama_binary(&wrong_bin).is_none());
+
+        // Valid ollama executable placed in root.
+        let valid_bin = root.join(ollama_exe_name());
+        std::fs::write(&valid_bin, b"stub").expect("write valid bin");
+        assert!(resolve_ollama_binary(&valid_bin).is_some());
+
+        // Explicit missing path must NOT fall back to PATH even when a valid binary is on PATH.
+        let missing = root.join("does_not_exist").join(ollama_exe_name());
+        let old_path = std::env::var_os("PATH");
+        // SAFETY: Test-local PATH check with immediate restore.
+        unsafe {
+            std::env::set_var("PATH", &root);
+        }
+        let explicit_res = discover_ollama_binary(Some(&missing));
+        let auto_res = discover_ollama_binary(None);
+        unsafe {
+            match old_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        assert_eq!(explicit_res, None, "explicit missing path must fail closed");
+        assert!(auto_res.is_some(), "auto discovery should find binary on PATH");
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                normalize_canonical_local_path(PathBuf::from(r"\\?\C:\Tools\ollama.exe")).is_ok()
+            );
+            assert!(
+                normalize_canonical_local_path(PathBuf::from(r"\\?\UNC\evil\share\ollama.exe"))
+                    .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

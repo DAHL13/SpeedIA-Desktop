@@ -1772,12 +1772,19 @@ fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> ExitCode {
     let discovered_bin = discover_ollama_binary(explicit_bin);
     let binary = match discovered_bin {
         Some(bin) => bin,
-        None if args.dry_run && args.engine_bin.is_none() => PathBuf::from(ollama_exe_name()),
+        None if args.dry_run && explicit_bin.is_none() => PathBuf::from(ollama_exe_name()),
         None => {
-            eprintln!(
-                "Cannot launch Ollama: '{}' binary was not found. Install Ollama or pass --engine-bin <path>.",
-                ollama_exe_name()
-            );
+            if let Some(custom) = explicit_bin {
+                eprintln!(
+                    "Cannot launch Ollama: explicit binary path '{}' is missing or invalid.",
+                    custom.display()
+                );
+            } else {
+                eprintln!(
+                    "Cannot launch Ollama: '{}' binary was not found. Install Ollama or pass --engine-bin <path>.",
+                    ollama_exe_name()
+                );
+            }
             return ExitCode::FAILURE;
         }
     };

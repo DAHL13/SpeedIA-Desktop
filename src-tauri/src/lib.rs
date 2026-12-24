@@ -1984,11 +1984,16 @@ fn start_ollama_engine_blocking(
     }
     let current_settings = state.load_settings_checked();
     let bin = discover_ollama_binary(current_settings.ollama_binary_path.as_deref()).ok_or_else(
-        || {
-            format!(
+        || match current_settings.ollama_binary_path.as_deref() {
+            Some(configured) => format!(
+                "The configured Ollama binary '{}' is missing or no longer valid. Select a valid '{}' executable or clear the custom path.",
+                configured.display(),
+                ollama_exe_name()
+            ),
+            None => format!(
                 "Could not locate '{}' executable. Install Ollama or browse to its binary.",
                 ollama_exe_name()
-            )
+            ),
         },
     )?;
     // Validate loopback host, port, and env-var mapping before touching settings.
