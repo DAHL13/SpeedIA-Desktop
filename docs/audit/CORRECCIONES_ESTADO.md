@@ -129,8 +129,9 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 
 | ID | Severidad | Origen | Estado | Commit | Nota |
 | --- | --- | --- | --- | --- | --- |
-| `H5-03` | Alta | D42 | Corregido | `pendiente` | Eliminadas todas las variables heredadas `OLLAMA_*` (insensible a mayúsculas) en `spawn_process_with_env` cuando `strip_ollama_env = true` (`start_ollama_locked` y auto-restart), preservando únicamente `OLLAMA_MODELS` si es directorio local válido sin control/BiDi/UNC/symlink (incluido explícitamente en `env_vars` y `command_line`). |
-| `H6-02` | Media | Pasada 6 / `H-01` | Corregido | `pendiente` | Invocado `config.validate_parameters()` y rechazo de caracteres control/BiDi en `config.model_path` al inicio de `build_ollama_env`, con pruebas para todos los límites (`threads`, `ctx_size`, `batch_size`, `ubatch_size`, `gpu_layers`, `n_cpu_moe`, `schema`). |
+| `H5-03` | Alta | D42 | Corregido | `e9ed3c7` | Eliminadas todas las variables heredadas `OLLAMA_*` (insensible a mayúsculas) en `spawn_process_with_env` cuando `strip_ollama_env = true` (`start_ollama_locked` y auto-restart), preservando únicamente `OLLAMA_MODELS` si es directorio local válido sin control/BiDi/UNC/symlink (incluido explícitamente en `env_vars` y `command_line`). |
+| `H6-02` | Media | Pasada 6 / `H-01` | Corregido | `e9ed3c7` | Invocado `config.validate_parameters()` y rechazo de caracteres control/BiDi en `config.model_path` al inicio de `build_ollama_env`, con pruebas para todos los límites (`threads`, `ctx_size`, `batch_size`, `ubatch_size`, `gpu_layers`, `n_cpu_moe`, `schema`). |
+| `H5-01` | Alta | Pasada 5 | Corregido | `pendiente` | Añadidos `terminate_and_disarm()`, `terminate_child_and_guard()` y `poll_child_exit_and_cleanup()` (`waitid(..., WEXITED|WNOHANG|WNOWAIT)` con `si_signo != 0` en Unix antes de `try_wait()`), parada temprana ante `ESRCH`/`EPERM` en `kill(-pgid)`, validación `getpgid(pid) == pid` en `ProcessJobGuard::attach()` Unix y spawner Linux recuperable (`Option<Sender>`). |
 
 ## Hallazgos de otras fases anotados durante el trabajo
 

@@ -17,7 +17,9 @@ use speedia_platform::{InstanceLock, SystemGuard, SystemTuningOutcome, current_p
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, MAX_IDLE_TIMEOUT_SECS, MAX_RESTART_ATTEMPTS};
-use crate::job_object::ProcessJobGuard;
+use crate::job_object::{
+    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
+};
 use crate::logs::{
     EngineLogStore, LogEntry, LogSnapshot, LogStream, PipeReaderHandles, spawn_pipe_readers,
 };
@@ -971,10 +973,16 @@ fn supervisor_loop(
                 return;
             }
             let pid = guard.child.as_ref().map(Child::id);
-            let child_exit = guard
-                .child
-                .as_mut()
-                .and_then(|c| c.try_wait().ok().flatten());
+            let child_exit = {
+                let state_ref = &mut *guard;
+                if let Some(child) = state_ref.child.as_mut() {
+                    poll_child_exit_and_cleanup(child, state_ref.job_guard.as_mut())
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            };
             let (host, port) = guard
                 .active_config
                 .as_ref()
@@ -1059,21 +1067,17 @@ fn supervisor_loop(
                         }
                         let retry_start_seq = logs.next_seq();
                         if let Some((_, args)) = built.args.split_first()
-                            && let Ok((mut new_child, new_job, mut new_readers)) =
+                            && let Ok((mut new_child, mut new_job, mut new_readers)) =
                                 spawn_server_process(&approved_bin, args, &logs)
                         {
                             let new_pid = new_child.id();
                             let Ok(guard) = state.lock() else {
-                                let _ = new_child.kill();
-                                let _ = new_child.wait();
-                                drop(new_job);
+                                terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                                 new_readers.join_with_timeout(Duration::from_millis(200));
                                 return;
                             };
                             if guard.stop_requested {
-                                let _ = new_child.kill();
-                                let _ = new_child.wait();
-                                drop(new_job);
+                                terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                                 new_readers.join_with_timeout(Duration::from_millis(200));
                                 return;
                             }
@@ -1093,16 +1097,12 @@ fn supervisor_loop(
 
                             let snap = {
                                 let Ok(mut guard) = state.lock() else {
-                                    let _ = new_child.kill();
-                                    let _ = new_child.wait();
-                                    drop(new_job);
+                                    terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                                     new_readers.join_with_timeout(Duration::from_millis(200));
                                     return;
                                 };
                                 if guard.stop_requested {
-                                    let _ = new_child.kill();
-                                    let _ = new_child.wait();
-                                    drop(new_job);
+                                    terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                                     new_readers.join_with_timeout(Duration::from_millis(200));
                                     return;
                                 }
@@ -1237,12 +1237,10 @@ fn supervisor_loop(
                 });
 
             match respawn_result {
-                Ok((mut new_child, new_job, mut new_readers)) => {
+                Ok((mut new_child, mut new_job, mut new_readers)) => {
                     let new_pid = new_child.id();
                     if state.lock().map(|g| g.stop_requested).unwrap_or(true) {
-                        let _ = new_child.kill();
-                        let _ = new_child.wait();
-                        drop(new_job);
+                        terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                         new_readers.join_with_timeout(Duration::from_millis(200));
                         return;
                     }
@@ -1254,16 +1252,12 @@ fn supervisor_loop(
                         system_guard.update_engine_process(pid, new_pid, &system_tuning);
                     let respawn_snap = {
                         let Ok(mut guard) = state.lock() else {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
+                            terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                             new_readers.join_with_timeout(Duration::from_millis(200));
                             return;
                         };
                         if guard.stop_requested {
-                            let _ = new_child.kill();
-                            let _ = new_child.wait();
-                            drop(new_job);
+                            terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                             new_readers.join_with_timeout(Duration::from_millis(200));
                             return;
                         }
@@ -1674,17 +1668,19 @@ fn take_process_for_termination(
 }
 
 fn finish_process_termination(
-    (child, job_guard, pipe_readers): (
+    (child, mut job_guard, pipe_readers): (
         Option<Child>,
         Option<ProcessJobGuard>,
         Option<PipeReaderHandles>,
     ),
 ) {
     if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
+        // Terminate and disarm the process group / Job Object before reaping the child PID
+        // so Unix cannot recycle the PGID before `kill(-pgid)` executes (H5-01).
+        terminate_child_and_guard(&mut child, job_guard.as_mut());
+    } else if let Some(guard) = job_guard.as_mut() {
+        guard.terminate_and_disarm();
     }
-    // Dropping the Job Object handle guarantees any descendants also terminate on Windows.
     drop(job_guard);
     if let Some(mut readers) = pipe_readers {
         readers.join_with_timeout(Duration::from_millis(200));

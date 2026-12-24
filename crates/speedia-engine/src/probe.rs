@@ -13,7 +13,9 @@ use speedia_core::hardware::{EngineDeviceInfo, parse_llama_list_devices};
 
 use crate::EngineError;
 use crate::discovery::{ApprovedEngineBinary, discover_engines, load_settings_or_quarantine};
-use crate::job_object::ProcessJobGuard;
+use crate::job_object::{
+    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
+};
 use crate::paths::SpeediaPaths;
 
 /// Maximum time allowed for short engine probe commands (`--version`, `--help`, `--list-devices`).
@@ -297,7 +299,7 @@ pub(crate) fn run_probe_command(
     }
     configure_background_command(&mut cmd);
 
-    let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
+    let (mut child, mut job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
         EngineError::Runtime(format!(
             "failed to execute '{}' with {:?}: {err}",
             binary_path.display(),
@@ -321,9 +323,7 @@ pub(crate) fn run_probe_command(
     let started = Instant::now();
     let status = loop {
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job_guard);
+            terminate_child_and_guard(&mut child, Some(&mut job_guard));
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             return Err(EngineError::Runtime(format!(
@@ -333,9 +333,7 @@ pub(crate) fn run_probe_command(
             )));
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job_guard);
+            terminate_child_and_guard(&mut child, Some(&mut job_guard));
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             return Err(EngineError::Runtime(format!(
@@ -345,13 +343,11 @@ pub(crate) fn run_probe_command(
                 timeout.as_millis()
             )));
         }
-        match child.try_wait() {
+        match poll_child_exit_and_cleanup(&mut child, Some(&mut job_guard)) {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(job_guard);
+                terminate_child_and_guard(&mut child, Some(&mut job_guard));
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(EngineError::Runtime(format!(
@@ -363,7 +359,7 @@ pub(crate) fn run_probe_command(
         }
     };
 
-    drop(job_guard);
+    job_guard.terminate_and_disarm();
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
     Ok((

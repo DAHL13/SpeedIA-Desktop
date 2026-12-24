@@ -17,10 +17,18 @@ use crate::EngineError;
 #[derive(Debug)]
 pub struct ProcessJobGuard {
     #[cfg(target_os = "windows")]
-    #[allow(dead_code)]
-    handle: win32::SendHandle,
+    handle: Option<win32::SendHandle>,
     #[cfg(unix)]
     pgid: Option<i32>,
+}
+
+/// Returns `true` when `kill(-pgid, ...)` should stop retrying/escalating immediately.
+///
+/// Both `ESRCH` (group no longer exists) and `EPERM` (group belongs to another user, e.g. PID
+/// reuse) must abort further signaling immediately without sleeping or sending `SIGKILL`.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn should_stop_group_signaling_errno(errno: i32, esrch: i32, eperm: i32) -> bool {
+    errno == esrch || errno == eperm
 }
 
 impl ProcessJobGuard {
@@ -45,22 +53,116 @@ impl ProcessJobGuard {
     }
 
     /// Attaches an already-spawned `child` to a containment guard.
+    ///
+    /// On Unix, verifies `getpgid(pid) == pid` and refuses processes that are not their own
+    /// process group leader so `Drop` can never signal an unrelated process group.
     pub fn attach(child: &Child) -> Result<Self, EngineError> {
         #[cfg(target_os = "windows")]
         {
             let handle = win32::attach_kill_on_close_job(child)?;
-            Ok(Self { handle })
+            Ok(Self {
+                handle: Some(handle),
+            })
         }
         #[cfg(unix)]
         {
-            let pgid = i32::try_from(child.id()).ok().filter(|&p| p > 1);
-            Ok(Self { pgid })
+            let raw_pid = i32::try_from(child.id())
+                .ok()
+                .filter(|&p| p > 1)
+                .ok_or_else(|| {
+                    EngineError::Runtime(
+                        "refusing to attach ProcessJobGuard to invalid Unix PID".to_owned(),
+                    )
+                })?;
+            // SAFETY: `getpgid` is a POSIX query syscall taking a scalar PID.
+            let pgid = unsafe { libc::getpgid(raw_pid) };
+            if pgid != raw_pid {
+                return Err(EngineError::Runtime(format!(
+                    "refusing to attach ProcessJobGuard to Unix PID {raw_pid}: not a process group leader (pgid={pgid})"
+                )));
+            }
+            Ok(Self { pgid: Some(pgid) })
         }
         #[cfg(not(any(target_os = "windows", unix)))]
         {
             let _ = child;
             Ok(Self {})
         }
+    }
+
+    /// Terminates the contained process group (Unix) or closes the Job Object (Windows) and
+    /// disarms this guard so subsequent `Drop` is a safe no-op.
+    pub fn terminate_and_disarm(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = self.handle.take();
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid.take() {
+                unix_impl::terminate_process_group(pgid);
+            }
+        }
+    }
+
+    /// Returns `true` when this guard still owns an active containment handle/process group.
+    #[cfg(test)]
+    pub(crate) fn is_armed(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.handle.is_some()
+        }
+        #[cfg(unix)]
+        {
+            self.pgid.is_some()
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            false
+        }
+    }
+}
+
+/// Terminates and disarms `job_guard` **before** reaping `child` with `wait()`.
+///
+/// On Unix this guarantees the child PID/PGID remains reserved by the kernel while
+/// `kill(-pgid, SIGTERM/SIGKILL)` runs, preventing signals from hitting a recycled group.
+pub fn terminate_child_and_guard(child: &mut Child, job_guard: Option<&mut ProcessJobGuard>) {
+    if let Some(guard) = job_guard {
+        guard.terminate_and_disarm();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Non-blocking check for child exit that cleans up and disarms `job_guard` **before** reaping.
+///
+/// On Unix, uses `waitid(P_PID, pid, &mut siginfo, WEXITED | WNOHANG | WNOWAIT)` so the exited
+/// child stays a zombie reserving its PID/PGID until `terminate_and_disarm()` completes.
+pub fn poll_child_exit_and_cleanup(
+    child: &mut Child,
+    job_guard: Option<&mut ProcessJobGuard>,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(unix)]
+    {
+        let exited = unix_impl::child_has_exited_nowait(child.id())?;
+        if !exited {
+            return Ok(None);
+        }
+        if let Some(guard) = job_guard {
+            guard.terminate_and_disarm();
+        }
+        child.try_wait()
+    }
+    #[cfg(not(unix))]
+    {
+        let status = child.try_wait()?;
+        if status.is_some()
+            && let Some(guard) = job_guard
+        {
+            guard.terminate_and_disarm();
+        }
+        Ok(status)
     }
 }
 
@@ -141,10 +243,9 @@ mod unix_impl {
             reply: mpsc::SyncSender<(Command, std::io::Result<Child>)>,
         }
 
-        static SPAWNER: OnceLock<Mutex<mpsc::Sender<SpawnRequest>>> = OnceLock::new();
-        let tx_mutex = SPAWNER.get_or_init(|| {
+        fn start_spawner_thread() -> Result<mpsc::Sender<SpawnRequest>, EngineError> {
             let (tx, rx) = mpsc::channel::<SpawnRequest>();
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("speedia-linux-pdeathsig-spawner".to_owned())
                 .spawn(move || {
                     // On Linux, `PR_SET_PDEATHSIG` fires when the *spawning OS thread* exits, not
@@ -155,38 +256,104 @@ mod unix_impl {
                         let res = req.cmd.spawn();
                         let _ = req.reply.send((req.cmd, res));
                     }
-                });
-            Mutex::new(tx)
-        });
-
-        let owned_cmd = std::mem::replace(cmd, Command::new(""));
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = {
-            let guard = tx_mutex
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.send(SpawnRequest {
-                cmd: owned_cmd,
-                reply: reply_tx,
-            })
-        };
-        if let Err(err) = send_res {
-            *cmd = err.0.cmd;
-            return Err(EngineError::Runtime(
-                "Linux process spawner thread is unavailable".to_owned(),
-            ));
+                })
+                .map_err(|err| {
+                    EngineError::Runtime(format!(
+                        "failed to start Linux process spawner thread: {err}"
+                    ))
+                })?;
+            Ok(tx)
         }
 
-        match reply_rx.recv() {
-            Ok((returned_cmd, res)) => {
-                *cmd = returned_cmd;
-                res.map_err(|err| {
-                    EngineError::Runtime(format!("failed to spawn child process: {err}"))
-                })
+        static SPAWNER: OnceLock<Mutex<Option<mpsc::Sender<SpawnRequest>>>> = OnceLock::new();
+        let slot_mutex = SPAWNER.get_or_init(|| Mutex::new(None));
+
+        let mut owned_cmd = std::mem::replace(cmd, Command::new(""));
+        let mut last_err: Option<EngineError> = None;
+        for _ in 0..2 {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let req = SpawnRequest {
+                cmd: owned_cmd,
+                reply: reply_tx,
+            };
+            let send_outcome = {
+                let mut guard = slot_mutex
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none() {
+                    match start_spawner_thread() {
+                        Ok(tx) => *guard = Some(tx),
+                        Err(err) => {
+                            *cmd = req.cmd;
+                            return Err(err);
+                        }
+                    }
+                }
+                match guard.as_ref() {
+                    Some(tx) => match tx.send(req) {
+                        Ok(()) => Ok(()),
+                        Err(send_err) => {
+                            // Clear dead sender so next iteration can recreate the spawner thread.
+                            *guard = None;
+                            Err(send_err.0.cmd)
+                        }
+                    },
+                    None => Err(req.cmd),
+                }
+            };
+
+            match send_outcome {
+                Ok(()) => match reply_rx.recv() {
+                    Ok((returned_cmd, res)) => {
+                        *cmd = returned_cmd;
+                        return res.map_err(|err| {
+                            EngineError::Runtime(format!("failed to spawn child process: {err}"))
+                        });
+                    }
+                    Err(_) => {
+                        return Err(EngineError::Runtime(
+                            "Linux process spawner thread exited unexpectedly".to_owned(),
+                        ));
+                    }
+                },
+                Err(returned_cmd) => {
+                    owned_cmd = returned_cmd;
+                    last_err = Some(EngineError::Runtime(
+                        "Linux process spawner thread is unavailable".to_owned(),
+                    ));
+                }
             }
-            Err(_) => Err(EngineError::Runtime(
-                "Linux process spawner thread exited unexpectedly".to_owned(),
-            )),
+        }
+        *cmd = owned_cmd;
+        Err(last_err.unwrap_or_else(|| {
+            EngineError::Runtime("Linux process spawner thread is unavailable".to_owned())
+        }))
+    }
+
+    pub(super) fn child_has_exited_nowait(pid: u32) -> std::io::Result<bool> {
+        let raw_pid = i32::try_from(pid).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "child PID out of range")
+        })?;
+        loop {
+            // SAFETY: `siginfo_t` is plain C data valid when zero-initialized.
+            let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `WNOWAIT` inspects exit state without reaping the zombie PID/PGID.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    raw_pid as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(siginfo.si_signo != 0);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 
@@ -198,7 +365,7 @@ mod unix_impl {
         let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
         if rc != 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::ESRCH {
+            if should_stop_group_signaling_errno(err, libc::ESRCH, libc::EPERM) {
                 return;
             }
         }
@@ -208,7 +375,7 @@ mod unix_impl {
             // SAFETY: Signal `0` probes whether any process remains in `-pgid`.
             if unsafe { libc::kill(-pgid, 0) } != 0 {
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if err == libc::ESRCH {
+                if should_stop_group_signaling_errno(err, libc::ESRCH, libc::EPERM) {
                     return;
                 }
             }
@@ -295,7 +462,12 @@ mod win32 {
             return Err(err);
         }
 
-        Ok((child, ProcessJobGuard { handle }))
+        Ok((
+            child,
+            ProcessJobGuard {
+                handle: Some(handle),
+            },
+        ))
     }
 
     fn resume_process_threads(pid: u32) -> Result<(), EngineError> {
@@ -439,6 +611,48 @@ mod tests {
             "suspended child did not execute after resume"
         );
     }
+
+    #[test]
+    fn terminate_and_poll_helpers_disarm_guard_before_or_upon_exit() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut cmd);
+
+        let (mut child, mut guard) =
+            ProcessJobGuard::spawn_attached(&mut cmd).expect("spawn attached");
+        assert!(guard.is_armed());
+        assert!(
+            poll_child_exit_and_cleanup(&mut child, Some(&mut guard))
+                .expect("poll alive")
+                .is_none()
+        );
+        assert!(guard.is_armed());
+
+        terminate_child_and_guard(&mut child, Some(&mut guard));
+        assert!(!guard.is_armed());
+        // Second disarm must be a safe no-op.
+        guard.terminate_and_disarm();
+        assert!(!guard.is_armed());
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn stop_group_signaling_checks_both_esrch_and_eperm() {
+        const ESRCH: i32 = 3;
+        const EPERM: i32 = 1;
+        const EINTR: i32 = 4;
+        assert!(should_stop_group_signaling_errno(ESRCH, ESRCH, EPERM));
+        assert!(should_stop_group_signaling_errno(EPERM, ESRCH, EPERM));
+        assert!(!should_stop_group_signaling_errno(EINTR, ESRCH, EPERM));
+        assert!(!should_stop_group_signaling_errno(0, ESRCH, EPERM));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -450,7 +664,7 @@ mod unix_tests {
 
     #[test]
     fn spawn_attached_from_ephemeral_thread_survives_thread_exit_and_terminates_on_drop() {
-        let (mut child, guard) = std::thread::spawn(|| {
+        let (mut child, mut guard) = std::thread::spawn(|| {
             let mut cmd = Command::new("sleep");
             cmd.arg("30")
                 .stdin(Stdio::null())
@@ -464,22 +678,54 @@ mod unix_tests {
         // Give the kernel time to deliver any spurious thread-exit PDEATHSIG.
         std::thread::sleep(Duration::from_millis(150));
         assert!(
-            child.try_wait().expect("try_wait").is_none(),
+            poll_child_exit_and_cleanup(&mut child, Some(&mut guard))
+                .expect("poll alive")
+                .is_none(),
             "child must remain alive after ephemeral spawning thread exits"
         );
+        assert!(guard.is_armed());
 
-        drop(guard);
+        terminate_child_and_guard(&mut child, Some(&mut guard));
+        assert!(!guard.is_armed());
+    }
+
+    #[test]
+    fn poll_child_exit_disarms_guard_before_reaping_and_attach_rejects_non_leader() {
+        let mut short_cmd = Command::new("true");
+        short_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, mut guard) =
+            ProcessJobGuard::spawn_attached(&mut short_cmd).expect("spawn true");
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if child.try_wait().expect("try_wait after drop").is_some() {
+            if let Some(status) =
+                poll_child_exit_and_cleanup(&mut child, Some(&mut guard)).expect("poll exit")
+            {
+                assert!(status.success());
+                assert!(!guard.is_armed(), "guard must be disarmed before reaping");
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "child process survived ProcessJobGuard drop"
-            );
-            std::thread::sleep(Duration::from_millis(25));
+            assert!(Instant::now() < deadline, "timed out waiting for true");
+            std::thread::sleep(Duration::from_millis(15));
         }
+
+        // A plain child spawned without setpgid(0, 0) shares our pgid and must be rejected.
+        let mut plain_child = Command::new("sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn plain child");
+        let attach_res = ProcessJobGuard::attach(&plain_child);
+        let _ = plain_child.kill();
+        let _ = plain_child.wait();
+        assert!(
+            attach_res.is_err(),
+            "attach must refuse non-group-leader Unix child"
+        );
     }
 }

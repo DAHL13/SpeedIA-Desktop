@@ -30,7 +30,9 @@ use crate::discovery::{
     ApprovedEngineBinary, discover_engines, load_settings_or_quarantine,
     resolve_active_server_binary,
 };
-use crate::job_object::ProcessJobGuard;
+use crate::job_object::{
+    ProcessJobGuard, poll_child_exit_and_cleanup, terminate_child_and_guard,
+};
 use crate::paths::SpeediaPaths;
 use crate::probe::{
     DEFAULT_PROBE_TIMEOUT, EngineProbeResult, configure_background_command, run_probe_command,
@@ -541,7 +543,7 @@ impl LlamaBenchDriver {
         }
         configure_background_command(&mut cmd);
 
-        let (mut child, job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
+        let (mut child, mut job_guard) = ProcessJobGuard::spawn_attached(&mut cmd).map_err(|err| {
             BenchFailureKind::ProcessError {
                 detail: format!(
                     "failed to spawn '{}' inside Job Object: {err}",
@@ -558,28 +560,22 @@ impl LlamaBenchDriver {
 
         let exit_status = loop {
             if self.cancel_flag.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(job_guard);
+                terminate_child_and_guard(&mut child, Some(&mut job_guard));
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(BenchFailureKind::Cancelled);
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(job_guard);
+                terminate_child_and_guard(&mut child, Some(&mut job_guard));
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(BenchFailureKind::Timeout);
             }
-            match child.try_wait() {
+            match poll_child_exit_and_cleanup(&mut child, Some(&mut job_guard)) {
                 Ok(Some(status)) => break status,
                 Ok(None) => thread::sleep(Duration::from_millis(50)),
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(job_guard);
+                    terminate_child_and_guard(&mut child, Some(&mut job_guard));
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(BenchFailureKind::ProcessError {
@@ -589,7 +585,7 @@ impl LlamaBenchDriver {
             }
         };
 
-        drop(job_guard);
+        job_guard.terminate_and_disarm();
         let stdout = stdout_handle.join().unwrap_or_default();
         let stderr = stderr_handle.join().unwrap_or_default();
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
