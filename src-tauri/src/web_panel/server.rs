@@ -41,10 +41,10 @@ use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
     MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SESSION_ABSOLUTE_TTL, SecretToken,
-    SessionCookiePresence, WEB_PANEL_BIND_HOST, apply_security_headers,
+    SessionCookiePresence, WEB_PANEL_BIND_HOST, WEB_PANEL_CSP, apply_security_headers,
     collect_redaction_roots_with_settings, derive_opaque_id, extract_query_token,
-    format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id, redact_local_paths,
-    validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
+    format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id, query_has_token_param,
+    redact_local_paths, validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
     validate_json_content_type, validate_mutating_headers, validate_same_origin_fetch_site,
 };
 use crate::{
@@ -859,6 +859,7 @@ impl RunningWebPanel {
                     };
                     let conn_limit = Arc::new(Semaphore::new(max_conns));
                     let reject_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_503_REJECTS));
+                    let raw_503_bytes: Arc<[u8]> = Arc::from(raw_service_unavailable_response());
                     let mut conn_shutdown_rx = shutdown_rx.clone();
 
                     loop {
@@ -880,13 +881,12 @@ impl RunningWebPanel {
                                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
                                     // Connection limit reached (Decision D27): reject immediately with bounded concurrency.
                                     if let Ok(reject_permit) = Arc::clone(&reject_limit).try_acquire_owned() {
+                                        let resp_bytes = Arc::clone(&raw_503_bytes);
                                         tokio::spawn(async move {
                                             let _rp = reject_permit;
                                             let _ = tokio::time::timeout(
                                                 Duration::from_millis(250),
-                                                stream.write_all(
-                                                    b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                                ),
+                                                stream.write_all(&resp_bytes),
                                             ).await;
                                             let _ = stream.shutdown().await;
                                         });
@@ -1004,10 +1004,20 @@ fn json_ok_response<T: serde::Serialize>(value: &T) -> Response<PanelBody> {
     }
 }
 
+fn raw_service_unavailable_response() -> Vec<u8> {
+    const BODY: &str = r#"{"error":"Service unavailable"}"#;
+    format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {WEB_PANEL_CSP}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+        BODY.len()
+    )
+    .into_bytes()
+}
+
 fn method_not_allowed(allow: &'static str) -> Response<PanelBody> {
     apply_security_headers(
         Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .header(header::ALLOW, allow),
     )
     .body(PanelBody::Full(Full::new(Bytes::from_static(
@@ -1044,7 +1054,7 @@ async fn handle_request(
     let method = req.method().clone();
     let raw_path = req.uri().path().to_owned();
     let raw_query = req.uri().query().map(str::to_owned);
-    let is_handshake = raw_path == "/" && raw_query.is_some();
+    let is_handshake = raw_path == "/" && query_has_token_param(raw_query.as_deref());
     let is_top_level_root = raw_path == "/" && method == Method::GET;
 
     // 1b. Reject non-same-origin requests BEFORE authentication without counting against the rate limiter (Decisions D39 & D41).
@@ -1475,10 +1485,19 @@ async fn read_bounded_body(
     let limited = Limited::new(req.into_body(), MAX_BODY_BYTES);
     match tokio::time::timeout(body_timeout, limited.collect()).await {
         Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(_)) => Err(json_error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Request body exceeds 16 KiB limit or failed to read.",
-        )),
+        Ok(Err(err)) => {
+            if err.is::<http_body_util::LengthLimitError>() {
+                Err(json_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Request body exceeds 16 KiB limit.",
+                ))
+            } else {
+                Err(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Malformed request body.",
+                ))
+            }
+        }
         Err(_) => Err(json_error_response(
             StatusCode::REQUEST_TIMEOUT,
             "Request body read timed out.",

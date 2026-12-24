@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -2084,5 +2091,188 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     );
     expect(screen.getByRole("button", { name: /^Restart$/i })).toBeDisabled();
     advView.unmount();
+  });
+
+  it("H4-10: WebPanelView deduplicates SSE logs, refreshes profiles on change, and shows SSE disconnected notice", async () => {
+    await i18n.changeLanguage("en");
+    const appInfo = {
+      name: "SpeedIA",
+      version: "0.2.0",
+      platform: "windows",
+      platform_supported: true,
+    };
+    const initialProfile = {
+      id: "p_000000000000000000000001",
+      name: "Fast",
+      goal: "fast" as const,
+      builtin: true,
+      description: null,
+      bench_tg_tps: null,
+      bench_pp_tps: null,
+      is_estimated: false,
+      ctx_size: 4096,
+      threads: 8,
+      gpu_layers: 32,
+      cache_type_k: null,
+    };
+    const updatedProfile = {
+      id: "p_000000000000000000000002",
+      name: "My Custom",
+      goal: "fast" as const,
+      builtin: false,
+      description: null,
+      bench_tg_tps: null,
+      bench_pp_tps: null,
+      is_estimated: false,
+      ctx_size: 8192,
+      threads: 8,
+      gpu_layers: 32,
+      cache_type_k: null,
+    };
+    const statusRes: WebStatusResponse = {
+      engine_kind: "llama_cpp",
+      preferred_engine_kind: "llama_cpp",
+      status: { state: "stopped" },
+      endpoint: null,
+      pid: null,
+      active_model_name: null,
+      active_model_id: null,
+      active_profile_id: initialProfile.id,
+      restart_attempts: 0,
+      max_restart_attempts: 2,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      last_note_code: null,
+      safety_warnings: [],
+      metrics_enabled: false,
+      tuner_running: false,
+    };
+
+    let capturedHandlers: Parameters<WebPanelTransport["subscribeEvents"]>[0] =
+      {};
+    let getProfilesCalls = 0;
+    const transport: WebPanelTransport = {
+      getSession: vi.fn().mockResolvedValue({
+        mode: "web",
+        csrf_token: "c".repeat(64),
+        app_info: appInfo,
+        active_profile_id: initialProfile.id,
+      }),
+      getStatus: vi.fn().mockResolvedValue(statusRes),
+      getTelemetry: vi.fn().mockResolvedValue({
+        panel_visible: true,
+        web_clients: 1,
+        engine_active: false,
+        metrics_available: false,
+        metrics_error: null,
+        latest: null,
+        history: [],
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        models: [
+          {
+            id: "m_000000000000000000000001",
+            name: "demo.gguf",
+            total_size_bytes: 1_000_000_000,
+            architecture: "llama",
+            quantization_label: "Q4_K_M",
+            parameter_label: "3B",
+            architecture_kind: "dense",
+            max_context_tokens: 4096,
+            fit_max_context_tokens: 4096,
+            multipart: "single",
+            fit_status: "fits",
+            fits: true,
+            performance: { kind: "unavailable", reason: "no_data" },
+          },
+        ],
+        scanned_at_unix_ms: 1,
+      }),
+      getProfiles: vi.fn().mockImplementation(async () => {
+        getProfilesCalls += 1;
+        return {
+          active_profile_id:
+            getProfilesCalls === 1 ? initialProfile.id : updatedProfile.id,
+          profiles:
+            getProfilesCalls === 1
+              ? [initialProfile]
+              : [initialProfile, updatedProfile],
+        };
+      }),
+      getLogs: vi.fn().mockResolvedValue({
+        lines: [
+          {
+            seq: 42,
+            timestamp_unix_ms: 1,
+            stream: "stdout",
+            line: "unique-log-entry-42",
+          },
+        ],
+        next_seq: 43,
+      }),
+      startEngine: vi.fn().mockResolvedValue(statusRes),
+      stopEngine: vi.fn().mockResolvedValue(statusRes),
+      subscribeEvents: (handlers) => {
+        capturedHandlers = handlers;
+        return () => {};
+      },
+    };
+
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={transport}
+          session={{
+            mode: "web",
+            csrf_token: "c".repeat(64),
+            app_info: appInfo,
+            active_profile_id: initialProfile.id,
+          }}
+        />
+      </I18nextProvider>,
+    );
+
+    await screen.findByText(/unique-log-entry-42/i);
+
+    // Duplicate SSE log with same seq must not render twice.
+    act(() => {
+      capturedHandlers.onLog?.({
+        seq: 42,
+        timestamp_unix_ms: 1,
+        stream: "stdout",
+        line: "unique-log-entry-42",
+      });
+    });
+    expect(screen.getAllByText(/unique-log-entry-42/i)).toHaveLength(1);
+
+    // Profile changed event must refresh getProfiles().
+    act(() => {
+      capturedHandlers.onProfileChanged?.({
+        active_profile_id: updatedProfile.id,
+        restarted: false,
+      });
+    });
+    await screen.findByRole("option", { name: /My Custom/i });
+    expect(getProfilesCalls).toBeGreaterThanOrEqual(2);
+
+    // SSE error with valid session must show disconnected notice.
+    act(() => {
+      capturedHandlers.onError?.();
+    });
+    await screen.findByText(/Live updates.*disconnected|stream.*unavailable/i);
+
+    // Receiving a subsequent SSE status clears the disconnected notice.
+    act(() => {
+      capturedHandlers.onStatus?.(statusRes);
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Live updates.*disconnected|stream.*unavailable/i),
+      ).not.toBeInTheDocument();
+    });
+
+    view.unmount();
   });
 });

@@ -796,6 +796,7 @@
     "ollamaPreferredStartNotice": "El panel web local solo inicia y detiene llama.cpp. Cambia el motor elegido a llama.cpp en la aplicación de escritorio de SpeedIA para controlarlo desde aquí.",
     "ollamaRunningStartNotice": "Ollama está en marcha actualmente y el panel web local solo controla llama.cpp. Detén Ollama desde la aplicación de escritorio de SpeedIA primero.",
     "profileOptionSpeed": "{{name}} ({{prefix}}{{tg}} tok/s)",
+    "sseDisconnectedNotice": "El flujo de actualizaciones en vivo está desconectado o no disponible (límite de 4 pestañas simultáneas o conexión perdida). Usa Actualizar para recargar manualmente.",
     "authRequiredTitle": "Autenticación requerida para el Panel web local",
     "authRequiredMessage": "Abre la URL con token mostrada en la sección Panel web local de la aplicación de escritorio de SpeedIA para iniciar sesión.",
     "rateLimitedMessage": "Demasiados intentos fallidos de autenticación. Espera 60 segundos y abre la URL de acceso actual desde la ventana de escritorio de SpeedIA.",

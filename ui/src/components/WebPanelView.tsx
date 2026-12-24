@@ -79,6 +79,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sseDisconnected, setSseDisconnected] = useState(false);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
 
@@ -122,6 +123,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       setLogs(logsRes.lines);
       setTelemetrySnapshot(telRes);
       setTelemetrySamples(telRes.history.slice(-300));
+      setSseDisconnected(false);
 
       setSelectedModelId((prev) => {
         if (prev && modelsRes.models.some((m) => m.id === prev)) return prev;
@@ -158,24 +160,61 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
     let checkingSession = false;
     let unsubscribe: () => void = () => {};
     unsubscribe = transport.subscribeEvents({
-      onStatus: (next) => setStatus(next),
+      onStatus: (next) => {
+        setSseDisconnected(false);
+        setStatus(next);
+      },
       onTelemetry: (sample) => {
+        setSseDisconnected(false);
         setTelemetrySamples((prev) => appendTelemetrySample(prev, sample, 300));
       },
       onLog: (entry) => {
+        setSseDisconnected(false);
         setLogs((prev) => {
+          if (prev.some((existing) => existing.seq === entry.seq)) {
+            return prev;
+          }
           const next = [...prev, entry];
           return next.length > 200 ? next.slice(next.length - 200) : next;
         });
       },
       onProfileChanged: (ev) => {
+        setSseDisconnected(false);
         setSelectedProfileId(ev.active_profile_id);
+        void transport
+          .getProfiles()
+          .then((profilesRes) => {
+            if (!active) return;
+            setProfiles(profilesRes.profiles);
+            setSelectedProfileId((prev) => {
+              if (
+                ev.active_profile_id &&
+                profilesRes.profiles.some((p) => p.id === ev.active_profile_id)
+              ) {
+                return ev.active_profile_id;
+              }
+              if (prev && profilesRes.profiles.some((p) => p.id === prev)) {
+                return prev;
+              }
+              return (
+                profilesRes.active_profile_id ||
+                profilesRes.profiles[0]?.id ||
+                ""
+              );
+            });
+          })
+          .catch((err) => {
+            if (active) handleError(err);
+          });
       },
       onError: () => {
         if (!active || checkingSession) return;
         checkingSession = true;
         void transport
           .getSession()
+          .then(() => {
+            if (active) setSseDisconnected(true);
+          })
           .catch((err) => {
             if (active && err instanceof WebSessionExpiredError) {
               unsubscribe();
@@ -191,7 +230,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       active = false;
       unsubscribe();
     };
-  }, [transport, sessionExpired]);
+  }, [transport, sessionExpired, handleError]);
 
   const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };
   const runningEngineKind: EngineKind = status?.engine_kind ?? "llama_cpp";
@@ -335,6 +374,12 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       {errorMsg && (
         <p className="error-banner" role="alert">
           {errorMsg}
+        </p>
+      )}
+
+      {sseDisconnected && !sessionExpired && (
+        <p className="warning-banner" role="status">
+          {t("webPanel.sseDisconnectedNotice")}
         </p>
       )}
 

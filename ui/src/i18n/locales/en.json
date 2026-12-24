@@ -796,6 +796,7 @@
     "ollamaPreferredStartNotice": "The local web panel only starts and stops llama.cpp. Switch the selected engine to llama.cpp in the SpeedIA desktop app to control it from here.",
     "ollamaRunningStartNotice": "Ollama is currently running, and the local web panel only controls llama.cpp. Stop Ollama from the SpeedIA desktop app first.",
     "profileOptionSpeed": "{{name}} ({{prefix}}{{tg}} tok/s)",
+    "sseDisconnectedNotice": "Live updates stream is disconnected or unavailable (limit of 4 concurrent tabs reached or connection lost). Use Refresh to update manually.",
     "authRequiredTitle": "Authentication required for Local Web Panel",
     "authRequiredMessage": "Open the tokenized access URL shown under Local Web Panel in the SpeedIA desktop application to sign in.",
     "rateLimitedMessage": "Too many failed authentication attempts. Wait 60 seconds and open the current access URL from the SpeedIA desktop application.",

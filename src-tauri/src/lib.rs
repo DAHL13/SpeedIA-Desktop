@@ -2490,6 +2490,9 @@ async fn save_custom_profile(
             (store, saved_id)
         };
         sync_tray_from_state(&temp_state, &store);
+        temp_state
+            .web_panel
+            .broadcast_profile_changed(&saved_id, false);
         let _ = app_handle.emit(
             "profiles://active-changed",
             ProfileChangedEvent {
@@ -2523,10 +2526,14 @@ async fn delete_custom_profile(
             store
         };
         sync_tray_from_state(&temp_state, &store);
+        let active_id = store.resolve_active_profile_id();
+        temp_state
+            .web_panel
+            .broadcast_profile_changed(&active_id, false);
         let _ = app_handle.emit(
             "profiles://active-changed",
             ProfileChangedEvent {
-                active_profile_id: store.resolve_active_profile_id(),
+                active_profile_id: active_id,
                 restarted: false,
             },
         );
@@ -2621,6 +2628,9 @@ async fn import_profile_json(
             (store, assigned_id)
         };
         sync_tray_from_state(&temp_state, &store);
+        temp_state
+            .web_panel
+            .broadcast_profile_changed(&assigned_id, false);
         let _ = app_handle.emit(
             "profiles://active-changed",
             ProfileChangedEvent {
@@ -3202,6 +3212,9 @@ async fn start_autotune(
                         (store, next_id)
                     };
                     sync_tray_from_state(&temp_state, &store);
+                    temp_state
+                        .web_panel
+                        .broadcast_profile_changed(&next_id, false);
                     let _ = app_for_thread.emit(
                         "profiles://active-changed",
                         ProfileChangedEvent {

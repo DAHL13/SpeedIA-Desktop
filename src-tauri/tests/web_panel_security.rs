@@ -2090,3 +2090,132 @@ fn h4_09_concurrent_settings_writes_and_status_reads_never_quarantine() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_10_http_protocol_details_503_405_chunked_query_and_port_80() {
+    use http::{HeaderMap, HeaderValue, header};
+    use speedia_app_lib::web_panel::security::{validate_host_header, validate_mutating_headers};
+
+    // 1. Port 80 omitted from Host and Origin must be accepted when port == 80.
+    let csrf = SecretToken::generate().expect("csrf token");
+    let mut port80_headers = HeaderMap::new();
+    port80_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+    port80_headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1"));
+    port80_headers.insert(
+        "x-speedia-csrf",
+        HeaderValue::from_str(csrf.expose_secret()).expect("csrf header"),
+    );
+    assert!(
+        validate_host_header(&port80_headers, 80).is_ok(),
+        "Host: 127.0.0.1 must be accepted when port == 80"
+    );
+    assert!(
+        validate_mutating_headers(&port80_headers, 80, &csrf).is_ok(),
+        "Origin: http://127.0.0.1 must be accepted when port == 80"
+    );
+    assert!(
+        validate_host_header(&port80_headers, 8080).is_err(),
+        "Host: 127.0.0.1 must be rejected when port != 80"
+    );
+
+    let (root, state) = make_test_state("h4_10_http_details");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf_session) = login_and_get_session(port, &token);
+
+    // 2. 405 Method Not Allowed must include Content-Type: application/json.
+    let m405 = send_raw_http(
+        port,
+        &format!(
+            "POST /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf_session}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("405 request");
+    assert_eq!(m405.status, 405);
+    let ct_405 = m405.header("content-type").unwrap_or("");
+    assert!(
+        ct_405.to_ascii_lowercase().starts_with("application/json"),
+        "405 response must declare application/json Content-Type, got: {m405:?}"
+    );
+
+    // 3. Authenticated GET /?ref=test (no `t=` param) must return 200 without counting as auth failure.
+    let q_ok = send_raw_http(
+        port,
+        &format!(
+            "GET /?ref=test HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("GET /?ref=test");
+    assert_eq!(
+        q_ok.status, 200,
+        "authenticated GET /?ref=test must return 200, got: {q_ok:?}"
+    );
+
+    // 4. Malformed chunked body -> 400 Bad Request; oversized chunked body -> 413 Payload Too Large.
+    let malformed_chunked = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf_session}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZ\r\n{{}}\r\n0\r\n\r\n"
+        ),
+    )
+    .expect("malformed chunked request");
+    assert_eq!(
+        malformed_chunked.status, 400,
+        "malformed chunked body must return 400, got: {malformed_chunked:?}"
+    );
+
+    let big_chunk_size = 16 * 1024 + 64;
+    let big_payload = "a".repeat(big_chunk_size);
+    let oversized_chunked = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf_session}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{big_chunk_size:x}\r\n{big_payload}\r\n0\r\n\r\n"
+        ),
+    )
+    .expect("oversized chunked request");
+    assert_eq!(
+        oversized_chunked.status, 413,
+        "oversized chunked body must return 413, got: {oversized_chunked:?}"
+    );
+
+    // 5. Raw 503 response on connection saturation must carry all 5 security headers + JSON Content-Type.
+    let mut held_sockets = Vec::new();
+    for _ in 0..8 {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("open held conn");
+        s.write_all(b"GET /api/status HTTP/1.1\r\n")
+            .expect("write partial line");
+        held_sockets.push(s);
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let r503 = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("503 response");
+    assert_eq!(r503.status, 503);
+    assert_eq!(r503.header("cache-control"), Some("no-store"));
+    assert_eq!(r503.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r503.header("x-frame-options"), Some("DENY"));
+    assert_eq!(r503.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(r503.header("content-security-policy"), Some(WEB_PANEL_CSP));
+    assert!(
+        r503.header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .starts_with("application/json"),
+        "503 response must include JSON Content-Type: {r503:?}"
+    );
+    for s in held_sockets {
+        let _ = s.shutdown(Shutdown::Both);
+    }
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

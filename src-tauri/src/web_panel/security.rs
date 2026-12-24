@@ -182,7 +182,7 @@ pub fn validate_host_header(headers: &HeaderMap, port: u16) -> Result<(), &'stat
         return Err("invalid Host header encoding");
     };
     let expected = format!("{WEB_PANEL_BIND_HOST}:{port}");
-    if host_str != expected {
+    if host_str != expected && !(port == 80 && host_str == WEB_PANEL_BIND_HOST) {
         return Err("Host header does not match 127.0.0.1:<port>");
     }
     Ok(())
@@ -205,7 +205,8 @@ pub fn validate_mutating_headers(
         return Err("invalid Origin header encoding");
     };
     let expected_origin = format!("http://{WEB_PANEL_BIND_HOST}:{port}");
-    if origin_str != expected_origin {
+    let expected_origin_default = format!("http://{WEB_PANEL_BIND_HOST}");
+    if origin_str != expected_origin && !(port == 80 && origin_str == expected_origin_default) {
         return Err("Origin header mismatch");
     }
 
@@ -370,6 +371,20 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
         SessionCookiePresence::Present(v) => Some(v),
         SessionCookiePresence::Absent | SessionCookiePresence::Malformed => None,
     }
+}
+
+/// Returns `true` when the raw query string contains a `t` parameter (with or without value).
+pub fn query_has_token_param(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    q.split('&').any(|pair| {
+        if pair.is_empty() {
+            return false;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        key == "t"
+    })
 }
 
 /// Extracts the single `t` query parameter used exclusively on the `GET /?t=<token>` handshake.
