@@ -5334,6 +5334,84 @@ mod tests {
     }
 
     #[test]
+    fn documentation_matches_v020_decisions_and_security_contract() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read_doc = |rel: &str| {
+            std::fs::read_to_string(repo_root.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+        };
+
+        let readme = read_doc("README.md");
+        let readme_es = read_doc("README.es.md");
+        let changelog = read_doc("CHANGELOG.md");
+        let security = read_doc("SECURITY.md");
+        let web_panel = read_doc("docs/WEB_PANEL.md");
+        let getting_started = read_doc("docs/GETTING_STARTED.md");
+        let manual_testing = read_doc("docs/manual-testing.md");
+        let contributing = read_doc("CONTRIBUTING.md");
+
+        // manual-testing.md must not instruct removed --accept flag.
+        assert!(
+            !manual_testing.contains("--accept"),
+            "docs/manual-testing.md must not contain removed --accept flag"
+        );
+        assert!(
+            manual_testing.contains("SpeedIA-0.2.0-windows-x64-portable.zip"),
+            "docs/manual-testing.md must reference v0.2.0 portable zip"
+        );
+
+        // CONTRIBUTING.md reflects Ollama is implemented.
+        assert!(
+            !contributing.contains("later `Ollama`"),
+            "CONTRIBUTING.md must not say Ollama is future work"
+        );
+
+        // SECURITY.md matches 302 Found, Ollama loopback, 409, and OS-neutral safety wording.
+        assert!(
+            security.contains("302 Found")
+                && !security.contains("303 See Other")
+                && security.contains("Ollama")
+                && security.contains("409 Conflict")
+                && !security.contains("Windows safety"),
+            "SECURITY.md must reflect 302 Found, Ollama, 409 Conflict, and OS-neutral safety wording"
+        );
+
+        // docs/WEB_PANEL.md matches 302 Found, D40 start+stop 409, and OS-neutral safety wording.
+        assert!(
+            web_panel.contains("302 Found")
+                && web_panel.contains("409 Conflict")
+                && web_panel.contains("D40")
+                && !web_panel.contains("Windows safety"),
+            "docs/WEB_PANEL.md must reflect 302 Found, D40 start+stop 409, and OS-neutral safety wording"
+        );
+
+        // D45: Windows-only v0.2.0 releases; Linux and macOS marked experimental from source.
+        for (name, doc) in [
+            ("README.md", &readme),
+            ("README.es.md", &readme_es),
+            ("docs/GETTING_STARTED.md", &getting_started),
+        ] {
+            assert!(
+                doc.contains("D45") && doc.contains("experimental"),
+                "{name} must document D45 Windows-only v0.2.0 release and experimental Linux/macOS status"
+            );
+        }
+
+        // CHANGELOG.md consolidates Stage 8 and Ollama under ## [0.2.0].
+        let v020_section = changelog
+            .split("## [0.2.0]")
+            .nth(1)
+            .and_then(|s| s.split("## [0.1.2]").next())
+            .expect("CHANGELOG.md must contain ## [0.2.0] before ## [0.1.2]");
+        assert!(
+            v020_section.contains("Stage 8")
+                && v020_section.contains("Ollama")
+                && v020_section.contains("D45"),
+            "CHANGELOG.md ## [0.2.0] must include Stage 8, Ollama, and D45"
+        );
+    }
+
+    #[test]
     fn third_party_licenses_are_bundled_and_unused_ui_dialog_plugin_is_removed() {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let licenses_path = repo_root.join("THIRD_PARTY_LICENSES.txt");

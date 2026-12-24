@@ -4,15 +4,14 @@ This guide walks a new user from installation to running an optimized local GGUF
 
 ---
 
-## 1. Install SpeedIA (Windows, Linux & macOS)
+## 1. Install SpeedIA (`v0.2.0` — Windows x64; Linux & macOS Experimental)
 
-Choose the release package for your platform from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
+Download the Windows package from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
 
-- **Windows x64:** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
-- **Linux (`x64` / `arm64`):** AppImage (`.AppImage`), Debian/Ubuntu `.deb`, or Portable `.tar.gz` (with `portable.flag` -> `./data/`).
-- **macOS (`arm64` / `x64`):** Disk Image (`.dmg`) or `.app.tar.gz` bundle archive.
+- **Windows x64 (published in `v0.2.0` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
+- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.0` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
 
-> **Unsigned release notice:** Release binaries are currently not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper may warn on first run. Verify the file's SHA-256 hash against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
+> **Unsigned release notice:** Community release binaries are not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper (on locally built unsigned bundles) may warn on first run. Verify downloaded archives against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
 
 ---
 
@@ -23,7 +22,7 @@ When SpeedIA opens for the first time (or anytime you click **Setup Guide** / **
 1. **Your PC (Hardware Check):** Displays your CPU, available vs. total RAM, detected GPU(s), and power source (AC vs. battery) in plain language. SpeedIA uses this to check whether models fit safely in memory.
 2. **Inference Engine (`llama.cpp` or `Ollama`):**
    - Choose between **`llama.cpp`** (local `.gguf` files with SHA-256 verified downloads and automatic speed tuning) or **`Ollama`** (existing local Ollama installation managed by SpeedIA on loopback `127.0.0.1`).
-   - For **`llama.cpp`**: click **Check llama.cpp Releases** to list official `ggml-org/llama.cpp` builds compatible with your system (Vulkan, CUDA, or CPU), inspect the published **SHA-256** checksum, download, and explicitly check the acceptance box before SpeedIA executes the binary — or click **Browse llama-server.exe** if you already have a local build.
+   - For **`llama.cpp`**: click **Check llama.cpp Releases** to list official `ggml-org/llama.cpp` builds compatible with your system (Vulkan, CUDA, or CPU), inspect the published **SHA-256** checksum, download, and explicitly check the acceptance box before SpeedIA executes the binary — or click **Browse llama-server** if you already have a local build.
    - For **`Ollama`**: SpeedIA never downloads Ollama or opens your browser. If it is not installed yet, copy the displayed address (`https://ollama.com/download`), install it manually, and click **Refresh Ollama** (or **Browse ollama executable**).
 3. **Models:**
    - With **`llama.cpp`**: click **Add Folder** to pick a local directory containing `.gguf` files (for example `C:\Models`). SpeedIA reads only GGUF headers (never full multi-gigabyte tensor weights) to show file size, quantization, architecture (Dense vs. MoE), memory fit, and speed.
@@ -68,8 +67,8 @@ Simple Mode is the default screen and unifies the entire workflow:
 ## 4. Going Further
 
 - **Live Telemetry:** Expand **Show Telemetry** to inspect live CPU, RAM, generation/prompt `tok/s`, GPU usage, and thermal readings (collapsed by default with **zero background polling** when idle).
-- **System Tray Quick Switch:** Closing the window while the engine is running minimizes SpeedIA to the Windows tray, where you can view status, switch profiles, stop the engine, or quit cleanly (restoring any temporary power-plan or process-priority changes).
-- **Advanced Mode:** Switch to **Advanced** in the top bar for the full catalog-driven parameter editor (every control has hover/keyboard tooltips), profile diff table, custom JSON profile export/import, engine probing, and Windows safety/dry-run controls. See [PARAMETERS.md](PARAMETERS.md) for the complete generated glossary.
+- **System Tray Quick Switch:** Closing the window while the engine is running minimizes SpeedIA to the system tray, where you can view status, switch profiles, stop the engine, or quit cleanly (restoring any temporary power-plan or process-priority changes).
+- **Advanced Mode:** Switch to **Advanced** in the top bar for the full catalog-driven parameter editor (every control has hover/keyboard tooltips), profile diff table, custom JSON profile export/import, engine probing, and OS safety/dry-run controls. See [PARAMETERS.md](PARAMETERS.md) for the complete generated glossary.
 - **Local Web Panel:** Control and monitor SpeedIA from a local browser tab on `127.0.0.1`. See [WEB_PANEL.md](WEB_PANEL.md).
 - **Using Ollama Instead of `llama.cpp`:** In the First-Run Wizard, Simple Mode, or Advanced Mode, click **Ollama** in the engine backend switcher. SpeedIA auto-detects your local `ollama` installation (or lets you browse to it), lists locally pulled models with coarse **Size estimate** memory indicators (**Cannot determine** whenever size or available memory is unknown), shows only the profile settings that apply to Ollama (`Context`, `KV`, `FA`), binds `ollama serve` strictly to `127.0.0.1:<port>` (default `11434`), applies settings via verified `OLLAMA_*` environment variables, and displays the exact launch configuration before starting.
 - **Command-Line Interface (`speedia-cli`):**

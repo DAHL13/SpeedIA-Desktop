@@ -4,7 +4,7 @@
 
 **SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance with `llama-bench`, and configures local AI engines (`llama.cpp` and `Ollama`) so models run safely and reproducibly on Windows, Linux, and macOS.
 
-> **Status:** Stages 0–8 complete (cross-platform Windows / Linux / macOS + Ollama support added on top of `v0.2.0`). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
+> **Status:** Stages 0–8 complete (`v0.2.0` publishes **Windows x64** binaries only — Decision **D45**; **Linux and macOS are experimental** and built from source). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
 
 ---
 
@@ -17,7 +17,7 @@
 
 ## Screenshots
 
-> Screenshot placeholders per Decision D31 — see [`docs/img/README.md`](docs/img/README.md) for the capture checklist and filenames.
+> Pending screenshot placeholders (not yet committed to the repository) per Decision D31 — see [`docs/img/README.md`](docs/img/README.md) for the capture checklist and filenames.
 
 - **First-Run Wizard:** `docs/img/wizard-hardware.png`
 - **Simple Mode (Model Explorer + Goal + Optimize):** `docs/img/simple-mode-overview.png`
@@ -28,35 +28,30 @@
 
 ---
 
-## Installation (Windows, Linux & macOS)
+## Installation (`v0.2.0` — Windows x64; Linux & macOS Experimental)
 
-Download the package for your operating system from the GitHub Releases page and verify its hash against `SHA256SUMS.txt`:
+Download the Windows package from the GitHub Releases page and verify its hash against `SHA256SUMS.txt`:
 
-- **Windows x64:**
+- **Windows x64 (published in `v0.2.0` releases — Decision D45):**
   - **NSIS Installer (recommended):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **MSI Installer:** `SpeedIA-<version>-windows-x64.msi`
   - **Portable Archive:** `SpeedIA-<version>-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
-- **Linux (`x64` / `arm64`):**
-  - **AppImage:** `SpeedIA-<version>-linux-<arch>.AppImage`
-  - **Debian / Ubuntu package:** `SpeedIA-<version>-linux-<arch>.deb`
-  - **Portable Archive:** `SpeedIA-<version>-linux-<arch>-portable.tar.gz` (uses `portable.flag` + `./data/`).
-- **macOS (`arm64` / `x64`):**
-  - **Disk Image:** `SpeedIA-<version>-macos-<arch>.dmg`
-  - **App Bundle Archive:** `SpeedIA-<version>-macos-<arch>-app.tar.gz`
+- **Linux & macOS (experimental — built from source):**
+  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.0` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
 
-### Unsigned Release Notice (Windows SmartScreen & macOS Gatekeeper)
+### Unsigned Release Notice (Windows SmartScreen & Local macOS Builds)
 
-Community releases are **not code-signed or notarized** with commercial certificates. Windows Defender SmartScreen (*"Unknown publisher"*) and macOS Gatekeeper may warn the first time you run a downloaded binary. Always verify downloaded archives against the published `SHA256SUMS.txt` checksums on GitHub Releases, or compile directly from source below.
+Community releases are **not code-signed or notarized** with commercial certificates. Windows Defender SmartScreen (*"Unknown publisher"*) may warn the first time you run a downloaded binary (and macOS Gatekeeper may prompt on locally built unsigned `.app`/`.dmg` bundles). Always verify downloaded archives against the published `SHA256SUMS.txt` checksums on GitHub Releases, or compile directly from source below.
 
 ---
 
 ## Quick Start (Simple Mode — 3 Steps)
 
-On first launch, a 3-step **Setup Guide** checks your hardware, helps you install/verify `llama.cpp` (with visible SHA-256 and explicit acceptance) or pick an existing `llama-server.exe`, and lets you add your local `.gguf` folder. Then in **Simple Mode**:
+On first launch, a 3-step **Setup Guide** checks your hardware, lets you choose between **`llama.cpp`** (with published SHA-256 verification and explicit acceptance, or browsing a local `llama-server` binary) and **`Ollama`** (local installation, no download or automatic browser launch), and lets you add your local `.gguf` folder (or view local Ollama models). Then in **Simple Mode**:
 
-1. **Choose Model** — Pick a `.gguf` model from the embedded **Model Explorer** (or browse a single file) to see its size, quantization, architecture (Dense vs. MoE), memory fit verdict, and ordered alternatives if memory is tight.
-2. **Choose Goal & Optimize** — Select **Fast**, **Long Context**, or **Lightweight**, then click **Optimize** to measure real speeds with `llama-bench` (with live progress, cancel/resume checkpoints, and caching).
-3. **Launch Server** — Click **Launch** to start `llama-server` strictly on `127.0.0.1`, inspect/copy the exact generated command, and click **Open Chat UI** to start chatting in your browser.
+1. **Choose Model** — Pick a `.gguf` model from the embedded **Model Explorer** (or browse a single file) to see its size, quantization, architecture (Dense vs. MoE), memory fit verdict, and ordered alternatives if memory is tight. With Ollama, pick from locally pulled models (shown with coarse **Size estimate** labels).
+2. **Choose Goal & Optimize** — For `llama.cpp`, select **Fast**, **Long Context**, or **Lightweight**, then click **Optimize** to measure real speeds with `llama-bench` (with live progress, cancel/resume checkpoints, and caching). With Ollama, profiles show only applicable settings (`Context`, `KV`, `FA`).
+3. **Launch Server** — Click **Launch** to start `llama-server` or `ollama serve` strictly on `127.0.0.1` and inspect/copy the exact generated command. When **`llama.cpp`** is running, click **Open Chat UI** to open its local chat interface; when **`Ollama`** is running, use **Copy API URL** and the shown `ollama run <model>` command.
 
 For a full walkthrough, read [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
 
@@ -97,21 +92,21 @@ Independent `llama-bench` verification from [`docs/pruebas/REPORTE_PRUEBAS_Speed
 - **First-Run Wizard & Unified Simple Mode:** Hardware summary, verified `llama.cpp` setup, embedded Model Explorer, memory-fit warnings with actionable alternatives, one-click **Optimize**, and **Launch** with an **Open Chat UI** link.
 - **Catalog-Driven Advanced Mode:** Every parameter, range, risk level, and bilingual tooltip comes from [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (see the auto-generated [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
 - **Model Explorer & Live Telemetry:** Fast header-only GGUF folder scanning, `Measured` / `Partial` / `Estimated` / `Unavailable` labels, and collapsible live telemetry with **zero background polling** when idle.
-- **Hardened Local Web Panel (`127.0.0.1`):** Optional, disabled by default, 32-byte in-memory token -> `HttpOnly; SameSite=Strict` cookie, Host/Origin/CSRF protection, closed allowlist with opaque IDs, and live SSE updates. See [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
-- **Multi-Engine Support (`llama.cpp` + `Ollama`):** Switch between managed/local `llama.cpp` builds and a local `Ollama` installation in both the desktop UI and `speedia-cli` (`--engine ollama`). SpeedIA configures Ollama strictly on `127.0.0.1` via verified `OLLAMA_*` environment variables (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), discovers local Ollama models, and transparently lists any `llama.cpp`-only flags that are omitted.
-- **Cross-Platform OS Safety & System Tray (Windows, Linux, macOS):** Temporary power-plan (`powercfg` on Windows, `powerprofilesctl` on Linux; safely skipped without `sudo` on macOS) and process-priority (`SetPriorityClass` / POSIX `nice`) changes are journaled in `restore.json` and reverted automatically on stop, exit, or crash recovery; child processes are contained via Windows Job Objects or Unix process groups (`setpgid`/`killpg` + Linux `PR_SET_PDEATHSIG`).
+- **Hardened Local Web Panel (`127.0.0.1`):** Optional, disabled by default, one-time 32-byte in-memory token (**Generate New Link** for extra tabs) -> `HttpOnly; SameSite=Strict` cookie (12-hour absolute expiration), `Host`/`Origin`/CSRF/`Sec-Fetch-Site` protection, closed allowlist with opaque IDs, live SSE updates with explicit `Measured`/`Partial`/`Estimated` badges, and `llama.cpp`-only engine control (neither starts nor stops Ollama, returning `409`). See [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
+- **Multi-Engine Support (`llama.cpp` + `Ollama`):** Switch between managed/local `llama.cpp` builds and a local `Ollama` installation in both the desktop UI and `speedia-cli` (`--engine ollama`). SpeedIA strips inherited `OLLAMA_*` variables (preserving only a validated local `OLLAMA_MODELS`), configures Ollama strictly on `127.0.0.1` via verified `OLLAMA_*` variables (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), discovers local Ollama models, and transparently lists any `llama.cpp`-only flags that are omitted.
+- **OS Safety & System Tray (Windows primary; Linux & macOS experimental from source):** Temporary power-plan (`powercfg` on Windows, `powerprofilesctl` on Linux; safely skipped without `sudo` on macOS) and process-priority (`SetPriorityClass` / POSIX `nice`, defaulting to `Normal` without privileges on Linux/macOS per D44) changes are journaled in `restore.json` and reverted automatically on stop, exit, or crash recovery. Child processes are contained via Windows Job Objects or Unix process groups (`setpgid`/`killpg` + Linux `PR_SET_PDEATHSIG`; **macOS caveat (D43):** `PR_SET_PDEATHSIG` does not exist on macOS, so a force-killed SpeedIA process cannot guarantee stopping child engines).
 - **Accessible & Bilingual (`en` / `es`):** Keyboard navigation, managed modal focus, screen-reader chart summaries, `prefers-reduced-motion`, WCAG AA contrast, and automated `axe-core` + hardcoded-string test suites.
 
 ---
 
 ## Build, Test & Package from Source
 
-### Prerequisites (Windows)
+### Prerequisites
 
-- **Rust** (stable, `x86_64-pc-windows-msvc`, with `rustfmt` and `clippy`)
-- **Microsoft C++ Build Tools** (*Desktop development with C++* workload, MSVC & Windows 10/11 SDK)
-- **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 10/11)
-- **Node.js** 24+ and npm
+- **All platforms:** **Rust** (stable, with `rustfmt` and `clippy`) and **Node.js** 24+ with npm.
+- **Windows:** Microsoft C++ Build Tools (*Desktop development with C++* workload, MSVC & Windows 10/11 SDK) and Microsoft Edge WebView2 Runtime (pre-installed on Windows 10/11).
+- **Linux (experimental):** `libwebkit2gtk-4.1-dev`, `build-essential`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`.
+- **macOS (experimental):** Xcode Command Line Tools.
 
 ### Commands
 

@@ -68,25 +68,24 @@ After the first benchmark trial finishes, SpeedIA estimates total tuning time (`
 
 ## Safety, Privacy & Troubleshooting
 
-### Why does Windows SmartScreen warn about an "Unknown publisher"?
+### Why do Windows SmartScreen (or macOS Gatekeeper on source builds) warn about an "Unknown publisher"?
 
-SpeedIA's community releases are not signed with a paid commercial Authenticode certificate. Always verify downloaded archives against `SHA256SUMS.txt` on the official GitHub Releases page, or compile directly from source.
+SpeedIA's community releases are not signed with a paid commercial Authenticode certificate (and locally built macOS bundles are not notarized). Always verify downloaded archives against `SHA256SUMS.txt` on the official GitHub Releases page, or compile directly from source.
 
 ### Does SpeedIA send any data or prompts over the internet?
 
-No. SpeedIA has **zero telemetry**. Network access occurs only when you explicitly click **Check Releases / Download** (`ggml-org/llama.cpp` over HTTPS with SHA-256 verification). Both `llama-server` and the optional Local Web Panel bind strictly to `127.0.0.1`.
+No. SpeedIA has **zero telemetry**. External network access occurs only when you explicitly click **Check Releases / Download** (`ggml-org/llama.cpp` over HTTPS with SHA-256 verification). Managed `llama-server`, `Ollama` (with `OLLAMA_NO_CLOUD=1` and inherited `OLLAMA_*` stripped except validated `OLLAMA_MODELS`), and the optional Local Web Panel bind strictly to `127.0.0.1`, and local HTTP checks (`/health`, `/slots`, `/metrics`, Ollama `/api/*`) never leave loopback.
 
 ### Why does Live Telemetry say "Not available on this device" for GPU temperature or VRAM?
 
-SpeedIA runs without administrator privileges and refuses to install kernel drivers. On Windows:
-- NVIDIA GPUs expose utilization, VRAM, and temperature via the standard user-mode `nvml.dll` loaded strictly from `System32`.
-- Non-NVIDIA GPUs (AMD/Intel) expose utilization and dedicated VRAM via standard Windows PDH performance counters when supported by the driver, while GPU temperature is typically not exposed without vendor-elevated drivers.
-- System thermal zone readings come from standard Windows ACPI counters (filtering out dummy `>= 100 °C` values) and are clearly labeled as system thermal zones rather than CPU/GPU die sensors.
+SpeedIA runs without administrator privileges and refuses to install kernel drivers:
+- **Windows:** NVIDIA GPUs expose utilization, VRAM, and temperature via user-mode `nvml.dll` loaded strictly from `System32`. Non-NVIDIA GPUs (AMD/Intel) expose utilization and dedicated VRAM via standard PDH performance counters when supported, while GPU temperature is typically unavailable without elevated vendor drivers. System thermal zone readings come from ACPI counters (filtering out dummy `>= 100 °C` values) and are labeled as system thermal zones rather than CPU/GPU die sensors.
+- **Linux & macOS (experimental, built from source):** Linux reads `/sys/class/drm`, optional `libnvidia-ml.so.1`, and `/sys/class/thermal` without `sudo`; macOS uses `system_profiler` and `pmset` without `sudo`. Unavailable sensors always report explicit reasons.
 
-### What happens if `--mlock` fails on Windows?
+### What happens if `--mlock` fails?
 
-Windows restricts locked working-set memory (`SeLockMemoryPrivilege`) for standard accounts. If `llama-server` fails because of `--mlock`, SpeedIA detects the failure, automatically retries without `--mlock`, and surfaces a localized warning (`mlock_fallback`) so your model still starts.
+On Windows, locked working-set memory (`SeLockMemoryPrivilege`) is restricted for standard accounts; on Unix systems, `RLIMIT_MEMLOCK` limits may apply. If `llama-server` fails because of `--mlock`, SpeedIA detects the failure, automatically retries without `--mlock`, and surfaces a localized warning (`mlock_fallback`) so your model still starts.
 
-### What if SpeedIA crashes while a Windows power plan or process priority is active?
+### What if SpeedIA crashes while a power plan or process priority is active?
 
-Before changing your power plan or engine process priority, SpeedIA writes the original state atomically to `restore.json` (using a locked journal with PID + process creation timestamp verification). On normal stop, exit, or the next launch after a crash, SpeedIA automatically restores your original Windows settings and removes `restore.json`.
+Before changing the power plan (`powercfg` on Windows, `powerprofilesctl` on Linux; safely skipped without `sudo` on macOS) or engine process priority (`Normal` by default without privileges on Linux/macOS per Decision D44), SpeedIA writes the original state atomically to `restore.json` (using a locked journal with PID + process identity verification). On normal stop, exit, or the next launch after a crash, SpeedIA automatically restores your original OS settings and removes `restore.json`. *(macOS caveat — Decision D43: because macOS lacks `PR_SET_PDEATHSIG`, a force-killed SpeedIA process cannot guarantee stopping the child engine process.)*

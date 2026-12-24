@@ -20,9 +20,11 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    .\target\debug\speedia-cli.exe engine releases
    ```
    Verify that compatible backends (e.g., `vulkan`, `cuda`, `cpu`) and SHA-256 digests are listed dynamically.
-2. Download and accept a backend build (for example `vulkan` or `cpu`):
+2. Download a backend build (for example `vulkan` or `cpu`), verify its SHA-256 in the output/manifest, and explicitly accept it in a separate step:
    ```powershell
-   .\target\debug\speedia-cli.exe engine download --backend vulkan --accept
+   .\target\debug\speedia-cli.exe engine download --backend vulkan
+   .\target\debug\speedia-cli.exe engine list
+   .\target\debug\speedia-cli.exe engine accept <engine-id>
    ```
    Confirm that HTTPS, exact byte size, and SHA-256 digest verification succeed and `llama-server.exe` is extracted under `%LOCALAPPDATA%\SpeedIA\SpeedIA\data\engines\llama.cpp\`.
 3. Probe the installed binary:
@@ -140,7 +142,7 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
    ```
 2. Verify `dist\release\SHA256SUMS.txt` matches every generated artifact using `Get-FileHash`.
-3. Extract `dist\release\SpeedIA-0.1.0-windows-x64-portable.zip` to a temporary folder, run `speedia.exe`, and confirm `./data/` is created beside the executable.
+3. Extract `dist\release\SpeedIA-0.2.0-windows-x64-portable.zip` to a temporary folder, run `speedia.exe`, and confirm `./data/` is created beside the executable.
 
 ---
 
@@ -260,7 +262,7 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
    - Verify the Ollama status badge, local model dropdown, loopback port input, and `OLLAMA_*` command preview update live.
    - Click **Launch**, confirm status turns **Running** (`http://127.0.0.1:11435`), verify `GET http://127.0.0.1:11435/api/version` responds HTTP 200, and click **Stop** to verify the model unloads cleanly (`keep_alive: 0`) and the port closes.
 
-### 2. Native Linux Verification Checklist (Ubuntu / Fedora / Arch)
+### 2. Native Linux Verification Checklist (Experimental Source Build — Ubuntu / Fedora / Arch)
 1. Run `cargo test --workspace` and `cargo run -p speedia-cli -- detect`:
    - Confirm CPU, RAM, AC/battery (`/sys/class/power_supply`), GPU (`/sys/class/drm` + optional `libnvidia-ml.so.1` or `llama.cpp --list-devices`), and `speedia-cli telemetry` thermal zones (`/sys/class/thermal`).
 2. Run `speedia-cli system status`:
@@ -269,10 +271,10 @@ This document describes step-by-step manual checks with a real `llama.cpp` binar
 3. Verify Unix process containment (`setpgid` + `PR_SET_PDEATHSIG`): kill `speedia-cli` with `SIGKILL` (`kill -9`) while the engine is running and confirm the child engine process exits promptly without becoming an orphan.
 4. Package locally with `bash ./scripts/package-linux.sh` and verify `.AppImage`, `.deb`, `-portable.tar.gz` (with `portable.flag` and `THIRD_PARTY_LICENSES.txt`), and `SHA256SUMS-linux.txt`.
 
-### 3. Native macOS Verification Checklist (Apple Silicon & Intel)
+### 3. Native macOS Verification Checklist (Experimental Source Build — Apple Silicon & Intel)
 1. Run `cargo test --workspace` and `cargo run -p speedia-cli -- detect`:
    - Confirm CPU, RAM (`system_profiler SPMemoryDataType -json` unified memory / DIMMs), GPU (`system_profiler SPDisplaysDataType -json` Metal / Apple Silicon), and AC/battery (`pmset -g batt`).
 2. Run `speedia-cli system status`:
-   - Confirm power-plan switching cleanly reports unsupported without ever prompting for `sudo`, while process priority (`nice`) and `restore.json` work cleanly.
-3. Launch the desktop app (`cd ui && npm run tauri dev`), verify system tray + both `llama.cpp` (Metal) and `Ollama` engines start and stop cleanly on `127.0.0.1`.
+   - Confirm power-plan switching cleanly reports unsupported without ever prompting for `sudo`, while process priority (`nice`) defaults to `Normal` without privileges (Decision D44) and `restore.json` works cleanly.
+3. Launch the desktop app (`cd ui && npm run tauri dev`), verify system tray + both `llama.cpp` (Metal) and `Ollama` engines start and stop cleanly on `127.0.0.1`. *(Note Decision D43: macOS lacks `PR_SET_PDEATHSIG`, so force-killing SpeedIA with `SIGKILL` cannot guarantee stopping child engines.)*
 4. Package locally with `bash ./scripts/package-macos.sh` and verify `.dmg`, `-app.tar.gz` (with `THIRD_PARTY_LICENSES.txt` and Gatekeeper notice), and `SHA256SUMS-macos.txt`.

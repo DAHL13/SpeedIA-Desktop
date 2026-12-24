@@ -4,7 +4,7 @@
 
 **SpeedIA** es una aplicación de escritorio ligera y de código abierto que analiza el hardware de tu equipo, mide el rendimiento real con `llama-bench` y configura motores de inferencia local (`llama.cpp` y `Ollama`) para ejecutar modelos de forma segura y reproducible en Windows, Linux y macOS.
 
-> **Estado:** Etapas 0–8 completadas (soporte multiplataforma Windows / Linux / macOS + Ollama añadido sobre `v0.2.0`). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), selección de motor `llama.cpp` u `Ollama` estrictamente en `127.0.0.1`, Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad reversible por SO con bandeja del sistema y CLI (`speedia-cli`).
+> **Estado:** Etapas 0–8 completadas (`v0.2.0` publica únicamente binarios para **Windows x64** — Decisión **D45**; **Linux y macOS son experimentales** y se compilan desde el código fuente). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), selección de motor `llama.cpp` u `Ollama` estrictamente en `127.0.0.1`, Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad reversible por SO con bandeja del sistema y CLI (`speedia-cli`).
 
 ---
 
@@ -17,7 +17,7 @@
 
 ## Capturas de pantalla
 
-> Marcadores de capturas según la Decisión D31 — consulta [`docs/img/README.md`](docs/img/README.md) para ver la lista y rutas exactas de las capturas pendientes.
+> Marcadores de capturas pendientes (aún no subidas al repositorio) según la Decisión D31 — consulta [`docs/img/README.md`](docs/img/README.md) para ver la lista y rutas exactas.
 
 - **Asistente de primer uso:** `docs/img/wizard-hardware.png`
 - **Modo Simple (Explorador de modelos + Meta + Optimizar):** `docs/img/simple-mode-overview.png`
@@ -28,35 +28,30 @@
 
 ---
 
-## Instalación (Windows, Linux y macOS)
+## Instalación (`v0.2.0` — Windows x64; Linux y macOS experimentales)
 
-Descarga el paquete correspondiente a tu sistema operativo desde GitHub Releases y verifica su hash con `SHA256SUMS.txt`:
+Descarga el paquete de Windows desde GitHub Releases y verifica su hash con `SHA256SUMS.txt`:
 
-- **Windows x64:**
+- **Windows x64 (publicado en los releases `v0.2.0` — Decisión D45):**
   - **Instalador NSIS (recomendado):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **Instalador MSI:** `SpeedIA-<version>-windows-x64.msi`
   - **Versión portable (ZIP):** `SpeedIA-<version>-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
-- **Linux (`x64` / `arm64`):**
-  - **AppImage:** `SpeedIA-<version>-linux-<arch>.AppImage`
-  - **Paquete Debian / Ubuntu:** `SpeedIA-<version>-linux-<arch>.deb`
-  - **Versión portable (`.tar.gz`):** `SpeedIA-<version>-linux-<arch>-portable.tar.gz` (usa `portable.flag` + `./data/`).
-- **macOS (`arm64` / `x64`):**
-  - **Imagen de disco:** `SpeedIA-<version>-macos-<arch>.dmg`
-  - **Paquete `.app` comprimido:** `SpeedIA-<version>-macos-<arch>-app.tar.gz`
+- **Linux y macOS (experimentales — compilación desde el código fuente):**
+  - El soporte para Linux y macOS aún no ha sido verificado en hardware real y **no se adjunta a los releases `v0.2.0` en GitHub**. Los ensayos en CI (`release.yml` con `dry_run: true`) comprueban el empaquetado para `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`) y `macos-arm64` (`.dmg`, `-app.tar.gz`). `linux-arm64` y `macos-x64` se compilan únicamente desde el código fuente. Consulta las instrucciones de compilación más abajo.
 
-### Aviso de versiones sin firma (Windows SmartScreen y macOS Gatekeeper)
+### Aviso de versiones sin firma (Windows SmartScreen y compilaciones locales en macOS)
 
-Las versiones comunitarias **no cuentan con firma de código ni notarización** comercial. Windows Defender SmartScreen (*"Editor desconocido"*) y macOS Gatekeeper pueden mostrar una advertencia la primera vez que ejecutes un binario descargado. Verifica siempre los archivos contra los checksums publicados en `SHA256SUMS.txt` en GitHub Releases, o compila directamente desde el código fuente.
+Las versiones comunitarias **no cuentan con firma de código ni notarización** comercial. Windows Defender SmartScreen (*"Editor desconocido"*) puede mostrar una advertencia la primera vez que ejecutes un binario descargado (y macOS Gatekeeper puede avisar en paquetes `.app`/`.dmg` sin firmar compilados localmente). Verifica siempre los archivos contra los checksums publicados en `SHA256SUMS.txt` en GitHub Releases, o compila directamente desde el código fuente.
 
 ---
 
 ## Primeros pasos (Modo Simple — 3 pasos)
 
-Al abrir SpeedIA por primera vez, el **Asistente** de 3 pasos muestra el hardware detectado en lenguaje claro, te permite descargar `llama.cpp` (con SHA-256 visible y aceptación explícita) o elegir un `llama-server.exe` local, y añadir tu carpeta de modelos `.gguf`. Después, en **Modo Simple**:
+Al abrir SpeedIA por primera vez, el **Asistente** de 3 pasos muestra el hardware detectado en lenguaje claro, te permite elegir entre **`llama.cpp`** (con descarga verificada por SHA-256 y aceptación explícita, o selección de un `llama-server` local) y **`Ollama`** (instalación local, sin descargas ni apertura automática del navegador), y añadir tu carpeta de modelos `.gguf` (o ver tus modelos locales de Ollama). Después, en **Modo Simple**:
 
-1. **Elegir modelo** — Selecciona un modelo `.gguf` desde el **Explorador de modelos** integrado (o elige un archivo individual) para ver tamaño, cuantización, arquitectura (Denso o MoE), veredicto de memoria y alternativas ordenadas si el margen es justo o no cabe.
-2. **Elegir meta y optimizar** — Elige **Rápido**, **Contexto largo** o **Ligero** y pulsa **Optimizar** para medir velocidades reales con `llama-bench` (con progreso en vivo, cancelación/reanudación y caché).
-3. **Lanzar servidor** — Pulsa **Lanzar** para iniciar `llama-server` únicamente en `127.0.0.1`, revisa o copia el comando exacto generado y pulsa **Abrir interfaz de chat** para abrir el chat local en tu navegador.
+1. **Elegir modelo** — Selecciona un modelo `.gguf` desde el **Explorador de modelos** integrado (o elige un archivo individual) para ver tamaño, cuantización, arquitectura (Denso o MoE), veredicto de memoria y alternativas ordenadas si el margen es justo o no cabe. Con Ollama, elige entre los modelos locales descargados (con indicador **Estimación por tamaño**).
+2. **Elegir meta y optimizar** — En `llama.cpp`, elige **Rápido**, **Contexto largo** o **Ligero** y pulsa **Optimizar** para medir velocidades reales con `llama-bench` (con progreso en vivo, cancelación/reanudación y caché). En Ollama, las tarjetas muestran solo los ajustes aplicables (`Contexto`, `KV`, `FA`).
+3. **Lanzar servidor** — Pulsa **Lanzar** para iniciar `llama-server` u `ollama serve` únicamente en `127.0.0.1` y revisa o copia el comando exacto generado. Cuando **`llama.cpp`** está en marcha, pulsa **Abrir interfaz de chat**; cuando **`Ollama`** está en marcha, usa **Copiar URL de la API** y el comando `ollama run <modelo>` indicado.
 
 Para una guía detallada, consulta [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
 
@@ -97,21 +92,21 @@ Verificación independiente con `llama-bench` documentada en [`docs/pruebas/REPO
 - **Asistente inicial y Modo Simple unificado:** Resumen de hardware, descarga verificada de `llama.cpp`, Explorador de modelos integrado, advertencias de memoria con alternativas concretas, **Optimizar** en un clic y **Lanzar** con enlace directo **Abrir interfaz de chat**.
 - **Modo Avanzado desde catálogo:** Cada parámetro, rango, riesgo y tooltip bilingüe nace de [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (ver glosario autogenerado en [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
 - **Explorador de modelos y telemetría en vivo:** Escaneo rápido por cabeceras GGUF, etiquetas `Medido` / `Parcial` / `Estimado` / `No se puede estimar` y panel colapsable de telemetría con **cero sondeo en reposo**.
-- **Panel web local endurecido (`127.0.0.1`):** Opcional, desactivado por defecto, token de 32 bytes en memoria → cookie `HttpOnly; SameSite=Strict`, validación de `Host`/`Origin`/CSRF, lista cerrada de rutas con IDs opacos y eventos SSE en vivo. Ver [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
-- **Soporte multi-motor (`llama.cpp` + `Ollama`):** Cambia entre compilaciones locales/gestionadas de `llama.cpp` y una instalación local de `Ollama` tanto en la interfaz de escritorio como en `speedia-cli` (`--engine ollama`). SpeedIA configura Ollama estrictamente en `127.0.0.1` con variables de entorno `OLLAMA_*` verificadas (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), detecta modelos locales y reporta de forma transparente los flags exclusivos de `llama.cpp` omitidos.
-- **Seguridad reversible y bandeja multiplataforma (Windows, Linux, macOS):** Los cambios temporales de plan de energía (`powercfg` en Windows, `powerprofilesctl` en Linux; omitido sin `sudo` en macOS) y prioridad de proceso (`SetPriorityClass` / `nice` POSIX) se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado; los subprocesos se contienen con Windows Job Objects o grupos de procesos Unix (`setpgid`/`killpg` + `PR_SET_PDEATHSIG` en Linux).
+- **Panel web local endurecido (`127.0.0.1`):** Opcional, desactivado por defecto, token de un solo uso de 32 bytes en memoria (**Generar nuevo enlace** para otras pestañas) → cookie `HttpOnly; SameSite=Strict` (expiración absoluta de 12 h), validación de `Host`/`Origin`/CSRF/`Sec-Fetch-Site`, lista cerrada de rutas con IDs opacos, eventos SSE en vivo con etiquetas explícitas `Medido`/`Parcial`/`Estimado` y control exclusivo de `llama.cpp` (ni inicia ni detiene Ollama, devolviendo `409`). Ver [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
+- **Soporte multi-motor (`llama.cpp` + `Ollama`):** Cambia entre compilaciones locales/gestionadas de `llama.cpp` y una instalación local de `Ollama` tanto en la interfaz de escritorio como en `speedia-cli` (`--engine ollama`). SpeedIA limpia las variables heredadas `OLLAMA_*` (conservando solo `OLLAMA_MODELS` si es directorio local válido), configura Ollama estrictamente en `127.0.0.1` con variables verificadas (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), detecta modelos locales y reporta de forma transparente los flags exclusivos de `llama.cpp` omitidos.
+- **Seguridad reversible y bandeja (Windows principal; Linux y macOS experimentales desde fuente):** Los cambios temporales de plan de energía (`powercfg` en Windows, `powerprofilesctl` en Linux; omitido sin `sudo` en macOS) y prioridad de proceso (`SetPriorityClass` / `nice` POSIX, con valor `Normal` por defecto sin privilegios en Linux/macOS según D44) se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado. Los subprocesos se contienen con Windows Job Objects o grupos de procesos Unix (`setpgid`/`killpg` + `PR_SET_PDEATHSIG` en Linux; **limitación en macOS (D43):** no existe `PR_SET_PDEATHSIG`, por lo que ante un cierre forzado `SIGKILL` no se garantiza detener el proceso hijo).
 - **Accesible y bilingüe (`es` / `en`):** Navegación completa por teclado, foco gestionado en diálogos, resumen textual para gráficas, respeto a `prefers-reduced-motion`, contraste WCAG AA y pruebas automatizadas con `axe-core` y detección de textos fijos.
 
 ---
 
 ## Compilar, probar y empaquetar desde el código fuente
 
-### Requisitos previos (Windows)
+### Requisitos previos
 
-- **Rust** (canal estable, target `x86_64-pc-windows-msvc`, con `rustfmt` y `clippy`)
-- **Microsoft C++ Build Tools** (*Desarrollo para el escritorio con C++*, MSVC y Windows 10/11 SDK)
-- **Microsoft Edge WebView2 Runtime** (preinstalado en Windows 10/11)
-- **Node.js** 24+ y npm
+- **Todas las plataformas:** **Rust** (canal estable, con `rustfmt` y `clippy`) y **Node.js** 24+ con npm.
+- **Windows:** Microsoft C++ Build Tools (*Desarrollo para el escritorio con C++*, MSVC y Windows 10/11 SDK) y Microsoft Edge WebView2 Runtime (preinstalado en Windows 10/11).
+- **Linux (experimental):** `libwebkit2gtk-4.1-dev`, `build-essential`, `libxdo-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`.
+- **macOS (experimental):** Xcode Command Line Tools.
 
 ### Comandos
 

@@ -14,7 +14,7 @@ Thank you for contributing to **SpeedIA**! Please follow these conventions so th
 
 - **`speedia-core` stays pure:** no OS-specific APIs and no UI/Tauri dependencies.
 - **OS integration lives behind `Platform`:** all power-plan, battery, process-priority, hardware telemetry, and tray behavior belongs in `speedia-platform`.
-- **Engine integration lives behind `Engine`:** inference backends (`llama.cpp`, later `Ollama`) implement `speedia_engine::Engine`.
+- **Engine integration lives behind `Engine`:** inference backends (`llama.cpp` and `Ollama`) implement `speedia_engine::Engine`.
 - **Reversibility first:** every temporary OS change must go through a restoration journal (`restore.json`) and support rollback after unexpected shutdowns.
 - **Local-only networking:** engine and web panel listeners must bind strictly to `127.0.0.1`.
 - **Web panel closed allowlist (D21–D30):** never expose desktop administrative actions (downloads, binary acceptance, arbitrary paths, folder mutations, profile import/export, autotuning, or OS safety controls) over HTTP.

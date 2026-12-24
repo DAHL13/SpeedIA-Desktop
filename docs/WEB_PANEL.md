@@ -15,7 +15,7 @@ SpeedIA includes an optional, hardened **Local Web Panel** that lets you monitor
    - Only your enabled preference and optional port number are persisted in `engine.json`.
    - The 32-byte access token is generated fresh in memory from the OS cryptographic RNG on every activation and is **never** written to disk or logs.
 5. Click **Copy URL** next to **One-time access URL** (`http://127.0.0.1:<port>/?t=<token>`) and paste it into a local browser (Edge, Chrome, Firefox, etc.).
-6. On first load, SpeedIA verifies the token in constant time, **consumes the one-time token** immediately so the URL cannot be reused, sets a session cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, valid for 12 hours), and redirects to `http://127.0.0.1:<port>/` so the token is stripped from the address bar and browser history. To open another browser session without closing existing ones, click **Generate New Link**.
+6. On first load, SpeedIA verifies the token in constant time, **consumes the one-time token** immediately so the URL cannot be reused, sets a session cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, valid for 12 hours), and responds with **`302 Found`** redirecting to `http://127.0.0.1:<port>/` so the token is stripped from the address bar and browser history. To open another browser session without closing existing ones, click **Generate New Link**.
 
 ---
 
@@ -27,9 +27,9 @@ To minimize the browser-exposed attack surface (Decisions **D21–D23**), the we
 - View engine status (including both the running `engine_kind` and desktop `preferred_engine_kind`), active endpoint, and recent engine logs (without revealing local log file paths).
   - The **Open Chat UI** link (`http://127.0.0.1:<port>`) appears **only** when `llama.cpp` is currently running (D32). If Ollama is running, the panel shows **Copy API URL** and the `ollama run <model>` hint (with `OLLAMA_HOST=127.0.0.1:<port>` for non-default ports).
 - View live telemetry (`CPU`, `RAM`, `GPU`, `tokens/s`, temperatures, and bounded history chart) streamed via Server-Sent Events (`GET /events`).
-- List indexed models (name, size, quantization, fit status, performance—**zero full filesystem paths**) and available profiles using opaque server-generated IDs (`m_<hex>` / `p_<hex>`).
-- **Start** (`POST /api/engine/start`) an indexed `llama.cpp` model with a profile using opaque IDs, and **Stop** (`POST /api/engine/stop`) the running server.
-  - **Engine guard (D34):** The local web panel only starts `llama.cpp`. If Ollama is the selected engine in the desktop app or is currently running, the **Launch** button is disabled and `POST /api/engine/start` is rejected on the server with HTTP `409 Conflict` without switching engines or stopping Ollama.
+- List indexed models (name, size, quantization, fit status, performance—**zero full filesystem paths**) and available profiles using opaque server-generated IDs (`m_<hex>` / `p_<hex>`) with explicit **Measured** / **Partial X/Y** / **Estimated** speed labels (`H6-07`).
+- **Start** (`POST /api/engine/start`) an indexed `llama.cpp` model with a profile using opaque IDs, and **Stop** (`POST /api/engine/stop`) the running `llama.cpp` server.
+  - **Engine guard (D34, D40):** The local web panel controls **only `llama.cpp`** — it neither starts **nor stops** Ollama. If Ollama is the selected engine in the desktop app or is currently running, both **Launch** and **Stop** buttons are disabled and both `POST /api/engine/start` and `POST /api/engine/stop` are rejected on the server with HTTP `409 Conflict` without switching engines or stopping Ollama.
 
 ### Never Exposed in the Web Panel (D22 — Desktop Only)
 - Downloading or accepting `llama.cpp` binaries
@@ -37,7 +37,7 @@ To minimize the browser-exposed attack surface (Decisions **D21–D23**), the we
 - Adding or removing model folders
 - Importing, exporting, saving, or deleting profiles
 - Starting, cancelling, or clearing autotune benchmarks/checkpoints/caches
-- Changing Windows safety settings (power plan, process priority, dry-run)
+- Changing OS safety settings (power plan, process priority, dry-run)
 
 Even if someone crafts direct HTTP requests to non-allowlisted paths or sends file paths in JSON payloads, the server rejects them with `400`, `404`, or `405` without executing anything.
 
