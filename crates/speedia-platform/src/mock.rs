@@ -58,10 +58,12 @@ impl MockPlatform {
         let balanced = PowerPlan {
             id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
             name: "Balanced".to_owned(),
+            degraded: false,
         };
         let high_perf = PowerPlan {
             id: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_owned(),
             name: "High performance".to_owned(),
+            degraded: false,
         };
         Self {
             state: Arc::new(Mutex::new(MockPlatformState {
@@ -97,6 +99,7 @@ impl MockPlatform {
         let balanced = PowerPlan {
             id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
             name: "Equilibrado".to_owned(),
+            degraded: false,
         };
         Self {
             state: Arc::new(Mutex::new(MockPlatformState {
@@ -132,10 +135,12 @@ impl MockPlatform {
         let balanced = PowerPlan {
             id: "balanced".to_owned(),
             name: "Balanced".to_owned(),
+            degraded: false,
         };
         let performance = PowerPlan {
             id: "performance".to_owned(),
             name: "Performance".to_owned(),
+            degraded: false,
         };
         Self {
             state: Arc::new(Mutex::new(MockPlatformState {

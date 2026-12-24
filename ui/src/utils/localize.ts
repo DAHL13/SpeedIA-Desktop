@@ -158,7 +158,7 @@ export function formatDryRunRecord(
   }
 
   m = desc.match(
-    /^\[dry-run\] Would journal original plan '([^']*)' \(([^)]+)\) and run powercfg \/setactive (\S+) \(([^)]+)\)$/,
+    /^\[dry-run\] Would journal original plan '([^']*)' \(([^)]+)\) and (?:switch power plan to|run powercfg \/setactive) (\S+) \(([^)]+)\)$/,
   );
   if (m) {
     return t("safety.dryRunMessages.wouldSwitchPowerPlan", {

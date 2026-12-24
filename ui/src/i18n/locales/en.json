@@ -368,17 +368,17 @@
       "wouldRemoveStalePriority": "[dry-run] Would remove stale process priority entry for dead PID {{pid}}."
     },
     "warningCodes": {
-      "power_plan_missing": "No High Performance power plan exists on this Modern Standby system; keeping the current power plan.",
+      "power_plan_missing": "No High Performance power plan is available on this system; keeping the current power plan.",
       "power_plan_skipped_on_battery": "Running on battery power; kept the current power plan (enable battery switching in settings to override).",
       "power_plan_unsupported": "Power plan switching is not supported on this operating system.",
       "power_plan_already_optimal": "System is already running on the High Performance power plan.",
-      "power_plan_switch_failed": "Could not switch the Windows power plan; keeping the original plan.",
+      "power_plan_switch_failed": "Could not switch the system power plan; keeping the original plan.",
       "power_plan_restore_failed": "Could not restore the original power plan; the entry remains in restore.json for retry.",
       "process_priority_unsupported": "Process priority adjustment is not supported on this platform.",
       "process_priority_failed": "Could not change the engine process priority.",
       "mlock_fallback": "mlock failed due to permissions or working-set limits; restarted without mlock.",
       "recovery_skipped_active_engine": "Skipped startup recovery because the recorded engine process is still running.",
-      "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing Windows or writing restore.json.",
+      "dry_run_simulated": "Dry-run mode active: system adjustments were simulated without changing system settings or writing restore.json.",
       "directory_permissions_failed": "Could not verify or restrict permissions on SpeedIA's data directory. Review folder ownership and access permissions."
     }
   },

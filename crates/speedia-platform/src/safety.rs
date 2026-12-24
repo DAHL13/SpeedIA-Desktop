@@ -436,6 +436,7 @@ impl SystemGuard {
                                                 outcome.applied_power_plan = Some(PowerPlan {
                                                     id: target_id,
                                                     name: applied_name,
+                                                    degraded: false,
                                                 });
                                             }
                                             Err(err) => {
@@ -467,7 +468,7 @@ impl SystemGuard {
                             Ok(None) => {
                                 outcome.warnings.push(SafetyWarning {
                                     code: SafetyWarningCode::PowerPlanMissing,
-                                    message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
+                                    message: "No High Performance power plan is available on this system; keeping current power plan.".to_owned(),
                                 });
                             }
                             Err(PlatformError::Unsupported { .. }) => {
@@ -585,12 +586,13 @@ impl SystemGuard {
                             applied_plan = Some(PowerPlan {
                                 id: target_id.clone(),
                                 name: target_name.clone(),
+                                degraded: false,
                             });
                             records.push(DryRunRecord {
                                 timestamp_unix_ms: now_unix_ms(),
                                 phase: DryRunPhase::Apply,
                                 description: format!(
-                                    "[dry-run] Would journal original plan '{}' ({}) and run powercfg /setactive {} ({})",
+                                    "[dry-run] Would journal original plan '{}' ({}) and switch power plan to {} ({})",
                                     active.name, active.id, target_id, target_name
                                 ),
                             });
@@ -604,7 +606,7 @@ impl SystemGuard {
                         original_plan = Some(active.clone());
                         warnings.push(SafetyWarning {
                             code: SafetyWarningCode::PowerPlanMissing,
-                            message: "No High Performance power plan exists on this system (Modern Standby); keeping current power plan.".to_owned(),
+                            message: "No High Performance power plan is available on this system; keeping current power plan.".to_owned(),
                         });
                         records.push(DryRunRecord {
                             timestamp_unix_ms: now_unix_ms(),
@@ -660,7 +662,7 @@ impl SystemGuard {
 
         warnings.push(SafetyWarning {
             code: SafetyWarningCode::DryRunSimulated,
-            message: "Dry-run mode active: simulated system changes without modifying Windows or writing restore.json.".to_owned(),
+            message: "Dry-run mode active: simulated system changes without modifying system settings or writing restore.json.".to_owned(),
         });
 
         let outcome = SystemTuningOutcome {
@@ -945,7 +947,7 @@ impl SystemGuard {
                     warnings: vec![SafetyWarning {
                         code: SafetyWarningCode::DryRunSimulated,
                         message:
-                            "Dry-run mode active: simulated restoration without modifying Windows."
+                            "Dry-run mode active: simulated restoration without modifying system settings."
                                 .to_owned(),
                     }],
                     dry_run: true,
@@ -1162,7 +1164,7 @@ impl SystemGuard {
             let mut skipped = Vec::new();
             let mut warnings = vec![SafetyWarning {
                 code: SafetyWarningCode::DryRunSimulated,
-                message: "Dry-run mode active: simulated startup recovery without modifying Windows or restore.json.".to_owned(),
+                message: "Dry-run mode active: simulated startup recovery without modifying system settings or restore.json.".to_owned(),
             }];
 
             for entry in journal.entries.iter().rev() {
@@ -2292,6 +2294,36 @@ mod tests {
             "restore.json must not be created when elevation is skipped upfront"
         );
         assert_eq!(platform.recorded_priority(9002), Some(ProcessPriority::Normal));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_dry_run_messages_use_os_neutral_wording() {
+        let (dir, journal_path) = temp_journal("linux_neutral_dry_run");
+        let platform = Arc::new(MockPlatform::linux_with_performance());
+        let guard = SystemGuard::new(journal_path, platform, true);
+        let outcome = guard.apply_for_engine(9003, &SystemTuningOptions::default());
+
+        let all_messages = outcome
+            .dry_run_records
+            .iter()
+            .map(|r| r.description.as_str())
+            .chain(outcome.warnings.iter().map(|w| w.message.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !all_messages.contains("powercfg"),
+            "neutral dry-run must not reference powercfg:\n{all_messages}"
+        );
+        assert!(
+            !all_messages.contains("Windows"),
+            "neutral dry-run must not reference Windows:\n{all_messages}"
+        );
+        assert!(
+            !all_messages.contains("Modern Standby"),
+            "neutral dry-run must not reference Modern Standby:\n{all_messages}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

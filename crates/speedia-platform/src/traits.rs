@@ -22,6 +22,9 @@ pub enum PowerSource {
 pub struct PowerPlan {
     pub id: String,
     pub name: String,
+    /// `true` when the OS reports this profile as degraded (e.g., Linux `powerprofilesctl` `Degraded:`).
+    #[serde(default)]
+    pub degraded: bool,
 }
 
 /// Immutable OS-level identity of a running process used to guard against PID recycling.

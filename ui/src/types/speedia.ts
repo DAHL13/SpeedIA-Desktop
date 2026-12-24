@@ -301,6 +301,7 @@ export interface DryRunRecord {
 export interface PowerPlan {
   id: string;
   name: string;
+  degraded?: boolean;
 }
 
 export type RestoreAction =

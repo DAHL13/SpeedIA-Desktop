@@ -75,6 +75,7 @@ pub fn parse_powerprofilesctl_get(output: &str) -> Option<PowerPlan> {
         Some(PowerPlan {
             id: trimmed.to_owned(),
             name: linux_power_profile_display_name(trimmed).to_owned(),
+            degraded: false,
         })
     } else {
         None
@@ -108,6 +109,7 @@ pub fn parse_powerprofilesctl_list_detailed(output: &str) -> Vec<LinuxPowerProfi
                 plan: PowerPlan {
                     id: profile_name.to_owned(),
                     name: linux_power_profile_display_name(profile_name).to_owned(),
+                    degraded: false,
                 },
                 active: is_active_marker,
                 degraded: false,
@@ -119,8 +121,9 @@ pub fn parse_powerprofilesctl_list_detailed(output: &str) -> Vec<LinuxPowerProfi
             && let Some(rest) = trimmed.strip_prefix("Degraded:")
         {
             let value = rest.trim().to_ascii_lowercase();
-            if !value.is_empty() && value != "no" && value != "false" {
+            if !value.is_empty() && !matches!(value.as_str(), "no" | "false" | "none") {
                 entry.degraded = true;
+                entry.plan.degraded = true;
             }
         }
     }
@@ -139,11 +142,11 @@ pub fn parse_powerprofilesctl_list(output: &str) -> Vec<PowerPlan> {
         .collect()
 }
 
-/// Selects `"performance"` from a pre-fetched slice of Linux power plans if present.
+/// Selects `"performance"` from a pre-fetched slice of Linux power plans only when not degraded (H5-08).
 pub fn select_linux_high_performance_plan_id(plans: &[PowerPlan]) -> Option<String> {
     plans
         .iter()
-        .find(|p| p.id == "performance")
+        .find(|p| p.id == "performance" && !p.degraded)
         .map(|p| p.id.clone())
 }
 
@@ -710,6 +713,7 @@ mod linux_impl {
     fn run_command_with_timeout(
         program: &Path,
         args: &[&str],
+        envs: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<(ExitStatus, String, String), PlatformError> {
         let mut cmd = Command::new(program);
@@ -717,6 +721,9 @@ mod linux_impl {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
         crate::unix_proc::configure_isolated_group(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -791,7 +798,8 @@ mod linux_impl {
                 operation,
             });
         };
-        let (status, stdout, stderr) = run_command_with_timeout(&binary, args, CMD_TIMEOUT)?;
+        let (status, stdout, stderr) =
+            run_command_with_timeout(&binary, args, &[("LC_ALL", "C")], CMD_TIMEOUT)?;
         if !status.success() {
             let detail = if stderr.trim().is_empty() {
                 stdout.trim()
@@ -1361,6 +1369,23 @@ mod tests {
             select_non_degraded_linux_performance_id(&detailed_deg),
             None,
             "degraded performance profile must not be auto-selected"
+        );
+        // `parse_powerprofilesctl_list` + `select_linux_high_performance_plan_id` must agree (H5-08).
+        let plans_from_list = parse_powerprofilesctl_list(list_degraded);
+        assert_eq!(
+            select_linux_high_performance_plan_id(&plans_from_list),
+            None,
+            "degraded performance profile must be filtered in snapshot selection too"
+        );
+        let non_degraded_none = "\
+  balanced:\n\
+    CpuDriver: amd_pstate\n\
+* performance:\n\
+    Degraded:   none\n";
+        let none_plans = parse_powerprofilesctl_list(non_degraded_none);
+        assert_eq!(
+            select_linux_high_performance_plan_id(&none_plans).as_deref(),
+            Some("performance")
         );
     }
 

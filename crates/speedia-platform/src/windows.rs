@@ -60,7 +60,11 @@ pub fn parse_powercfg_line(line: &str) -> Option<PowerPlan> {
         _ => id.clone(),
     };
 
-    Some(PowerPlan { id, name })
+    Some(PowerPlan {
+        id,
+        name,
+        degraded: false,
+    })
 }
 
 /// Parses the active scheme from `powercfg /getactivescheme` output.
@@ -1630,6 +1634,7 @@ mod tests {
             Some(PowerPlan {
                 id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
                 name: "Equilibrado".to_owned(),
+                degraded: false,
             })
         );
 
@@ -1664,10 +1669,12 @@ GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado) *\
             PowerPlan {
                 id: "381b4222-f694-41f0-9685-ff5bb260df2e".to_owned(),
                 name: "Equilibrado".to_owned(),
+                degraded: false,
             },
             PowerPlan {
                 id: "11111111-2222-3333-4444-555555555555".to_owned(),
                 name: "Máximo rendimiento".to_owned(),
+                degraded: false,
             },
         ];
         assert_eq!(

@@ -368,17 +368,17 @@
       "wouldRemoveStalePriority": "[dry-run] Se eliminaría la entrada obsoleta de prioridad del PID inactivo {{pid}}."
     },
     "warningCodes": {
-      "power_plan_missing": "Este equipo Modern Standby no tiene plan de Alto rendimiento; se conserva el plan actual.",
+      "power_plan_missing": "No hay un plan de Alto rendimiento disponible en este equipo; se conserva el plan actual.",
       "power_plan_skipped_on_battery": "El equipo está funcionando con batería; se conserva el plan de energía actual (actívalo en ajustes si deseas cambiarlo).",
       "power_plan_unsupported": "El cambio de plan de energía no está soportado en este sistema operativo.",
       "power_plan_already_optimal": "El sistema ya está usando el plan de Alto rendimiento.",
-      "power_plan_switch_failed": "No se pudo cambiar el plan de energía de Windows; se mantiene el plan original.",
+      "power_plan_switch_failed": "No se pudo cambiar el plan de energía del sistema; se mantiene el plan original.",
       "power_plan_restore_failed": "No se pudo restaurar el plan de energía original; la entrada permanece en restore.json para reintentar.",
       "process_priority_unsupported": "El ajuste de prioridad de proceso no está soportado en esta plataforma.",
       "process_priority_failed": "No se pudo cambiar la prioridad del proceso del motor.",
       "mlock_fallback": "mlock falló por permisos o límite de memoria bloqueada; se reinició sin mlock.",
       "recovery_skipped_active_engine": "Se omitió la recuperación al iniciar porque el proceso del motor registrado sigue activo.",
-      "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar Windows ni escribir restore.json.",
+      "dry_run_simulated": "Modo dry-run activo: los ajustes del sistema se simularon sin modificar la configuración del sistema ni escribir restore.json.",
       "directory_permissions_failed": "No se pudieron verificar o restringir los permisos de la carpeta de datos de SpeedIA. Revisa el propietario y los permisos locales."
     }
   },

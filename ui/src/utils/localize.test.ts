@@ -193,6 +193,18 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
     ).toContain("del proceso del motor");
 
     expect(
+      formatDryRunRecord(
+        {
+          timestamp_unix_ms: 4,
+          phase: "apply",
+          description:
+            "[dry-run] Would journal original plan 'Balanced' (balanced) and switch power plan to performance (Performance)",
+        },
+        t,
+      ),
+    ).toContain("Performance");
+
+    expect(
       formatEngineNote(
         "Automatic idle unload suspended: /slots endpoint returned HTTP 501 (cannot verify active inference).",
         { kind: "idle_unload_suspended_slots_http", status_code: 501 },
