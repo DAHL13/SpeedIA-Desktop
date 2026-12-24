@@ -1720,7 +1720,7 @@ fn handle_ollama_probe_command(
     let (server_running, models) =
         match fetch_ollama_models(DEFAULT_HOST, port, Duration::from_secs(2)) {
             Ok(live) => (true, live),
-            Err(_) => (false, discover_local_ollama_models(None)),
+            Err(_) => (false, probed.models),
         };
 
     if json {

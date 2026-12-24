@@ -55,8 +55,9 @@ pub use ollama::{
     default_ollama_models_dir, discover_local_ollama_models, discover_ollama_binary,
     fetch_ollama_models, fetch_ollama_running_models, format_manifest_model_name,
     format_ollama_command_preview, ollama_exe_name, parse_ollama_ps_json, parse_ollama_tags_json,
-    parse_ollama_version, preload_ollama_model, probe_ollama_binary, resolve_ollama_binary,
-    unload_ollama_model, validate_ollama_model_name,
+    parse_ollama_version, preload_ollama_model, probe_ollama_binary, probe_ollama_version,
+    resolve_ollama_binary, select_home_dir_for_os, unload_ollama_model,
+    validate_ollama_model_name,
 };
 pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
 pub use probe::{

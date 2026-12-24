@@ -41,6 +41,9 @@ pub const MAX_OLLAMA_API_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum local manifest files scanned when discovering installed Ollama models offline.
 const MAX_LOCAL_MANIFEST_SCAN: usize = 512;
 
+/// Maximum total directory/file entries visited across all 4 manifest levels (H5-06).
+const MAX_LOCAL_MANIFEST_ENTRIES: usize = 2048;
+
 /// Maximum byte length accepted for an Ollama model tag (e.g. `llama3.2:latest`).
 pub const MAX_OLLAMA_MODEL_NAME_LEN: usize = 256;
 
@@ -721,17 +724,35 @@ pub fn parse_ollama_ps_json(body: &str) -> Result<Vec<OllamaRunningModel>, Engin
     Ok(out)
 }
 
+/// Selects the OS-appropriate user home directory env var without letting `USERPROFILE`
+/// shadow `HOME` on Unix hosts (H5-06).
+pub fn select_home_dir_for_os(
+    is_windows: bool,
+    userprofile: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let raw = if is_windows {
+        userprofile.or(home)
+    } else {
+        home
+    }?;
+    (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
 /// Resolves the default local Ollama models root (`OLLAMA_MODELS` env var or `~/.ollama/models`).
 pub fn default_ollama_models_dir() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("OLLAMA_MODELS") {
-        let path = PathBuf::from(env_dir);
-        if validate_local_path(&path).is_ok() && path.is_dir() {
-            return Some(path);
-        }
+    if let Some(env_dir) = sanitized_inherited_ollama_models() {
+        return Some(PathBuf::from(env_dir));
     }
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let path = PathBuf::from(home).join(".ollama").join("models");
-    (validate_local_path(&path).is_ok() && path.is_dir()).then_some(path)
+    let home = select_home_dir_for_os(
+        cfg!(target_os = "windows"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOME"),
+    )?;
+    let path = home.join(".ollama").join("models");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (validate_local_path(&path).is_ok() && !meta.file_type().is_symlink() && meta.is_dir())
+        .then_some(path)
 }
 
 /// Formats an Ollama model tag from relative manifest path segments `[registry, namespace, model, tag]`.
@@ -757,8 +778,21 @@ pub fn format_manifest_model_name(
 
 /// Scans `<models_dir>/manifests` offline (without starting `ollama serve`) to list pulled models.
 ///
-/// Enforces bounded traversal (depth 4, max 512 entries) and ignores symlinks safely.
+/// Enforces bounded traversal across all 4 levels (max 2048 entries, max 512 manifests) and
+/// ignores symlinks fail-closed (H5-06).
 pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaModelInfo> {
+    discover_local_ollama_models_with_limits(
+        models_dir,
+        MAX_LOCAL_MANIFEST_ENTRIES,
+        MAX_LOCAL_MANIFEST_SCAN,
+    )
+}
+
+fn discover_local_ollama_models_with_limits(
+    models_dir: Option<&Path>,
+    max_entries: usize,
+    max_manifests: usize,
+) -> Vec<OllamaModelInfo> {
     let owned_default;
     let base_dir = match models_dir {
         Some(dir) => dir,
@@ -773,6 +807,12 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
     if validate_local_path(base_dir).is_err() {
         return Vec::new();
     }
+    let Ok(base_meta) = std::fs::symlink_metadata(base_dir) else {
+        return Vec::new();
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Vec::new();
+    }
     let manifests_root = base_dir.join("manifests");
     let Ok(root_meta) = std::fs::symlink_metadata(&manifests_root) else {
         return Vec::new();
@@ -783,19 +823,21 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
 
     let mut seen = BTreeSet::new();
     let mut models = Vec::new();
-    let mut visited = 0_usize;
+    let mut entries_visited = 0_usize;
+    let mut manifests_scanned = 0_usize;
 
     let Ok(registries) = std::fs::read_dir(&manifests_root) else {
         return Vec::new();
     };
-    for reg_entry in registries.flatten() {
-        if visited >= MAX_LOCAL_MANIFEST_SCAN {
-            break;
+    'scan: for reg_entry in registries.flatten() {
+        if entries_visited >= max_entries || manifests_scanned >= max_manifests {
+            break 'scan;
         }
-        let Ok(reg_meta) = reg_entry.metadata() else {
+        entries_visited += 1;
+        let Ok(reg_ft) = reg_entry.file_type() else {
             continue;
         };
-        if reg_entry.file_type().is_ok_and(|ft| ft.is_symlink()) || !reg_meta.is_dir() {
+        if reg_ft.is_symlink() || !reg_ft.is_dir() {
             continue;
         }
         let reg_name = reg_entry.file_name().to_string_lossy().into_owned();
@@ -803,13 +845,14 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
             continue;
         };
         for ns_entry in namespaces.flatten() {
-            if visited >= MAX_LOCAL_MANIFEST_SCAN {
-                break;
+            if entries_visited >= max_entries || manifests_scanned >= max_manifests {
+                break 'scan;
             }
-            if ns_entry
-                .file_type()
-                .is_ok_and(|ft| ft.is_symlink() || !ft.is_dir())
-            {
+            entries_visited += 1;
+            let Ok(ns_ft) = ns_entry.file_type() else {
+                continue;
+            };
+            if ns_ft.is_symlink() || !ns_ft.is_dir() {
                 continue;
             }
             let ns_name = ns_entry.file_name().to_string_lossy().into_owned();
@@ -817,13 +860,14 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
                 continue;
             };
             for model_entry in model_dirs.flatten() {
-                if visited >= MAX_LOCAL_MANIFEST_SCAN {
-                    break;
+                if entries_visited >= max_entries || manifests_scanned >= max_manifests {
+                    break 'scan;
                 }
-                if model_entry
-                    .file_type()
-                    .is_ok_and(|ft| ft.is_symlink() || !ft.is_dir())
-                {
+                entries_visited += 1;
+                let Ok(model_ft) = model_entry.file_type() else {
+                    continue;
+                };
+                if model_ft.is_symlink() || !model_ft.is_dir() {
                     continue;
                 }
                 let model_name = model_entry.file_name().to_string_lossy().into_owned();
@@ -831,14 +875,15 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
                     continue;
                 };
                 for tag_entry in tag_files.flatten() {
-                    if visited >= MAX_LOCAL_MANIFEST_SCAN {
-                        break;
+                    if entries_visited >= max_entries || manifests_scanned >= max_manifests {
+                        break 'scan;
                     }
-                    visited += 1;
-                    if tag_entry
-                        .file_type()
-                        .is_ok_and(|ft| ft.is_symlink() || !ft.is_file())
-                    {
+                    entries_visited += 1;
+                    manifests_scanned += 1;
+                    let Ok(tag_ft) = tag_entry.file_type() else {
+                        continue;
+                    };
+                    if tag_ft.is_symlink() || !tag_ft.is_file() {
                         continue;
                     }
                     let tag_name = tag_entry.file_name().to_string_lossy().into_owned();
@@ -868,7 +913,18 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
 }
 
 fn parse_manifest_total_size(manifest_path: &Path) -> Option<u64> {
-    let mut file = std::fs::File::open(manifest_path).ok()?;
+    let meta = std::fs::symlink_metadata(manifest_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(manifest_path).ok()?;
     let mut buf = Vec::new();
     file.by_ref().take(64 * 1024).read_to_end(&mut buf).ok()?;
     let json: serde_json::Value = serde_json::from_slice(&buf).ok()?;
@@ -890,8 +946,8 @@ fn parse_manifest_total_size(manifest_path: &Path) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// Probes an installed `ollama` executable's version and locally stored model manifests.
-pub fn probe_ollama_binary(binary_path: &Path) -> Result<OllamaProbeResult, EngineError> {
+/// Probes only the version of an installed `ollama` executable without scanning local manifests.
+pub fn probe_ollama_version(binary_path: &Path) -> Result<Option<String>, EngineError> {
     let resolved = resolve_ollama_binary(binary_path).ok_or_else(|| EngineError::NotFound {
         engine: binary_path.display().to_string(),
     })?;
@@ -904,7 +960,15 @@ pub fn probe_ollama_binary(binary_path: &Path) -> Result<OllamaProbeResult, Engi
     } else {
         format!("{stdout}\n{stderr}")
     };
-    let version = parse_ollama_version(&combined);
+    Ok(parse_ollama_version(&combined))
+}
+
+/// Probes an installed `ollama` executable's version and locally stored model manifests.
+pub fn probe_ollama_binary(binary_path: &Path) -> Result<OllamaProbeResult, EngineError> {
+    let resolved = resolve_ollama_binary(binary_path).ok_or_else(|| EngineError::NotFound {
+        engine: binary_path.display().to_string(),
+    })?;
+    let version = probe_ollama_version(&resolved)?;
     let models = discover_local_ollama_models(None);
     Ok(OllamaProbeResult {
         binary_path: resolved,
@@ -1625,6 +1689,58 @@ mod tests {
                     .is_err()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_scanner_bounds_empty_dirs_across_all_levels_and_selects_home_per_os() {
+        // On Unix, USERPROFILE must never shadow HOME.
+        assert_eq!(
+            select_home_dir_for_os(
+                false,
+                Some(std::ffi::OsString::from(r"C:\Users\alice")),
+                Some(std::ffi::OsString::from("/home/alice")),
+            ),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            select_home_dir_for_os(
+                false,
+                Some(std::ffi::OsString::from(r"C:\Users\alice")),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            select_home_dir_for_os(
+                true,
+                Some(std::ffi::OsString::from(r"C:\Users\alice")),
+                Some(std::ffi::OsString::from("/home/alice")),
+            ),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "speedia_ollama_manifest_bound_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let manifests = root.join("manifests");
+        for i in 0..40 {
+            std::fs::create_dir_all(manifests.join(format!("reg_{i:02}")))
+                .expect("create empty registry dir");
+        }
+        let target = manifests.join("z_registry/library/qwen");
+        std::fs::create_dir_all(&target).expect("create target dir");
+        std::fs::write(target.join("3b"), b"{}").expect("write manifest");
+
+        // Budget of 10 entries stops well before scanning all 40 empty top-level dirs.
+        let bounded = discover_local_ollama_models_with_limits(Some(&root), 10, 512);
+        assert!(
+            bounded.is_empty(),
+            "expected budget to stop before reaching z_registry, got {bounded:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

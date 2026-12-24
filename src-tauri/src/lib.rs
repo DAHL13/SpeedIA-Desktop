@@ -53,7 +53,7 @@ use speedia_engine::{
     download_and_install_asset, fetch_llama_release_catalog, fetch_ollama_models,
     find_cached_tuner_report_for_paths, is_engine_status_active, load_settings_or_quarantine,
     ollama_exe_name, probe_engine_devices, probe_engine_devices_for_paths,
-    probe_llama_bench_approved, probe_ollama_binary, resolve_active_server_binary,
+    probe_llama_bench_approved, probe_ollama_version, resolve_active_server_binary,
     resolve_approved_bench_binary, resolve_builtin_profiles_with_cache, resolve_ollama_binary,
     resolve_server_binary, run_autotune_with_engine_and_io_lock, save_settings, server_exe_name,
     validate_asset_name, validate_local_path, validate_ollama_model_name, validate_release_tag,
@@ -75,6 +75,14 @@ struct CachedBenchProbe {
     file_len: u64,
     modified: Option<std::time::SystemTime>,
     result: BenchBinaryProbe,
+}
+
+#[derive(Clone)]
+struct CachedOllamaProbe {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    version: Option<String>,
 }
 
 /// Shared engine lifecycle and system-safety state managed by Tauri.
@@ -101,6 +109,7 @@ pub struct AppEngineState {
     pub quarantine_notices: Arc<Mutex<Vec<String>>>,
     pub app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     bench_probe_cache: Arc<Mutex<Option<CachedBenchProbe>>>,
+    ollama_probe_cache: Arc<Mutex<Option<CachedOllamaProbe>>>,
     in_memory_settings: Arc<Mutex<Option<EngineSettings>>>,
     in_memory_profiles: Arc<Mutex<Option<ProfileStore>>>,
     in_memory_bench_cache: Arc<Mutex<Option<BenchCacheStore>>>,
@@ -194,6 +203,7 @@ impl AppEngineState {
             quarantine_notices: Arc::new(Mutex::new(settings_warning.into_iter().collect())),
             app_handle: Arc::new(Mutex::new(None)),
             bench_probe_cache: Arc::new(Mutex::new(None)),
+            ollama_probe_cache: Arc::new(Mutex::new(None)),
             in_memory_settings: Arc::new(Mutex::new(initial_in_memory_settings)),
             in_memory_profiles: Arc::new(Mutex::new(None)),
             in_memory_bench_cache: Arc::new(Mutex::new(None)),
@@ -449,6 +459,47 @@ impl AppEngineState {
             });
         }
         Some(probed)
+    }
+
+    /// Probes and caches `ollama --version` keyed by `(path, file_len, modified)` (H5-06).
+    fn probe_ollama_version_cached(&self, binary_path: &Path) -> Option<String> {
+        self.probe_ollama_version_cached_with_fn(binary_path, |bin| {
+            probe_ollama_version(bin).ok().flatten()
+        })
+    }
+
+    fn probe_ollama_version_cached_with_fn<F>(
+        &self,
+        binary_path: &Path,
+        probe_fn: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(&Path) -> Option<String>,
+    {
+        let meta = std::fs::metadata(binary_path).ok()?;
+        let file_len = meta.len();
+        let modified = meta.modified().ok();
+        {
+            let guard = lock_unpoisoned(&self.ollama_probe_cache);
+            if let Some(cached) = guard.as_ref()
+                && cached.path == binary_path
+                && cached.file_len == file_len
+                && cached.modified == modified
+            {
+                return cached.version.clone();
+            }
+        }
+        let version = probe_fn(binary_path)?;
+        {
+            let mut guard = lock_unpoisoned(&self.ollama_probe_cache);
+            *guard = Some(CachedOllamaProbe {
+                path: binary_path.to_path_buf(),
+                file_len,
+                modified,
+                version: Some(version.clone()),
+            });
+        }
+        Some(version)
     }
 
     /// Resolves `(engine_version, engine_backends)` matching `run_autotune_with_engine`, preferring
@@ -1211,16 +1262,32 @@ pub fn build_ollama_discovery_info(
     settings: &EngineSettings,
     probe_live_api: bool,
 ) -> OllamaDiscoveryInfo {
+    build_ollama_discovery_info_inner(settings, probe_live_api, None)
+}
+
+fn build_ollama_discovery_info_for_state(
+    state: &AppEngineState,
+    settings: &EngineSettings,
+    probe_live_api: bool,
+) -> OllamaDiscoveryInfo {
+    build_ollama_discovery_info_inner(settings, probe_live_api, Some(state))
+}
+
+fn build_ollama_discovery_info_inner(
+    settings: &EngineSettings,
+    probe_live_api: bool,
+    state: Option<&AppEngineState>,
+) -> OllamaDiscoveryInfo {
     let port = if settings.ollama_port == 0 {
         DEFAULT_OLLAMA_PORT
     } else {
         settings.ollama_port
     };
     let binary_path = discover_ollama_binary(settings.ollama_binary_path.as_deref());
-    let version = binary_path
-        .as_deref()
-        .and_then(|bin| probe_ollama_binary(bin).ok())
-        .and_then(|p| p.version);
+    let version = binary_path.as_deref().and_then(|bin| match state {
+        Some(st) => st.probe_ollama_version_cached(bin),
+        None => probe_ollama_version(bin).ok().flatten(),
+    });
     let (server_running, models) = if probe_live_api {
         match fetch_ollama_models(DEFAULT_HOST, port, Duration::from_millis(600)) {
             Ok(live) => (true, live),
@@ -1252,7 +1319,7 @@ fn build_engine_list_response(
     probe_live_ollama: bool,
 ) -> EngineListResponse {
     let engines = discover_engines(&state.paths, &settings);
-    let mut ollama = build_ollama_discovery_info(&settings, probe_live_ollama);
+    let mut ollama = build_ollama_discovery_info_for_state(state, &settings, probe_live_ollama);
     let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, None);
     populate_ollama_size_estimates(&mut ollama, &hw);
     EngineListResponse {
@@ -1591,7 +1658,7 @@ async fn get_ollama_status(
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let settings = temp_state.load_settings_checked();
-        let mut info = build_ollama_discovery_info(&settings, true);
+        let mut info = build_ollama_discovery_info_for_state(&temp_state, &settings, true);
         let hw =
             collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
         populate_ollama_size_estimates(&mut info, &hw);
@@ -6358,5 +6425,45 @@ fn main() {
             &snap,
             EngineKind::LlamaCpp
         ));
+    }
+
+    #[test]
+    fn h5_06_caches_ollama_version_probe_by_path_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_h5_06_ollama_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = SpeediaPaths::from_base_dir(&dir);
+        let state = AppEngineState::with_platform(
+            paths,
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+        let bin = dir.join(ollama_exe_name());
+        std::fs::write(&bin, b"v1").expect("write v1 stub");
+
+        let mut calls = 0_usize;
+        let first = state.probe_ollama_version_cached_with_fn(&bin, |_| {
+            calls += 1;
+            Some("0.33.2".to_owned())
+        });
+        let second = state.probe_ollama_version_cached_with_fn(&bin, |_| {
+            calls += 1;
+            Some("0.99.0".to_owned())
+        });
+        assert_eq!(first.as_deref(), Some("0.33.2"));
+        assert_eq!(second.as_deref(), Some("0.33.2"));
+        assert_eq!(calls, 1, "second probe must hit cache");
+
+        // Changing binary size invalidates the cached version.
+        std::fs::write(&bin, b"v2-longer").expect("write v2 stub");
+        let third = state.probe_ollama_version_cached_with_fn(&bin, |_| {
+            calls += 1;
+            Some("0.34.0".to_owned())
+        });
+        assert_eq!(third.as_deref(), Some("0.34.0"));
+        assert_eq!(calls, 2, "changed binary size must invalidate cache");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
