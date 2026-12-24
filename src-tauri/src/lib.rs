@@ -5088,6 +5088,10 @@ mod tests {
             deny_toml.contains("allow-wildcard-paths = true"),
             "deny.toml must set allow-wildcard-paths = true for internal workspace path crates"
         );
+        assert!(
+            !deny_toml.contains("CDLA-Permissive-2.0"),
+            "deny.toml must not list unused CDLA-Permissive-2.0 license allowance (H6-10)"
+        );
         for manifest_rel in [
             "crates/speedia-core/Cargo.toml",
             "crates/speedia-platform/Cargo.toml",
@@ -5147,9 +5151,8 @@ mod tests {
             release_yml.contains("package-linux:")
                 && release_yml.contains("package-macos:")
                 && release_yml.contains("verify-dry-run:")
-                && release_yml.contains(
-                    "needs: [preflight, package-windows, package-linux, package-macos]"
-                )
+                && release_yml
+                    .contains("needs: [preflight, package-windows, package-linux, package-macos]")
                 && release_yml.contains("needs: [preflight, package-windows]")
                 && release_yml.contains("sha256sum -c SHA256SUMS.txt"),
             "release.yml must dry-run all 3 OSes, publish Windows-only, and verify SHA256SUMS.txt"
