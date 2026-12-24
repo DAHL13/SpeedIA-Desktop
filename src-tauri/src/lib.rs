@@ -92,6 +92,7 @@ pub struct AppEngineState {
     pub tuner: Arc<TunerController>,
     pub cached_release_catalog: Arc<Mutex<Option<ReleaseCatalog>>>,
     pub download_lock: Arc<Mutex<()>>,
+    pub engine_lifecycle_coord: Arc<Mutex<()>>,
     pub settings_io_lock: Arc<Mutex<()>>,
     pub profiles_io_lock: Arc<Mutex<()>>,
     pub bench_io_lock: Arc<Mutex<()>>,
@@ -184,6 +185,7 @@ impl AppEngineState {
             tuner: Arc::new(TunerController::new()),
             cached_release_catalog: Arc::new(Mutex::new(None)),
             download_lock: Arc::new(Mutex::new(())),
+            engine_lifecycle_coord: Arc::new(Mutex::new(())),
             settings_io_lock: Arc::new(Mutex::new(())),
             profiles_io_lock: Arc::new(Mutex::new(())),
             bench_io_lock: Arc::new(Mutex::new(())),
@@ -656,6 +658,8 @@ impl TunerController {
 /// [`TunerController`] permanently stuck in [`TunerStateKind::Running`].
 struct TunerRunGuard {
     tuner: Arc<TunerController>,
+    web_panel: Arc<WebPanelController>,
+    manager: Arc<EngineManager>,
     app_handle: Option<tauri::AppHandle>,
     model_path: Option<String>,
     goal: Option<OptimizationGoal>,
@@ -665,12 +669,16 @@ struct TunerRunGuard {
 impl TunerRunGuard {
     fn new(
         tuner: Arc<TunerController>,
+        web_panel: Arc<WebPanelController>,
+        manager: Arc<EngineManager>,
         app_handle: Option<tauri::AppHandle>,
         model_path: Option<String>,
         goal: Option<OptimizationGoal>,
     ) -> Self {
         Self {
             tuner,
+            web_panel,
+            manager,
             app_handle,
             model_path,
             goal,
@@ -711,6 +719,8 @@ impl Drop for TunerRunGuard {
             if let (Some(app), Some(snap)) = (&self.app_handle, failed) {
                 let _ = app.emit("tuner://finished", &snap);
             }
+            self.web_panel
+                .broadcast_engine_status(&self.manager.snapshot());
         }
         self.tuner.mark_worker_finished();
     }
@@ -1901,6 +1911,7 @@ fn start_ollama_engine_blocking(
     model_name: Option<String>,
     mut options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
+    let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
     ensure_tuner_not_running(&state.tuner)?;
     options.validate().map_err(|err| err.to_string())?;
     let trimmed_model = model_name
@@ -1997,6 +2008,16 @@ fn ensure_tuner_not_running(tuner: &TunerController) -> Result<(), String> {
 fn start_engine_blocking(
     state: &AppEngineState,
     config: EngineConfig,
+    options: LifecycleOptions,
+    priority_override: Option<ProcessPriority>,
+) -> Result<EngineRuntimeSnapshot, String> {
+    let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
+    start_engine_blocking_coordinated(state, config, options, priority_override)
+}
+
+fn start_engine_blocking_coordinated(
+    state: &AppEngineState,
+    config: EngineConfig,
     mut options: LifecycleOptions,
     priority_override: Option<ProcessPriority>,
 ) -> Result<EngineRuntimeSnapshot, String> {
@@ -2084,6 +2105,7 @@ async fn restart_engine(
 ) -> Result<EngineRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _coord = lock_unpoisoned(&temp_state.engine_lifecycle_coord);
         ensure_tuner_not_running(&temp_state.tuner)?;
         let settings = temp_state.load_settings_checked();
         let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
@@ -2535,6 +2557,12 @@ async fn import_profile_json(
     .map_err(|err| format!("Failed to import profile: {err}"))?
 }
 
+/// Error returned by [`launch_with_profile_for_web_panel`] distinguishing policy conflicts from launch errors.
+pub(crate) enum WebPanelLaunchError {
+    Policy(&'static str),
+    Launch(String),
+}
+
 /// Core profile-launch helper shared by desktop IPC and the local web panel (`POST /api/engine/start`).
 pub(crate) fn launch_with_profile_for_state(
     state: &AppEngineState,
@@ -2543,26 +2571,69 @@ pub(crate) fn launch_with_profile_for_state(
     config_override: Option<EngineConfig>,
     options: LifecycleOptions,
 ) -> Result<EngineRuntimeSnapshot, String> {
-    validate_ipc_profile_id(profile_id)?;
-    let bin = resolve_active_server_binary(&state.paths, None).map_err(|e| e.to_string())?;
-    if model_path.as_os_str().is_empty() {
-        return Err("Please select a .gguf model file before launching.".to_owned());
-    }
-    validate_ipc_local_path(model_path, "model_path")?;
+    launch_with_profile_inner(
+        state,
+        profile_id,
+        model_path,
+        config_override,
+        options,
+        None::<fn(&AppEngineState, &EngineSettings) -> Result<(), &'static str>>,
+    )
+    .map_err(|err| match err {
+        WebPanelLaunchError::Policy(msg) => msg.to_owned(),
+        WebPanelLaunchError::Launch(msg) => msg,
+    })
+}
 
-    let (store, canonical) = {
-        let _guard = lock_unpoisoned(&state.profiles_io_lock);
-        let mut store = state.load_profiles_checked();
-        let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
-            builtin_id_for_goal(goal).to_owned()
-        } else {
-            profile_id.to_owned()
-        };
-        store.active_profile_id = canonical.clone();
-        if let Err(err) = state.save_profiles_checked(&store) {
-            tracing::warn!("Failed to persist active profile before launch: {err}");
-        }
-        (store, canonical)
+/// Launches a profile from the local web panel while revalidating policy checks atomically under
+/// `engine_lifecycle_coord` BEFORE mutating persisted settings/profiles or touching any running engine.
+pub(crate) fn launch_with_profile_for_web_panel<F>(
+    state: &AppEngineState,
+    profile_id: &str,
+    model_path: &Path,
+    options: LifecycleOptions,
+    policy_check: F,
+) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
+where
+    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), &'static str>,
+{
+    launch_with_profile_inner(
+        state,
+        profile_id,
+        model_path,
+        None,
+        options,
+        Some(policy_check),
+    )
+}
+
+fn launch_with_profile_inner<F>(
+    state: &AppEngineState,
+    profile_id: &str,
+    model_path: &Path,
+    config_override: Option<EngineConfig>,
+    options: LifecycleOptions,
+    policy_check: Option<F>,
+) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
+where
+    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), &'static str>,
+{
+    validate_ipc_profile_id(profile_id).map_err(WebPanelLaunchError::Launch)?;
+    let bin = resolve_active_server_binary(&state.paths, None)
+        .map_err(|e| WebPanelLaunchError::Launch(e.to_string()))?;
+    if model_path.as_os_str().is_empty() {
+        return Err(WebPanelLaunchError::Launch(
+            "Please select a .gguf model file before launching.".to_owned(),
+        ));
+    }
+    validate_ipc_local_path(model_path, "model_path").map_err(WebPanelLaunchError::Launch)?;
+
+    // Read-only preparation (GGUF metadata, engine probe, benchmark cache lookup) happens OUTSIDE
+    // `engine_lifecycle_coord` so policy revalidation runs immediately before mutating state or spawning.
+    let canonical = if let Some(goal) = builtin_goal_for_id(profile_id) {
+        builtin_id_for_goal(goal).to_owned()
+    } else {
+        profile_id.to_owned()
     };
 
     let has_override = config_override.is_some();
@@ -2571,7 +2642,8 @@ pub(crate) fn launch_with_profile_for_state(
             cfg.model_path = model_path.to_string_lossy().into_owned();
             cfg
         }
-        None => resolve_profile_launch_config(state, &canonical, model_path, &bin)?,
+        None => resolve_profile_launch_config(state, &canonical, model_path, &bin)
+            .map_err(WebPanelLaunchError::Launch)?,
     };
 
     let mut priority_override = None;
@@ -2593,7 +2665,31 @@ pub(crate) fn launch_with_profile_for_state(
         }
     }
 
-    let snap = start_engine_blocking(state, config, options, priority_override)?;
+    let coord_guard = lock_unpoisoned(&state.engine_lifecycle_coord);
+    ensure_tuner_not_running(&state.tuner).map_err(WebPanelLaunchError::Launch)?;
+    if let Some(check) = policy_check {
+        let current_settings = {
+            let _sg = lock_unpoisoned(&state.settings_io_lock);
+            state.load_settings_checked()
+        };
+        if let Err(msg) = check(state, &current_settings) {
+            return Err(WebPanelLaunchError::Policy(msg));
+        }
+    }
+
+    let store = {
+        let _guard = lock_unpoisoned(&state.profiles_io_lock);
+        let mut store = state.load_profiles_checked();
+        store.active_profile_id = canonical.clone();
+        if let Err(err) = state.save_profiles_checked(&store) {
+            tracing::warn!("Failed to persist active profile before launch: {err}");
+        }
+        store
+    };
+
+    let snap = start_engine_blocking_coordinated(state, config, options, priority_override)
+        .map_err(WebPanelLaunchError::Launch)?;
+    drop(coord_guard);
 
     sync_tray_from_state(state, &store);
     state.web_panel.broadcast_profile_changed(&canonical, false);
@@ -2903,6 +2999,7 @@ async fn start_autotune(
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
+        let _coord = lock_unpoisoned(&temp_state.engine_lifecycle_coord);
         let mut snap_guard = temp_state
             .tuner
             .snapshot
@@ -2928,6 +3025,9 @@ async fn start_autotune(
 
     let initial_snap = temp_state.tuner.snapshot();
     let _ = app_handle.emit("tuner://progress", &initial_snap);
+    temp_state
+        .web_panel
+        .broadcast_engine_status(&temp_state.manager.snapshot());
 
     let app_for_thread = app_handle.clone();
     temp_state.tuner.mark_worker_started();
@@ -2936,17 +3036,29 @@ async fn start_autotune(
     let worker_handle = std::thread::spawn(move || {
         let mut run_guard = TunerRunGuard::new(
             Arc::clone(&temp_state.tuner),
+            Arc::clone(&temp_state.web_panel),
+            Arc::clone(&temp_state.manager),
             Some(app_for_thread.clone()),
             Some(trimmed_model.clone()),
             Some(goal),
         );
         let mut stopped_active_engine = false;
-        let current_engine_status = temp_state.manager.snapshot().status;
-        if matches!(
-            current_engine_status,
-            EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
-        ) {
-            if let Err(err) = temp_state.manager.stop() {
+        let stop_res = {
+            let _coord = lock_unpoisoned(&temp_state.engine_lifecycle_coord);
+            let current_engine_status = temp_state.manager.snapshot().status;
+            if matches!(
+                current_engine_status,
+                EngineStatus::Starting
+                    | EngineStatus::Running { .. }
+                    | EngineStatus::Unhealthy { .. }
+            ) {
+                Some(temp_state.manager.stop())
+            } else {
+                None
+            }
+        };
+        if let Some(res) = stop_res {
+            if let Err(err) = res {
                 if let Ok(mut cf_guard) = temp_state.tuner.cancel_flag.lock() {
                     *cf_guard = None;
                 }
@@ -2966,6 +3078,9 @@ async fn start_autotune(
                     *guard = failed.clone();
                 }
                 let _ = app_for_thread.emit("tuner://finished", &failed);
+                temp_state
+                    .web_panel
+                    .broadcast_engine_status(&temp_state.manager.snapshot());
                 run_guard.disarm();
                 return;
             }
@@ -3079,6 +3194,9 @@ async fn start_autotune(
             *guard = final_snapshot.clone();
         }
         let _ = app_for_thread.emit("tuner://finished", &final_snapshot);
+        temp_state
+            .web_panel
+            .broadcast_engine_status(&temp_state.manager.snapshot());
         run_guard.disarm();
     });
     tuner_for_store.store_worker_handle(worker_handle);
@@ -4523,27 +4641,117 @@ mod tests {
         *tuner.cancel_flag.lock().expect("lock cancel") = Some(Arc::new(AtomicBool::new(false)));
         tuner.mark_worker_started();
 
-        let tuner_for_thread = Arc::clone(&tuner);
+        let test_root =
+            std::env::temp_dir().join(format!("speedia_tuner_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_root);
+        let test_paths = SpeediaPaths::from_base_dir(&test_root);
+        let _ = test_paths.ensure_dirs();
+        let test_platform: Arc<dyn Platform> =
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance());
+        let test_state = AppEngineState::with_platform(test_paths, test_platform);
+        *test_state.tuner.snapshot.lock().expect("lock snapshot") = TunerRuntimeSnapshot {
+            state: TunerStateKind::Running,
+            model_path: Some("demo.gguf".to_owned()),
+            goal: Some(OptimizationGoal::Fast),
+            progress: None,
+            report: None,
+            cached_report_available: false,
+            checkpoint: None,
+            error: None,
+        };
+        let panel_snap = test_state
+            .web_panel
+            .start(test_state.clone(), None)
+            .expect("start web panel");
+        let port = panel_snap.active_port.expect("port");
+        let token = panel_snap
+            .url_with_token
+            .as_deref()
+            .and_then(|u| u.split("?t=").nth(1))
+            .expect("token")
+            .to_owned();
+        let cookie = {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            s.write_all(
+                format!(
+                    "GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("handshake");
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            let txt = String::from_utf8_lossy(&buf);
+            txt.lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+                .and_then(|l| l.split_once(':'))
+                .and_then(|(_, v)| v.split(';').next())
+                .expect("cookie")
+                .trim()
+                .to_owned()
+        };
+        let mut sse = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect sse");
+        sse.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        {
+            use std::io::{Read, Write};
+            sse.write_all(
+                format!(
+                    "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("sse req");
+            let mut init = [0u8; 2048];
+            let _ = sse.read(&mut init);
+        }
+
+        let tuner_for_thread = Arc::clone(&test_state.tuner);
+        let wp_for_thread = Arc::clone(&test_state.web_panel);
+        let mgr_for_thread = Arc::clone(&test_state.manager);
         let handle = std::thread::spawn(move || {
             let _guard = TunerRunGuard::new(
                 tuner_for_thread,
+                wp_for_thread,
+                mgr_for_thread,
                 None,
                 Some("demo.gguf".to_owned()),
                 Some(OptimizationGoal::Fast),
             );
             panic!("simulated autotune worker panic");
         });
-        tuner.store_worker_handle(handle);
+        test_state.tuner.store_worker_handle(handle);
 
-        tuner.join_with_timeout(Duration::from_secs(2));
+        test_state.tuner.join_with_timeout(Duration::from_secs(2));
         assert!(
-            !tuner.is_running(),
+            !test_state.tuner.is_running(),
             "TunerController must exit Running state after worker panic"
         );
-        let snap = tuner.snapshot();
+        let snap = test_state.tuner.snapshot();
         assert_eq!(snap.state, TunerStateKind::Failed);
         assert!(snap.error.is_some());
-        assert!(tuner.cancel_flag.lock().unwrap().is_none());
+        assert!(test_state.tuner.cancel_flag.lock().unwrap().is_none());
+
+        let mut sse_out = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !sse_out.contains("\"tuner_running\":false") && std::time::Instant::now() < deadline {
+            use std::io::Read;
+            let mut buf = [0u8; 2048];
+            match sse.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => sse_out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            sse_out.contains("\"tuner_running\":false"),
+            "TunerRunGuard must broadcast tuner_running=false over SSE: {sse_out}"
+        );
+        drop(sse);
+        test_state.web_panel.stop();
+        test_state.telemetry.shutdown();
+        let _ = std::fs::remove_dir_all(&test_root);
     }
 
     #[test]

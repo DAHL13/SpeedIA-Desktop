@@ -1525,3 +1525,106 @@ fn h4_05_get_api_and_events_require_same_origin_sec_fetch_site() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_04_web_panel_refuses_stop_when_ollama_preferred_or_running() {
+    let (root, state) = make_test_state("h4_04_stop_guard");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+
+    let fake_ollama_bin = bin_dir.join(ollama_exe_name());
+    let fake_ollama_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("fake_ollama.rs");
+    assert!(
+        std::process::Command::new(&rustc)
+            .arg(&fake_ollama_src)
+            .arg("-o")
+            .arg(&fake_ollama_bin)
+            .status()
+            .expect("compile fake_ollama")
+            .success(),
+        "rustc failed on fake_ollama.rs"
+    );
+
+    let ollama_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let settings = EngineSettings {
+        active_engine_kind: EngineKind::Ollama,
+        ollama_binary_path: Some(fake_ollama_bin.clone()),
+        ollama_port,
+        system_dry_run: true,
+        ..EngineSettings::default()
+    };
+    save_settings(&state.paths, &settings).expect("save settings");
+
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    // Case A: Ollama preferred (nothing running) -> POST /api/engine/stop returns 409.
+    let stop_a = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("stop A");
+    assert_eq!(stop_a.status, 409, "stop must return 409 when Ollama is preferred: {stop_a:?}");
+
+    // Case B: Ollama IS running, even after preference flipped to llama.cpp -> POST /api/engine/stop returns 409 and Ollama stays running!
+    let ollama_cfg = speedia_core::engine_config::EngineConfig {
+        port: ollama_port,
+        ..speedia_core::engine_config::EngineConfig::default()
+    };
+    let mut opts = LifecycleOptions::default();
+    opts.system_tuning.dry_run = true;
+    state
+        .manager
+        .start_ollama(
+            &fake_ollama_bin,
+            ollama_cfg,
+            Some("qwen2.5:3b".to_owned()),
+            opts,
+        )
+        .expect("start fake ollama");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(state.manager.snapshot().status, EngineStatus::Running { .. })
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let ollama_pid = state.manager.snapshot().pid.expect("ollama pid");
+
+    let mut flipped = settings.clone();
+    flipped.active_engine_kind = EngineKind::LlamaCpp;
+    save_settings(&state.paths, &flipped).expect("flip preference");
+
+    let stop_b = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("stop B");
+    assert_eq!(stop_b.status, 409, "stop must return 409 when Ollama is running: {stop_b:?}");
+
+    let after = state.manager.snapshot();
+    assert_eq!(after.engine_kind, EngineKind::Ollama);
+    assert!(matches!(after.status, EngineStatus::Running { .. }));
+    assert_eq!(after.pid, Some(ollama_pid));
+
+    let _ = state.manager.stop();
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

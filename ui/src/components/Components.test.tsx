@@ -1772,9 +1772,44 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
         />
       </I18nextProvider>,
     );
-    await screen.findByText(/El panel web local solo inicia llama\.cpp/i);
+    await screen.findByText(/El panel web local solo inicia y detiene llama\.cpp/i);
     expect(screen.getByRole("button", { name: "Lanzar" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Detener servidor" }),
+    ).toBeDisabled();
     first.unmount();
+
+    const runningOllamaStatus: WebStatusResponse = {
+      ...preferredStatus,
+      engine_kind: "ollama",
+      preferred_engine_kind: "llama_cpp",
+      status: {
+        state: "running",
+        pid: 9999,
+        endpoint: "http://127.0.0.1:11434",
+      },
+      endpoint: "http://127.0.0.1:11434",
+      pid: 9999,
+    };
+    const second = render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={makeTransport(runningOllamaStatus)}
+          session={{
+            mode: "web",
+            csrf_token: "b".repeat(64),
+            app_info: appInfo,
+            active_profile_id: profile.id,
+          }}
+        />
+      </I18nextProvider>,
+    );
+    await screen.findByText(/Ollama está en marcha actualmente/i);
+    expect(screen.getByRole("button", { name: "Lanzar" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Detener servidor" }),
+    ).toBeDisabled();
+    second.unmount();
   });
 
   it("UX-04: Ollama profile cards hide -t/-ngl, label size estimates honestly, and empty states show deterministic guidance", async () => {

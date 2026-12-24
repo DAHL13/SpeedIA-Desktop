@@ -640,6 +640,29 @@ impl EngineManager {
         self.stop_locked()
     }
 
+    /// Stops the active engine only if `check(active_kind, active_status)` returns `Ok(())`
+    /// while holding the manager lifecycle lock (Decision D40 / H4-04).
+    pub fn stop_if_allowed<F>(&self, check: F) -> Result<EngineRuntimeSnapshot, EngineError>
+    where
+        F: FnOnce(EngineKind, &EngineStatus) -> Result<(), String>,
+    {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let check_res = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Runtime("engine manager mutex poisoned".to_owned()))?;
+            check(guard.active_kind, &guard.status)
+        };
+        if let Err(msg) = check_res {
+            return Err(EngineError::Runtime(msg));
+        }
+        self.stop_locked()
+    }
+
     fn stop_locked(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
         let ollama_unload_target = {
             let Ok(guard) = self.state.lock() else {

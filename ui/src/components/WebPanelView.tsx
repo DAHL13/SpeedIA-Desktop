@@ -203,7 +203,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
     currentStatus.state === "unhealthy";
   const ollamaRunning = runningEngineKind === "ollama" && isActive;
   const ollamaPreferred = preferredEngineKind === "ollama";
-  const ollamaBlocksStart = ollamaRunning || ollamaPreferred;
+  const ollamaBlocksControl = ollamaRunning || ollamaPreferred;
 
   const safeRunningEndpoint = useMemo(() => {
     if (
@@ -423,7 +423,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 disabled={
                   busyAction ||
                   isActive ||
-                  ollamaBlocksStart ||
+                  ollamaBlocksControl ||
                   Boolean(status?.tuner_running) ||
                   !selectedModelId ||
                   !selectedProfileId
@@ -435,7 +435,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
               <button
                 type="button"
                 className="btn btn-secondary"
-                disabled={busyAction || !isActive}
+                disabled={busyAction || !isActive || ollamaBlocksControl}
                 onClick={() => void handleStop()}
               >
                 {t("engine.stop")}
@@ -490,7 +490,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
           </div>
         )}
 
-        {ollamaBlocksStart && (
+        {ollamaBlocksControl && (
           <p className="warning-banner" role="status">
             {ollamaRunning
               ? t("webPanel.ollamaRunningStartNotice")

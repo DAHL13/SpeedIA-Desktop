@@ -47,8 +47,8 @@ use crate::web_panel::security::{
     validate_json_content_type, validate_mutating_headers, validate_same_origin_fetch_site,
 };
 use crate::{
-    AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
-    lifecycle_options_from_settings, scan_models_for_state,
+    AppEngineState, WebPanelLaunchError, build_app_info, build_profile_catalog_for_state,
+    launch_with_profile_for_web_panel, lifecycle_options_from_settings, scan_models_for_state,
 };
 
 const MAX_WEB_LOG_LINES: usize = 200;
@@ -1321,11 +1321,6 @@ async fn read_bounded_body(
     }
 }
 
-enum WebStartError {
-    Policy(&'static str),
-    Launch(String),
-}
-
 /// Enforces Decision D34 on the server side: the local web panel only starts `llama.cpp`
 /// and never switches engines or stops a running Ollama instance to launch another engine.
 fn validate_web_panel_start_engine(
@@ -1346,6 +1341,31 @@ fn validate_web_panel_start_engine(
     if ollama_active {
         return Err(
             "Ollama is currently running. Stop Ollama in the SpeedIA desktop app before starting llama.cpp from the local web panel.",
+        );
+    }
+    Ok(())
+}
+
+/// Enforces Decision D40 and Invariant 26 on the server side: the local web panel controls
+/// only `llama.cpp` and refuses to stop Ollama (whether preferred or running).
+fn validate_web_panel_stop_engine(
+    engine_kind: EngineKind,
+    engine_status: &EngineStatus,
+    settings: &EngineSettings,
+) -> Result<(), &'static str> {
+    if settings.active_engine_kind == EngineKind::Ollama {
+        return Err(
+            "Ollama is currently selected, and the local web panel only controls llama.cpp. Stop Ollama in the SpeedIA desktop app.",
+        );
+    }
+    let ollama_active = engine_kind == EngineKind::Ollama
+        && matches!(
+            engine_status,
+            EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
+        );
+    if ollama_active {
+        return Err(
+            "Ollama is currently running. Stop Ollama in the SpeedIA desktop app instead of the local web panel.",
         );
     }
     Ok(())
@@ -1405,19 +1425,16 @@ async fn handle_post_engine_start(
     let shared_for_launch = Arc::clone(&shared);
     let launch_res = tokio::task::spawn_blocking(move || {
         let settings = shared_for_launch.app_state.load_settings_checked();
-        if let Err(msg) = validate_web_panel_start_engine(&shared_for_launch.app_state, &settings) {
-            return Err(WebStartError::Policy(msg));
-        }
+        shared_for_launch.refresh_redaction_roots(&settings);
         let options =
             lifecycle_options_from_settings(&settings, &shared_for_launch.app_state.system_guard);
-        launch_with_profile_for_state(
+        launch_with_profile_for_web_panel(
             &shared_for_launch.app_state,
             &real_profile_id,
             &model_path,
-            None,
             options,
+            validate_web_panel_start_engine,
         )
-        .map_err(WebStartError::Launch)
     })
     .await;
 
@@ -1426,11 +1443,11 @@ async fn handle_post_engine_start(
             let status_dto = shared.sanitize_status(&snap);
             json_ok_response(&status_dto)
         }
-        Ok(Err(WebStartError::Policy(msg))) => {
+        Ok(Err(WebPanelLaunchError::Policy(msg))) => {
             tracing::warn!("Web panel engine start rejected by engine policy: {msg}");
             json_error_response(StatusCode::CONFLICT, msg)
         }
-        Ok(Err(WebStartError::Launch(err))) => {
+        Ok(Err(WebPanelLaunchError::Launch(err))) => {
             tracing::warn!("Web panel engine start rejected/failed: {err}");
             // Never leak local file paths or tokens in HTTP error responses.
             json_error_response(
@@ -1460,11 +1477,39 @@ async fn handle_post_engine_stop(
         );
     }
 
-    let manager = Arc::clone(&shared.app_state.manager);
-    let stop_res = tokio::task::spawn_blocking(move || manager.stop()).await;
+    let shared_for_stop = Arc::clone(&shared);
+    let stop_res = tokio::task::spawn_blocking(move || {
+        let _coord = lock_unpoisoned(&shared_for_stop.app_state.engine_lifecycle_coord);
+        let settings = {
+            let _sg = lock_unpoisoned(&shared_for_stop.app_state.settings_io_lock);
+            shared_for_stop.app_state.load_settings_checked()
+        };
+        let mut policy_err: Option<&'static str> = None;
+        let res = shared_for_stop.app_state.manager.stop_if_allowed(
+            |engine_kind, engine_status| {
+                if let Err(msg) =
+                    validate_web_panel_stop_engine(engine_kind, engine_status, &settings)
+                {
+                    policy_err = Some(msg);
+                    return Err(msg.to_owned());
+                }
+                Ok(())
+            },
+        );
+        match (policy_err, res) {
+            (Some(msg), _) => Err(WebPanelLaunchError::Policy(msg)),
+            (None, Ok(snap)) => Ok(snap),
+            (None, Err(err)) => Err(WebPanelLaunchError::Launch(err.to_string())),
+        }
+    })
+    .await;
     match stop_res {
         Ok(Ok(snap)) => json_ok_response(&shared.sanitize_status(&snap)),
-        Ok(Err(err)) => {
+        Ok(Err(WebPanelLaunchError::Policy(msg))) => {
+            tracing::warn!("Web panel engine stop rejected by engine policy: {msg}");
+            json_error_response(StatusCode::CONFLICT, msg)
+        }
+        Ok(Err(WebPanelLaunchError::Launch(err))) => {
             tracing::warn!("Web panel engine stop failed: {err}");
             json_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
