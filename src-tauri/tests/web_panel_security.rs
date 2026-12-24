@@ -1679,3 +1679,103 @@ fn h4_03_post_stop_and_start_enforce_single_json_content_type_before_body() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_07_stalled_sse_client_is_evicted_when_channel_fills() {
+    let (root, state) = make_test_state("h4_07_sse_evict");
+    let cfg = WebPanelConfig {
+        write_timeout: Duration::from_millis(200),
+        ..WebPanelConfig::default()
+    };
+    let snap = state
+        .web_panel
+        .start_with_config(state.clone(), cfg)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    // Connect an SSE client and NEVER read from it while flooding events past OS TCP + mpsc buffers.
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).expect("connect stalled sse");
+    stalled
+        .write_all(
+            format!(
+                "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write sse req");
+
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.telemetry.web_client_count() < 1 && std::time::Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(state.telemetry.web_client_count(), 1);
+
+    let pad = "x".repeat(3500);
+    for seq in 0..300 {
+        state.web_panel.broadcast_log(&speedia_engine::LogEntry {
+            seq,
+            timestamp_unix_ms: 1_700_000_000_000 + seq,
+            stream: speedia_engine::LogStream::Stdout,
+            line: pad.clone(),
+        });
+        if state.telemetry.web_client_count() == 0 {
+            break;
+        }
+        if seq % 15 == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let evict_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while state.telemetry.web_client_count() > 0 && std::time::Instant::now() < evict_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        state.telemetry.web_client_count(),
+        0,
+        "stalled SSE client whose bounded channel repeatedly fills must be disconnected"
+    );
+
+    drop(stalled);
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn h4_07_concurrent_controller_lifecycle_and_broadcast_never_deadlock() {
+    let (root, state) = make_test_state("h4_07_no_deadlock");
+    let st_a = state.clone();
+    let st_b = state.clone();
+    let st_c = state.clone();
+
+    let t1 = std::thread::spawn(move || {
+        for _ in 0..5 {
+            let _ = st_a
+                .web_panel
+                .start_with_config(st_a.clone(), WebPanelConfig::default());
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        for _ in 0..5 {
+            let _ = st_b.web_panel.stop();
+        }
+    });
+    let t3 = std::thread::spawn(move || {
+        let snap = st_c.manager.snapshot();
+        for _ in 0..20 {
+            st_c.web_panel.broadcast_engine_status(&snap);
+            st_c.web_panel.broadcast_profile_changed("builtin:fast", false);
+        }
+    });
+
+    t1.join().expect("t1 finished without deadlock");
+    t2.join().expect("t2 finished without deadlock");
+    t3.join().expect("t3 finished without deadlock");
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

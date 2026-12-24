@@ -52,8 +52,11 @@ use crate::{
 };
 
 const MAX_WEB_LOG_LINES: usize = 200;
+const MAX_CONCURRENT_503_REJECTS: usize = 16;
+const MAX_SSE_CONSECUTIVE_FULL_DROPS: u8 = 3;
 const SSE_CHANNEL_CAPACITY: usize = 32;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Runtime configuration for launching [`WebPanelServer`].
 #[derive(Debug, Clone)]
@@ -258,6 +261,8 @@ pub(crate) struct SharedServerState {
     redaction_roots: Mutex<Vec<PathBuf>>,
     sessions: Mutex<SessionStore>,
     opaque_ids: Mutex<OpaqueIdRegistry>,
+    blocking_cancel: Arc<AtomicBool>,
+    model_scan_gate: Arc<Semaphore>,
     sse_clients: AtomicUsize,
     sse_tx: broadcast::Sender<SseBroadcastEvent>,
     generation_tx: watch::Sender<u64>,
@@ -729,6 +734,8 @@ impl RunningWebPanel {
                 config.session_ttl,
             )),
             opaque_ids: Mutex::new(opaque_ids),
+            blocking_cancel: Arc::new(AtomicBool::new(false)),
+            model_scan_gate: Arc::new(Semaphore::new(1)),
             sse_clients: AtomicUsize::new(0),
             sse_tx,
             generation_tx,
@@ -764,6 +771,7 @@ impl RunningWebPanel {
                         }
                     };
                     let conn_limit = Arc::new(Semaphore::new(max_conns));
+                    let reject_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_503_REJECTS));
                     let mut conn_shutdown_rx = shutdown_rx.clone();
 
                     loop {
@@ -783,16 +791,21 @@ impl RunningWebPanel {
                                     }
                                 };
                                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                                    // Connection limit reached (Decision D27): reject immediately with 503.
-                                    tokio::spawn(async move {
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_millis(250),
-                                            stream.write_all(
-                                                b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                            ),
-                                        ).await;
-                                        let _ = stream.shutdown().await;
-                                    });
+                                    // Connection limit reached (Decision D27): reject immediately with bounded concurrency.
+                                    if let Ok(reject_permit) = Arc::clone(&reject_limit).try_acquire_owned() {
+                                        tokio::spawn(async move {
+                                            let _rp = reject_permit;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                stream.write_all(
+                                                    b"HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                                ),
+                                            ).await;
+                                            let _ = stream.shutdown().await;
+                                        });
+                                    } else {
+                                        drop(stream);
+                                    }
                                     continue;
                                 };
 
@@ -835,6 +848,8 @@ impl RunningWebPanel {
                     let _ = shared_for_thread.generation_tx.send(next_gen);
                     let _ = &mut conn_shutdown_rx;
                 });
+                // Bound blocking task shutdown wait so a slow disk scan never hangs app exit (H4-07).
+                rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             })
             .map_err(|err| format!("Failed to spawn local web panel server thread: {err}"))?;
 
@@ -850,6 +865,7 @@ impl RunningWebPanel {
     }
 
     fn stop_inner(&mut self) {
+        self.shared.blocking_cancel.store(true, Ordering::SeqCst);
         let next_gen = self.shared.generation_tx.borrow().wrapping_add(1);
         let _ = self.shared.generation_tx.send(next_gen);
         let _ = self.shutdown_tx.send(true);
@@ -1160,12 +1176,26 @@ fn handle_get_session(shared: &SharedServerState, session: &WebSession) -> Respo
 }
 
 async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+    if shared.blocking_cancel.load(Ordering::SeqCst) {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Local web panel is shutting down.",
+        );
+    }
+    let Ok(_scan_permit) = Arc::clone(&shared.model_scan_gate).try_acquire_owned() else {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "A model scan is already in progress. Try again shortly.",
+        );
+    };
     let shared_for_blocking = Arc::clone(&shared);
     let scan_res = tokio::task::spawn_blocking(move || {
         let settings = shared_for_blocking.app_state.load_settings_checked();
         shared_for_blocking.refresh_redaction_roots(&settings);
-        let cancel = AtomicBool::new(false);
-        scan_models_for_state(&shared_for_blocking.app_state, &cancel)
+        scan_models_for_state(
+            &shared_for_blocking.app_state,
+            &shared_for_blocking.blocking_cancel,
+        )
     })
     .await;
 
@@ -1578,6 +1608,7 @@ fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Res
         let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await;
+        let mut consecutive_full_drops: u8 = 0;
 
         loop {
             tokio::select! {
@@ -1601,8 +1632,15 @@ fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Res
                         Ok(item) => {
                             if item.json_data.len() <= MAX_SSE_EVENT_BYTES {
                                 let frame = format!("event: {}\ndata: {}\n\n", item.event_name, item.json_data);
-                                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Bytes::from(frame)) {
-                                    break;
+                                match tx.try_send(Bytes::from(frame)) {
+                                    Ok(()) => consecutive_full_drops = 0,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        consecutive_full_drops = consecutive_full_drops.saturating_add(1);
+                                        if consecutive_full_drops >= MAX_SSE_CONSECUTIVE_FULL_DROPS {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1611,8 +1649,10 @@ fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Res
                     }
                 }
                 _ = keepalive.tick() => {
-                    if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Bytes::from_static(b": keepalive\n\n")) {
-                        break;
+                    match tx.try_send(Bytes::from_static(b": keepalive\n\n")) {
+                        Ok(()) => consecutive_full_drops = 0,
+                        Err(mpsc::error::TrySendError::Closed(_))
+                        | Err(mpsc::error::TrySendError::Full(_)) => break,
                     }
                 }
             }

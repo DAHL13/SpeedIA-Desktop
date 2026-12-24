@@ -28,6 +28,7 @@ struct ControllerInner {
 
 /// Thread-safe lifecycle controller for the optional local web panel.
 pub struct WebPanelController {
+    lifecycle_lock: Mutex<()>,
     inner: Mutex<ControllerInner>,
 }
 
@@ -41,6 +42,7 @@ impl WebPanelController {
     /// Creates a new stopped controller (disabled by default per Decision D29).
     pub fn new() -> Self {
         Self {
+            lifecycle_lock: Mutex::new(()),
             inner: Mutex::new(ControllerInner {
                 enabled: false,
                 configured_port: None,
@@ -63,12 +65,19 @@ impl WebPanelController {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn lock_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lifecycle_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Starts (or restarts) the local web panel server with the supplied configuration.
     pub fn start_with_config(
         &self,
         app_state: AppEngineState,
         config: WebPanelConfig,
     ) -> Result<WebPanelStatusSnapshot, String> {
+        let _lifecycle = self.lock_lifecycle();
         let configured_port = config.port;
         // Stop any existing server outside of creating a new one so fixed ports are freed first.
         let prev = {
@@ -81,12 +90,18 @@ impl WebPanelController {
 
         match RunningWebPanel::start(app_state, config) {
             Ok(server) => {
-                let mut guard = self.lock_inner();
-                guard.enabled = true;
-                guard.configured_port = configured_port;
-                guard.last_error = None;
-                guard.running = Some(server);
-                Ok(build_snapshot(&guard))
+                let (replaced, snapshot) = {
+                    let mut guard = self.lock_inner();
+                    guard.enabled = true;
+                    guard.configured_port = configured_port;
+                    guard.last_error = None;
+                    let replaced = guard.running.replace(server);
+                    let snap = build_snapshot(&guard);
+                    (replaced, snap)
+                };
+                // Never drop/join a RunningWebPanel while holding `self.inner` (H4-07).
+                drop(replaced);
+                Ok(snapshot)
             }
             Err(err) => {
                 let mut guard = self.lock_inner();
@@ -113,6 +128,7 @@ impl WebPanelController {
 
     /// Stops the local web panel server cleanly, closing all active sessions and SSE clients.
     pub fn stop(&self) -> WebPanelStatusSnapshot {
+        let _lifecycle = self.lock_lifecycle();
         let prev = {
             let mut guard = self.lock_inner();
             guard.enabled = false;
@@ -128,6 +144,7 @@ impl WebPanelController {
 
     /// Stops the server during application exit without clearing persisted preference flags.
     pub fn shutdown(&self) {
+        let _lifecycle = self.lock_lifecycle();
         let prev = {
             let mut guard = self.lock_inner();
             guard.running.take()

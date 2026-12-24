@@ -749,9 +749,14 @@ function App() {
   ): Promise<WebPanelStatusSnapshot | null> => {
     const desktop = desktopRef.current;
     if (!desktop) return null;
-    const snap = await desktop.configureWebPanel(enabled, port);
-    setWebPanelStatus(snap);
-    return snap;
+    try {
+      const snap = await desktop.configureWebPanel(enabled, port);
+      setWebPanelStatus(snap);
+      return snap;
+    } catch (err) {
+      await loadWebPanelStatus();
+      throw err;
+    }
   };
 
   const handleGenerateWebPanelLink = async (): Promise<
