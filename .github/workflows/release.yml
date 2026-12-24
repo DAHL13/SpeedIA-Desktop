@@ -30,9 +30,9 @@ jobs:
     permissions:
       contents: read
     outputs:
-      dry_run: ${{ steps.resolve.outputs.dry_run }}
-      tag: ${{ steps.resolve.outputs.tag }}
-      version: ${{ steps.resolve.outputs.version }}
+      dry_run: ${{ steps.final_outputs.outputs.dry_run }}
+      tag: ${{ steps.final_outputs.outputs.tag }}
+      version: ${{ steps.final_outputs.outputs.version }}
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
     steps:
       - name: Resolve release mode, ref, and validate tag

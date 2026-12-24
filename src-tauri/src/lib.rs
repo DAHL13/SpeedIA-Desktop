@@ -5209,6 +5209,11 @@ mod tests {
 
         // Checksum manifest hashes emitted as outputs and verified after download-artifact.
         assert!(
+            release_yml.contains("steps.final_outputs.outputs.version")
+                && release_yml.contains("steps.final_outputs.outputs.tag"),
+            "release.yml preflight must export tag and version from steps.final_outputs"
+        );
+        assert!(
             release_yml.contains("sha256sums_hash"),
             "release.yml must pass sha256sums_hash outputs across jobs"
         );
