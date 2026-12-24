@@ -241,11 +241,15 @@ pub fn validate_mutating_headers(
     Ok(())
 }
 
-/// Validates that `Content-Type`, when a body is present, is `application/json`.
+/// Validates that `Content-Type` is present exactly once and equals `application/json`.
 pub fn validate_json_content_type(headers: &HeaderMap) -> Result<(), &'static str> {
-    let Some(val) = headers.get(header::CONTENT_TYPE) else {
+    let mut vals = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(val) = vals.next() else {
         return Err("missing Content-Type header");
     };
+    if vals.next().is_some() {
+        return Err("duplicate Content-Type header");
+    }
     let Ok(raw) = val.to_str() else {
         return Err("invalid Content-Type header");
     };
@@ -1239,5 +1243,32 @@ mod tests {
             let actual = redact_local_paths(input, &roots);
             assert_eq!(actual, expected, "input: {input}");
         }
+    }
+
+    #[test]
+    fn h4_03_validate_json_content_type_rejects_missing_wrong_and_duplicates() {
+        let mut h = HeaderMap::new();
+        assert!(validate_json_content_type(&h).is_err());
+
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(validate_json_content_type(&h).is_err());
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        assert!(validate_json_content_type(&h).is_err());
+
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert!(validate_json_content_type(&h).is_ok());
+
+        h.append(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(
+            validate_json_content_type(&h).is_err(),
+            "duplicate Content-Type headers must be rejected"
+        );
     }
 }

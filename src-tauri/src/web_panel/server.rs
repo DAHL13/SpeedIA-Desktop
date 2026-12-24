@@ -1466,6 +1466,13 @@ async fn handle_post_engine_stop(
     req: Request<Incoming>,
     shared: Arc<SharedServerState>,
 ) -> Response<PanelBody> {
+    if validate_json_content_type(req.headers()).is_err() {
+        return json_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json.",
+        );
+    }
+
     let body_bytes = match read_bounded_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(resp) => return resp,

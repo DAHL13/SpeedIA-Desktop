@@ -1628,3 +1628,54 @@ fn h4_04_web_panel_refuses_stop_when_ollama_preferred_or_running() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_03_post_stop_and_start_enforce_single_json_content_type_before_body() {
+    let (root, state) = make_test_state("h4_03_content_type");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    let cases = [
+        ("missing Content-Type", ""),
+        ("text/plain", "Content-Type: text/plain\r\n"),
+        (
+            "duplicate Content-Type",
+            "Content-Type: application/json\r\nContent-Type: text/plain\r\n",
+        ),
+    ];
+
+    for (label, ct_hdr) in cases {
+        let stop_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /api/engine/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\n{ct_hdr}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .expect("stop ct req");
+        assert_eq!(
+            stop_resp.status, 415,
+            "POST /api/engine/stop ({label}) must return 415, got {stop_resp:?}"
+        );
+    }
+
+    let dup_start = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("dup start ct req");
+    assert_eq!(
+        dup_start.status, 415,
+        "POST /api/engine/start with duplicate Content-Type must return 415, got {dup_start:?}"
+    );
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
