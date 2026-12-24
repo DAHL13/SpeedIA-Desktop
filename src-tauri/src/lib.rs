@@ -5146,14 +5146,97 @@ mod tests {
         assert!(
             release_yml.contains("package-linux:")
                 && release_yml.contains("package-macos:")
-                && release_yml.contains("needs: [package-windows, package-linux, package-macos]")
+                && release_yml.contains("verify-dry-run:")
+                && release_yml.contains(
+                    "needs: [preflight, package-windows, package-linux, package-macos]"
+                )
+                && release_yml.contains("needs: [preflight, package-windows]")
                 && release_yml.contains("sha256sum -c SHA256SUMS.txt"),
-            "release.yml must package Windows, Linux, and macOS and verify merged SHA256SUMS.txt"
+            "release.yml must dry-run all 3 OSes, publish Windows-only, and verify SHA256SUMS.txt"
         );
         assert!(
             ci_yml.contains("cargo build --workspace")
                 && !ci_yml.contains("cargo check --workspace --all-targets"),
             "ci.yml must run full cargo build --workspace across Windows, Linux, and macOS"
+        );
+    }
+
+    #[test]
+    fn release_workflow_enforces_dry_run_preflight_windows_only_publish_and_artifact_coverage() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let release_yml = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+            .expect("read release.yml");
+
+        // D46: dry_run defaults to true on manual workflow_dispatch and skips publishing.
+        assert!(
+            release_yml.contains("dry_run:")
+                && release_yml.contains("type: boolean")
+                && release_yml.contains("default: true"),
+            "release.yml must define boolean dry_run input defaulting to true"
+        );
+        assert!(
+            release_yml.contains("if: ${{ needs.preflight.outputs.dry_run == 'true' }}")
+                && release_yml.contains("if: ${{ needs.preflight.outputs.dry_run == 'false' }}"),
+            "release.yml must gate dry-run jobs and publish-release on preflight dry_run output"
+        );
+
+        // Preflight security & lint gates must run before packaging/publishing.
+        for gate in [
+            "preflight:",
+            "npm audit --audit-level=moderate",
+            "cargo fmt --all -- --check",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used",
+            "cargo audit",
+            "cargo deny check",
+            "gh release view",
+        ] {
+            assert!(
+                release_yml.contains(gate),
+                "release.yml preflight must include '{gate}'"
+            );
+        }
+
+        // Mutable build caches must not contaminate release binaries.
+        assert!(
+            !release_yml.contains("Swatinem/rust-cache"),
+            "release.yml must not use mutable Swatinem/rust-cache"
+        );
+        assert!(
+            !release_yml.contains("cache: npm"),
+            "release.yml must not use mutable npm cache"
+        );
+
+        // Checksum manifest hashes emitted as outputs and verified after download-artifact.
+        assert!(
+            release_yml.contains("sha256sums_hash"),
+            "release.yml must pass sha256sums_hash outputs across jobs"
+        );
+        assert!(
+            release_yml.contains("Duplicate artifact:"),
+            "release.yml must fail on duplicate artifact filenames when merging"
+        );
+        assert!(
+            release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64.msi")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64.AppImage")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64.deb")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64-portable.tar.gz")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64.dmg")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64-app.tar.gz"),
+            "release.yml must enforce exact expected artifact coverage"
+        );
+        // D45: publish-release must only download/publish Windows artifacts.
+        let publish_section = release_yml
+            .split("\n  publish-release:")
+            .nth(1)
+            .expect("publish-release section");
+        assert!(
+            publish_section.contains("windows-release-artifacts")
+                && !publish_section.contains("linux-release-artifacts")
+                && !publish_section.contains("macos-release-artifacts"),
+            "publish-release must publish Windows artifacts only (D45)"
         );
     }
 

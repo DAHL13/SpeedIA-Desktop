@@ -149,3 +149,9 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.
 - `H3-12` (Fase 3 — resuelto en `e738fd4`): sustituido `Instant::now() + remaining_budget` por `compute_bench_deadline` con tope `MAX_TIME_BUDGET_SECS` y `checked_add`.
 - Nota histórica de Fase 2 (cerrada en Fase 3 `H3-15` `3088add` y `H2-09` `bfd3ac5`): los detalles de cadenas en inglés mostradas en modo español se normalizaron y localizaron en `H3-15`, y los aspectos de CI/empaquetado de `H2-09` quedaron cubiertos en `bfd3ac5`.
+
+## Fase 11 (release, accesibilidad, textos y documentación)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `H6-01` | Media | D45, D46 | Corregido | (pendiente) | Añadido `dry_run` (default `true` en `workflow_dispatch`), job `preflight` (fmt, clippy `-D clippy::unwrap_used`, `npm audit`, `cargo audit`, `cargo deny check`, `gh release view`), eliminación de `Swatinem/rust-cache`/`cache: npm`, hash de `SHA256SUMS*.txt` en outputs, chequeo de colisiones/cobertura 1:1, `verify-dry-run` (3 SOs) y `publish-release` solo Windows (D45). |

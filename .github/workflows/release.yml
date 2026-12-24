@@ -7,84 +7,215 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and publish (e.g. v0.2.0)"
-        required: true
+        description: "Existing release tag (required when dry_run is false; optional when dry_run is true)"
+        required: false
         type: string
+        default: ""
+      dry_run:
+        description: "Build and verify Windows, Linux, and macOS packages without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && (inputs.dry_run && format('dry-run-{0}', github.ref_name) || inputs.tag) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  package-windows:
-    name: Build & Package Windows Release
-    runs-on: windows-latest
+  preflight:
+    name: Preflight & Security Audit
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
-      tag: ${{ steps.resolve_tag.outputs.tag }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
     steps:
-      - name: Resolve and validate release tag
-        id: resolve_tag
-        shell: pwsh
+      - name: Resolve release mode, ref, and validate tag
+        id: resolve
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $rawTag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
-          $tagName = if ($null -ne $rawTag) { $rawTag.Trim() } else { "" }
-          if ($tagName -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag format: '$tagName'. Expected semantic version tag like v0.2.0."
-          }
-          $ver = $tagName.Substring(1)
-          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$INPUT_DRY_RUN" == "false" ]]; then
+              DRY_RUN="false"
+            else
+              DRY_RUN="true"
+            fi
+            RAW_TAG="$INPUT_TAG"
+          else
+            DRY_RUN="false"
+            RAW_TAG="$REF_NAME"
+          fi
+
+          # Reject leading/trailing whitespace so concurrency.group cannot be bypassed.
+          if [[ -n "$RAW_TAG" && "$RAW_TAG" != "$(printf '%s' "$RAW_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" ]]; then
+            echo "Release tag must not contain leading or trailing whitespace." >&2
+            exit 1
+          fi
+
+          if [[ "$DRY_RUN" == "false" ]]; then
+            if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid release tag format: '$RAW_TAG'. Expected semantic version tag like v0.2.0." >&2
+              exit 1
+            fi
+            if gh release view "$RAW_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+              echo "Release $RAW_TAG already exists; refusing to overwrite existing release assets." >&2
+              exit 1
+            fi
+            TAG_NAME="$RAW_TAG"
+            VERSION="${TAG_NAME#v}"
+            CHECKOUT_REF="refs/tags/${TAG_NAME}"
+          else
+            if [[ -n "$RAW_TAG" ]]; then
+              if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "Invalid optional tag format for dry-run: '$RAW_TAG'." >&2
+                exit 1
+              fi
+              TAG_NAME="$RAW_TAG"
+              VERSION="${TAG_NAME#v}"
+              CHECKOUT_REF="refs/tags/${TAG_NAME}"
+            else
+              TAG_NAME=""
+              VERSION=""
+              CHECKOUT_REF="$GITHUB_SHA_VAL"
+            fi
+          fi
+
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
           persist-credentials: false
-
-      - name: Verify tag version matches repository metadata
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tauriConf = Get-Content -Raw -Encoding UTF8 "src-tauri/tauri.conf.json" | ConvertFrom-Json
-          if ([string]$tauriConf.version -ne $env:RELEASE_VERSION) {
-            throw "Tag version '$($env:RELEASE_VERSION)' does not match src-tauri/tauri.conf.json version '$($tauriConf.version)'."
-          }
-
-          $cargoToml = Get-Content -Raw -Encoding UTF8 "Cargo.toml"
-          $workspacePkgMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\][^\r\n]*\r?\n(.*?)(?=^\[|\z)')
-          if (-not $workspacePkgMatch.Success) {
-            throw "Could not find [workspace.package] section in Cargo.toml."
-          }
-          $cargoVerMatch = [regex]::Match($workspacePkgMatch.Groups[1].Value, '(?m)^\s*version\s*=\s*"([^"]+)"')
-          if (-not $cargoVerMatch.Success) {
-            throw "Could not find version in [workspace.package] in Cargo.toml."
-          }
-          $cargoVersion = $cargoVerMatch.Groups[1].Value
-          if ($cargoVersion -ne $env:RELEASE_VERSION) {
-            throw "Tag version '$($env:RELEASE_VERSION)' does not match Cargo.toml [workspace.package] version '$cargoVersion'."
-          }
-
-          $uiPkg = Get-Content -Raw -Encoding UTF8 "ui/package.json" | ConvertFrom-Json
-          if ([string]$uiPkg.version -ne $env:RELEASE_VERSION) {
-            throw "Tag version '$($env:RELEASE_VERSION)' does not match ui/package.json version '$($uiPkg.version)'."
-          }
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
+
+      - name: Verify repository metadata versions match release version
+        id: meta_version
+        shell: bash
+        env:
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+          RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          UI_VER="$(node -p "require('./ui/package.json').version")"
+          CARGO_VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('Cargo.toml','utf8').match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*\"([^\"]+)\"/m);if(!m)process.exit(1);console.log(m[1]);")"
+
+          if [[ "$DRY_RUN" == "true" && -z "$RESOLVED_VERSION" ]]; then
+            EXPECTED="$TAURI_VER"
+          else
+            EXPECTED="$RESOLVED_VERSION"
+          fi
+
+          if [[ ! "$EXPECTED" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid repository version: '$EXPECTED'." >&2
+            exit 1
+          fi
+          if [[ "$TAURI_VER" != "$EXPECTED" || "$UI_VER" != "$EXPECTED" || "$CARGO_VER" != "$EXPECTED" ]]; then
+            echo "Version mismatch: expected=$EXPECTED tauri=$TAURI_VER ui=$UI_VER cargo=$CARGO_VER" >&2
+            exit 1
+          fi
+
+          echo "version=$EXPECTED" >> "$GITHUB_OUTPUT"
+          echo "tag=v$EXPECTED" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Install UI dependencies, audit, typecheck, test, and build
+        working-directory: ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm audit --audit-level=moderate
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Check formatting, lints, advisories, and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
+          cargo audit
+          cargo deny check
+
+      - name: Export resolved version for downstream jobs
+        id: final_outputs
+        shell: bash
+        env:
+          DRY_RUN: ${{ steps.resolve.outputs.dry_run }}
+          TAG_OUT: ${{ steps.resolve.outputs.tag }}
+          META_TAG: ${{ steps.meta_version.outputs.tag }}
+          META_VERSION: ${{ steps.meta_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          if [[ -n "$TAG_OUT" ]]; then
+            echo "tag=$TAG_OUT" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$META_TAG" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$META_VERSION" >> "$GITHUB_OUTPUT"
+
+  package-windows:
+    name: Build & Package Windows Release
+    needs: [preflight]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      sha256sums_hash: ${{ steps.sums_hash.outputs.hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
 
       - name: Install UI dependencies, typecheck, test, and build
         working-directory: ui
@@ -98,10 +229,6 @@ jobs:
           npm run build
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests
         shell: pwsh
@@ -113,17 +240,25 @@ jobs:
       - name: Build Windows installer, portable archive, and SHA256SUMS
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           & .\scripts\package-windows.ps1 -Version $env:RELEASE_VERSION -SkipUiBuild
 
+      - name: Record SHA256SUMS digest
+        id: sums_hash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hash = (Get-FileHash -Path "dist\release\SHA256SUMS.txt" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Extract release notes
         shell: pwsh
         env:
-          TAG_NAME: ${{ steps.resolve_tag.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          TAG_NAME: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $notesDir = "dist\release-notes"
@@ -142,8 +277,8 @@ jobs:
 
           $unsignedLines = @(
             '',
-            '## Unsigned Release Notice (Windows SmartScreen & macOS Gatekeeper)',
-            'Initial releases are not code-signed or notarized with commercial certificates. Windows Defender SmartScreen ("Unknown publisher") and macOS Gatekeeper may prompt on first run. Always verify downloaded files against `SHA256SUMS.txt` before executing.'
+            '## Unsigned Release Notice (Windows SmartScreen)',
+            'Community releases are not code-signed with commercial certificates. Windows Defender SmartScreen ("Unknown publisher") may prompt on first run. Always verify downloaded files against `SHA256SUMS.txt` before executing.'
           )
           $unsignedNote = $unsignedLines -join "`n"
           [System.IO.File]::WriteAllText(
@@ -169,37 +304,18 @@ jobs:
           retention-days: 5
 
   package-linux:
-    name: Build & Package Linux Release
+    name: Build & Package Linux (dry-run only)
+    needs: [preflight]
+    if: ${{ needs.preflight.outputs.dry_run == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      sha256sums_hash: ${{ steps.sums_hash.outputs.hash }}
     steps:
-      - name: Resolve and validate release tag
-        id: resolve_tag
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RAW_TAG="$INPUT_TAG"
-          else
-            RAW_TAG="$REF_NAME"
-          fi
-          TAG_NAME="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag format: '$TAG_NAME'. Expected semantic version tag like v0.2.0." >&2
-            exit 1
-          fi
-          VERSION="${TAG_NAME#v}"
-          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
           persist-credentials: false
 
       - name: Install Linux Tauri system dependencies
@@ -219,22 +335,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Verify tag version matches repository metadata
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
-        run: |
-          set -euo pipefail
-          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          UI_VER="$(node -p "require('./ui/package.json').version")"
-          CARGO_VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('Cargo.toml','utf8').match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*\"([^\"]+)\"/m);if(!m)process.exit(1);console.log(m[1]);")"
-          if [[ "$TAURI_VER" != "$RELEASE_VERSION" || "$UI_VER" != "$RELEASE_VERSION" || "$CARGO_VER" != "$RELEASE_VERSION" ]]; then
-            echo "Tag version '$RELEASE_VERSION' mismatch: tauri=$TAURI_VER ui=$UI_VER cargo=$CARGO_VER" >&2
-            exit 1
-          fi
 
       - name: Install UI dependencies, typecheck, test, and build
         working-directory: ui
@@ -247,10 +347,6 @@ jobs:
           npm run build
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests
         shell: bash
@@ -261,11 +357,20 @@ jobs:
       - name: Build Linux AppImage, DEB, portable tarball, and checksums
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           set -euo pipefail
           bash ./scripts/package-linux.sh --version "$RELEASE_VERSION" --skip-ui-build
+          dpkg-deb -I "dist/release/SpeedIA-${RELEASE_VERSION}-linux-x64.deb"
+
+      - name: Record SHA256SUMS-linux digest
+        id: sums_hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(sha256sum dist/release/SHA256SUMS-linux.txt | awk '{print $1}')"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -276,58 +381,23 @@ jobs:
           retention-days: 5
 
   package-macos:
-    name: Build & Package macOS Release
+    name: Build & Package macOS (dry-run only)
+    needs: [preflight]
+    if: ${{ needs.preflight.outputs.dry_run == 'true' }}
     runs-on: macos-latest
     permissions:
       contents: read
+    outputs:
+      sha256sums_hash: ${{ steps.sums_hash.outputs.hash }}
     steps:
-      - name: Resolve and validate release tag
-        id: resolve_tag
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RAW_TAG="$INPUT_TAG"
-          else
-            RAW_TAG="$REF_NAME"
-          fi
-          TAG_NAME="$(printf '%s' "$RAW_TAG" | tr -d '[:space:]')"
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag format: '$TAG_NAME'. Expected semantic version tag like v0.2.0." >&2
-            exit 1
-          fi
-          VERSION="${TAG_NAME#v}"
-          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: refs/tags/${{ steps.resolve_tag.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.checkout_ref }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Verify tag version matches repository metadata
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
-        run: |
-          set -euo pipefail
-          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          UI_VER="$(node -p "require('./ui/package.json').version")"
-          CARGO_VER="$(node -e "const fs=require('fs');const m=fs.readFileSync('Cargo.toml','utf8').match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*\"([^\"]+)\"/m);if(!m)process.exit(1);console.log(m[1]);")"
-          if [[ "$TAURI_VER" != "$RELEASE_VERSION" || "$UI_VER" != "$RELEASE_VERSION" || "$CARGO_VER" != "$RELEASE_VERSION" ]]; then
-            echo "Tag version '$RELEASE_VERSION' mismatch: tauri=$TAURI_VER ui=$UI_VER cargo=$CARGO_VER" >&2
-            exit 1
-          fi
 
       - name: Install UI dependencies, typecheck, test, and build
         working-directory: ui
@@ -340,10 +410,6 @@ jobs:
           npm run build
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace tests
         shell: bash
@@ -354,10 +420,18 @@ jobs:
       - name: Build macOS DMG, .app archive, and checksums
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.resolve_tag.outputs.version }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           bash ./scripts/package-macos.sh --version "$RELEASE_VERSION" --skip-ui-build
+
+      - name: Record SHA256SUMS-macos digest
+        id: sums_hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(shasum -a 256 dist/release/SHA256SUMS-macos.txt | awk '{print $1}')"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -367,12 +441,12 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [package-windows, package-linux, package-macos]
+  verify-dry-run:
+    name: Verify Dry-Run Artifacts (No Publish)
+    needs: [preflight, package-windows, package-linux, package-macos]
+    if: ${{ needs.preflight.outputs.dry_run == 'true' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    permissions: {}
     steps:
       - name: Download Windows release artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -398,20 +472,20 @@ jobs:
           name: windows-release-notes
           path: release-staging/notes
 
-      - name: Merge artifacts, verify SHA256SUMS, and publish immutable GitHub Release
+      - name: Merge artifacts and verify manifest digests & 1:1 coverage
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ needs.package-windows.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          WIN_SUMS_HASH: ${{ needs.package-windows.outputs.sha256sums_hash }}
+          LINUX_SUMS_HASH: ${{ needs.package-linux.outputs.sha256sums_hash }}
+          MACOS_SUMS_HASH: ${{ needs.package-macos.outputs.sha256sums_hash }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag format: $TAG_NAME" >&2
-            exit 1
-          fi
-          if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "Release $TAG_NAME already exists; refusing to overwrite existing release assets." >&2
+          actual_win="$(sha256sum release-staging/windows/SHA256SUMS.txt | awk '{print $1}')"
+          actual_linux="$(sha256sum release-staging/linux/SHA256SUMS-linux.txt | awk '{print $1}')"
+          actual_macos="$(sha256sum release-staging/macos/SHA256SUMS-macos.txt | awk '{print $1}')"
+          if [[ "$actual_win" != "$WIN_SUMS_HASH" || "$actual_linux" != "$LINUX_SUMS_HASH" || "$actual_macos" != "$MACOS_SUMS_HASH" ]]; then
+            echo "SHA256SUMS manifest digest mismatch against job outputs." >&2
             exit 1
           fi
 
@@ -423,16 +497,135 @@ jobs:
               if [[ "$base" == SHA256SUMS*.txt ]]; then
                 continue
               fi
+              if [[ -e "release-staging/artifacts/$base" ]]; then
+                echo "Duplicate artifact: $base" >&2
+                exit 1
+              fi
               mv "$f" "release-staging/artifacts/$base"
             done
           done
 
-          cat release-staging/windows/SHA256SUMS*.txt \
-              release-staging/linux/SHA256SUMS*.txt \
-              release-staging/macos/SHA256SUMS*.txt \
+          cat release-staging/windows/SHA256SUMS.txt \
+              release-staging/linux/SHA256SUMS-linux.txt \
+              release-staging/macos/SHA256SUMS-macos.txt \
             | LC_ALL=C sort -k2 > release-staging/artifacts/SHA256SUMS.txt
 
           (cd release-staging/artifacts && sha256sum -c SHA256SUMS.txt)
+
+          expected="$(printf '%s\n' \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64.msi" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip" \
+            "SpeedIA-${RELEASE_VERSION}-linux-x64.AppImage" \
+            "SpeedIA-${RELEASE_VERSION}-linux-x64.deb" \
+            "SpeedIA-${RELEASE_VERSION}-linux-x64-portable.tar.gz" \
+            "SpeedIA-${RELEASE_VERSION}-macos-arm64.dmg" \
+            "SpeedIA-${RELEASE_VERSION}-macos-arm64-app.tar.gz" \
+            | LC_ALL=C sort)"
+
+          actual_files="$(find release-staging/artifacts -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)"
+          listed_files="$(awk '{print $2}' release-staging/artifacts/SHA256SUMS.txt | LC_ALL=C sort)"
+
+          if [[ "$actual_files" != "$expected" ]]; then
+            echo "Artifact set mismatch against expected dry-run files." >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual_files") || true
+            exit 1
+          fi
+          if [[ "$listed_files" != "$expected" ]]; then
+            echo "SHA256SUMS.txt coverage mismatch against expected dry-run files." >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$listed_files") || true
+            exit 1
+          fi
+
+      - name: Upload verified dry-run staging bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dry-run-release-staging
+          path: release-staging/artifacts/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish-release:
+    name: Publish GitHub Release (Windows only — D45)
+    needs: [preflight, package-windows]
+    if: ${{ needs.preflight.outputs.dry_run == 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-release-artifacts
+          path: release-staging/windows
+
+      - name: Download release notes
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-release-notes
+          path: release-staging/notes
+
+      - name: Verify Windows artifacts, SHA256SUMS coverage, and publish immutable GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          WIN_SUMS_HASH: ${{ needs.package-windows.outputs.sha256sums_hash }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG_NAME" >&2
+            exit 1
+          fi
+          if gh release view "$TAG_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists; refusing to overwrite existing release assets." >&2
+            exit 1
+          fi
+
+          actual_win="$(sha256sum release-staging/windows/SHA256SUMS.txt | awk '{print $1}')"
+          if [[ "$actual_win" != "$WIN_SUMS_HASH" ]]; then
+            echo "Windows SHA256SUMS.txt digest mismatch against package-windows output." >&2
+            exit 1
+          fi
+
+          mkdir -p release-staging/artifacts
+          shopt -s nullglob
+          for f in release-staging/windows/*; do
+            base="$(basename "$f")"
+            if [[ "$base" == SHA256SUMS*.txt ]]; then
+              continue
+            fi
+            if [[ -e "release-staging/artifacts/$base" ]]; then
+              echo "Duplicate artifact: $base" >&2
+              exit 1
+            fi
+            mv "$f" "release-staging/artifacts/$base"
+          done
+
+          cp release-staging/windows/SHA256SUMS.txt release-staging/artifacts/SHA256SUMS.txt
+          (cd release-staging/artifacts && sha256sum -c SHA256SUMS.txt)
+
+          expected="$(printf '%s\n' \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64.msi" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip" \
+            | LC_ALL=C sort)"
+
+          actual_files="$(find release-staging/artifacts -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)"
+          listed_files="$(awk '{print $2}' release-staging/artifacts/SHA256SUMS.txt | LC_ALL=C sort)"
+
+          if [[ "$actual_files" != "$expected" ]]; then
+            echo "Artifact set mismatch against expected Windows release files." >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual_files") || true
+            exit 1
+          fi
+          if [[ "$listed_files" != "$expected" ]]; then
+            echo "SHA256SUMS.txt coverage mismatch against expected Windows release files." >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$listed_files") || true
+            exit 1
+          fi
 
           files=(release-staging/artifacts/*)
           if (( ${#files[@]} == 0 )); then
