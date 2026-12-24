@@ -180,6 +180,45 @@ export function isParamSupported(
   return false;
 }
 
+/** Parameters consumed by Ollama (`OLLAMA_*` env vars or `/api/generate` request options). */
+export const OLLAMA_SUPPORTED_PARAM_IDS: ReadonlySet<string> = new Set([
+  "host",
+  "port",
+  "ctx_size",
+  "flash_attn",
+  "cache_type_k",
+  "cache_type_v",
+  "threads",
+  "gpu_layers",
+  "batch_size",
+]);
+
+/** Returns `true` when `paramId` is supported by Ollama (H5-12). */
+export function isParamSupportedByOllama(paramId: string): boolean {
+  return OLLAMA_SUPPORTED_PARAM_IDS.has(paramId);
+}
+
+/** Strips GGUF/`llama.cpp`-only fields so Ollama launches never inherit stale GGUF tuning (H5-12). */
+export function sanitizeConfigForOllamaLaunch(
+  baseCfg: EngineConfig,
+  modelName: string,
+  port: number,
+): EngineConfig {
+  return {
+    ...baseCfg,
+    model_path: modelName.trim(),
+    host: "127.0.0.1",
+    port,
+    ubatch_size: null,
+    no_mmap: false,
+    mlock: false,
+    no_op_offload: false,
+    cpu_moe: false,
+    n_cpu_moe: null,
+    override_tensors: [],
+  };
+}
+
 /** Formats a parameter value for display in the comparison table. */
 export function formatParamValue(
   value: unknown,

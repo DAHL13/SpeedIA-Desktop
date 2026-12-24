@@ -26,6 +26,7 @@ pub const TELEMETRY_HISTORY_CAPACITY: usize = 300;
 pub enum TelemetryUnavailableCode {
     EngineNotRunning,
     MetricsUnsupportedByBuild,
+    MetricsNotExposedByOllama,
     MetricsEndpointError,
     GpuTelemetryUnavailable,
     GpuTemperatureUnavailable,

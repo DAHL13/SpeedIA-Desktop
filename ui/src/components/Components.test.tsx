@@ -2466,4 +2466,135 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     ).toBeInTheDocument();
     view.unmount();
   });
+
+  it("H5-12: TelemetryPanel and AdvancedParamsPanel do not blame llama.cpp in Ollama mode", async () => {
+    await i18n.changeLanguage("es");
+    const ollamaSample: TelemetrySample = {
+      timestamp_unix_ms: 1700000000000,
+      engine_status: { state: "running", pid: 42, endpoint: "http://127.0.0.1:11434" },
+      engine_pid: 42,
+      system_cpu_percent: { status: "known", value: 12 },
+      system_ram_used_bytes: { status: "known", value: 4_000_000_000 },
+      system_ram_total_bytes: { status: "known", value: 16_000_000_000 },
+      engine_cpu_percent: 4,
+      engine_ram_bytes: 2_000_000_000,
+      tokens_per_sec: {
+        status: "unknown",
+        reason: "Ollama does not expose a live tokens/s /metrics endpoint.",
+      },
+      prompt_tokens_per_sec: {
+        status: "unknown",
+        reason: "Ollama does not expose a live tokens/s /metrics endpoint.",
+      },
+      tokens_unavailable_code: "metrics_not_exposed_by_ollama",
+      requests_processing: null,
+      hardware: {
+        gpu_name: null,
+        gpu_utilization_percent: { status: "unknown", reason: "n/a" },
+        gpu_vram_used_bytes: { status: "unknown", reason: "n/a" },
+        gpu_vram_total_bytes: { status: "unknown", reason: "n/a" },
+        gpu_temperature_celsius: { status: "unknown", reason: "n/a" },
+        system_temperature_celsius: { status: "unknown", reason: "n/a" },
+        gpu_source: null,
+        temperature_source: null,
+      },
+    };
+    const telView = render(
+      <I18nextProvider i18n={i18n}>
+        <TelemetryPanel
+          visible
+          engineActive
+          samples={[ollamaSample]}
+          snapshot={{
+            sampling_active: true,
+            panel_visible: true,
+            engine_active: true,
+            sample_count: 1,
+            history: [ollamaSample],
+            latest: ollamaSample,
+          }}
+          onToggleVisible={vi.fn()}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/Ollama no expone un endpoint \/metrics/i),
+    ).toBeInTheDocument();
+    expect(telView.container.textContent?.toLowerCase()).not.toContain("llama.cpp");
+    telView.unmount();
+
+    const advView = render(
+      <I18nextProvider i18n={i18n}>
+        <AdvancedParamsPanel
+          lang="es"
+          catalog={{
+            schema: "speedia.param_catalog.v1",
+            parameters: [
+              {
+                id: "mlock",
+                flag: "--mlock",
+                aliases: ["--mlock"],
+                param_type: "boolean",
+                nullable: false,
+                range: null,
+                options: [],
+                default: false,
+                risk: "advanced",
+                category: "memory",
+                benchmarked: true,
+                visible_in_advanced: true,
+                label: { en: "Lock memory", es: "Bloquear memoria" },
+                description: { en: "Locks weights", es: "Bloquea pesos" },
+              },
+            ],
+          }}
+          profilesResponse={null}
+          activeProfileId="builtin:fast"
+          draftConfig={{
+            schema: "speedia.engine_config.v1",
+            model_path: "qwen2.5:3b",
+            host: "127.0.0.1",
+            port: 11434,
+            threads: 4,
+            gpu_layers: null,
+            ctx_size: 4096,
+            batch_size: null,
+            ubatch_size: null,
+            flash_attn: "auto",
+            cache_type_k: null,
+            cache_type_v: null,
+            no_mmap: false,
+            mlock: false,
+            cpu_moe: false,
+            n_cpu_moe: null,
+            override_tensors: [],
+          }}
+          supportedFlags={{ flags: ["--host", "--port"], flash_attn_style: "value_flag" }}
+          preview={null}
+          snapshot={null}
+          busyAction={false}
+          hasAcceptedEngine
+          modelPath="qwen2.5:3b"
+          engineKind="ollama"
+          onDraftChange={vi.fn()}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          onResetToProfile={vi.fn()}
+          onSaveCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onDeleteCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onExportProfile={vi.fn().mockResolvedValue(undefined)}
+          onImportProfile={vi.fn().mockResolvedValue(undefined)}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/Ollama no expone este parámetro directamente/i),
+    ).toBeInTheDocument();
+    expect(advView.container.textContent?.toLowerCase()).not.toContain(
+      "la compilación actual de llama.cpp",
+    );
+    advView.unmount();
+  });
 });

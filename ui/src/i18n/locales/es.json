@@ -467,6 +467,7 @@
     "tooltipIcon": "?",
     "overrideTensorsPlaceholder": ".ffn_.*_exps.=CPU",
     "unsupportedFlagNote": "La compilación actual de llama.cpp no anuncia este flag (se omitirá {{flag}}).",
+    "unsupportedByOllamaNote": "Ollama no expone este parámetro directamente (se omite al lanzar Ollama).",
     "risk": {
       "safe": "Seguro",
       "advanced": "Avanzado",
@@ -715,6 +716,7 @@
     "unavailableReasons": {
       "engine_not_running": "Inicia el motor para medir tokens/s en vivo.",
       "metrics_unsupported_by_build": "La compilación instalada de llama.cpp no soporta --metrics.",
+      "metrics_not_exposed_by_ollama": "Ollama no expone un endpoint /metrics de tokens/s en vivo.",
       "metrics_endpoint_error": "No se pudo leer /metrics desde el servidor local (127.0.0.1).",
       "gpu_telemetry_unavailable": "Este adaptador no expone contadores de uso de GPU sin telemetría del controlador.",
       "gpu_temperature_unavailable": "La temperatura de GPU requiere NVIDIA NVML o acceso elevado del fabricante.",

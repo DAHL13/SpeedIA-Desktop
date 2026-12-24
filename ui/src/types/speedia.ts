@@ -1010,6 +1010,7 @@ export interface ModelScanResult {
 export type TelemetryUnavailableCode =
   | "engine_not_running"
   | "metrics_unsupported_by_build"
+  | "metrics_not_exposed_by_ollama"
   | "metrics_endpoint_error"
   | "gpu_telemetry_unavailable"
   | "gpu_temperature_unavailable"

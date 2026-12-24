@@ -6,6 +6,8 @@ import {
   formatParamValue,
   getConfigParamValue,
   isParamSupported,
+  isParamSupportedByOllama,
+  sanitizeConfigForOllamaLaunch,
   setConfigParamValue,
 } from "./profiles";
 
@@ -98,5 +100,40 @@ describe("profile utilities", () => {
     expect(formatParamValue(true, "Auto", "Yes", "No")).toBe("Yes");
     expect(formatParamValue(false, "Auto", "Yes", "No")).toBe("No");
     expect(formatParamValue(["a=CPU"], "Auto", "Yes", "No")).toBe("a=CPU");
+  });
+
+  it("H5-12: sanitizes GGUF-only fields for Ollama launch and checks Ollama parameter support", () => {
+    const cleaned = sanitizeConfigForOllamaLaunch(
+      {
+        ...BASE_CONFIG,
+        mlock: true,
+        no_mmap: true,
+        no_op_offload: true,
+        cpu_moe: true,
+        n_cpu_moe: 4,
+        ubatch_size: 512,
+        override_tensors: [".ffn_.*_exps.=CPU"],
+        host: "0.0.0.0",
+        port: 8080,
+      },
+      " qwen2.5:3b ",
+      11434,
+    );
+    expect(cleaned.host).toBe("127.0.0.1");
+    expect(cleaned.port).toBe(11434);
+    expect(cleaned.model_path).toBe("qwen2.5:3b");
+    expect(cleaned.mlock).toBe(false);
+    expect(cleaned.no_mmap).toBe(false);
+    expect(cleaned.no_op_offload).toBe(false);
+    expect(cleaned.cpu_moe).toBe(false);
+    expect(cleaned.n_cpu_moe).toBeNull();
+    expect(cleaned.ubatch_size).toBeNull();
+    expect(cleaned.override_tensors).toEqual([]);
+    expect(cleaned.ctx_size).toBe(8192);
+
+    expect(isParamSupportedByOllama("ctx_size")).toBe(true);
+    expect(isParamSupportedByOllama("flash_attn")).toBe(true);
+    expect(isParamSupportedByOllama("mlock")).toBe(false);
+    expect(isParamSupportedByOllama("cpu_moe")).toBe(false);
   });
 });

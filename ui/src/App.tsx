@@ -65,6 +65,7 @@ import {
   formatSafetyWarning,
   formatUserError,
 } from "./utils/localize";
+import { sanitizeConfigForOllamaLaunch } from "./utils/profiles";
 import { getActiveModifiedPowerPlan } from "./utils/safety";
 import { appendTelemetrySample } from "./utils/telemetry";
 
@@ -1151,12 +1152,11 @@ function App() {
         const baseCfg = useDraftOverride
           ? draftConfig
           : (baseProfile ?? draftConfig);
-        const ollamaConfig: EngineConfig = {
-          ...baseCfg,
-          model_path: ollamaModel.trim(),
-          host: "127.0.0.1",
-          port: effectivePort,
-        };
+        const ollamaConfig = sanitizeConfigForOllamaLaunch(
+          baseCfg,
+          ollamaModel,
+          effectivePort,
+        );
         const snap = await desktop.startOllamaEngine(
           ollamaConfig,
           ollamaModel.trim() || null,

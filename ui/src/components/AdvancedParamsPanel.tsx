@@ -22,6 +22,7 @@ import {
   formatParamValue,
   getConfigParamValue,
   isParamSupported,
+  isParamSupportedByOllama,
   setConfigParamValue,
 } from "../utils/profiles";
 
@@ -421,7 +422,10 @@ export function AdvancedParamsPanel({
           <div className="catalog-param-grid">
             {group.params.map((param) => {
               const value = getConfigParamValue(draftConfig, param.id);
-              const supported = isParamSupported(param, supportedFlags);
+              const isOllamaMode = engineKind === "ollama";
+              const supported = isOllamaMode
+                ? isParamSupportedByOllama(param.id)
+                : isParamSupported(param, supportedFlags);
               const inputId = `catalog-param-${param.id}`;
               const nameId = `${inputId}-name`;
               const enabledId = `${inputId}-enabled`;
@@ -585,7 +589,9 @@ export function AdvancedParamsPanel({
 
                   {!supported && (
                     <p id={unsupportedId} className="param-unsupported-note">
-                      {t("catalog.unsupportedFlagNote", { flag: param.flag })}
+                      {isOllamaMode
+                        ? t("catalog.unsupportedByOllamaNote")
+                        : t("catalog.unsupportedFlagNote", { flag: param.flag })}
                     </p>
                   )}
                 </div>

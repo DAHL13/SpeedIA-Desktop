@@ -558,18 +558,20 @@ fn poll_server_metrics(
 
     if !snap.metrics_enabled {
         *prev_metrics = None;
-        let reason = match snap.engine_kind {
-            crate::traits::EngineKind::Ollama => {
-                "Ollama does not expose a llama.cpp Prometheus /metrics endpoint.".to_owned()
-            }
-            crate::traits::EngineKind::LlamaCpp => {
-                "Installed llama.cpp build does not support --metrics.".to_owned()
-            }
+        let (reason, code) = match snap.engine_kind {
+            crate::traits::EngineKind::Ollama => (
+                "Ollama does not expose a live tokens/s /metrics endpoint.".to_owned(),
+                TelemetryUnavailableCode::MetricsNotExposedByOllama,
+            ),
+            crate::traits::EngineKind::LlamaCpp => (
+                "Installed llama.cpp build does not support --metrics.".to_owned(),
+                TelemetryUnavailableCode::MetricsUnsupportedByBuild,
+            ),
         };
         return (
             Detected::unknown(reason.clone()),
             Detected::unknown(reason),
-            Some(TelemetryUnavailableCode::MetricsUnsupportedByBuild),
+            Some(code),
             None,
         );
     }
@@ -831,5 +833,41 @@ mod tests {
 
         sampler.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ollama_metrics_reports_dedicated_unavailable_code_without_blaming_llama_cpp() {
+        let snap = EngineRuntimeSnapshot {
+            engine_kind: crate::traits::EngineKind::Ollama,
+            status: EngineStatus::Running {
+                pid: Some(42),
+                endpoint: "http://127.0.0.1:11434".to_owned(),
+            },
+            binary_path: None,
+            active_model: None,
+            endpoint: Some("http://127.0.0.1:11434".to_owned()),
+            pid: Some(42),
+            command_args: Vec::new(),
+            env_vars: Vec::new(),
+            command_line: None,
+            omitted_flags: Vec::new(),
+            restart_attempts: 0,
+            max_restart_attempts: 0,
+            auto_restart_enabled: false,
+            idle_timeout_secs: None,
+            idle_remaining_secs: None,
+            last_note: None,
+            last_note_code: None,
+            log_file_path: std::path::PathBuf::new(),
+            safety_warnings: Vec::new(),
+            metrics_enabled: false,
+        };
+        let mut prev = None;
+        let (gen_tps, _pp, code, _req) = poll_server_metrics(&snap, None, &mut prev);
+        assert_eq!(code, Some(TelemetryUnavailableCode::MetricsNotExposedByOllama));
+        assert!(matches!(
+            gen_tps,
+            Detected::Unknown { ref reason } if !reason.to_ascii_lowercase().contains("llama.cpp")
+        ));
     }
 }
