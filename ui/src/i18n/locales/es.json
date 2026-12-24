@@ -237,7 +237,8 @@
       "retryingWithoutMlock": "Reintentando sin --mlock",
       "autoRestarting": "Reiniciando automáticamente (intento {{attempt}}/{{max}})",
       "idleUnloadSuspendedSlotsHttp": "Descarga automática por inactividad suspendida: el endpoint /slots devolvió HTTP {{code}} (no se puede verificar si hay inferencia activa).",
-      "unloadedDueToInactivity": "Descargado por inactividad"
+      "unloadedDueToInactivity": "Descargado por inactividad",
+      "ollamaPreloadFailed": "Ollama se inició, pero falló la precarga del modelo '{{model}}'. Verifica que el tag esté instalado localmente."
     },
     "logsHeading": "Logs del motor",
     "autoScroll": "Desplazar al final",

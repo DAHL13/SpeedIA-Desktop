@@ -237,7 +237,8 @@
       "retryingWithoutMlock": "Retrying without --mlock",
       "autoRestarting": "Restarting automatically (attempt {{attempt}}/{{max}})",
       "idleUnloadSuspendedSlotsHttp": "Automatic idle unload suspended: /slots endpoint returned HTTP {{code}} (cannot verify active inference).",
-      "unloadedDueToInactivity": "Unloaded due to inactivity"
+      "unloadedDueToInactivity": "Unloaded due to inactivity",
+      "ollamaPreloadFailed": "Ollama started, but failed to preload model '{{model}}'. Verify the model tag is installed locally."
     },
     "logsHeading": "Engine Logs",
     "autoScroll": "Auto-scroll",

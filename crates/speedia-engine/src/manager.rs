@@ -136,6 +136,7 @@ pub enum EngineNoteCode {
     AutoRestarting { attempt: u32, max_attempts: u32 },
     IdleUnloadSuspendedSlotsHttp { status_code: u16 },
     UnloadedDueToInactivity,
+    OllamaPreloadFailed { model: String },
 }
 
 /// Serializable runtime snapshot exposed to the UI and CLI.
@@ -667,12 +668,22 @@ impl EngineManager {
 
     fn stop_locked(&self) -> Result<EngineRuntimeSnapshot, EngineError> {
         let ollama_unload_target = {
-            let Ok(guard) = self.state.lock() else {
+            let Ok(mut guard) = self.state.lock() else {
                 return Err(EngineError::Runtime(
                     "engine manager mutex poisoned".to_owned(),
                 ));
             };
-            if guard.active_kind == EngineKind::Ollama
+            let child_alive = {
+                let state_ref = &mut *guard;
+                state_ref.child.as_mut().is_some_and(|child| {
+                    matches!(
+                        poll_child_exit_and_cleanup(child, state_ref.job_guard.as_mut()),
+                        Ok(None)
+                    )
+                })
+            };
+            if child_alive
+                && guard.active_kind == EngineKind::Ollama
                 && matches!(guard.status, EngineStatus::Running { .. })
                 && let (Some(cfg), Some(model)) = (
                     guard.active_config.as_ref(),
@@ -944,7 +955,11 @@ fn supervisor_loop(
     let _release_instance_lock = ClearInstanceLockOnExit {
         state: Arc::clone(&state),
     };
-    let http_client = Client::builder().no_proxy().build().ok();
+    let http_client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok();
 
     let mut last_health_check: Option<Instant> = None;
     let mut last_slots_check: Option<Instant> = None;
@@ -1223,7 +1238,7 @@ fn supervisor_loop(
             };
 
             let respawn_start_seq = logs.next_seq();
-            let respawn_result =
+            let respawn_result = ensure_loopback_port_available(&host, port).and_then(|()| {
                 respawn_inputs.and_then(|(kind, bin, args, env_vars)| match kind {
                     EngineKind::LlamaCpp => ApprovedEngineBinary::verify(&paths, &bin)
                         .and_then(|approved| spawn_server_process(&approved, &args, &logs)),
@@ -1234,7 +1249,8 @@ fn supervisor_loop(
                         .and_then(|resolved| {
                             spawn_process_with_env(&resolved, &args, &env_vars, true, &logs)
                         }),
-                });
+                })
+            });
 
             match respawn_result {
                 Ok((mut new_child, mut new_job, mut new_readers)) => {
@@ -1349,9 +1365,27 @@ fn supervisor_loop(
                         ),
                     };
                     if let HealthCheckResult::Ready = health {
+                        let mut preload_failure: Option<(String, String)> = None;
+                        let mut child_dead_before_ready = false;
                         if active_kind == EngineKind::Ollama {
-                            let preload_req = state.lock().ok().and_then(|guard| {
+                            let preload_req = state.lock().ok().and_then(|mut guard| {
                                 if guard.stop_requested {
+                                    return None;
+                                }
+                                let child_alive = {
+                                    let state_ref = &mut *guard;
+                                    state_ref.child.as_mut().is_some_and(|child| {
+                                        matches!(
+                                            poll_child_exit_and_cleanup(
+                                                child,
+                                                state_ref.job_guard.as_mut()
+                                            ),
+                                            Ok(None)
+                                        )
+                                    })
+                                };
+                                if !child_alive {
+                                    child_dead_before_ready = true;
                                     return None;
                                 }
                                 guard.active_ollama_model.clone().map(|m| {
@@ -1366,6 +1400,11 @@ fn supervisor_loop(
                                     )
                                 })
                             });
+                            if child_dead_before_ready {
+                                // Skip preload & Running transition so next loop iteration handles
+                                // our dead child instead of adopting a foreign Ollama on this port.
+                                continue;
+                            }
                             if let Some((model, opts, keep_alive)) = preload_req {
                                 let remaining_timeout = Duration::from_secs(startup_timeout_secs)
                                     .saturating_sub(phase_started.elapsed())
@@ -1389,10 +1428,9 @@ fn supervisor_loop(
                                         );
                                     }
                                     Err(err) => {
-                                        logs.append(
-                                            LogStream::System,
-                                            format!("Ollama model preload warning: {err}"),
-                                        );
+                                        let msg = format!("Ollama model preload warning: {err}");
+                                        logs.append(LogStream::System, &msg);
+                                        preload_failure = Some((model, msg));
                                     }
                                 }
                             }
@@ -1404,7 +1442,16 @@ fn supervisor_loop(
                             let endpoint = format_endpoint(&host, port);
                             guard.status = EngineStatus::Running { pid, endpoint };
                             guard.last_activity = Instant::now();
-                            clear_note(&mut guard);
+                            if let Some((model, msg)) = preload_failure {
+                                guard.active_ollama_model = None;
+                                set_note(
+                                    &mut guard,
+                                    EngineNoteCode::OllamaPreloadFailed { model },
+                                    msg,
+                                );
+                            } else {
+                                clear_note(&mut guard);
+                            }
                             Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                         });
                         if let Some(snap) = ready_snap {
@@ -1831,10 +1878,33 @@ fn format_endpoint(host: &str, port: u16) -> String {
     }
 }
 
+const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_SLOTS_BODY_BYTES: usize = 512 * 1024;
+
+fn read_bounded_loopback_body(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Polls `llama-server`'s `/health` endpoint on loopback.
 pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthCheckResult {
     crate::download::ensure_rustls_provider();
-    let Ok(client) = Client::builder().no_proxy().timeout(timeout).build() else {
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+    else {
         return HealthCheckResult::Unhealthy {
             reason: "failed to build loopback HTTP client".to_owned(),
         };
@@ -1855,7 +1925,8 @@ fn check_llama_health_with_client(
             if code.is_success() {
                 HealthCheckResult::Ready
             } else if code.as_u16() == 503 {
-                let body = resp.text().unwrap_or_default();
+                let body = read_bounded_loopback_body(resp, MAX_HEALTH_BODY_BYTES)
+                    .unwrap_or_default();
                 let msg =
                     parse_health_message(&body).unwrap_or_else(|| "model is loading".to_owned());
                 HealthCheckResult::Loading { message: msg }
@@ -1883,6 +1954,7 @@ fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
     crate::download::ensure_rustls_provider();
     let Ok(client) = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(300))
         .build()
     else {
@@ -1903,7 +1975,10 @@ fn poll_llama_slots_with_client(client: &Client, host: &str, port: u16) -> Slots
     if !status.is_success() {
         return SlotsPollResult::TransientError;
     }
-    let Ok(json) = resp.json::<serde_json::Value>() else {
+    let Some(body) = read_bounded_loopback_body(resp, MAX_SLOTS_BODY_BYTES) else {
+        return SlotsPollResult::TransientError;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
         return SlotsPollResult::TransientError;
     };
     let Some(slots) = json.as_array() else {
@@ -1952,5 +2027,70 @@ mod tests {
         assert!(is_poll_due(None, Duration::from_secs(3600)));
         assert!(!is_poll_due(Some(Instant::now()), Duration::from_secs(60)));
         assert!(is_poll_due(Some(Instant::now()), Duration::ZERO));
+    }
+
+    #[test]
+    fn loopback_health_and_slots_refuse_redirects_and_bound_response_bodies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_one_shot(response_head: String, body: Vec<u8>) -> u16 {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(response_head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+            });
+            port
+        }
+
+        // Redirect must NOT be followed (treated as Unhealthy / non-2xx).
+        let target_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind target");
+        let target_port = target_listener.local_addr().expect("target addr").port();
+        let redirect_port = spawn_one_shot(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            Vec::new(),
+        );
+        let res = check_llama_health("127.0.0.1", redirect_port, Duration::from_secs(2));
+        assert!(matches!(
+            res,
+            HealthCheckResult::Unhealthy { ref reason } if reason.contains("302")
+        ));
+
+        // Oversized 503 health body must fall back cleanly without buffering unbounded memory.
+        let huge_health_body = vec![b'x'; MAX_HEALTH_BODY_BYTES + 128];
+        let health_port = spawn_one_shot(
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                huge_health_body.len()
+            ),
+            huge_health_body,
+        );
+        let res_503 = check_llama_health("127.0.0.1", health_port, Duration::from_secs(2));
+        assert!(matches!(
+            res_503,
+            HealthCheckResult::Loading { ref message } if message == "model is loading"
+        ));
+
+        // Oversized /slots body must be rejected as TransientError.
+        let huge_slots_body = vec![b' '; MAX_SLOTS_BODY_BYTES + 128];
+        let slots_port = spawn_one_shot(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                huge_slots_body.len()
+            ),
+            huge_slots_body,
+        );
+        assert_eq!(
+            poll_llama_slots("127.0.0.1", slots_port),
+            SlotsPollResult::TransientError
+        );
     }
 }

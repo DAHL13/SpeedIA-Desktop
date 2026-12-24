@@ -474,6 +474,10 @@ export function formatEngineNote(
         });
       case "unloaded_due_to_inactivity":
         return t("engine.notes.unloadedDueToInactivity");
+      case "ollama_preload_failed":
+        return t("engine.notes.ollamaPreloadFailed", {
+          model: sanitizeDisplayText(code.model),
+        });
     }
   }
   if (note && note.trim().length > 0) {

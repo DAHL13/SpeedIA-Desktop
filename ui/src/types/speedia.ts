@@ -675,7 +675,8 @@ export type EngineNoteCode =
   | { kind: "retrying_without_mlock" }
   | { kind: "auto_restarting"; attempt: number; max_attempts: number }
   | { kind: "idle_unload_suspended_slots_http"; status_code: number }
-  | { kind: "unloaded_due_to_inactivity" };
+  | { kind: "unloaded_due_to_inactivity" }
+  | { kind: "ollama_preload_failed"; model: string };
 
 export interface EngineRuntimeSnapshot {
   status: EngineStatus;

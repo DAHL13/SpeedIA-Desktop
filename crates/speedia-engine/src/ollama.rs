@@ -44,6 +44,47 @@ const MAX_LOCAL_MANIFEST_SCAN: usize = 512;
 /// Maximum byte length accepted for an Ollama model tag (e.g. `llama3.2:latest`).
 pub const MAX_OLLAMA_MODEL_NAME_LEN: usize = 256;
 
+/// Maximum number of model entries parsed from `/api/tags` or `/api/ps`.
+const MAX_OLLAMA_API_MODELS: usize = 512;
+
+/// Maximum byte length accepted for metadata string fields returned by `/api/tags`.
+const MAX_OLLAMA_FIELD_LEN: usize = 128;
+
+/// Maximum byte length of an HTTP error body echoed into `EngineError::Runtime`.
+const MAX_OLLAMA_ERROR_BODY_BYTES: usize = 512;
+
+fn sanitize_ollama_metadata_field(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut end = cleaned.len().min(MAX_OLLAMA_FIELD_LEN);
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(cleaned[..end].to_owned())
+}
+
+fn truncate_and_sanitize_error_body(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.len() <= MAX_OLLAMA_ERROR_BODY_BYTES {
+        return cleaned;
+    }
+    let mut end = MAX_OLLAMA_ERROR_BODY_BYTES;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", cleaned[..end].trim_end())
+}
+
 /// Expected `ollama` executable filename on the current platform.
 pub fn ollama_exe_name() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -560,14 +601,14 @@ pub fn parse_ollama_tags_json(body: &str) -> Result<Vec<OllamaModelInfo>, Engine
         return Ok(Vec::new());
     };
 
-    let mut out = Vec::with_capacity(models_arr.len());
-    for entry in models_arr {
+    let mut out = Vec::with_capacity(models_arr.len().min(MAX_OLLAMA_API_MODELS));
+    for entry in models_arr.iter().take(MAX_OLLAMA_API_MODELS) {
         let Some(name) = entry
             .get("name")
             .or_else(|| entry.get("model"))
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| validate_ollama_model_name(s).is_ok())
         else {
             continue;
         };
@@ -575,22 +616,26 @@ pub fn parse_ollama_tags_json(body: &str) -> Result<Vec<OllamaModelInfo>, Engine
         out.push(OllamaModelInfo {
             name: name.to_owned(),
             size_bytes: entry.get("size").and_then(serde_json::Value::as_u64),
-            parameter_size: details
-                .and_then(|d| d.get("parameter_size"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            quantization_level: details
-                .and_then(|d| d.get("quantization_level"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            family: details
-                .and_then(|d| d.get("family"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            modified_at: entry
-                .get("modified_at")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            parameter_size: sanitize_ollama_metadata_field(
+                details
+                    .and_then(|d| d.get("parameter_size"))
+                    .and_then(serde_json::Value::as_str),
+            ),
+            quantization_level: sanitize_ollama_metadata_field(
+                details
+                    .and_then(|d| d.get("quantization_level"))
+                    .and_then(serde_json::Value::as_str),
+            ),
+            family: sanitize_ollama_metadata_field(
+                details
+                    .and_then(|d| d.get("family"))
+                    .and_then(serde_json::Value::as_str),
+            ),
+            modified_at: sanitize_ollama_metadata_field(
+                entry
+                    .get("modified_at")
+                    .and_then(serde_json::Value::as_str),
+            ),
             source: OllamaModelSource::LiveApi,
             size_fit_estimate: SizeFitEstimate::Unknown,
         });
@@ -607,14 +652,14 @@ pub fn parse_ollama_ps_json(body: &str) -> Result<Vec<OllamaRunningModel>, Engin
         return Ok(Vec::new());
     };
 
-    let mut out = Vec::with_capacity(models_arr.len());
-    for entry in models_arr {
+    let mut out = Vec::with_capacity(models_arr.len().min(MAX_OLLAMA_API_MODELS));
+    for entry in models_arr.iter().take(MAX_OLLAMA_API_MODELS) {
         let Some(name) = entry
             .get("name")
             .or_else(|| entry.get("model"))
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| validate_ollama_model_name(s).is_ok())
         else {
             continue;
         };
@@ -991,7 +1036,7 @@ pub fn preload_ollama_model(
         let body = read_bounded_http_body(resp).unwrap_or_default();
         return Err(EngineError::Runtime(format!(
             "Ollama failed to load model '{model}' (HTTP {status}): {}",
-            body.trim()
+            truncate_and_sanitize_error_body(&body)
         )));
     }
     let _ = read_bounded_http_body(resp);
@@ -1450,5 +1495,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_tags_and_ps_validating_names_bounds_and_error_truncation() {
+        let mut entries = Vec::new();
+        entries.push(serde_json::json!({ "name": "-flag" }));
+        entries.push(serde_json::json!({ "name": "../escape" }));
+        entries.push(serde_json::json!({
+            "name": "valid:1b",
+            "details": { "family": "x".repeat(300), "parameter_size": "1B\n\r" }
+        }));
+        for i in 0..600 {
+            entries.push(serde_json::json!({ "name": format!("m{i}:latest") }));
+        }
+        let payload = serde_json::json!({ "models": entries }).to_string();
+        let parsed = parse_ollama_tags_json(&payload).expect("parse tags");
+        assert!(parsed.len() <= MAX_OLLAMA_API_MODELS);
+        assert!(parsed.iter().all(|m| validate_ollama_model_name(&m.name).is_ok()));
+        let valid = parsed.iter().find(|m| m.name == "valid:1b").expect("valid entry");
+        assert_eq!(valid.family.as_deref().map(str::len), Some(MAX_OLLAMA_FIELD_LEN));
+        assert_eq!(valid.parameter_size.as_deref(), Some("1B"));
+
+        let ps_payload = serde_json::json!({
+            "models": [
+                { "name": "../bad" },
+                { "name": "ok:latest", "context_length": 4096 }
+            ]
+        })
+        .to_string();
+        let ps = parse_ollama_ps_json(&ps_payload).expect("parse ps");
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].name, "ok:latest");
+
+        let huge_err = format!("err\n{}", "á".repeat(400));
+        let truncated = truncate_and_sanitize_error_body(&huge_err);
+        assert!(truncated.len() <= MAX_OLLAMA_ERROR_BODY_BYTES + "…".len());
+        assert!(!truncated.contains('\n'));
     }
 }

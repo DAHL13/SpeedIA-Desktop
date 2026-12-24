@@ -103,6 +103,14 @@ fn handle_connection(mut stream: TcpStream, loaded: Arc<Mutex<Option<(String, u3
                     "200 OK",
                     r#"{"done":true,"done_reason":"unload"}"#,
                 );
+            } else if model == "missing-model:latest" {
+                println!("FAKE_OLLAMA_LOAD_FAILED {model}");
+                let _ = std::io::stdout().flush();
+                write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    r#"{"error":"model 'missing-model:latest' not found"}"#,
+                );
             } else {
                 let ctx = extract_json_u32(body, "num_ctx").unwrap_or(4096);
                 if let Ok(mut guard) = loaded.lock() {

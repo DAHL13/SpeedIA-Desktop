@@ -385,3 +385,59 @@ fn start_ollama_strips_inherited_ollama_env_except_validated_ollama_models() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn failed_ollama_preload_clears_active_model_and_sets_visible_note_code() {
+    let root = std::env::temp_dir().join(format!(
+        "speedia_ollama_preload_fail_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+
+    let fake_bin = compile_fake_ollama(&root.join("bin"));
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let sys_guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform,
+        true,
+    ));
+    let manager = EngineManager::with_system_guard(paths, sys_guard);
+    let port = free_loopback_port();
+    let cfg = EngineConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        ..EngineConfig::default()
+    };
+
+    manager
+        .start_ollama(
+            &fake_bin,
+            cfg,
+            Some("missing-model:latest".to_owned()),
+            LifecycleOptions::default(),
+        )
+        .expect("start_ollama");
+    wait_for_running(&manager, Duration::from_secs(10));
+
+    let snap = manager.snapshot();
+    assert!(
+        snap.active_model.is_none(),
+        "failed preload must clear active_model, got {:?}",
+        snap.active_model
+    );
+    assert!(
+        matches!(
+            snap.last_note_code,
+            Some(speedia_engine::EngineNoteCode::OllamaPreloadFailed { ref model })
+                if model == "missing-model:latest"
+        ),
+        "expected OllamaPreloadFailed note code, got {:?}",
+        snap.last_note_code
+    );
+
+    manager.stop().expect("stop ollama");
+    let _ = std::fs::remove_dir_all(&root);
+}
