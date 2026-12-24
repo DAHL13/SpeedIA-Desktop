@@ -248,12 +248,18 @@ pub(crate) fn restrict_dir_permissions(dir: &Path) -> Result<Option<String>, Eng
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
-            EngineError::Runtime(format!(
+        if let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            if speedia_core::is_nonfatal_unix_chmod_error(err.kind()) {
+                return Ok(Some(format!(
+                    "Could not set restrictive permissions (0700) on '{}': {err}. Continuing because the directory is writable (Decision D9 / H5-11).",
+                    dir.display()
+                )));
+            }
+            return Err(EngineError::Runtime(format!(
                 "failed to set restrictive permissions on '{}': {err}",
                 dir.display()
-            ))
-        })?;
+            )));
+        }
         Ok(None)
     }
 

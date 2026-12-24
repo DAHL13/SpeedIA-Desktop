@@ -76,10 +76,23 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
         .unwrap_or_else(|| std::io::Error::other(format!("failed to replace '{}'", dst.display()))))
 }
 
-/// Creates `dir` if missing while refusing symlinks or non-directory targets and setting `0o700` on Unix.
-pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
+/// Returns `true` when a Unix `chmod 0o700` failure is non-fatal (e.g., portable FAT32/exFAT/NTFS-3G
+/// filesystems that do not support POSIX ownership/mode bits), matching Windows Decision D9 (H5-11).
+pub fn is_nonfatal_unix_chmod_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Creates `dir` if missing while refusing symlinks or non-directory targets and attempting
+/// `0o700` on Unix. Returns a non-fatal warning string if `chmod 0o700` is unsupported on a
+/// portable filesystem (H5-11 / D9).
+pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, CoreError> {
     if dir.as_os_str().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
@@ -106,8 +119,22 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if let Err(err) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            if is_nonfatal_unix_chmod_error(err.kind()) {
+                return Ok(Some(format!(
+                    "Could not restrict permissions (0700) on '{}': {err}. Continuing on current filesystem.",
+                    dir.display()
+                )));
+            }
+            return Err(err.into());
+        }
     }
+    Ok(None)
+}
+
+/// Creates `dir` if missing while refusing symlinks or non-directory targets and setting `0o700` on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
+    let _ = ensure_private_dir_with_warning(dir)?;
     Ok(())
 }
 
@@ -538,5 +565,30 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nonfatal_unix_chmod_error_matches_portable_filesystem_errors() {
+        assert!(is_nonfatal_unix_chmod_error(
+            std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(is_nonfatal_unix_chmod_error(
+            std::io::ErrorKind::Unsupported
+        ));
+        assert!(is_nonfatal_unix_chmod_error(
+            std::io::ErrorKind::ReadOnlyFilesystem
+        ));
+        assert!(!is_nonfatal_unix_chmod_error(std::io::ErrorKind::NotFound));
+        assert!(!is_nonfatal_unix_chmod_error(std::io::ErrorKind::Other));
+
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_ensure_priv_warn_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let res = ensure_private_dir_with_warning(&dir).expect("ensure private dir");
+        assert!(dir.is_dir());
+        assert!(res.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

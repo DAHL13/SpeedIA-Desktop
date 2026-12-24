@@ -16,6 +16,7 @@ Hallazgos de severidad baja o informativa que la verificación final (`AUDITORIA
 | `H3-10` | iGPUs recientes sin coincidencia DXGI (por ejemplo, Intel Arc o Radeon 8060S) se clasifican como `Dedicated` por VRAM | `hardware.rs` 391-435 y 608-616; `windows.rs` 766-835 |
 | `H3-06` | `config_bench_signature` omite `ctx_size`; `find_max_context` ignora `forced_gpu_layers` | `tuner.rs` 2810, 3131-3149; `planner.rs` 281-291 |
 | `H3-04` (residual) | Para modelos MoE con RAM libre en la franja de ~25.5 a 29 GiB, el planificador recomienda `--cpu-moe` pero deja `plan.{fits,status,ram,vram}` calculados con el reparto sin `--cpu-moe`. No hay prueba que ejercite esa franja (los tests saltan de 20 a 48 GiB). | `crates/speedia-core/src/planner.rs` 293-358, 438-451 |
+| `H5-11` (residual) | `show_fatal_startup_error` solo abre diálogo modal nativo (`MessageBoxW`) en Windows; en Linux/macOS sin consola los errores fatales previos a la ventana se registran únicamente en `tracing`/stderr (evitando invocar `osascript` o añadir crates extra antes de la v0.2.0). | `src-tauri/src/lib.rs` (`show_fatal_startup_error`) |
 
 ## Informativos
 

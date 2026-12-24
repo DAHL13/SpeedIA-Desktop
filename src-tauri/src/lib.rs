@@ -3736,6 +3736,9 @@ fn show_fatal_startup_error(title: &str, message: &str) {
     tracing::error!("{title}: {message}");
     eprintln!("{title}: {message}");
 
+    // Note (H5-11): On Linux/macOS there is currently no pre-window native modal dialog without
+    // adding a new dependency or invoking `osascript`; fatal startup errors are logged to tracing
+    // and stderr. Tracked in `docs/audit/BACKLOG_AUDITORIA.md`.
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;

@@ -3,51 +3,89 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::PlatformError;
 
+const DEFAULT_JOURNAL_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn open_secure_lock_file(lock_path: &Path) -> Result<File, PlatformError> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(PlatformError::InvalidState(format!(
+            "refusing non-regular or symlinked lock file '{}'",
+            lock_path.display()
+        )));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(lock_path).map_err(|err| {
+        PlatformError::CommandFailed(format!(
+            "failed to open lock file '{}': {err}",
+            lock_path.display()
+        ))
+    })
+}
+
 /// Exclusive cross-process lock serializing read-modify-write access to `restore.json`.
 ///
-/// Uses OS-native `LockFileEx` on Windows and `flock` on Unix via [`std::fs::File::lock`],
-/// automatically releasing when dropped or when the owning process crashes.
+/// Uses OS-native `LockFileEx` on Windows and `flock` on Unix via [`std::fs::File::try_lock`]
+/// with a bounded timeout (H5-11), automatically releasing when dropped or when the owning
+/// process crashes.
 #[derive(Debug)]
 pub struct JournalFileLock {
     _file: File,
 }
 
 impl JournalFileLock {
-    /// Blocks until the exclusive lock file next to `journal_path` (`restore.lock`) is acquired.
+    /// Acquires the exclusive lock file next to `journal_path` (`restore.json.lock`) within a
+    /// default bounded timeout of 5 seconds.
     pub fn acquire(journal_path: &Path) -> Result<Self, PlatformError> {
+        Self::acquire_with_timeout(journal_path, DEFAULT_JOURNAL_LOCK_TIMEOUT)
+    }
+
+    /// Acquires the exclusive lock file next to `journal_path` within `timeout`.
+    pub fn acquire_with_timeout(journal_path: &Path, timeout: Duration) -> Result<Self, PlatformError> {
         let lock_path = journal_lock_path(journal_path);
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|err| {
+            speedia_core::ensure_private_dir(parent).map_err(|err| {
                 PlatformError::CommandFailed(format!(
-                    "failed to create journal lock directory '{}': {err}",
+                    "failed to prepare journal lock directory '{}': {err}",
                     parent.display()
                 ))
             })?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|err| {
-                PlatformError::CommandFailed(format!(
-                    "failed to open restore lock file '{}': {err}",
-                    lock_path.display()
-                ))
-            })?;
-        file.lock().map_err(|err| {
-            PlatformError::CommandFailed(format!(
-                "failed to acquire exclusive lock on '{}': {err}",
-                lock_path.display()
-            ))
-        })?;
-        Ok(Self { _file: file })
+        let file = open_secure_lock_file(&lock_path)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(PlatformError::CommandFailed(format!(
+                            "timed out after {} ms waiting for exclusive lock on '{}'",
+                            timeout.as_millis(),
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(PlatformError::CommandFailed(format!(
+                        "failed to acquire exclusive lock on '{}': {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -76,9 +114,9 @@ impl InstanceLock {
     ///
     /// Returns an error if another SpeedIA instance (GUI or CLI) already holds the lock.
     pub fn try_acquire(scope_dir: &Path) -> Result<Self, PlatformError> {
-        fs::create_dir_all(scope_dir).map_err(|err| {
+        speedia_core::ensure_private_dir(scope_dir).map_err(|err| {
             PlatformError::CommandFailed(format!(
-                "failed to create instance lock directory '{}': {err}",
+                "failed to prepare instance lock directory '{}': {err}",
                 scope_dir.display()
             ))
         })?;
@@ -91,18 +129,7 @@ impl InstanceLock {
         #[cfg(not(target_os = "windows"))]
         {
             let lock_path = scope_dir.join("speedia-instance.lock");
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-                .map_err(|err| {
-                    PlatformError::CommandFailed(format!(
-                        "failed to open instance lock '{}': {err}",
-                        lock_path.display()
-                    ))
-                })?;
+            let file = open_secure_lock_file(&lock_path)?;
             match file.try_lock() {
                 Ok(()) => Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => Err(PlatformError::InvalidState(
@@ -240,6 +267,33 @@ mod tests {
         }
         let _lock2 = JournalFileLock::acquire(&journal_path).expect("reacquire after drop");
         drop(_lock2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_file_lock_times_out_when_held_and_rejects_directory_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_journal_lock_timeout_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let journal_path = dir.join("restore.json");
+
+        let held = JournalFileLock::acquire(&journal_path).expect("first lock");
+        let start = Instant::now();
+        let err = JournalFileLock::acquire_with_timeout(&journal_path, Duration::from_millis(80));
+        assert!(err.is_err(), "second lock must time out while held");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(held);
+
+        let dir_journal = dir.join("dir_restore.json");
+        fs::create_dir_all(journal_lock_path(&dir_journal)).expect("create blocking dir");
+        assert!(
+            JournalFileLock::acquire_with_timeout(&dir_journal, Duration::from_millis(50)).is_err(),
+            "directory at lock path must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
