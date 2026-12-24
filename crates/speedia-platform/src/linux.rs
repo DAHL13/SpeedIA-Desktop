@@ -354,6 +354,43 @@ pub fn parse_linux_drm_gpu_sysfs(entries: &[LinuxDrmCardEntry]) -> Vec<SystemGpu
     gpus
 }
 
+/// Enriches Linux NVIDIA DRM entries lacking sysfs `mem_info_vram_total` using NVML data (H5-10).
+pub fn enrich_linux_gpus_with_nvml(
+    gpus: &mut [SystemGpuInfo],
+    nvml: Option<&LinuxGpuTelemetryReading>,
+) {
+    let Some(nvml) = nvml else {
+        return;
+    };
+    let nvml_total = nvml.gpu_vram_total_bytes.filter(|&v| v > 0);
+    let nvml_name = nvml
+        .gpu_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if nvml_total.is_none() && nvml_name.is_none() {
+        return;
+    }
+
+    for gpu in gpus {
+        if gpu.vendor_id == Some(0x10DE) && gpu.dedicated_vram_bytes.is_none() {
+            if let Some(total) = nvml_total {
+                gpu.dedicated_vram_bytes = Some(total);
+            }
+            if let Some(name) = nvml_name {
+                gpu.name = name.to_owned();
+            }
+            gpu.kind = classify_gpu_kind(
+                &gpu.name,
+                gpu.vendor_id,
+                gpu.dedicated_vram_bytes,
+                gpu.shared_memory_bytes,
+            );
+            break;
+        }
+    }
+}
+
 /// Parses a Linux sysfs millidegree Celsius temperature string (e.g. `"52300"` -> `52.3 °C`).
 ///
 /// Rejects implausible sensor readings outside `5.0..=99.5 °C`.
@@ -1033,7 +1070,15 @@ mod linux_impl {
             });
         }
         raw_entries.sort_by(|a, b| a.card_name.cmp(&b.card_name));
-        parse_linux_drm_gpu_sysfs(&raw_entries)
+        let mut gpus = parse_linux_drm_gpu_sysfs(&raw_entries);
+        if gpus
+            .iter()
+            .any(|g| g.vendor_id == Some(0x10DE) && g.dedicated_vram_bytes.is_none())
+        {
+            let nvml = query_nvml_gpu();
+            enrich_linux_gpus_with_nvml(&mut gpus, nvml.as_ref());
+        }
+        gpus
     }
 
     // -------------------------------------------------------------------------
@@ -1494,6 +1539,37 @@ mod tests {
         assert_eq!(gpus[1].vendor.as_deref(), Some("NVIDIA"));
         assert_eq!(gpus[1].kind, GpuKind::Dedicated);
         assert_eq!(gpus[1].dedicated_vram_bytes, Some(24 * 1024 * 1024 * 1024));
+
+        // Enrich NVIDIA entry lacking sysfs VRAM without touching AMD/Intel adapters (H5-10).
+        let mut mixed = vec![
+            SystemGpuInfo {
+                name: "AMD GPU [15e7] (amdgpu)".to_owned(),
+                vendor: Some("AMD".to_owned()),
+                vendor_id: Some(0x1002),
+                device_id: Some(0x15e7),
+                kind: GpuKind::Integrated,
+                dedicated_vram_bytes: Some(512 * 1024 * 1024),
+                shared_memory_bytes: None,
+            },
+            SystemGpuInfo {
+                name: "NVIDIA GPU [2684] (nvidia)".to_owned(),
+                vendor: Some("NVIDIA".to_owned()),
+                vendor_id: Some(0x10DE),
+                device_id: Some(0x2684),
+                kind: GpuKind::Dedicated,
+                dedicated_vram_bytes: None,
+                shared_memory_bytes: None,
+            },
+        ];
+        let nvml = LinuxGpuTelemetryReading {
+            gpu_name: Some("NVIDIA GeForce RTX 4090".to_owned()),
+            gpu_vram_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            ..LinuxGpuTelemetryReading::default()
+        };
+        enrich_linux_gpus_with_nvml(&mut mixed, Some(&nvml));
+        assert_eq!(mixed[0].name, "AMD GPU [15e7] (amdgpu)");
+        assert_eq!(mixed[1].name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(mixed[1].dedicated_vram_bytes, Some(24 * 1024 * 1024 * 1024));
     }
 
     #[test]

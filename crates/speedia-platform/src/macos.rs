@@ -39,13 +39,27 @@ pub fn parse_pmset_batt(output: &str) -> PowerSource {
     }
 }
 
-/// Parses human-readable macOS `system_profiler` memory sizes (e.g. `"16 GB"`, `"4096 MB"`).
+/// Parses human-readable macOS `system_profiler` memory sizes (e.g. `"16 GB"`, `"4,096 MB"`, `"1,5 GB"`).
 pub fn parse_macos_size_string(raw: &str) -> Option<u64> {
     let parts: Vec<&str> = raw.split_whitespace().collect();
     if parts.len() < 2 {
         return None;
     }
-    let num: f64 = parts[0].replace(',', "").parse().ok()?;
+    let num_token = parts[0];
+    let normalized = if num_token.contains(',') && !num_token.contains('.') {
+        if let Some((head, tail)) = num_token.rsplit_once(',') {
+            if !tail.is_empty() && tail.len() <= 2 && tail.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{}.{tail}", head.replace(',', ""))
+            } else {
+                num_token.replace(',', "")
+            }
+        } else {
+            num_token.to_owned()
+        }
+    } else {
+        num_token.replace(',', "")
+    };
+    let num: f64 = normalized.parse().ok()?;
     if !num.is_finite() || num <= 0.0 {
         return None;
     }
@@ -58,6 +72,43 @@ pub fn parse_macos_size_string(raw: &str) -> Option<u64> {
         _ => return None,
     };
     Some((num * multiplier).round().clamp(0.0, u64::MAX as f64) as u64)
+}
+
+/// Single-flight cache for macOS GPU discovery that memorizes only successful (`Ok`) results (H5-10 / V-15).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct MacOsGpuCache {
+    cached: std::sync::OnceLock<Vec<SystemGpuInfo>>,
+    fetch_lock: std::sync::Mutex<()>,
+}
+
+impl MacOsGpuCache {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn new() -> Self {
+        Self {
+            cached: std::sync::OnceLock::new(),
+            fetch_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn get_or_try_fetch<F>(&self, fetch: F) -> Result<Vec<SystemGpuInfo>, PlatformError>
+    where
+        F: FnOnce() -> Result<Vec<SystemGpuInfo>, PlatformError>,
+    {
+        if let Some(gpus) = self.cached.get() {
+            return Ok(gpus.clone());
+        }
+        let _guard = self
+            .fetch_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(gpus) = self.cached.get() {
+            return Ok(gpus.clone());
+        }
+        let gpus = fetch()?;
+        let _ = self.cached.set(gpus.clone());
+        Ok(gpus)
+    }
 }
 
 fn parse_macos_speed_mts(raw: &str) -> Option<u32> {
@@ -196,7 +247,7 @@ pub fn parse_macos_displays_profiler_json(
     };
 
     let mut gpus = Vec::new();
-    let mut seen_names = HashSet::new();
+    let mut seen_slots = HashSet::new();
 
     for entry in items {
         let name = entry
@@ -209,19 +260,29 @@ pub fn parse_macos_displays_profiler_json(
         let Some(name) = name else {
             continue;
         };
-        if !seen_names.insert(name.to_ascii_lowercase()) {
-            continue;
+
+        let slot = entry
+            .get("sppci_slot")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bus = entry
+            .get("sppci_bus")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // Deduplicate only by explicit (bus, slot) so dual identical GPUs are preserved (H5-10 / H3-10).
+        if let Some(slot_id) = slot {
+            let key = format!("{bus}|{slot_id}");
+            if !seen_slots.insert(key) {
+                continue;
+            }
         }
 
         let raw_vendor = entry.get("spdisplays_vendor").and_then(Value::as_str);
         let (vendor, vendor_id) = map_macos_vendor(raw_vendor, &name);
         let device_id =
             parse_macos_hex_id(entry.get("spdisplays_device-id").and_then(Value::as_str));
-        let bus = entry
-            .get("sppci_bus")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
 
         let dedicated_vram_bytes = entry
             .get("spdisplays_vram")
@@ -540,7 +601,7 @@ mod macos_impl {
     const GROUP_KILL_GRACE: Duration = Duration::from_millis(100);
 
     static RAM_CACHE: OnceLock<RamHardwareDetails> = OnceLock::new();
-    static PRIMARY_GPU_NAME: OnceLock<Option<String>> = OnceLock::new();
+    static GPU_CACHE: MacOsGpuCache = MacOsGpuCache::new();
 
     fn run_command_with_timeout(
         program: &Path,
@@ -610,7 +671,7 @@ mod macos_impl {
         let (status, stdout, stderr) = run_command_with_timeout(
             Path::new("/usr/bin/pmset"),
             &["-g", "batt"],
-            &[],
+            &[("LC_ALL", "C")],
             CMD_TIMEOUT,
         )?;
         if !status.success() {
@@ -741,7 +802,7 @@ mod macos_impl {
         let (status, stdout, stderr) = run_command_with_timeout(
             Path::new("/usr/sbin/system_profiler"),
             &["SPMemoryDataType", "-json"],
-            &[],
+            &[("LC_ALL", "C")],
             CMD_TIMEOUT,
         )?;
         if !status.success() {
@@ -756,31 +817,30 @@ mod macos_impl {
     }
 
     pub fn query_system_gpus() -> Result<Vec<SystemGpuInfo>, PlatformError> {
-        let (status, stdout, stderr) = run_command_with_timeout(
-            Path::new("/usr/sbin/system_profiler"),
-            &["SPDisplaysDataType", "-json"],
-            &[],
-            CMD_TIMEOUT,
-        )?;
-        if !status.success() {
-            return Err(PlatformError::CommandFailed(format!(
-                "system_profiler SPDisplaysDataType failed ({status}): {}",
-                stderr.trim()
-            )));
-        }
-        let total_ram = query_total_ram_bytes();
-        Ok(parse_macos_displays_profiler_json(&stdout, total_ram))
+        GPU_CACHE.get_or_try_fetch(|| {
+            let (status, stdout, stderr) = run_command_with_timeout(
+                Path::new("/usr/sbin/system_profiler"),
+                &["SPDisplaysDataType", "-json"],
+                &[("LC_ALL", "C")],
+                CMD_TIMEOUT,
+            )?;
+            if !status.success() {
+                return Err(PlatformError::CommandFailed(format!(
+                    "system_profiler SPDisplaysDataType failed ({status}): {}",
+                    stderr.trim()
+                )));
+            }
+            let total_ram = query_total_ram_bytes();
+            Ok(parse_macos_displays_profiler_json(&stdout, total_ram))
+        })
     }
 
     pub fn query_hardware_telemetry() -> HardwareTelemetrySample {
-        let gpu_name = PRIMARY_GPU_NAME
-            .get_or_init(|| {
-                query_system_gpus()
-                    .ok()
-                    .and_then(|gpus| gpus.into_iter().next())
-                    .map(|g| g.name)
-            })
-            .clone();
+        // Never cache `None` permanently if an initial `system_profiler` call fails transiently (H5-10).
+        let gpu_name = query_system_gpus()
+            .ok()
+            .and_then(|gpus| gpus.into_iter().next())
+            .map(|g| g.name);
         build_macos_hardware_telemetry(gpu_name)
     }
 }
@@ -939,5 +999,59 @@ mod tests {
             sample.system_temperature_unavailable_code,
             Some(TelemetryUnavailableCode::SystemTemperatureUnavailable)
         );
+    }
+
+    #[test]
+    fn macos_preserves_dual_identical_gpus_parses_decimal_comma_and_caches_only_ok() {
+        let dual_gpu = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "sppci_model": "AMD Radeon Pro W6800X",
+                    "sppci_bus": "spdisplays_pcie_device",
+                    "sppci_slot": "Slot-1",
+                    "spdisplays_vendor": "AMD (0x1002)",
+                    "spdisplays_vram": "32 GB"
+                },
+                {
+                    "sppci_model": "AMD Radeon Pro W6800X",
+                    "sppci_bus": "spdisplays_pcie_device",
+                    "sppci_slot": "Slot-2",
+                    "spdisplays_vendor": "AMD (0x1002)",
+                    "spdisplays_vram": "32 GB"
+                }
+            ]
+        }"#;
+        let gpus = parse_macos_displays_profiler_json(dual_gpu, None);
+        assert_eq!(gpus.len(), 2, "identical GPUs in different slots must be kept");
+
+        assert_eq!(
+            parse_macos_size_string("1,5 GB"),
+            Some((1.5_f64 * 1024.0 * 1024.0 * 1024.0).round() as u64)
+        );
+        assert_eq!(
+            parse_macos_size_string("4,096 MB"),
+            Some(4096_u64 * 1024 * 1024)
+        );
+
+        let cache = MacOsGpuCache::new();
+        let err_res = cache.get_or_try_fetch(|| Err(PlatformError::CommandFailed("boom".to_owned())));
+        assert!(err_res.is_err());
+
+        let mut calls = 0_usize;
+        let first_ok = cache
+            .get_or_try_fetch(|| {
+                calls += 1;
+                Ok(gpus.clone())
+            })
+            .expect("retry after error must succeed");
+        let second_ok = cache
+            .get_or_try_fetch(|| {
+                calls += 1;
+                Ok(Vec::new())
+            })
+            .expect("cached ok");
+        assert_eq!(first_ok.len(), 2);
+        assert_eq!(second_ok.len(), 2);
+        assert_eq!(calls, 1, "cache must memorize Ok result without re-running fetch");
     }
 }
