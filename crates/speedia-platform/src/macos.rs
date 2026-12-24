@@ -272,24 +272,49 @@ fn fnv1a_u64(text: &str) -> u64 {
     hash
 }
 
-/// Parses `/bin/ps -ww -o lstart=,comm= -p <pid>` output (run under `LC_ALL=C`) into [`ProcessIdentity`].
-///
-/// `lstart` under `LC_ALL=C` always occupies 5 whitespace-separated tokens:
-/// `Day Mon DD HH:MM:SS YYYY` (e.g. `Mon Dec 21 10:15:32 2026`), followed by the executable path.
-pub fn parse_macos_ps_identity(output: &str, pid: u32) -> Option<ProcessIdentity> {
-    let line = output.lines().find(|l| !l.trim().is_empty())?.trim();
-    let mut tokens = line.split_whitespace();
-    let mut lstart_parts = Vec::with_capacity(5);
-    for _ in 0..5 {
-        lstart_parts.push(tokens.next()?);
-    }
-    let lstart_norm = lstart_parts.join(" ");
-    let rest_comm: Vec<&str> = tokens.collect();
-    let image_name = if rest_comm.is_empty() {
-        None
-    } else {
-        Some(rest_comm.join(" "))
+/// Returns `true` when `/bin/ps -ww -o stat=` output represents a live non-zombie process.
+pub fn is_macos_ps_stat_alive(stat_output: &str) -> bool {
+    let Some(token) = stat_output
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.split_whitespace().next())
+    else {
+        return false;
     };
+    !token.starts_with('Z') && !token.starts_with('z')
+}
+
+/// Parses `/bin/ps -ww -o stat=,lstart=,comm= -p <pid>` output (run under `LC_ALL=C` and `TZ=UTC`)
+/// into [`ProcessIdentity`], discarding zombie (`Z`) processes and preserving consecutive spaces
+/// in executable paths (H5-09).
+pub fn parse_macos_ps_identity(output: &str, pid: u32) -> Option<ProcessIdentity> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?.trim_end();
+    let mut cursor = 0_usize;
+    let mut tokens: Vec<&str> = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let rest = line.get(cursor..)?;
+        let ws_len = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map(|(idx, _)| idx)?;
+        let tok_start = cursor + ws_len;
+        let tok_rest = line.get(tok_start..)?;
+        let tok_len = tok_rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(idx, _)| idx)
+            .unwrap_or(tok_rest.len());
+        let tok_end = tok_start + tok_len;
+        tokens.push(line.get(tok_start..tok_end)?);
+        cursor = tok_end;
+    }
+    let stat = tokens[0];
+    if stat.starts_with('Z') || stat.starts_with('z') {
+        return None;
+    }
+    let lstart_norm = tokens[1..6].join(" ");
+    let comm_raw = line.get(cursor..).unwrap_or("").trim_start();
+    let image_name = (!comm_raw.is_empty()).then(|| comm_raw.to_owned());
     Some(ProcessIdentity {
         pid,
         created_at_100ns: fnv1a_u64(&lstart_norm),
@@ -638,11 +663,24 @@ mod macos_impl {
         };
         // SAFETY: `kill(pid, 0)` checks process existence without delivering a signal.
         let rc = unsafe { libc::kill(raw_pid, 0) };
-        if rc == 0 {
-            return true;
+        let errno_val = if rc == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        if !crate::linux::unix_kill_zero_indicates_owned_process(rc, errno_val) {
+            return false;
         }
-        let errno_val = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        errno_val == libc::EPERM
+        let pid_str = pid.to_string();
+        let Ok((status, stdout, _)) = run_command_with_timeout(
+            Path::new("/bin/ps"),
+            &["-ww", "-o", "stat=", "-p", &pid_str],
+            &[("LC_ALL", "C")],
+            Duration::from_secs(3),
+        ) else {
+            return false;
+        };
+        status.success() && is_macos_ps_stat_alive(&stdout)
     }
 
     pub fn query_process_identity(pid: u32) -> Option<ProcessIdentity> {
@@ -652,8 +690,8 @@ mod macos_impl {
         let pid_str = pid.to_string();
         let (status, stdout, _) = run_command_with_timeout(
             Path::new("/bin/ps"),
-            &["-ww", "-o", "lstart=,comm=", "-p", &pid_str],
-            &[("LC_ALL", "C")],
+            &["-ww", "-o", "stat=,lstart=,comm=", "-p", &pid_str],
+            &[("LC_ALL", "C"), ("TZ", "UTC")],
             Duration::from_secs(3),
         )
         .ok()?;
@@ -828,7 +866,7 @@ mod tests {
     #[test]
     fn parses_macos_ps_identity_deterministically() {
         let out =
-            "Mon Dec 21 10:15:32 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n";
+            "S+   Mon Dec 21 10:15:32 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n";
         let id = parse_macos_ps_identity(out, 777).expect("parse ps identity");
         assert_eq!(id.pid, 777);
         assert_ne!(id.created_at_100ns, 0);
@@ -838,7 +876,7 @@ mod tests {
         );
 
         let id2 = parse_macos_ps_identity(
-            "Mon Dec 21 10:15:33 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n",
+            "S Mon Dec 21 10:15:33 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n",
             777,
         )
         .expect("parse second timestamp");
@@ -846,6 +884,27 @@ mod tests {
             id.created_at_100ns, id2.created_at_100ns,
             "different start times must yield distinct identity fingerprints"
         );
+
+        // Preserve consecutive spaces in executable path.
+        let spaced = "R  Mon Dec 21 10:15:32 2026 /Applications/My  App/llama-server\n";
+        let id_spaced = parse_macos_ps_identity(spaced, 778).expect("parse spaced path");
+        assert_eq!(
+            id_spaced.image_name.as_deref(),
+            Some("/Applications/My  App/llama-server")
+        );
+
+        // Exclude zombie processes.
+        assert_eq!(
+            parse_macos_ps_identity(
+                "Z+ Mon Dec 21 10:15:32 2026 /Applications/SpeedIA.app/Contents/MacOS/llama-server\n",
+                779
+            ),
+            None
+        );
+        assert!(!is_macos_ps_stat_alive("Z+\n"));
+        assert!(!is_macos_ps_stat_alive("Z\n"));
+        assert!(!is_macos_ps_stat_alive("\n"));
+        assert!(is_macos_ps_stat_alive("S+\n"));
     }
 
     #[test]

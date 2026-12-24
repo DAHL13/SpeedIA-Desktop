@@ -196,6 +196,14 @@ pub fn parse_sysfs_power_supplies(entries: &[SysfsPowerSupplyEntry]) -> PowerSou
     }
 }
 
+/// Returns `true` only when `kill(pid, 0)` succeeded (`rc == 0`).
+///
+/// `EPERM` (and all other non-zero failures) means the process does not belong to our user (or
+/// does not exist), matching Windows' `ERROR_ACCESS_DENIED => false` semantics (H-07 / H5-09).
+pub fn unix_kill_zero_indicates_owned_process(rc: i32, _errno: i32) -> bool {
+    rc == 0
+}
+
 /// Maps SpeedIA's non-realtime [`ProcessPriority`] levels to POSIX `nice` values.
 pub fn priority_to_unix_nice(priority: ProcessPriority) -> i32 {
     match priority {
@@ -893,11 +901,13 @@ mod linux_impl {
         };
         // SAFETY: `kill(pid, 0)` performs existence/permission checks without sending a signal.
         let rc = unsafe { libc::kill(raw_pid, 0) };
-        if rc != 0 {
-            let errno_val = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno_val != libc::EPERM {
-                return false;
-            }
+        let errno_val = if rc == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        };
+        if !unix_kill_zero_indicates_owned_process(rc, errno_val) {
+            return false;
         }
         // Exclude zombie/dead processes if `/proc/<pid>/stat` is readable.
         let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
@@ -1360,6 +1370,9 @@ mod tests {
         let zombie =
             "4242 (llama-server) Z 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9876543 0 0";
         assert_eq!(parse_proc_stat_identity(zombie), None);
+        assert!(!unix_kill_zero_indicates_owned_process(-1, 1)); // EPERM
+        assert!(!unix_kill_zero_indicates_owned_process(-1, 3)); // ESRCH
+        assert!(unix_kill_zero_indicates_owned_process(0, 0));
     }
 
     #[test]
