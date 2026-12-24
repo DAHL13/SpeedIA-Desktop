@@ -1346,6 +1346,39 @@ fn resolve_profile_ollama_config(
     Ok(cfg)
 }
 
+/// Returns `true` only when the last recorded engine binary matches the user's currently selected engine kind.
+pub(crate) fn tray_should_restart_last_engine(
+    snap: &EngineRuntimeSnapshot,
+    preferred: EngineKind,
+) -> bool {
+    snap.binary_path.is_some() && snap.engine_kind == preferred
+}
+
+fn resolve_lightweight_priority_override(
+    state: &AppEngineState,
+    canonical: &str,
+    model_path: &Path,
+    bin: &Path,
+) -> Option<ProcessPriority> {
+    if canonical != BUILTIN_PROFILE_LIGHTWEIGHT_ID {
+        return None;
+    }
+    let model_info = read_model_info(model_path).ok()?;
+    let probed = state.manager.probe_cached(bin).ok();
+    let cache_identity = state.resolve_bench_cache_identity(Some(bin), probed.as_ref());
+    let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(bin));
+    let report = find_cached_tuner_report(state, &hw, &model_info, &cache_identity)?;
+    let light = report
+        .profiles
+        .iter()
+        .find(|p| p.profile.goal == OptimizationGoal::Lightweight)?;
+    if light.recommended_priority == ProcessPriority::Normal {
+        Some(ProcessPriority::Normal)
+    } else {
+        None
+    }
+}
+
 /// Switches the active profile from the system tray menu, restarting an active engine if running.
 pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profile_id: &str) {
     let state = app_handle.state::<AppEngineState>();
@@ -1395,9 +1428,15 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
         } else if let (Some(bin), Some(model)) =
             (snap.binary_path.as_deref(), snap.active_model.as_deref())
             && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
-            && state.manager.start(bin, cfg, options).is_ok()
         {
-            restarted = true;
+            let mut opts = options;
+            if let Some(prio) = resolve_lightweight_priority_override(&state, &canonical, model, bin)
+            {
+                opts.system_tuning.process_priority = prio;
+            }
+            if state.manager.start(bin, cfg, opts).is_ok() {
+                restarted = true;
+            }
         }
     }
 
@@ -1551,6 +1590,25 @@ async fn get_ollama_status(
     .map_err(|err| format!("Ollama status check failed: {err}"))?
 }
 
+/// Persists a user-selected Ollama executable, activates Ollama mode, and notifies the web panel.
+pub fn apply_ollama_binary_for_state(
+    state: &AppEngineState,
+    resolved: PathBuf,
+) -> Result<EngineListResponse, String> {
+    let settings = {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.ollama_binary_path = Some(resolved);
+        settings.active_engine_kind = EngineKind::Ollama;
+        state.save_settings_checked(&settings)?;
+        settings
+    };
+    state
+        .web_panel
+        .broadcast_engine_status(&state.manager.snapshot());
+    Ok(build_engine_list_response(state, settings, true))
+}
+
 #[tauri::command]
 async fn pick_ollama_binary(
     app_handle: tauri::AppHandle,
@@ -1581,19 +1639,7 @@ async fn pick_ollama_binary(
                 ollama_exe_name()
             )
         })?;
-        let settings = {
-            let _guard = lock_unpoisoned(&temp_state.settings_io_lock);
-            let mut settings = temp_state.load_settings_checked();
-            settings.ollama_binary_path = Some(resolved);
-            settings.active_engine_kind = EngineKind::Ollama;
-            temp_state.save_settings_checked(&settings)?;
-            settings
-        };
-        Ok(Some(build_engine_list_response(
-            &temp_state,
-            settings,
-            true,
-        )))
+        apply_ollama_binary_for_state(&temp_state, resolved).map(Some)
     })
     .await
     .map_err(|err| format!("Selecting Ollama executable failed: {err}"))?
@@ -1612,6 +1658,9 @@ async fn clear_ollama_binary(
             temp_state.save_settings_checked(&settings)?;
             settings
         };
+        temp_state
+            .web_panel
+            .broadcast_engine_status(&temp_state.manager.snapshot());
         Ok(build_engine_list_response(&temp_state, settings, false))
     })
     .await
@@ -2098,6 +2147,25 @@ async fn stop_engine(
         .map_err(|err| format!("Engine stop task failed: {err}"))?
 }
 
+/// Restarts the last launched engine only when it matches the currently selected engine kind (H6-03).
+pub fn restart_engine_for_state(state: &AppEngineState) -> Result<EngineRuntimeSnapshot, String> {
+    let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
+    ensure_tuner_not_running(&state.tuner)?;
+    let settings = state.load_settings_checked();
+    let snap = state.manager.snapshot();
+    if snap.binary_path.is_some() && snap.engine_kind != settings.active_engine_kind {
+        return Err(
+            "Selected engine changed since the last launch. Use Launch to start the selected engine instead of Restart."
+                .to_owned(),
+        );
+    }
+    let options = lifecycle_options_from_settings(&settings, &state.system_guard);
+    state
+        .manager
+        .restart_with_options(options)
+        .map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 async fn restart_engine(
     app_handle: tauri::AppHandle,
@@ -2105,15 +2173,8 @@ async fn restart_engine(
 ) -> Result<EngineRuntimeSnapshot, String> {
     let temp_state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _coord = lock_unpoisoned(&temp_state.engine_lifecycle_coord);
-        ensure_tuner_not_running(&temp_state.tuner)?;
-        let settings = temp_state.load_settings_checked();
-        let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
         let _ = &app_handle;
-        temp_state
-            .manager
-            .restart_with_options(options)
-            .map_err(|err| err.to_string())
+        restart_engine_for_state(&temp_state)
     })
     .await
     .map_err(|err| format!("Engine restart task failed: {err}"))?
@@ -2344,9 +2405,15 @@ async fn set_active_profile(
                 (snap.binary_path.as_deref(), snap.active_model.as_deref())
             {
                 let cfg = resolve_profile_launch_config(&temp_state, &canonical, model, bin)?;
+                let mut opts = options;
+                if let Some(prio) =
+                    resolve_lightweight_priority_override(&temp_state, &canonical, model, bin)
+                {
+                    opts.system_tuning.process_priority = prio;
+                }
                 temp_state
                     .manager
-                    .start(bin, cfg, options)
+                    .start(bin, cfg, opts)
                     .map_err(|err| err.to_string())?;
                 restarted = true;
             }
@@ -2646,24 +2713,11 @@ where
             .map_err(WebPanelLaunchError::Launch)?,
     };
 
-    let mut priority_override = None;
-    if !has_override
-        && canonical == BUILTIN_PROFILE_LIGHTWEIGHT_ID
-        && let Ok(model_info) = read_model_info(model_path)
-    {
-        let probed = state.manager.probe_cached(&bin).ok();
-        let cache_identity = state.resolve_bench_cache_identity(Some(&bin), probed.as_ref());
-        let hw = collect_hardware_for_platform(state.platform.as_ref(), &state.paths, Some(&bin));
-        if let Some(report) = find_cached_tuner_report(state, &hw, &model_info, &cache_identity)
-            && let Some(light) = report
-                .profiles
-                .iter()
-                .find(|p| p.profile.goal == OptimizationGoal::Lightweight)
-            && light.recommended_priority == ProcessPriority::Normal
-        {
-            priority_override = Some(ProcessPriority::Normal);
-        }
-    }
+    let priority_override = if has_override {
+        None
+    } else {
+        resolve_lightweight_priority_override(state, &canonical, model_path, &bin)
+    };
 
     let coord_guard = lock_unpoisoned(&state.engine_lifecycle_coord);
     ensure_tuner_not_running(&state.tuner).map_err(WebPanelLaunchError::Launch)?;
@@ -6235,5 +6289,40 @@ fn main() {
 
         state.telemetry.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h6_03_tray_should_restart_last_engine_checks_matching_kind_and_binary() {
+        let mut snap = EngineRuntimeSnapshot {
+            engine_kind: EngineKind::LlamaCpp,
+            status: EngineStatus::Stopped,
+            binary_path: None,
+            active_model: None,
+            endpoint: None,
+            pid: None,
+            command_args: Vec::new(),
+            env_vars: Vec::new(),
+            command_line: None,
+            omitted_flags: Vec::new(),
+            restart_attempts: 0,
+            max_restart_attempts: 0,
+            auto_restart_enabled: false,
+            idle_timeout_secs: None,
+            idle_remaining_secs: None,
+            last_note: None,
+            last_note_code: None,
+            log_file_path: PathBuf::new(),
+            safety_warnings: Vec::new(),
+            metrics_enabled: false,
+        };
+        assert!(!tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
+
+        snap.binary_path = Some(PathBuf::from("llama-server"));
+        assert!(tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
+        assert!(!tray_should_restart_last_engine(&snap, EngineKind::Ollama));
+
+        snap.engine_kind = EngineKind::Ollama;
+        assert!(tray_should_restart_last_engine(&snap, EngineKind::Ollama));
+        assert!(!tray_should_restart_last_engine(&snap, EngineKind::LlamaCpp));
     }
 }

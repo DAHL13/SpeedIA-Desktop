@@ -662,11 +662,21 @@ pub fn setup_tray(
                             let _ = state.manager.stop();
                         } else if state.tuner.is_running() {
                             show_main_window(&handle);
-                        } else if state.manager.restart().is_err()
-                            && !crate::launch_active_profile_from_tray(&handle)
-                        {
-                            show_main_window(&handle);
-                            let _ = handle.emit("tray://start-requested", ());
+                        } else {
+                            let snap = state.manager.snapshot();
+                            let preferred = state.load_settings_checked().active_engine_kind;
+                            let restarted = if crate::tray_should_restart_last_engine(
+                                &snap,
+                                preferred,
+                            ) {
+                                state.manager.restart().is_ok()
+                            } else {
+                                false
+                            };
+                            if !restarted && !crate::launch_active_profile_from_tray(&handle) {
+                                show_main_window(&handle);
+                                let _ = handle.emit("tray://start-requested", ());
+                            }
                         }
                         let _ =
                             handle.emit("system://safety-updated", state.system_guard.snapshot());

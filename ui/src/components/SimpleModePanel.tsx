@@ -1118,7 +1118,11 @@ export function SimpleModePanel({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busyAction || !snapshot?.binary_path}
+            disabled={
+              busyAction ||
+              !snapshot?.binary_path ||
+              (snapshot.engine_kind ?? "llama_cpp") !== engineKind
+            }
             onClick={() => void onRestart()}
           >
             {t("engine.restart")}

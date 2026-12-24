@@ -1809,23 +1809,34 @@ function App() {
 
       {backend.kind === "ready" && mode === "advanced" && (
         <>
-          <ModelExplorerPanel
-            scanResult={modelScan}
-            scanning={modelsScanning}
-            errorMsg={modelsError}
-            selectedModelPath={modelPath}
-            busyAction={busyAction}
-            tunerRunning={tunerSnapshot?.state === "running"}
-            sizeRecommendation={sizeRecommendation}
-            onAddFolder={handleAddModelFolder}
-            onRemoveFolder={handleRemoveModelFolder}
-            onRescan={async () => {
-              await loadModels(true);
-            }}
-            onSelectModel={handleSelectExploredModel}
-            onOptimizeModel={handleOptimizeExploredModel}
-            onLaunchModel={handleLaunchExploredModel}
-          />
+          {engineKind === "ollama" ? (
+            <section className="card" role="note">
+              <h2 className="card-title">
+                {t("ollama.advancedGgufToolsHeading")}
+              </h2>
+              <p className="card-muted">
+                {t("ollama.advancedGgufToolsNotice")}
+              </p>
+            </section>
+          ) : (
+            <ModelExplorerPanel
+              scanResult={modelScan}
+              scanning={modelsScanning}
+              errorMsg={modelsError}
+              selectedModelPath={modelPath}
+              busyAction={busyAction}
+              tunerRunning={tunerSnapshot?.state === "running"}
+              sizeRecommendation={sizeRecommendation}
+              onAddFolder={handleAddModelFolder}
+              onRemoveFolder={handleRemoveModelFolder}
+              onRescan={async () => {
+                await loadModels(true);
+              }}
+              onSelectModel={handleSelectExploredModel}
+              onOptimizeModel={handleOptimizeExploredModel}
+              onLaunchModel={handleLaunchExploredModel}
+            />
+          )}
 
           <TelemetryPanel
             visible={telemetryPanelOpen}
@@ -2437,17 +2448,19 @@ function App() {
             )}
           </section>
 
-          <TunerPanel
-            modelPath={modelPath}
-            hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
-            goal={activeGoal}
-            snapshot={tunerSnapshot}
-            onStartOptimize={handleStartOptimize}
-            onCancelOptimize={handleCancelOptimize}
-            onDiscardCheckpoint={handleDiscardCheckpoint}
-            onClearCache={handleClearBenchCache}
-            onSelectProfile={handleSelectProfile}
-          />
+          {engineKind !== "ollama" && (
+            <TunerPanel
+              modelPath={modelPath}
+              hasAcceptedEngine={Boolean(selectedEngine?.accepted)}
+              goal={activeGoal}
+              snapshot={tunerSnapshot}
+              onStartOptimize={handleStartOptimize}
+              onCancelOptimize={handleCancelOptimize}
+              onDiscardCheckpoint={handleDiscardCheckpoint}
+              onClearCache={handleClearBenchCache}
+              onSelectProfile={handleSelectProfile}
+            />
+          )}
 
           <AdvancedParamsPanel
             lang={currentLang}

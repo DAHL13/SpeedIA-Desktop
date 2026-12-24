@@ -286,7 +286,9 @@
     "sizeEstimateUnknown": "No se puede saber",
     "sizeEstimateUnknownNote": "El tamaño del archivo del modelo o la memoria disponible no están disponibles, así que SpeedIA no puede confirmar si cabe.",
     "ollamaProfileCtx": "Contexto: {{value}}",
-    "ollamaProfileFa": "FA: {{value}}"
+    "ollamaProfileFa": "FA: {{value}}",
+    "advancedGgufToolsHeading": "Herramientas GGUF (solo llama.cpp)",
+    "advancedGgufToolsNotice": "El explorador de modelos GGUF y la optimización automática (llama-bench) se aplican únicamente a llama.cpp. Con Ollama seleccionado, gestiona los modelos y el arranque en la tarjeta Motor de abajo."
   },
   "recovery": {
     "title": "Ajustes del sistema restaurados tras un cierre inesperado",

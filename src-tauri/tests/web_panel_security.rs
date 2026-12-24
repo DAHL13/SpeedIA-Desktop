@@ -1779,3 +1779,110 @@ fn h4_07_concurrent_controller_lifecycle_and_broadcast_never_deadlock() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h6_03_apply_ollama_binary_broadcasts_preferred_engine_and_restart_rejects_mismatch() {
+    let (root, state) = make_test_state("h6_03_engine_coherence");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+
+    let fake_llama_bin = bin_dir.join(server_exe_name());
+    let fake_llama_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("fake_llama_server.rs");
+    assert!(
+        std::process::Command::new(&rustc)
+            .arg(&fake_llama_src)
+            .arg("-o")
+            .arg(&fake_llama_bin)
+            .status()
+            .expect("compile fake_llama_server")
+            .success(),
+        "rustc failed on fake_llama_server.rs"
+    );
+
+    let fake_ollama_bin = bin_dir.join(ollama_exe_name());
+    std::fs::write(&fake_ollama_bin, b"fake").expect("write fake ollama");
+
+    let llama_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let cfg = speedia_core::engine_config::EngineConfig {
+        port: llama_port,
+        model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("small_3b_q4_k_m.gguf")
+            .to_string_lossy()
+            .into_owned(),
+        ..speedia_core::engine_config::EngineConfig::default()
+    };
+    let mut opts = LifecycleOptions::default();
+    opts.system_tuning.dry_run = true;
+    state
+        .manager
+        .start(&fake_llama_bin, cfg, opts)
+        .expect("start fake llama");
+    let _ = state.manager.stop().expect("stop fake llama");
+
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie, _csrf) = login_and_get_session(port, &token);
+
+    let mut sse = TcpStream::connect(("127.0.0.1", port)).expect("connect sse");
+    sse.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set sse timeout");
+    sse.write_all(
+        format!(
+            "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write sse req");
+    let mut init_buf = [0u8; 2048];
+    let _ = sse.read(&mut init_buf);
+
+    // Selecting Ollama binary must persist Ollama preference AND broadcast preferred_engine_kind="ollama" over SSE.
+    speedia_app_lib::apply_ollama_binary_for_state(&state, fake_ollama_bin)
+        .expect("apply ollama binary");
+
+    let mut sse_out = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !sse_out.contains("\"preferred_engine_kind\":\"ollama\"")
+        && std::time::Instant::now() < deadline
+    {
+        let mut buf = [0u8; 2048];
+        match sse.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => sse_out.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        sse_out.contains("\"preferred_engine_kind\":\"ollama\""),
+        "apply_ollama_binary_for_state must broadcast preferred_engine_kind=ollama: {sse_out}"
+    );
+
+    // Restarting must refuse to relaunch llama.cpp now that Ollama is selected.
+    let err = speedia_app_lib::restart_engine_for_state(&state)
+        .expect_err("restart must reject engine mismatch");
+    assert!(
+        err.to_ascii_lowercase().contains("selected engine"),
+        "unexpected restart error: {err}"
+    );
+    assert_eq!(state.manager.snapshot().status, EngineStatus::Stopped);
+
+    drop(sse);
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

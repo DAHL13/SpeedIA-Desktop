@@ -1992,4 +1992,97 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     expect(region.querySelector("a")).toBeNull();
     view3.unmount();
   });
+
+  it("H6-03: disables Restart button in SimpleModePanel and AdvancedParamsPanel when last engine mismatches selected engine", async () => {
+    await i18n.changeLanguage("en");
+    const llamaSnap: EngineRuntimeSnapshot = {
+      engine_kind: "llama_cpp",
+      status: { state: "stopped" },
+      binary_path: "C:\\engines\\llama-server.exe",
+      active_model: "C:\\models\\demo.gguf",
+      endpoint: null,
+      pid: null,
+      command_args: [],
+      command_line: null,
+      omitted_flags: [],
+      restart_attempts: 0,
+      max_restart_attempts: 2,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      log_file_path: "C:\\logs\\engine.log",
+    };
+
+    const simpleView = render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          modelPath=""
+          onModelPathChange={vi.fn()}
+          onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+          onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+          plannerLoading={false}
+          plannerError={null}
+          plannerResult={null}
+          selectedEngine={null}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          preview={null}
+          snapshot={llamaSnap}
+          logs={[]}
+          busyAction={false}
+          errorMsg={null}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          onSwitchToAdvanced={vi.fn()}
+          tunerSnapshot={null}
+          onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+          engineKind="ollama"
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByRole("button", { name: /^Restart$/i })).toBeDisabled();
+    simpleView.unmount();
+
+    const advView = render(
+      <I18nextProvider i18n={i18n}>
+        <AdvancedParamsPanel
+          lang="en"
+          catalog={SAMPLE_CATALOG}
+          profilesResponse={SAMPLE_PROFILES}
+          activeProfileId="builtin:fast"
+          draftConfig={SAMPLE_CONFIG}
+          supportedFlags={null}
+          preview={null}
+          snapshot={llamaSnap}
+          busyAction={false}
+          hasAcceptedEngine={true}
+          modelPath=""
+          engineKind="ollama"
+          onDraftChange={vi.fn()}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          onResetToProfile={vi.fn()}
+          onSaveCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onDeleteCustomProfile={vi.fn().mockResolvedValue(undefined)}
+          onExportProfile={vi.fn().mockResolvedValue(undefined)}
+          onImportProfile={vi.fn().mockResolvedValue(undefined)}
+          onLaunch={vi.fn().mockResolvedValue(undefined)}
+          onStop={vi.fn().mockResolvedValue(undefined)}
+          onRestart={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByRole("button", { name: /^Restart$/i })).toBeDisabled();
+    advView.unmount();
+  });
 });

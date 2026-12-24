@@ -286,7 +286,9 @@
     "sizeEstimateUnknown": "Cannot determine",
     "sizeEstimateUnknownNote": "Model file size or available memory is unavailable, so SpeedIA cannot confirm whether this model fits.",
     "ollamaProfileCtx": "Context: {{value}}",
-    "ollamaProfileFa": "FA: {{value}}"
+    "ollamaProfileFa": "FA: {{value}}",
+    "advancedGgufToolsHeading": "GGUF Tools (llama.cpp only)",
+    "advancedGgufToolsNotice": "The GGUF Model Explorer and Automatic Optimization (llama-bench) apply only to llama.cpp. With Ollama selected, manage models and launch settings in the Engine card below."
   },
   "recovery": {
     "title": "Recovered system settings after unexpected shutdown",
