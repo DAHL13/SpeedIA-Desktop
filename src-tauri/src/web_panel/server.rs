@@ -36,11 +36,11 @@ use crate::web_panel::dto::{
 use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
-    MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, WEB_PANEL_BIND_HOST,
-    apply_security_headers, collect_redaction_roots, derive_opaque_id, extract_query_token,
-    extract_session_cookie, format_session_set_cookie, is_valid_opaque_id, redact_local_paths,
-    validate_bind_host, validate_host_header, validate_json_content_type,
-    validate_mutating_headers,
+    MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, SessionCookiePresence,
+    WEB_PANEL_BIND_HOST, apply_security_headers, collect_redaction_roots, derive_opaque_id,
+    extract_query_token, format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id,
+    redact_local_paths, validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
+    validate_json_content_type, validate_mutating_headers,
 };
 use crate::{
     AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
@@ -203,6 +203,7 @@ impl SessionStore {
         let next = SecretToken::generate()?;
         self.access_token = next.clone();
         self.sessions.clear();
+        self.rate_limiter.reset();
         Ok(next)
     }
 }
@@ -794,9 +795,15 @@ async fn handle_request(
     let method = req.method().clone();
     let raw_path = req.uri().path().to_owned();
     let raw_query = req.uri().query().map(str::to_owned);
+    let is_handshake = raw_path == "/" && raw_query.is_some();
+
+    // 1b. Reject cross-site/same-site requests BEFORE authentication without counting against the rate limiter (Decision D39).
+    if validate_fetch_site_before_auth(req.headers(), is_handshake).is_err() {
+        return json_error_response(StatusCode::FORBIDDEN, "Cross-site request rejected.");
+    }
 
     // 2. One-time token handshake on `GET /?t=<token>` (Decision D25).
-    if raw_path == "/" && raw_query.is_some() {
+    if is_handshake {
         if method != Method::GET {
             return method_not_allowed("GET");
         }
@@ -951,9 +958,18 @@ fn authenticate_cookie(
     shared: &SharedServerState,
 ) -> Result<WebSession, Response<PanelBody>> {
     let now = Instant::now();
+    let cookie_state = inspect_session_cookie(headers);
+    if matches!(cookie_state, SessionCookiePresence::Absent) {
+        // Missing credentials are not explicit auth attempts (Decision D39).
+        return Err(json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required. Open the URL from the SpeedIA desktop app.",
+        ));
+    }
+
     let mut store = lock_unpoisoned(&shared.sessions);
-    if let Some(cookie_val) = extract_session_cookie(headers)
-        && let Some(session) = store.find_session(&cookie_val)
+    if let SessionCookiePresence::Present(ref cookie_val) = cookie_state
+        && let Some(session) = store.find_session(cookie_val)
     {
         return Ok(session);
     }

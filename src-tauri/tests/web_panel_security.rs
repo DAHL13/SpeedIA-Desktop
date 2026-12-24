@@ -282,12 +282,23 @@ fn auth_cookie_rotation_and_rate_limit_lockout_are_enforced() {
     .expect("old token after rotation");
     assert_eq!(after_rot_token.status, 401);
 
-    // 5th failure within 1 minute triggers 429 lockout blocking even the valid token.
-    // (We already had 4 failures above: no_cookie, bad_cookie, after_rot_cookie, after_rot_token.)
+    // 5 explicit failed auth attempts within 1 minute trigger 429 lockout (Decision D39).
+    // (Rotation above reset prior failures; absent cookies never count.
+    //  after_rot_cookie and after_rot_token were failures #1 and #2.)
+    for i in 0..2 {
+        let bad = send_raw_http(
+            port,
+            &format!(
+                "GET /?t=invalid{i:04} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("bad token attempt");
+        assert_eq!(bad.status, 401);
+    }
     let fifth_fail = send_raw_http(
         port,
         &format!(
-            "GET /?t=invalid0000 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "GET /?t=invalid9999 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
         ),
     )
     .expect("fifth failure triggers lockout");
@@ -1126,6 +1137,92 @@ fn web_panel_rejects_start_when_ollama_preferred_or_running() {
     );
 
     let _ = state.manager.stop();
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn h4_01_cross_site_and_absent_cookie_never_lockout_and_rotate_resets_limiter() {
+    let (root, state) = make_test_state("h4_01_rate_limiter");
+    let cfg = WebPanelConfig {
+        auth_max_failures: 5,
+        auth_window: Duration::from_secs(60),
+        auth_lockout: Duration::from_secs(60),
+        ..WebPanelConfig::default()
+    };
+    let snap = state
+        .web_panel
+        .start_with_config(state.clone(), cfg)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token1 = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+
+    // (a) 10 cross-site and same-site requests to /?t=bad and /api/status must return 403 and NEVER lock out.
+    for i in 0..10 {
+        let sfs = if i % 2 == 0 {
+            "cross-site"
+        } else {
+            "same-site"
+        };
+        let path = if i % 2 == 0 {
+            format!("/?t=bad{i}")
+        } else {
+            "/api/status".to_owned()
+        };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: {sfs}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("cross/same-site req");
+        assert_eq!(
+            resp.status, 403,
+            "expected 403 for Sec-Fetch-Site: {sfs} on {path}, got {resp:?}"
+        );
+    }
+
+    // (b) 10 requests with NO cookie and NO ?t= must return 401 and NEVER lock out.
+    for _ in 0..10 {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("absent cookie req");
+        assert_eq!(resp.status, 401, "expected 401 for absent cookie");
+    }
+
+    // Valid token must still succeed immediately!
+    let (_cookie, _csrf) = login_and_get_session(port, &token1);
+
+    // (c) 5 explicit invalid credential attempts trigger 429 lockout.
+    for i in 0..4 {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET /?t=wrong{i} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("wrong token");
+        assert_eq!(resp.status, 401);
+    }
+    let fifth = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=deadbeef\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("fifth bad cred");
+    assert_eq!(fifth.status, 429);
+
+    // Rotating token clears the active 429 lockout so the new valid token succeeds immediately.
+    let rotated = state.web_panel.rotate_token().expect("rotate token");
+    let token2 = extract_token_from_url(rotated.url_with_token.as_deref().expect("url2"));
+    let (_cookie2, _csrf2) = login_and_get_session(port, &token2);
+
     state.web_panel.stop();
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);

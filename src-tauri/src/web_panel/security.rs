@@ -253,13 +253,67 @@ pub fn validate_json_content_type(headers: &HeaderMap) -> Result<(), &'static st
     Ok(())
 }
 
-/// Extracts the single `speedia_session` cookie value from `Cookie` headers.
-/// Returns `None` if absent, malformed, or duplicated.
-pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+/// Result of inspecting incoming `Cookie` headers for `speedia_session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCookiePresence {
+    /// No `speedia_session` cookie was sent on the request.
+    Absent,
+    /// Exactly one well-formed `speedia_session` cookie value was sent.
+    Present(String),
+    /// A `speedia_session` cookie was empty, oversized, duplicated, or non-UTF-8.
+    Malformed,
+}
+
+/// Validates `Sec-Fetch-Site` (and `Sec-Fetch-Mode` when `Sec-Fetch-Site: none`) before
+/// authentication so cross-site/same-site requests are rejected with `403` without touching
+/// [`AuthRateLimiter`] (Decision D39).
+pub fn validate_fetch_site_before_auth(
+    headers: &HeaderMap,
+    is_token_handshake: bool,
+) -> Result<(), &'static str> {
+    let sfs_name = HeaderName::from_static("sec-fetch-site");
+    let mut sfs_vals = headers.get_all(&sfs_name).iter();
+    let Some(first_sfs) = sfs_vals.next() else {
+        return Ok(());
+    };
+    if sfs_vals.next().is_some() {
+        return Err("duplicate Sec-Fetch-Site header");
+    }
+    let Ok(sfs_str) = first_sfs.to_str() else {
+        return Err("invalid Sec-Fetch-Site header");
+    };
+    match sfs_str {
+        "same-origin" => Ok(()),
+        "none" => {
+            let mode_name = HeaderName::from_static("sec-fetch-mode");
+            let mut mode_vals = headers.get_all(&mode_name).iter();
+            if let Some(first_mode) = mode_vals.next() {
+                if mode_vals.next().is_some() {
+                    return Err("duplicate Sec-Fetch-Mode header");
+                }
+                let Ok(mode_str) = first_mode.to_str() else {
+                    return Err("invalid Sec-Fetch-Mode header");
+                };
+                if mode_str != "navigate" {
+                    return Err("Sec-Fetch-Site: none requires navigate mode");
+                }
+            } else if !is_token_handshake {
+                // Allow absent Sec-Fetch-Mode for direct navigation clients.
+                return Ok(());
+            }
+            Ok(())
+        }
+        _ => Err("Sec-Fetch-Site rejected"),
+    }
+}
+
+/// Inspects `Cookie` headers for `speedia_session`, distinguishing absent cookies from
+/// explicit malformed/duplicate attempts (Decision D39).
+pub fn inspect_session_cookie(headers: &HeaderMap) -> SessionCookiePresence {
     let mut found: Option<String> = None;
     for header_val in headers.get_all(header::COOKIE) {
         let Ok(cookie_str) = header_val.to_str() else {
-            return None;
+            return SessionCookiePresence::Malformed;
         };
         for pair in cookie_str.split(';') {
             let trimmed = pair.trim();
@@ -269,13 +323,25 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
             if name.trim() == SESSION_COOKIE_NAME {
                 let v = value.trim();
                 if v.is_empty() || v.len() > 128 || found.is_some() {
-                    return None;
+                    return SessionCookiePresence::Malformed;
                 }
                 found = Some(v.to_owned());
             }
         }
     }
-    found
+    match found {
+        Some(v) => SessionCookiePresence::Present(v),
+        None => SessionCookiePresence::Absent,
+    }
+}
+
+/// Extracts the single `speedia_session` cookie value from `Cookie` headers.
+/// Returns `None` if absent, malformed, or duplicated.
+pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    match inspect_session_cookie(headers) {
+        SessionCookiePresence::Present(v) => Some(v),
+        SessionCookiePresence::Absent | SessionCookiePresence::Malformed => None,
+    }
 }
 
 /// Extracts the single `t` query parameter used exclusively on the `GET /?t=<token>` handshake.
@@ -354,6 +420,12 @@ impl AuthRateLimiter {
             failures: VecDeque::new(),
             locked_until: None,
         }
+    }
+
+    /// Clears all recorded failures and any active lockout (Decision D39: called on token rotation).
+    pub fn reset(&mut self) {
+        self.failures.clear();
+        self.locked_until = None;
     }
 
     /// Returns `Some(retry_after_secs)` if authentication is currently locked out.

@@ -154,7 +154,10 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
 
   useEffect(() => {
     if (sessionExpired) return;
-    const unsubscribe = transport.subscribeEvents({
+    let active = true;
+    let checkingSession = false;
+    let unsubscribe: () => void = () => {};
+    unsubscribe = transport.subscribeEvents({
       onStatus: (next) => setStatus(next),
       onTelemetry: (sample) => {
         setTelemetrySamples((prev) => appendTelemetrySample(prev, sample, 300));
@@ -169,14 +172,25 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
         setSelectedProfileId(ev.active_profile_id);
       },
       onError: () => {
-        void transport.getSession().catch((err) => {
-          if (err instanceof WebSessionExpiredError) {
-            setSessionExpired(true);
-          }
-        });
+        if (!active || checkingSession) return;
+        checkingSession = true;
+        void transport
+          .getSession()
+          .catch((err) => {
+            if (active && err instanceof WebSessionExpiredError) {
+              unsubscribe();
+              setSessionExpired(true);
+            }
+          })
+          .finally(() => {
+            checkingSession = false;
+          });
       },
     });
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [transport, sessionExpired]);
 
   const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };

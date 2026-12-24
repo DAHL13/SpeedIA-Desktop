@@ -108,6 +108,12 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | `UX-03` | Media | D35 | Corregido | `1f9fed9` | Paso 2 del asistente ofrece elegir entre `llama.cpp` y `Ollama` (radiogroup accesible con dos líneas cada uno) reutilizando `set_engine_kind`, `get_ollama_status` y `pick_ollama_binary`; `llama.cpp` conserva SHA-256 y aceptación explícita; Ollama ausente muestra `https://ollama.com/download` en texto plano con botón «Copiar enlace» (sin descarga ni enlace clicable); paso 3 muestra modelos locales de Ollama o el estado vacío sin exigir carpeta GGUF. |
 | `UX-04` | Media | D36, D37 | Corregido | `2d281b8` | Tarjetas de perfil en modo Ollama muestran solo ajustes aplicables (`Contexto`, `KV`, `FA`) ocultando `-t`, `-ngl`, velocidad y veredicto GGUF; añadido `SizeFitEstimate` en `OllamaModelInfo` etiquetado como «Estimación por tamaño» o «No se puede saber» (nunca «Cabe» sin datos); añadidas `compute_ram_budget_bytes`, `recommend_model_size` y `estimate_fit_by_file_size` en `speedia-core::planner`, IPC `get_model_size_recommendation` (sin argumentos) y componente `ModelSizeGuidance` en explorador vacío, asistente paso 3 y modo simple (sin nombres de modelos, sin enlaces ni velocidad estimada en GPU dedicada). |
 
+## Fase 9 (panel web)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `H4-01` | Alta | D39 | Corregido | pendiente | Rechazo `403` previo a auth para `Sec-Fetch-Site: cross-site`/`same-site` (y `none` no-navigate) sin contar en `AuthRateLimiter`; `inspect_session_cookie` no contabiliza cookie ausente; `SessionStore::rotate()` reinicia `rate_limiter`; `WebPanelView` cierra el `EventSource` al recibir `WebSessionExpiredError`. |
+
 ## Hallazgos de otras fases anotados durante el trabajo
 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.
