@@ -31,6 +31,23 @@ $Version = $Version.Trim()
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid version format '$Version'. Expected semantic version such as 0.1.0."
 }
+if ($Version -ne [string]$TauriConf.version) {
+    throw "Requested version '$Version' does not match src-tauri/tauri.conf.json version '$($TauriConf.version)'."
+}
+
+$RequestedBundles = @(
+    $Bundles.Split(",") |
+    ForEach-Object { $_.Trim().ToLowerInvariant() } |
+    Where-Object { $_ -ne "" }
+)
+if ($RequestedBundles.Count -eq 0) {
+    throw "No bundles requested. Specify one or more of: nsis, msi."
+}
+foreach ($b in $RequestedBundles) {
+    if ($b -notin @("nsis", "msi")) {
+        throw "Unsupported Windows bundle requested: '$b'. Expected nsis or msi."
+    }
+}
 
 $UiDir = Join-Path $RepoRoot "ui"
 $TargetReleaseDir = Join-Path $RepoRoot "target\release"
@@ -55,12 +72,29 @@ if (-not (Test-Path $TauriCli)) {
     throw "Tauri CLI not found at $TauriCli. Run 'npm ci' inside ui/ first."
 }
 
+$SkipBuildConfigPath = $null
+if ($SkipUiBuild) {
+    if (-not (Test-Path (Join-Path $UiDir "dist\index.html"))) {
+        throw "Missing prebuilt UI asset at ui\dist\index.html. Run 'npm run build' in ui/ first or omit -SkipUiBuild."
+    }
+    $SkipBuildConfigPath = Join-Path ([System.IO.Path]::GetTempPath()) ("speedia-skip-ui-" + [guid]::NewGuid().ToString("N") + ".json")
+    [System.IO.File]::WriteAllText($SkipBuildConfigPath, '{"build":{"beforeBuildCommand":""}}', (New-Object System.Text.UTF8Encoding($false)))
+}
+
 Push-Location $RepoRoot
 try {
-    Invoke-Checked { & $TauriCli build --bundles $Bundles } "Tauri bundle build failed"
+    if ($null -ne $SkipBuildConfigPath) {
+        Invoke-Checked { & $TauriCli build --bundles $Bundles --config $SkipBuildConfigPath } "Tauri bundle build failed"
+    }
+    else {
+        Invoke-Checked { & $TauriCli build --bundles $Bundles } "Tauri bundle build failed"
+    }
 }
 finally {
     Pop-Location
+    if ($null -ne $SkipBuildConfigPath -and (Test-Path $SkipBuildConfigPath)) {
+        Remove-Item -Force $SkipBuildConfigPath -ErrorAction SilentlyContinue
+    }
 }
 
 $ExePath = Join-Path $TargetReleaseDir "speedia.exe"
@@ -83,8 +117,8 @@ Set-Content -Path (Join-Path $StagingDir "portable.flag") -Value "" -NoNewline -
 Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $StagingDir "LICENSE") -Force
 Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.txt") -Destination (Join-Path $StagingDir "THIRD_PARTY_LICENSES.txt") -Force
 
-$PortableReadme = @"
-SpeedIA v$Version — Portable Windows x64 Edition
+$PortableReadme = @'
+SpeedIA v__VERSION__ — Portable Windows x64 Edition
 ================================================
 
 English:
@@ -96,7 +130,7 @@ Español:
 - Mantén `portable.flag` en la misma carpeta que `speedia.exe`.
 - Toda la configuración, perfiles, caché, logs y binarios de llama.cpp descargados se guardan en `./data/`.
 - Aviso: Las primeras versiones no cuentan con firma de código comercial. Windows Defender SmartScreen puede mostrar una advertencia de "Editor desconocido"; verifica el archivo contra `SHA256SUMS.txt` en GitHub Releases antes de ejecutarlo.
-"@
+'@.Replace('__VERSION__', $Version)
 [System.IO.File]::WriteAllText(
     (Join-Path $StagingDir "README-PORTABLE.txt"),
     ($PortableReadme -replace "`r`n", "`n" -replace "`n", "`r`n"),
@@ -109,22 +143,12 @@ if (Test-Path $PortableZipPath) {
 }
 Compress-Archive -Path (Join-Path $StagingDir "*") -DestinationPath $PortableZipPath -CompressionLevel Optimal
 
-$RequestedBundles = $Bundles.Split(",") |
-    ForEach-Object { $_.Trim().ToLowerInvariant() } |
-    Where-Object { $_ -ne "" }
-
 $BundleRoot = Join-Path $TargetReleaseDir "bundle"
 if ($RequestedBundles -contains "nsis") {
     $NsisDir = Join-Path $BundleRoot "nsis"
     $NsisMatches = @()
     if (Test-Path $NsisDir) {
         $NsisMatches = @(Get-ChildItem -Path $NsisDir -Filter "*$Version*.exe" -File)
-        if ($NsisMatches.Count -eq 0) {
-            $AllNsis = @(Get-ChildItem -Path $NsisDir -Filter "*.exe" -File)
-            if ($AllNsis.Count -eq 1) {
-                $NsisMatches = $AllNsis
-            }
-        }
     }
     if ($NsisMatches.Count -ne 1) {
         throw "Expected NSIS installer for version $Version in $NsisDir (found $($NsisMatches.Count))."
@@ -137,12 +161,6 @@ if ($RequestedBundles -contains "msi") {
     $MsiMatches = @()
     if (Test-Path $MsiDir) {
         $MsiMatches = @(Get-ChildItem -Path $MsiDir -Filter "*$Version*.msi" -File)
-        if ($MsiMatches.Count -eq 0) {
-            $AllMsi = @(Get-ChildItem -Path $MsiDir -Filter "*.msi" -File)
-            if ($AllMsi.Count -eq 1) {
-                $MsiMatches = $AllMsi
-            }
-        }
     }
     if ($MsiMatches.Count -ne 1) {
         throw "Expected MSI installer for version $Version in $MsiDir (found $($MsiMatches.Count))."

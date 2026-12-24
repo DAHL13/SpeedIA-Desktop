@@ -60,9 +60,6 @@
     "linux": {
       "appimage": {
         "bundleMediaFramework": false
-      },
-      "deb": {
-        "depends": []
       }
     },
     "macOS": {

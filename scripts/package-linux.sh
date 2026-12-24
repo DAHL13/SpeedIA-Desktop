@@ -8,11 +8,19 @@ SKIP_UI_BUILD="false"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      VERSION="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for $1" >&2
+        exit 1
+      fi
+      VERSION="$2"
       shift 2
       ;;
     --bundles)
-      BUNDLES="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for $1" >&2
+        exit 1
+      fi
+      BUNDLES="$2"
       shift 2
       ;;
     --skip-ui-build)
@@ -32,12 +40,39 @@ UI_DIR="$REPO_ROOT/ui"
 TARGET_RELEASE_DIR="$REPO_ROOT/target/release"
 DIST_ROOT="$REPO_ROOT/dist"
 
+TAURI_CONF_VERSION="$(REPO_ROOT="$REPO_ROOT" node -p "require(process.env.REPO_ROOT + '/src-tauri/tauri.conf.json').version")"
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(REPO_ROOT="$REPO_ROOT" node -p "require(process.env.REPO_ROOT + '/src-tauri/tauri.conf.json').version")"
+  VERSION="$TAURI_CONF_VERSION"
 fi
 VERSION="$(printf '%s' "$VERSION" | tr -d '[:space:]')"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid version format '$VERSION'. Expected semantic version such as 0.2.0." >&2
+  exit 1
+fi
+if [[ "$VERSION" != "$TAURI_CONF_VERSION" ]]; then
+  echo "Requested version '$VERSION' does not match src-tauri/tauri.conf.json version '$TAURI_CONF_VERSION'." >&2
+  exit 1
+fi
+
+IFS=',' read -r -a RAW_REQUESTED_BUNDLES <<< "$BUNDLES"
+REQUESTED_BUNDLES=()
+for raw_bundle in "${RAW_REQUESTED_BUNDLES[@]}"; do
+  bundle="$(printf '%s' "$raw_bundle" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ -z "$bundle" ]]; then
+    continue
+  fi
+  case "$bundle" in
+    appimage|deb)
+      REQUESTED_BUNDLES+=("$bundle")
+      ;;
+    *)
+      echo "Unsupported Linux bundle requested: $bundle" >&2
+      exit 1
+      ;;
+  esac
+done
+if (( ${#REQUESTED_BUNDLES[@]} == 0 )); then
+  echo "No bundles requested. Specify one or more of: appimage, deb." >&2
   exit 1
 fi
 
@@ -63,7 +98,25 @@ if [[ ! -x "$TAURI_CLI" ]]; then
   exit 1
 fi
 
-(cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES")
+SKIP_BUILD_CONFIG=""
+cleanup_tmp() {
+  if [[ -n "$SKIP_BUILD_CONFIG" && -f "$SKIP_BUILD_CONFIG" ]]; then
+    rm -f "$SKIP_BUILD_CONFIG"
+  fi
+}
+trap cleanup_tmp EXIT
+
+if [[ "$SKIP_UI_BUILD" == "true" ]]; then
+  if [[ ! -f "$UI_DIR/dist/index.html" ]]; then
+    echo "Missing prebuilt UI asset at $UI_DIR/dist/index.html. Run 'npm run build' in ui/ first or omit --skip-ui-build." >&2
+    exit 1
+  fi
+  SKIP_BUILD_CONFIG="$(mktemp)"
+  printf '%s' '{"build":{"beforeBuildCommand":""}}' > "$SKIP_BUILD_CONFIG"
+  (cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES" --config "$SKIP_BUILD_CONFIG")
+else
+  (cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES")
+fi
 
 BIN_PATH="$TARGET_RELEASE_DIR/speedia"
 if [[ ! -f "$BIN_PATH" ]]; then
@@ -96,24 +149,17 @@ Español:
 - Verifica los archivos descargados contra \`SHA256SUMS.txt\` en GitHub Releases antes de ejecutarlos.
 EOF
 
+chmod 644 "$STAGING_DIR/portable.flag" "$STAGING_DIR/LICENSE" "$STAGING_DIR/THIRD_PARTY_LICENSES.txt" "$STAGING_DIR/README-PORTABLE.txt"
+
 PORTABLE_ARCHIVE="$RELEASE_DIR/SpeedIA-${VERSION}-linux-${ARCH}-portable.tar.gz"
-tar -C "$DIST_ROOT/staging" -czf "$PORTABLE_ARCHIVE" "SpeedIA-${VERSION}-linux-${ARCH}-portable"
+tar --owner=0 --group=0 -C "$DIST_ROOT/staging" -czf "$PORTABLE_ARCHIVE" "SpeedIA-${VERSION}-linux-${ARCH}-portable"
 
 BUNDLE_ROOT="$TARGET_RELEASE_DIR/bundle"
-IFS=',' read -r -a REQUESTED_BUNDLES <<< "$BUNDLES"
-
-for raw_bundle in "${REQUESTED_BUNDLES[@]}"; do
-  bundle="$(printf '%s' "$raw_bundle" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+for bundle in "${REQUESTED_BUNDLES[@]}"; do
   case "$bundle" in
     appimage)
       shopt -s nullglob
       matches=("$BUNDLE_ROOT/appimage"/*"$VERSION"*.AppImage)
-      if (( ${#matches[@]} == 0 )); then
-        all_appimages=("$BUNDLE_ROOT/appimage"/*.AppImage)
-        if (( ${#all_appimages[@]} == 1 )); then
-          matches=("${all_appimages[@]}")
-        fi
-      fi
       shopt -u nullglob
       if (( ${#matches[@]} != 1 )); then
         echo "Expected AppImage bundle for version $VERSION in $BUNDLE_ROOT/appimage (found ${#matches[@]})." >&2
@@ -125,24 +171,12 @@ for raw_bundle in "${REQUESTED_BUNDLES[@]}"; do
     deb)
       shopt -s nullglob
       matches=("$BUNDLE_ROOT/deb"/*"$VERSION"*.deb)
-      if (( ${#matches[@]} == 0 )); then
-        all_debs=("$BUNDLE_ROOT/deb"/*.deb)
-        if (( ${#all_debs[@]} == 1 )); then
-          matches=("${all_debs[@]}")
-        fi
-      fi
       shopt -u nullglob
       if (( ${#matches[@]} != 1 )); then
         echo "Expected DEB package for version $VERSION in $BUNDLE_ROOT/deb (found ${#matches[@]})." >&2
         exit 1
       fi
       cp -f "${matches[0]}" "$RELEASE_DIR/SpeedIA-${VERSION}-linux-${ARCH}.deb"
-      ;;
-    "")
-      ;;
-    *)
-      echo "Unsupported Linux bundle requested: $bundle" >&2
-      exit 1
       ;;
   esac
 done

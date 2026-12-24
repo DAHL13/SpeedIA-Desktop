@@ -8,11 +8,19 @@ SKIP_UI_BUILD="false"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      VERSION="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for $1" >&2
+        exit 1
+      fi
+      VERSION="$2"
       shift 2
       ;;
     --bundles)
-      BUNDLES="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for $1" >&2
+        exit 1
+      fi
+      BUNDLES="$2"
       shift 2
       ;;
     --skip-ui-build)
@@ -32,12 +40,39 @@ UI_DIR="$REPO_ROOT/ui"
 TARGET_RELEASE_DIR="$REPO_ROOT/target/release"
 DIST_ROOT="$REPO_ROOT/dist"
 
+TAURI_CONF_VERSION="$(REPO_ROOT="$REPO_ROOT" node -p "require(process.env.REPO_ROOT + '/src-tauri/tauri.conf.json').version")"
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(REPO_ROOT="$REPO_ROOT" node -p "require(process.env.REPO_ROOT + '/src-tauri/tauri.conf.json').version")"
+  VERSION="$TAURI_CONF_VERSION"
 fi
 VERSION="$(printf '%s' "$VERSION" | tr -d '[:space:]')"
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "Invalid version format '$VERSION'. Expected semantic version such as 0.2.0." >&2
+  exit 1
+fi
+if [[ "$VERSION" != "$TAURI_CONF_VERSION" ]]; then
+  echo "Requested version '$VERSION' does not match src-tauri/tauri.conf.json version '$TAURI_CONF_VERSION'." >&2
+  exit 1
+fi
+
+IFS=',' read -r -a RAW_REQUESTED_BUNDLES <<< "$BUNDLES"
+REQUESTED_BUNDLES=()
+for raw_bundle in "${RAW_REQUESTED_BUNDLES[@]}"; do
+  bundle="$(printf '%s' "$raw_bundle" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ -z "$bundle" ]]; then
+    continue
+  fi
+  case "$bundle" in
+    dmg|app)
+      REQUESTED_BUNDLES+=("$bundle")
+      ;;
+    *)
+      echo "Unsupported macOS bundle requested: $bundle" >&2
+      exit 1
+      ;;
+  esac
+done
+if (( ${#REQUESTED_BUNDLES[@]} == 0 )); then
+  echo "No bundles requested. Specify one or more of: dmg, app." >&2
   exit 1
 fi
 
@@ -63,26 +98,35 @@ if [[ ! -x "$TAURI_CLI" ]]; then
   exit 1
 fi
 
-(cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES")
+SKIP_BUILD_CONFIG=""
+cleanup_tmp() {
+  if [[ -n "$SKIP_BUILD_CONFIG" && -f "$SKIP_BUILD_CONFIG" ]]; then
+    rm -f "$SKIP_BUILD_CONFIG"
+  fi
+}
+trap cleanup_tmp EXIT
+
+if [[ "$SKIP_UI_BUILD" == "true" ]]; then
+  if [[ ! -f "$UI_DIR/dist/index.html" ]]; then
+    echo "Missing prebuilt UI asset at $UI_DIR/dist/index.html. Run 'npm run build' in ui/ first or omit --skip-ui-build." >&2
+    exit 1
+  fi
+  SKIP_BUILD_CONFIG="$(mktemp)"
+  printf '%s' '{"build":{"beforeBuildCommand":""}}' > "$SKIP_BUILD_CONFIG"
+  (cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES" --config "$SKIP_BUILD_CONFIG")
+else
+  (cd "$REPO_ROOT" && "$TAURI_CLI" build --bundles "$BUNDLES")
+fi
 
 rm -rf "$STAGING_DIR" "$RELEASE_DIR"
 mkdir -p "$STAGING_DIR" "$RELEASE_DIR"
 
 BUNDLE_ROOT="$TARGET_RELEASE_DIR/bundle"
-IFS=',' read -r -a REQUESTED_BUNDLES <<< "$BUNDLES"
-
-for raw_bundle in "${REQUESTED_BUNDLES[@]}"; do
-  bundle="$(printf '%s' "$raw_bundle" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+for bundle in "${REQUESTED_BUNDLES[@]}"; do
   case "$bundle" in
     dmg)
       shopt -s nullglob
       matches=("$BUNDLE_ROOT/dmg"/*"$VERSION"*.dmg)
-      if (( ${#matches[@]} == 0 )); then
-        all_dmgs=("$BUNDLE_ROOT/dmg"/*.dmg)
-        if (( ${#all_dmgs[@]} == 1 )); then
-          matches=("${all_dmgs[@]}")
-        fi
-      fi
       shopt -u nullglob
       if (( ${#matches[@]} != 1 )); then
         echo "Expected DMG bundle for version $VERSION in $BUNDLE_ROOT/dmg (found ${#matches[@]})." >&2
@@ -96,6 +140,12 @@ for raw_bundle in "${REQUESTED_BUNDLES[@]}"; do
       shopt -u nullglob
       if (( ${#apps[@]} != 1 )); then
         echo "Expected macOS .app bundle for version $VERSION in $BUNDLE_ROOT/macos (found ${#apps[@]})." >&2
+        exit 1
+      fi
+      INFO_PLIST="${apps[0]}/Contents/Info.plist"
+      APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST")"
+      if [[ "$APP_VERSION" != "$VERSION" ]]; then
+        echo "macOS .app CFBundleShortVersionString '$APP_VERSION' does not match expected version '$VERSION'." >&2
         exit 1
       fi
       cp -pR "${apps[0]}" "$STAGING_DIR/"
@@ -113,13 +163,8 @@ Español:
 - Arrastra \`SpeedIA.app\` a tu carpeta Aplicaciones o ejecútala directamente.
 - Aviso: Las primeras versiones no cuentan con notarización comercial de Apple Developer ID. macOS Gatekeeper puede avisar en el primer inicio; verifica los archivos descargados contra \`SHA256SUMS.txt\` en GitHub Releases antes de abrirlos.
 EOF
-      tar -C "$DIST_ROOT/staging" -czf "$RELEASE_DIR/SpeedIA-${VERSION}-macos-${ARCH}-app.tar.gz" "SpeedIA-${VERSION}-macos-${ARCH}"
-      ;;
-    "")
-      ;;
-    *)
-      echo "Unsupported macOS bundle requested: $bundle" >&2
-      exit 1
+      chmod 644 "$STAGING_DIR/LICENSE" "$STAGING_DIR/THIRD_PARTY_LICENSES.txt" "$STAGING_DIR/README-MACOS.txt"
+      COPYFILE_DISABLE=1 tar --no-xattrs -C "$DIST_ROOT/staging" -czf "$RELEASE_DIR/SpeedIA-${VERSION}-macos-${ARCH}-app.tar.gz" "SpeedIA-${VERSION}-macos-${ARCH}"
       ;;
   esac
 done

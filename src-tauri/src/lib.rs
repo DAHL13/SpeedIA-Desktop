@@ -5241,6 +5241,91 @@ mod tests {
     }
 
     #[test]
+    fn packaging_scripts_reject_version_fallback_preserve_backticks_and_drop_empty_deb_depends() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let pkg_ps1 = std::fs::read_to_string(repo_root.join("scripts/package-windows.ps1"))
+            .expect("read package-windows.ps1");
+        let pkg_linux = std::fs::read_to_string(repo_root.join("scripts/package-linux.sh"))
+            .expect("read package-linux.sh");
+        let pkg_macos = std::fs::read_to_string(repo_root.join("scripts/package-macos.sh"))
+            .expect("read package-macos.sh");
+        let tauri_conf_raw = std::fs::read_to_string(repo_root.join("src-tauri/tauri.conf.json"))
+            .expect("read tauri.conf.json");
+
+        // No single-file fallbacks that could rename an older version's bundle.
+        for (name, content) in [
+            ("package-windows.ps1", pkg_ps1.as_str()),
+            ("package-linux.sh", pkg_linux.as_str()),
+            ("package-macos.sh", pkg_macos.as_str()),
+        ] {
+            for forbidden in [
+                "$AllNsis",
+                "$AllMsi",
+                "all_appimages",
+                "all_debs",
+                "all_dmgs",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "{name} must not contain insecure fallback '{forbidden}'"
+                );
+            }
+            assert!(
+                content.contains("tauri.conf.json"),
+                "{name} must validate version against tauri.conf.json"
+            );
+        }
+
+        // Windows portable README must use single-quoted literal here-string so backticks survive.
+        assert!(
+            pkg_ps1.contains("$PortableReadme = @'"),
+            "package-windows.ps1 must use literal @' here-string for $PortableReadme"
+        );
+        assert!(
+            pkg_ps1.contains("`portable.flag`") && pkg_ps1.contains("`SHA256SUMS.txt`"),
+            "package-windows.ps1 must preserve backticks in README-PORTABLE.txt"
+        );
+
+        // Linux & macOS arg validation, permissions, and AppleDouble suppression.
+        for (name, content) in [
+            ("package-linux.sh", pkg_linux.as_str()),
+            ("package-macos.sh", pkg_macos.as_str()),
+        ] {
+            assert!(
+                content.contains("Missing value for $1"),
+                "{name} must validate option values before shift 2"
+            );
+            assert!(
+                content.contains("No bundles requested"),
+                "{name} must reject empty --bundles"
+            );
+        }
+        assert!(
+            pkg_linux.contains("chmod 644") && pkg_linux.contains("--owner=0 --group=0"),
+            "package-linux.sh must normalize permissions and tar owner/group"
+        );
+        assert!(
+            pkg_macos.contains("COPYFILE_DISABLE=1")
+                && pkg_macos.contains("--no-xattrs")
+                && pkg_macos.contains("CFBundleShortVersionString"),
+            "package-macos.sh must disable AppleDouble/xattrs and verify CFBundleShortVersionString"
+        );
+
+        // tauri.conf.json must not override Debian dependencies with an empty array.
+        let tauri_conf: serde_json::Value =
+            serde_json::from_str(&tauri_conf_raw).expect("parse tauri.conf.json");
+        let deb_depends = tauri_conf
+            .get("bundle")
+            .and_then(|b| b.get("linux"))
+            .and_then(|l| l.get("deb"))
+            .and_then(|d| d.get("depends"));
+        assert!(
+            deb_depends.is_none(),
+            "tauri.conf.json must omit bundle.linux.deb.depends instead of setting []"
+        );
+    }
+
+    #[test]
     fn third_party_licenses_are_bundled_and_unused_ui_dialog_plugin_is_removed() {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let licenses_path = repo_root.join("THIRD_PARTY_LICENSES.txt");
