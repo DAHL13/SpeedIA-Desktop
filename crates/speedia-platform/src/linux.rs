@@ -393,15 +393,27 @@ pub fn enrich_linux_gpus_with_nvml(
 
 /// Parses a Linux sysfs millidegree Celsius temperature string (e.g. `"52300"` -> `52.3 °C`).
 ///
-/// Rejects implausible sensor readings outside `5.0..=99.5 °C`.
+/// Accepts readings in `5.0..=115.0 °C` (allowing hot laptop dies under inference load)
+/// and rejects implausible sensor readings outside that range (H5-13).
 pub fn parse_linux_thermal_millidegrees(raw: &str) -> Option<f32> {
     let millis = raw.trim().parse::<i64>().ok()?;
     if millis <= 0 {
         return None;
     }
     let celsius = (millis as f64) / 1000.0;
-    if (5.0..=99.5).contains(&celsius) {
+    if (5.0..=115.0).contains(&celsius) {
         Some(((celsius * 10.0).round() / 10.0) as f32)
+    } else {
+        None
+    }
+}
+
+/// Validates a raw integer temperature returned by `nvmlDeviceGetTemperature` (H5-13).
+///
+/// Rejects `0` and implausible readings outside `1..=130 °C`.
+pub fn sanitize_nvml_temperature_celsius(raw_c: u32) -> Option<f32> {
+    if (1..=130).contains(&raw_c) {
+        Some(raw_c as f32)
     } else {
         None
     }
@@ -1257,7 +1269,7 @@ mod linux_impl {
                 if unsafe { (self.device_get_temperature)(dev, NVML_TEMPERATURE_GPU, &mut temp_c) }
                     == 0
                 {
-                    Some(temp_c as f32)
+                    sanitize_nvml_temperature_celsius(temp_c)
                 } else {
                     None
                 };
@@ -1575,8 +1587,17 @@ mod tests {
     #[test]
     fn parses_linux_thermal_millidegrees_and_builds_telemetry() {
         assert_eq!(parse_linux_thermal_millidegrees("54320\n"), Some(54.3));
+        assert_eq!(parse_linux_thermal_millidegrees("102400"), Some(102.4));
+        assert_eq!(parse_linux_thermal_millidegrees("115000"), Some(115.0));
+        assert_eq!(parse_linux_thermal_millidegrees("120000"), None);
         assert_eq!(parse_linux_thermal_millidegrees("0"), None);
         assert_eq!(parse_linux_thermal_millidegrees("150000"), None);
+
+        assert_eq!(sanitize_nvml_temperature_celsius(0), None);
+        assert_eq!(sanitize_nvml_temperature_celsius(1), Some(1.0));
+        assert_eq!(sanitize_nvml_temperature_celsius(65), Some(65.0));
+        assert_eq!(sanitize_nvml_temperature_celsius(130), Some(130.0));
+        assert_eq!(sanitize_nvml_temperature_celsius(131), None);
 
         let sample = build_linux_hardware_telemetry(
             Some(LinuxGpuTelemetryReading {

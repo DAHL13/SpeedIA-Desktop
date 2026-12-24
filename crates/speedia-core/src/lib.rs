@@ -347,6 +347,20 @@ pub fn inspect_state_file_schema(
         return StateFileSchemaStatus::CorruptOrInvalid;
     }
     let Ok(raw) = read_bounded_utf8_file(path, max_bytes) else {
+        // H5-13: If a future schema version exceeds `max_bytes`, peek a bounded prefix
+        // for a top-level `"schema"` field before classifying the file as corrupt.
+        if fs::metadata(path)
+            .map(|meta| meta.len() > max_bytes)
+            .unwrap_or(false)
+            && let Some(schema) = read_schema_prefix(path)
+            && let Some(found_version) = parse_schema_version(&schema, expected_kind)
+            && found_version > expected_version
+        {
+            return StateFileSchemaStatus::Newer {
+                found_schema: schema,
+                found_version,
+            };
+        }
         return StateFileSchemaStatus::CorruptOrInvalid;
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -376,6 +390,117 @@ pub fn inspect_state_file_schema(
             found_version,
         },
     }
+}
+
+const SCHEMA_PREFIX_PEEK_BYTES: u64 = 4096;
+
+/// Reads up to `SCHEMA_PREFIX_PEEK_BYTES` from `path` to peek a top-level `"schema"` field
+/// from an oversized state file before treating it as corrupt (H5-13 / Decision D18).
+fn read_schema_prefix(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(SCHEMA_PREFIX_PEEK_BYTES as usize);
+    file.take(SCHEMA_PREFIX_PEEK_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    extract_schema_from_prefix(&text)
+}
+
+/// Extracts a top-level JSON `"schema"` string value from a bounded file prefix without
+/// parsing the full document.
+fn extract_schema_from_prefix(prefix: &str) -> Option<String> {
+    let bytes = prefix.strip_prefix('\u{feff}').unwrap_or(prefix).as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let parse_simple_string = |idx: &mut usize| -> Option<(String, bool)> {
+        if bytes.get(*idx) != Some(&b'"') {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        let mut had_escape = false;
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            if b == b'\\' {
+                had_escape = true;
+                *idx = (*idx).checked_add(2)?;
+                continue;
+            }
+            if b == b'"' {
+                let slice = bytes.get(start..*idx)?;
+                *idx += 1;
+                if had_escape {
+                    return Some((String::new(), true));
+                }
+                let s = std::str::from_utf8(slice).ok()?;
+                return Some((s.to_owned(), false));
+            }
+            *idx += 1;
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut expect_key = true;
+
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'"' => {
+                let (text, escaped) = parse_simple_string(&mut i)?;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    skip_ws(&mut i);
+                    if bytes.get(i) == Some(&b':') {
+                        i += 1;
+                        skip_ws(&mut i);
+                        if !escaped && text == "schema" {
+                            if bytes.get(i) == Some(&b'"') {
+                                let (val, val_escaped) = parse_simple_string(&mut i)?;
+                                if !val_escaped && !val.is_empty() && val.len() <= 128 {
+                                    return Some(val);
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            b',' => {
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'{' | b'[' => {
+                depth = depth.checked_add(1)?;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` if `path` on disk currently contains a state file with a newer schema version
@@ -589,6 +714,49 @@ mod tests {
         let res = ensure_private_dir_with_warning(&dir).expect("ensure private dir");
         assert!(dir.is_dir());
         assert!(res.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_state_file_schema_peeks_bounded_prefix_for_oversized_newer_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_h5_13_schema_prefix_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let newer_path = dir.join("newer_oversized.json");
+        let mut newer_content = String::from("{\"schema\":\"speedia.restore.v2\",\"entries\":\"");
+        newer_content.push_str(&"x".repeat(8192));
+        newer_content.push_str("\"}");
+        fs::write(&newer_path, newer_content.as_bytes()).expect("write newer oversized");
+        assert_eq!(
+            inspect_state_file_schema(&newer_path, 1024, "restore", 1, Some("entries")),
+            StateFileSchemaStatus::Newer {
+                found_schema: "speedia.restore.v2".to_owned(),
+                found_version: 2,
+            }
+        );
+
+        let nested_newer = dir.join("nested_only.json");
+        let mut nested_content = String::from("{\"meta\":{\"schema\":\"speedia.restore.v2\"},\"pad\":\"");
+        nested_content.push_str(&"y".repeat(4096));
+        nested_content.push_str("\"}");
+        fs::write(&nested_newer, nested_content.as_bytes()).expect("write nested");
+        assert_eq!(
+            inspect_state_file_schema(&nested_newer, 1024, "restore", 1, Some("entries")),
+            StateFileSchemaStatus::CorruptOrInvalid
+        );
+
+        let corrupt_oversized = dir.join("corrupt_oversized.json");
+        let corrupt_content = "z".repeat(4096);
+        fs::write(&corrupt_oversized, corrupt_content.as_bytes()).expect("write corrupt");
+        assert_eq!(
+            inspect_state_file_schema(&corrupt_oversized, 1024, "restore", 1, Some("entries")),
+            StateFileSchemaStatus::CorruptOrInvalid
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
