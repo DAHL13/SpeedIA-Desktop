@@ -844,7 +844,7 @@ fn resolve_tuner_budget_secs(raw: Option<u64>) -> Result<u64, String> {
     Ok(secs)
 }
 
-fn validate_ipc_local_path(path: &Path, label: &str) -> Result<(), String> {
+pub(crate) fn validate_ipc_local_path(path: &Path, label: &str) -> Result<(), String> {
     validate_local_path(path).map_err(|err| format!("Invalid {label}: {err}"))
 }
 
@@ -2624,8 +2624,9 @@ async fn import_profile_json(
     .map_err(|err| format!("Failed to import profile: {err}"))?
 }
 
-/// Error returned by [`launch_with_profile_for_web_panel`] distinguishing policy conflicts from launch errors.
+/// Error returned by [`launch_with_profile_for_web_panel`] distinguishing invalid IDs, policy conflicts, and launch errors.
 pub(crate) enum WebPanelLaunchError {
+    BadRequest(&'static str),
     Policy(&'static str),
     Launch(String),
 }
@@ -2644,10 +2645,10 @@ pub(crate) fn launch_with_profile_for_state(
         model_path,
         config_override,
         options,
-        None::<fn(&AppEngineState, &EngineSettings) -> Result<(), &'static str>>,
+        None::<fn(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>>,
     )
     .map_err(|err| match err {
-        WebPanelLaunchError::Policy(msg) => msg.to_owned(),
+        WebPanelLaunchError::BadRequest(msg) | WebPanelLaunchError::Policy(msg) => msg.to_owned(),
         WebPanelLaunchError::Launch(msg) => msg,
     })
 }
@@ -2662,7 +2663,7 @@ pub(crate) fn launch_with_profile_for_web_panel<F>(
     policy_check: F,
 ) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
 where
-    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), &'static str>,
+    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
 {
     launch_with_profile_inner(
         state,
@@ -2683,7 +2684,7 @@ fn launch_with_profile_inner<F>(
     policy_check: Option<F>,
 ) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
 where
-    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), &'static str>,
+    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
 {
     validate_ipc_profile_id(profile_id).map_err(WebPanelLaunchError::Launch)?;
     let bin = resolve_active_server_binary(&state.paths, None)
@@ -2726,9 +2727,7 @@ where
             let _sg = lock_unpoisoned(&state.settings_io_lock);
             state.load_settings_checked()
         };
-        if let Err(msg) = check(state, &current_settings) {
-            return Err(WebPanelLaunchError::Policy(msg));
-        }
+        check(state, &current_settings)?;
     }
 
     let store = {

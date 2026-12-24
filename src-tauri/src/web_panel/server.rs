@@ -1,6 +1,6 @@
 //! Hardened HTTP/1.1 + SSE local web panel server built on `hyper` (Decisions D21–D30).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -20,6 +20,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use speedia_core::hardware::Detected;
+use speedia_core::profile::builtin_goal_for_id;
 use speedia_core::restore::SafetyWarning;
 use speedia_core::telemetry::HardwareTelemetrySample;
 use speedia_engine::{
@@ -49,6 +50,7 @@ use crate::web_panel::security::{
 use crate::{
     AppEngineState, WebPanelLaunchError, build_app_info, build_profile_catalog_for_state,
     launch_with_profile_for_web_panel, lifecycle_options_from_settings, scan_models_for_state,
+    validate_ipc_local_path,
 };
 
 const MAX_WEB_LOG_LINES: usize = 200;
@@ -130,8 +132,27 @@ impl OpaqueIdRegistry {
         id
     }
 
+    fn lookup_model_id(&self, path: &Path) -> Option<String> {
+        let key = normalize_path_key(path);
+        self.path_to_model_id.get(&key).cloned()
+    }
+
     fn lookup_model_path(&self, opaque_id: &str) -> Option<PathBuf> {
         self.model_id_to_path.get(opaque_id).cloned()
+    }
+
+    fn retain_models(&mut self, valid_keys: &HashSet<String>) {
+        let stale_keys: Vec<String> = self
+            .path_to_model_id
+            .keys()
+            .filter(|k| !valid_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            if let Some(id) = self.path_to_model_id.remove(&key) {
+                self.model_id_to_path.remove(&id);
+            }
+        }
     }
 
     fn register_profile(&mut self, real_id: &str) -> String {
@@ -148,6 +169,29 @@ impl OpaqueIdRegistry {
 
     fn lookup_profile_real_id(&self, opaque_id: &str) -> Option<String> {
         self.profile_id_to_real.get(opaque_id).cloned()
+    }
+
+    fn retain_profiles(&mut self, valid_real_ids: &HashSet<String>) {
+        let stale_real: Vec<String> = self
+            .real_to_profile_id
+            .keys()
+            .filter(|k| !valid_real_ids.contains(*k))
+            .cloned()
+            .collect();
+        for real_id in stale_real {
+            if let Some(id) = self.real_to_profile_id.remove(&real_id) {
+                self.profile_id_to_real.remove(&id);
+            }
+        }
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.secret = SecretToken::generate()?;
+        self.model_id_to_path.clear();
+        self.path_to_model_id.clear();
+        self.profile_id_to_real.clear();
+        self.real_to_profile_id.clear();
+        Ok(())
     }
 }
 
@@ -313,6 +357,8 @@ impl SharedServerState {
                 next_token.expose_secret()
             )
         };
+        // Rotate opaque ID secret and purge prior ID mappings alongside session rotation (H4-08).
+        lock_unpoisoned(&self.opaque_ids).reset()?;
         // Disconnect all live SSE streams immediately when rotating the token (Decision D29).
         let next_gen = self.generation_tx.borrow().wrapping_add(1);
         let _ = self.generation_tx.send(next_gen);
@@ -451,12 +497,18 @@ impl SharedServerState {
                 .map(|s| s.to_string_lossy().into_owned()),
         };
 
+        let preferred_engine_settings = self.app_state.load_settings_checked();
         let active_model_id = if snap.engine_kind == EngineKind::Ollama {
             None
         } else {
-            snap.active_model.as_deref().map(|p| {
-                let mut reg = lock_unpoisoned(&self.opaque_ids);
-                reg.register_model(p)
+            snap.active_model.as_deref().and_then(|p| {
+                // Read-only lookup and folder check: never expose unindexed or removed-folder models (H4-08).
+                if !is_model_path_in_configured_folders(p, &preferred_engine_settings.model_folders)
+                {
+                    return None;
+                }
+                let reg = lock_unpoisoned(&self.opaque_ids);
+                reg.lookup_model_id(p)
             })
         };
 
@@ -483,7 +535,7 @@ impl SharedServerState {
 
         WebStatusResponse {
             engine_kind: snap.engine_kind,
-            preferred_engine_kind: self.app_state.load_settings_checked().active_engine_kind,
+            preferred_engine_kind: preferred_engine_settings.active_engine_kind,
             status,
             endpoint: snap.endpoint.clone(),
             pid: snap.pid,
@@ -1217,11 +1269,14 @@ async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody
     };
 
     let mut reg = lock_unpoisoned(&shared.opaque_ids);
+    let mut valid_keys = HashSet::with_capacity(scan.models.len());
     let models: Vec<WebModelEntry> = scan
         .models
         .into_iter()
         .map(|entry| {
-            let opaque_id = reg.register_model(Path::new(&entry.path));
+            let path = Path::new(&entry.path);
+            valid_keys.insert(normalize_path_key(path));
+            let opaque_id = reg.register_model(path);
             WebModelEntry {
                 id: opaque_id,
                 name: entry.name,
@@ -1239,6 +1294,7 @@ async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody
             }
         })
         .collect();
+    reg.retain_models(&valid_keys);
 
     json_ok_response(&WebModelsResponse {
         models,
@@ -1280,12 +1336,15 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
     };
 
     let mut reg = lock_unpoisoned(&shared.opaque_ids);
+    let mut valid_profiles = HashSet::with_capacity(catalog.profiles.len() + 1);
+    valid_profiles.insert(catalog.active_profile_id.clone());
     let active_profile_id = reg.register_profile(&catalog.active_profile_id);
     let profiles: Vec<WebProfileEntry> = catalog
         .profiles
         .into_iter()
         .map(|resolved| {
             let p = resolved.profile;
+            valid_profiles.insert(p.id.clone());
             let opaque_id = reg.register_profile(&p.id);
             let bench = p.bench_result;
             WebProfileEntry {
@@ -1304,6 +1363,7 @@ async fn handle_get_profiles(shared: Arc<SharedServerState>) -> Response<PanelBo
             }
         })
         .collect();
+    reg.retain_profiles(&valid_profiles);
 
     json_ok_response(&WebProfilesResponse {
         active_profile_id,
@@ -1349,6 +1409,57 @@ async fn read_bounded_body(
             "Request body read timed out.",
         )),
     }
+}
+
+fn is_model_path_in_configured_folders(model_path: &Path, folders: &[PathBuf]) -> bool {
+    if validate_ipc_local_path(model_path, "model_path").is_err() {
+        return false;
+    }
+    let Ok(model_meta) = std::fs::symlink_metadata(model_path) else {
+        return false;
+    };
+    if model_meta.file_type().is_symlink() || !model_meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_model) = std::fs::canonicalize(model_path) else {
+        return false;
+    };
+    for folder in folders {
+        let Ok(folder_meta) = std::fs::symlink_metadata(folder) else {
+            continue;
+        };
+        if folder_meta.file_type().is_symlink() || !folder_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(canon_folder) = std::fs::canonicalize(folder) else {
+            continue;
+        };
+        if !canon_model.starts_with(&canon_folder) {
+            continue;
+        }
+        // Reject symlinks on any intermediate directory between the configured folder and model file.
+        let mut safe = true;
+        let mut cursor = model_path.parent();
+        while let Some(dir) = cursor {
+            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                if meta.file_type().is_symlink() {
+                    safe = false;
+                    break;
+                }
+            } else {
+                safe = false;
+                break;
+            }
+            if std::fs::canonicalize(dir).ok().as_ref() == Some(&canon_folder) {
+                break;
+            }
+            cursor = dir.parent();
+        }
+        if safe {
+            return true;
+        }
+    }
+    false
 }
 
 /// Enforces Decision D34 on the server side: the local web panel only starts `llama.cpp`
@@ -1453,6 +1564,8 @@ async fn handle_post_engine_start(
     };
 
     let shared_for_launch = Arc::clone(&shared);
+    let model_path_for_check = model_path.clone();
+    let profile_id_for_check = real_profile_id.clone();
     let launch_res = tokio::task::spawn_blocking(move || {
         let settings = shared_for_launch.app_state.load_settings_checked();
         shared_for_launch.refresh_redaction_roots(&settings);
@@ -1463,7 +1576,34 @@ async fn handle_post_engine_start(
             &real_profile_id,
             &model_path,
             options,
-            validate_web_panel_start_engine,
+            move |state, current_settings| {
+                validate_web_panel_start_engine(state, current_settings)
+                    .map_err(WebPanelLaunchError::Policy)?;
+                if !is_model_path_in_configured_folders(
+                    &model_path_for_check,
+                    &current_settings.model_folders,
+                ) {
+                    return Err(WebPanelLaunchError::BadRequest(
+                        "Selected model is no longer inside a configured model folder; refresh the model list.",
+                    ));
+                }
+                if builtin_goal_for_id(&profile_id_for_check).is_none() {
+                    let exists = {
+                        let _pg = lock_unpoisoned(&state.profiles_io_lock);
+                        state
+                            .load_profiles_checked()
+                            .custom_profiles
+                            .iter()
+                            .any(|p| p.id == profile_id_for_check)
+                    };
+                    if !exists {
+                        return Err(WebPanelLaunchError::BadRequest(
+                            "Selected profile no longer exists; refresh the profile list.",
+                        ));
+                    }
+                }
+                Ok(())
+            },
         )
     })
     .await;
@@ -1472,6 +1612,10 @@ async fn handle_post_engine_start(
         Ok(Ok(snap)) => {
             let status_dto = shared.sanitize_status(&snap);
             json_ok_response(&status_dto)
+        }
+        Ok(Err(WebPanelLaunchError::BadRequest(msg))) => {
+            tracing::warn!("Web panel engine start rejected by ID revalidation: {msg}");
+            json_error_response(StatusCode::BAD_REQUEST, msg)
         }
         Ok(Err(WebPanelLaunchError::Policy(msg))) => {
             tracing::warn!("Web panel engine start rejected by engine policy: {msg}");
@@ -1542,6 +1686,9 @@ async fn handle_post_engine_stop(
     .await;
     match stop_res {
         Ok(Ok(snap)) => json_ok_response(&shared.sanitize_status(&snap)),
+        Ok(Err(WebPanelLaunchError::BadRequest(msg))) => {
+            json_error_response(StatusCode::BAD_REQUEST, msg)
+        }
         Ok(Err(WebPanelLaunchError::Policy(msg))) => {
             tracing::warn!("Web panel engine stop rejected by engine policy: {msg}");
             json_error_response(StatusCode::CONFLICT, msg)

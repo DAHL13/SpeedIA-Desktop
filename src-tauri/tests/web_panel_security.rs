@@ -1886,3 +1886,150 @@ fn h6_03_apply_ollama_binary_broadcasts_preferred_engine_and_restart_rejects_mis
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_08_opaque_ids_revalidate_folders_avoid_implicit_register_and_reset_on_rotate() {
+    let (root, state) = make_test_state("h4_08_opaque_ids");
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let fake_bin = bin_dir.join(server_exe_name());
+    let fake_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures")
+        .join("fake_llama_server.rs");
+    assert!(
+        std::process::Command::new(&rustc)
+            .arg(&fake_src)
+            .arg("-o")
+            .arg(&fake_bin)
+            .status()
+            .expect("compile fake_llama_server")
+            .success(),
+        "rustc failed on fake_llama_server.rs"
+    );
+
+    let srv_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        l.local_addr().expect("addr").port()
+    };
+    let settings = EngineSettings {
+        custom_binary_path: Some(fake_bin.clone()),
+        selected_engine_id: Some("custom:user".to_owned()),
+        port: srv_port,
+        system_dry_run: true,
+        ..EngineSettings::default()
+    };
+    save_settings(&state.paths, &settings).expect("save settings");
+
+    let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tests")
+        .join("fixtures");
+    add_model_folder_for_state(&state, &fixtures_dir).expect("add fixtures folder");
+
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token1 = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+    let (cookie1, csrf1) = login_and_get_session(port, &token1);
+
+    // Fetch valid opaque model_id & profile_id while folder is configured.
+    let models_resp = send_raw_http(
+        port,
+        &format!("GET /api/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get models");
+    let models_json: serde_json::Value =
+        serde_json::from_str(&models_resp.body).expect("parse models");
+    let model_id = models_json["models"][0]["id"]
+        .as_str()
+        .expect("model id")
+        .to_owned();
+
+    let profiles_resp = send_raw_http(
+        port,
+        &format!("GET /api/profiles HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get profiles");
+    let profiles_json: serde_json::Value =
+        serde_json::from_str(&profiles_resp.body).expect("parse profiles");
+    let profile_id = profiles_json["profiles"][0]["id"]
+        .as_str()
+        .expect("profile id")
+        .to_owned();
+
+    // Remove the model folder -> cached model_id must be rejected with 400.
+    let fixtures_str = fixtures_dir.to_string_lossy().into_owned();
+    speedia_app_lib::remove_model_folder_for_state(&state, &fixtures_str)
+        .expect("remove fixtures folder");
+    let start_body = serde_json::json!({
+        "model_id": model_id,
+        "profile_id": profile_id,
+    })
+    .to_string();
+    let stale_start = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf1}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start_body}",
+            start_body.len()
+        ),
+    )
+    .expect("stale folder start");
+    assert_eq!(
+        stale_start.status, 400,
+        "removed folder model_id must return 400, got {stale_start:?}"
+    );
+    assert_eq!(state.manager.snapshot().status, EngineStatus::Stopped);
+
+    // Launch an unindexed model directly -> GET /api/status must return active_model_id: null (no implicit register).
+    let unindexed_model = fixtures_dir.join("small_3b_q4_k_m.gguf");
+    let cfg = speedia_core::engine_config::EngineConfig {
+        port: srv_port,
+        model_path: unindexed_model.to_string_lossy().into_owned(),
+        ..speedia_core::engine_config::EngineConfig::default()
+    };
+    let mut opts = LifecycleOptions::default();
+    opts.system_tuning.dry_run = true;
+    state
+        .manager
+        .start(&fake_bin, cfg, opts)
+        .expect("start unindexed model");
+    let status_resp = send_raw_http(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("get status");
+    let status_json: serde_json::Value =
+        serde_json::from_str(&status_resp.body).expect("parse status");
+    assert!(
+        status_json["active_model_id"].is_null(),
+        "unindexed model must not be implicitly registered: {status_json}"
+    );
+    let _ = state.manager.stop();
+
+    // Re-add folder, rotate token -> previous opaque IDs must no longer be accepted.
+    add_model_folder_for_state(&state, &fixtures_dir).expect("re-add fixtures folder");
+    let rotated = state.web_panel.rotate_token().expect("rotate token");
+    let token2 = extract_token_from_url(rotated.url_with_token.as_deref().expect("url2"));
+    let (cookie2, csrf2) = login_and_get_session(port, &token2);
+    let old_id_after_rotate = send_raw_http(
+        port,
+        &format!(
+            "POST /api/engine/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie2}\r\nOrigin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf2}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{start_body}",
+            start_body.len()
+        ),
+    )
+    .expect("old id after rotate");
+    assert_eq!(
+        old_id_after_rotate.status, 400,
+        "old opaque IDs must be invalidated after token rotation: {old_id_after_rotate:?}"
+    );
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
