@@ -81,7 +81,9 @@ export function FirstRunWizard({
   const [confirmAccept, setConfirmAccept] = useState(false);
   const [copiedOllamaUrl, setCopiedOllamaUrl] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const engineRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const prevStepRef = useRef<WizardStep>(1);
 
   useEffect(() => {
     setConfirmAccept(false);
@@ -90,6 +92,7 @@ export function FirstRunWizard({
   useEffect(() => {
     if (!open) return;
     setStep(1);
+    prevStepRef.current = 1;
     const prevFocus = document.activeElement as HTMLElement | null;
     dialogRef.current?.focus();
 
@@ -103,13 +106,21 @@ export function FirstRunWizard({
         const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
           'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
         );
-        if (focusables.length === 0) return;
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          dialogRef.current.focus();
+          return;
+        }
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (ev.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        if (!active || !dialogRef.current.contains(active) || active === dialogRef.current) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus();
+        } else if (ev.shiftKey && active === first) {
           ev.preventDefault();
           last.focus();
-        } else if (!ev.shiftKey && document.activeElement === last) {
+        } else if (!ev.shiftKey && active === last) {
           ev.preventDefault();
           first.focus();
         }
@@ -121,6 +132,17 @@ export function FirstRunWizard({
       prevFocus?.focus?.();
     };
   }, [open, onSkip]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (prevStepRef.current === step) return;
+    prevStepRef.current = step;
+    if (stepHeadingRef.current) {
+      stepHeadingRef.current.focus();
+    } else {
+      dialogRef.current?.focus();
+    }
+  }, [open, step]);
 
   if (!open) {
     return null;
@@ -232,16 +254,29 @@ export function FirstRunWizard({
         </div>
 
         <ol className="wizard-steps-bar" aria-label={t("wizard.stepsAriaLabel")}>
-          <li className={step === 1 ? "wizard-step-pill active" : "wizard-step-pill"}>
+          <li
+            className={step === 1 ? "wizard-step-pill active" : "wizard-step-pill"}
+            aria-current={step === 1 ? "step" : undefined}
+          >
             {t("wizard.step1Short")}
           </li>
-          <li className={step === 2 ? "wizard-step-pill active" : "wizard-step-pill"}>
+          <li
+            className={step === 2 ? "wizard-step-pill active" : "wizard-step-pill"}
+            aria-current={step === 2 ? "step" : undefined}
+          >
             {t("wizard.step2Short")}
           </li>
-          <li className={step === 3 ? "wizard-step-pill active" : "wizard-step-pill"}>
+          <li
+            className={step === 3 ? "wizard-step-pill active" : "wizard-step-pill"}
+            aria-current={step === 3 ? "step" : undefined}
+          >
             {t("wizard.step3Short")}
           </li>
         </ol>
+
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {copiedOllamaUrl ? t("a11y.copiedAnnouncement") : ""}
+        </div>
 
         {errorMsg && (
           <p className="error-banner" role="alert">
@@ -251,7 +286,9 @@ export function FirstRunWizard({
 
         {step === 1 && (
           <div className="stack-md">
-            <h3 className="subsection-title">{t("wizard.step1Heading")}</h3>
+            <h3 ref={stepHeadingRef} tabIndex={-1} className="subsection-title">
+              {t("wizard.step1Heading")}
+            </h3>
             <p className="card-muted">{t("wizard.step1Description")}</p>
 
             {hardwareLoading || !hardware ? (
@@ -309,7 +346,9 @@ export function FirstRunWizard({
 
         {step === 2 && (
           <div className="stack-md">
-            <h3 className="subsection-title">{t("wizard.step2Heading")}</h3>
+            <h3 ref={stepHeadingRef} tabIndex={-1} className="subsection-title">
+              {t("wizard.step2Heading")}
+            </h3>
             <p className="card-muted">{t("wizard.step2Description")}</p>
 
             {onEngineKindChange && (
@@ -624,7 +663,7 @@ export function FirstRunWizard({
           <div className="stack-md">
             {isOllama ? (
               <>
-                <h3 className="subsection-title">
+                <h3 ref={stepHeadingRef} tabIndex={-1} className="subsection-title">
                   {t("wizard.step3OllamaHeading")}
                 </h3>
                 <p className="card-muted">
@@ -680,7 +719,9 @@ export function FirstRunWizard({
               </>
             ) : (
               <>
-                <h3 className="subsection-title">{t("wizard.step3Heading")}</h3>
+                <h3 ref={stepHeadingRef} tabIndex={-1} className="subsection-title">
+                  {t("wizard.step3Heading")}
+                </h3>
                 <p className="card-muted">{t("wizard.step3Description")}</p>
 
                 <div className="engine-actions-bar">

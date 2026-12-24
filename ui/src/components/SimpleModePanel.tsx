@@ -1298,6 +1298,13 @@ export function SimpleModePanel({
           )}
         </div>
       </section>
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {copiedCommand || copiedEndpoint
+          ? t("a11y.copiedAnnouncement")
+          : t("a11y.engineStatusAnnouncement", {
+              status: t(`engine.status.${currentStatus.state}`),
+            })}
+      </div>
     </div>
   );
 }

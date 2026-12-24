@@ -299,6 +299,9 @@ export function WebPanelSettingsPanel({
                 </div>
               )}
               <p className="note-muted">{t("webPanel.urlTokenHint")}</p>
+              <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {copiedUrl ? t("a11y.copiedAnnouncement") : ""}
+              </div>
             </div>
           </div>
         )}

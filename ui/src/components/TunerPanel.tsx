@@ -305,7 +305,9 @@ export function TunerPanel({
       )}
 
       {snapshot?.state === "cancelled" && !isRunning && (
-        <p className="note-muted">{t("tuner.cancelledMessage")}</p>
+        <p className="note-muted" role="status" aria-live="polite">
+          {t("tuner.cancelledMessage")}
+        </p>
       )}
 
       {isRunning && (

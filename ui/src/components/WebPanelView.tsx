@@ -565,6 +565,14 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
           </div>
         )}
 
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {copiedEndpoint
+            ? t("a11y.copiedAnnouncement")
+            : t("a11y.engineStatusAnnouncement", {
+                status: t(`engine.status.${currentStatus.state}`),
+              })}
+        </div>
+
         {ollamaBlocksControl && (
           <p className="warning-banner" role="status">
             {ollamaRunning

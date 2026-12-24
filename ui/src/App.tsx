@@ -204,6 +204,13 @@ function App() {
   const [webPanelStatus, setWebPanelStatus] =
     useState<WebPanelStatusSnapshot | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const backgroundShellRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (backgroundShellRef.current) {
+      backgroundShellRef.current.inert = wizardOpen;
+    }
+  }, [wizardOpen]);
 
   const desktopRef = useRef<DesktopTransport | null>(null);
   if (backend.kind === "ready") {
@@ -1416,6 +1423,9 @@ function App() {
   if (backend.kind === "web_unauthenticated") {
     return (
       <div className="app-shell">
+        <a className="skip-link" href="#main-content">
+          {t("a11y.skipToContent")}
+        </a>
         <header className="app-header">
           <div>
             <h1 className="app-title">{t("app.title")}</h1>
@@ -1457,6 +1467,11 @@ function App() {
 
   return (
     <div className="app-shell">
+      <div
+        ref={backgroundShellRef}
+        className="app-background-shell"
+        aria-hidden={wizardOpen || undefined}
+      >
       <a className="skip-link" href="#main-content">
         {t("a11y.skipToContent")}
       </a>
@@ -1698,33 +1713,6 @@ function App() {
         <section className="card">
           <p className="card-muted">{t("status.previewOnly")}</p>
         </section>
-      )}
-
-      {backend.kind === "ready" && (
-        <FirstRunWizard
-          open={wizardOpen}
-          hardware={hardware.kind === "ready" ? hardware.data : null}
-          hardwareLoading={hardware.kind === "loading"}
-          onRefreshHardware={loadHardware}
-          selectedEngine={selectedEngine}
-          onCheckReleases={handleCheckReleases}
-          onDownloadRelease={handleDownloadRelease}
-          onAcceptEngine={handleAcceptEngine}
-          onBrowseEngineBinary={handleBrowseBinary}
-          modelScan={modelScan}
-          modelsScanning={modelsScanning}
-          onAddModelFolder={handleAddModelFolder}
-          sizeRecommendation={sizeRecommendation}
-          errorMsg={engineError ?? modelsError}
-          onComplete={handleCompleteWizard}
-          onSkip={handleCompleteWizard}
-          engineKind={engineKind}
-          onEngineKindChange={handleEngineKindChange}
-          ollamaInfo={ollamaInfo}
-          refreshingOllama={refreshingOllama}
-          onRefreshOllama={handleRefreshOllama}
-          onBrowseOllamaBinary={handleBrowseOllamaBinary}
-        />
       )}
 
       {backend.kind === "ready" && mode === "simple" && (
@@ -2557,6 +2545,34 @@ function App() {
         </>
       )}
       </main>
+      </div>
+
+      {backend.kind === "ready" && (
+        <FirstRunWizard
+          open={wizardOpen}
+          hardware={hardware.kind === "ready" ? hardware.data : null}
+          hardwareLoading={hardware.kind === "loading"}
+          onRefreshHardware={loadHardware}
+          selectedEngine={selectedEngine}
+          onCheckReleases={handleCheckReleases}
+          onDownloadRelease={handleDownloadRelease}
+          onAcceptEngine={handleAcceptEngine}
+          onBrowseEngineBinary={handleBrowseBinary}
+          modelScan={modelScan}
+          modelsScanning={modelsScanning}
+          onAddModelFolder={handleAddModelFolder}
+          sizeRecommendation={sizeRecommendation}
+          errorMsg={engineError ?? modelsError}
+          onComplete={handleCompleteWizard}
+          onSkip={handleCompleteWizard}
+          engineKind={engineKind}
+          onEngineKindChange={handleEngineKindChange}
+          ollamaInfo={ollamaInfo}
+          refreshingOllama={refreshingOllama}
+          onRefreshOllama={handleRefreshOllama}
+          onBrowseOllamaBinary={handleBrowseOllamaBinary}
+        />
+      )}
     </div>
   );
 }

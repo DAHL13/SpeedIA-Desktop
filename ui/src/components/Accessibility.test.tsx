@@ -1260,4 +1260,113 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
 
     await expectNoAxeViolations(container);
   });
+
+  it("H6-04: FirstRunWizard traps Shift+Tab/Tab, moves focus on step change, and marks aria-current=step", async () => {
+    await i18n.changeLanguage("en");
+    const onSkip = vi.fn().mockResolvedValue(undefined);
+    const onComplete = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <div>
+          <button type="button">Outside Control</button>
+          <FirstRunWizard
+            open={true}
+            hardware={SAMPLE_HW}
+            hardwareLoading={false}
+            onRefreshHardware={vi.fn().mockResolvedValue(undefined)}
+            selectedEngine={null}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+            modelScan={SAMPLE_SCAN}
+            modelsScanning={false}
+            onAddModelFolder={vi.fn().mockResolvedValue(undefined)}
+            onComplete={onComplete}
+            onSkip={onSkip}
+          />
+        </div>
+      </I18nextProvider>,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(document.activeElement).toBe(dialog);
+
+    // Shift+Tab immediately on dialog open must wrap to the last focusable button inside the dialog.
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toHaveTextContent(/Next/i);
+
+    // Tab from the last button must wrap back to the first focusable button inside the dialog.
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: false });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toHaveTextContent(/Skip for now/i);
+
+    // Active step pill exposes aria-current="step".
+    const stepItems = screen.getAllByRole("listitem");
+    expect(stepItems[0]).toHaveAttribute("aria-current", "step");
+    expect(stepItems[1]).not.toHaveAttribute("aria-current");
+
+    // Advancing to step 2 moves focus into the step 2 heading inside the dialog (not document.body).
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(stepItems[1]).toHaveAttribute("aria-current", "step");
+  });
+
+  it("H6-04: AdvancedParamsPanel tooltips remove duplicate title, wire aria-describedby to tooltip id, and dismiss on Escape", async () => {
+    await i18n.changeLanguage("en");
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <AdvancedParamsPanel
+            lang="en"
+            catalog={SAMPLE_CATALOG}
+            profilesResponse={SAMPLE_PROFILES}
+            activeProfileId="builtin:fast"
+            draftConfig={SAMPLE_CONFIG}
+            supportedFlags={{ flags: ["--threads", "--mlock"], flash_attn_style: "value_flag" }}
+            preview={null}
+            snapshot={null}
+            busyAction={false}
+            hasAcceptedEngine={true}
+            modelPath="C:\\models\\demo.gguf"
+            onDraftChange={vi.fn()}
+            onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+            onResetToProfile={vi.fn()}
+            onSaveCustomProfile={vi.fn().mockResolvedValue(undefined)}
+            onDeleteCustomProfile={vi.fn().mockResolvedValue(undefined)}
+            onExportProfile={vi.fn().mockResolvedValue(undefined)}
+            onImportProfile={vi.fn().mockResolvedValue(undefined)}
+            onLaunch={vi.fn().mockResolvedValue(undefined)}
+            onStop={vi.fn().mockResolvedValue(undefined)}
+            onRestart={vi.fn().mockResolvedValue(undefined)}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+
+    const tooltipBtn = screen.getByRole("button", {
+      name: /Parameter info for CPU Threads/i,
+    });
+    expect(tooltipBtn).not.toHaveAttribute("title");
+
+    const describedById = tooltipBtn.getAttribute("aria-describedby");
+    expect(describedById).toBeTruthy();
+    const tooltipEl = container.querySelector(`#${describedById}`);
+    expect(tooltipEl).toHaveAttribute("role", "tooltip");
+
+    // Focus opens tooltip; Escape dismisses it per WCAG 2.1 SC 1.4.13.
+    fireEvent.focus(tooltipBtn);
+    const wrap = tooltipBtn.closest(".param-tooltip-wrap");
+    expect(wrap).not.toHaveClass("param-tooltip-dismissed");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(wrap).toHaveClass("param-tooltip-dismissed");
+
+    // Blur & refocus clears dismissal.
+    fireEvent.blur(tooltipBtn);
+    fireEvent.focus(tooltipBtn);
+    expect(wrap).not.toHaveClass("param-tooltip-dismissed");
+  });
 });

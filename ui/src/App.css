@@ -1283,9 +1283,22 @@ a.btn {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
+.param-tooltip-popover::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -0.45rem;
+  height: 0.45rem;
+}
+
 .param-tooltip-wrap:hover .param-tooltip-popover,
 .param-tooltip-wrap:focus-within .param-tooltip-popover {
   display: block;
+}
+
+.param-tooltip-wrap.param-tooltip-dismissed .param-tooltip-popover {
+  display: none;
 }
 
 .wizard-backdrop {

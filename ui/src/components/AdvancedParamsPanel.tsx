@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { SupportedLanguage } from "../i18n";
@@ -107,6 +107,21 @@ export function AdvancedParamsPanel({
   const [saveDesc, setSaveDesc] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
+  const [activeTooltipId, setActiveTooltipId] = useState<string | null>(null);
+  const [dismissedTooltipId, setDismissedTooltipId] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!activeTooltipId) return;
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setDismissedTooltipId(activeTooltipId);
+      }
+    };
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [activeTooltipId]);
 
   const selectedResolved = useMemo(
     () =>
@@ -457,19 +472,58 @@ export function AdvancedParamsPanel({
                           <code className="flag-pill">{param.flag}</code>
                         </label>
                       )}
-                      <span className="param-tooltip-wrap">
+                      <span
+                        className={
+                          dismissedTooltipId === param.id
+                            ? "param-tooltip-wrap param-tooltip-dismissed"
+                            : "param-tooltip-wrap"
+                        }
+                        onMouseEnter={() => {
+                          setActiveTooltipId(param.id);
+                          setDismissedTooltipId((prev) =>
+                            prev === param.id ? null : prev,
+                          );
+                        }}
+                        onMouseLeave={() => {
+                          setActiveTooltipId((prev) =>
+                            prev === param.id ? null : prev,
+                          );
+                          setDismissedTooltipId((prev) =>
+                            prev === param.id ? null : prev,
+                          );
+                        }}
+                        onFocus={() => {
+                          setActiveTooltipId(param.id);
+                          setDismissedTooltipId((prev) =>
+                            prev === param.id ? null : prev,
+                          );
+                        }}
+                        onBlur={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            setActiveTooltipId((prev) =>
+                              prev === param.id ? null : prev,
+                            );
+                            setDismissedTooltipId((prev) =>
+                              prev === param.id ? null : prev,
+                            );
+                          }
+                        }}
+                      >
                         <button
                           type="button"
                           className="param-tooltip-btn"
                           aria-label={t("catalog.tooltipLabel", {
                             name: param.label[lang],
                           })}
-                          aria-describedby={descId}
-                          title={param.description[lang]}
+                          aria-describedby={`param-tooltip-${param.id}`}
                         >
                           {t("catalog.tooltipIcon")}
                         </button>
-                        <span className="param-tooltip-popover" role="tooltip">
+                        <span
+                          id={`param-tooltip-${param.id}`}
+                          className="param-tooltip-popover"
+                          role="tooltip"
+                        >
                           {param.description[lang]}
                         </span>
                       </span>
@@ -613,6 +667,9 @@ export function AdvancedParamsPanel({
           >
             {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
           </button>
+        </div>
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {copiedCommand ? t("a11y.copiedAnnouncement") : ""}
         </div>
         <pre
           className="command-box"

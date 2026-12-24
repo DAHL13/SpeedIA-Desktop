@@ -5,7 +5,10 @@
     "openWizard": "Setup Guide"
   },
   "a11y": {
-    "skipToContent": "Skip to main content"
+    "skipToContent": "Skip to main content",
+    "copiedAnnouncement": "Copied to clipboard.",
+    "engineStatusAnnouncement": "Engine status: {{status}}",
+    "tunerCancellingAnnouncement": "Cancelling optimization…"
   },
   "errors": {
     "unexpectedGeneric": "An unexpected error occurred. Try refreshing or checking the engine logs.",

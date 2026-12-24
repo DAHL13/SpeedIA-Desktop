@@ -5,7 +5,10 @@
     "openWizard": "Asistente"
   },
   "a11y": {
-    "skipToContent": "Saltar al contenido principal"
+    "skipToContent": "Saltar al contenido principal",
+    "copiedAnnouncement": "Copiado al portapapeles.",
+    "engineStatusAnnouncement": "Estado del motor: {{status}}",
+    "tunerCancellingAnnouncement": "Cancelando optimización…"
   },
   "errors": {
     "unexpectedGeneric": "Ocurrió un error inesperado. Intenta actualizar o revisa los logs del motor.",
