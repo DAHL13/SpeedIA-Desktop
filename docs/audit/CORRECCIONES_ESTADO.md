@@ -125,6 +125,13 @@ El agente actualiza esta tabla después de cada hallazgo. **Estado:** Pendiente 
 | `H4-10` | Baja | Pasada 4 | Corregido | `fe36518` | Añadidas las 5 cabeceras de seguridad y `Content-Type: application/json` en el `503` crudo; añadido `Content-Type` JSON en `405`; diferenciado `LengthLimitError` (`413`) frente a cuerpo/chunked malformado (`400`) en `read_bounded_body`; enrutado handshake solo con `query_has_token_param`; aceptados `Host`/`Origin` sin `:80` cuando `port == 80`; difundido `broadcast_profile_changed` en guardar/borrar/importar perfil y cierre de autotune; deduplicados logs SSE por `seq`, refresco de perfiles y aviso `sseDisconnectedNotice` en `WebPanelView`. |
 | `H6-07` | Baja | Pasada 6 | Corregido | `e8a56f8` | Añadido `WebProfileSpeedSource` (`none`/`measured`/`partial`/`estimated`) en `WebProfileEntry` y `partial_cache` opcional en `WebProfilesResponse` (poblados en `handle_get_profiles` distinguiendo perfiles integrados parciales frente a propios medidos); `WebPanelView` y `en.json`/`es.json` muestran explícitamente `Medido`/`Estimado`/`Parcial X/Y` (`Measured`/`Estimated`/`Partial X/Y`) cumpliendo la Invariante 24. |
 
+## Fase 10 (motores y Unix)
+
+| ID | Severidad | Origen | Estado | Commit | Nota |
+| --- | --- | --- | --- | --- | --- |
+| `H5-03` | Alta | D42 | Corregido | `pendiente` | Eliminadas todas las variables heredadas `OLLAMA_*` (insensible a mayúsculas) en `spawn_process_with_env` cuando `strip_ollama_env = true` (`start_ollama_locked` y auto-restart), preservando únicamente `OLLAMA_MODELS` si es directorio local válido sin control/BiDi/UNC/symlink (incluido explícitamente en `env_vars` y `command_line`). |
+| `H6-02` | Media | Pasada 6 / `H-01` | Corregido | `pendiente` | Invocado `config.validate_parameters()` y rechazo de caracteres control/BiDi en `config.model_path` al inicio de `build_ollama_env`, con pruebas para todos los límites (`threads`, `ctx_size`, `batch_size`, `ubatch_size`, `gpu_layers`, `n_cpu_moe`, `schema`). |
+
 ## Hallazgos de otras fases anotados durante el trabajo
 
 - `H2-11` (Fase 3 — resuelto en `a34b95e`): eliminado `@tauri-apps/plugin-dialog` sin uso de `ui/package.json` y `ui/package-lock.json`.

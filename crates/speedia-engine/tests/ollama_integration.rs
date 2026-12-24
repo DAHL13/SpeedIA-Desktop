@@ -245,3 +245,143 @@ fn engine_manager_starts_ollama_with_verified_env_vars_preloads_model_and_restar
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn start_ollama_strips_inherited_ollama_env_except_validated_ollama_models() {
+    use std::sync::Mutex;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let root = std::env::temp_dir().join(format!(
+        "speedia_ollama_env_strip_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+    let models_dir = root.join("ollama_models");
+    std::fs::create_dir_all(&models_dir).expect("create models dir");
+
+    let fake_bin = compile_fake_ollama(&root.join("bin"));
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let sys_guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform,
+        true,
+    ));
+    let manager = EngineManager::with_system_guard(paths, sys_guard);
+
+    struct EnvRestore {
+        origins: Option<std::ffi::OsString>,
+        debug: Option<std::ffi::OsString>,
+        models: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.origins {
+                    Some(v) => std::env::set_var("OLLAMA_ORIGINS", v),
+                    None => std::env::remove_var("OLLAMA_ORIGINS"),
+                }
+                match &self.debug {
+                    Some(v) => std::env::set_var("OLLAMA_DEBUG", v),
+                    None => std::env::remove_var("OLLAMA_DEBUG"),
+                }
+                match &self.models {
+                    Some(v) => std::env::set_var("OLLAMA_MODELS", v),
+                    None => std::env::remove_var("OLLAMA_MODELS"),
+                }
+            }
+        }
+    }
+    let _restore = EnvRestore {
+        origins: std::env::var_os("OLLAMA_ORIGINS"),
+        debug: std::env::var_os("OLLAMA_DEBUG"),
+        models: std::env::var_os("OLLAMA_MODELS"),
+    };
+
+    // Case 1: valid local OLLAMA_MODELS is preserved & visible; OLLAMA_ORIGINS/DEBUG are stripped.
+    // SAFETY: Serialized by `ENV_LOCK` within this test binary.
+    unsafe {
+        std::env::set_var("OLLAMA_ORIGINS", "*");
+        std::env::set_var("OLLAMA_DEBUG", "1");
+        std::env::set_var("OLLAMA_MODELS", &models_dir);
+    }
+    let port1 = free_loopback_port();
+    let cfg1 = EngineConfig {
+        host: "127.0.0.1".to_owned(),
+        port: port1,
+        ..EngineConfig::default()
+    };
+    let snap1 = manager
+        .start_ollama(&fake_bin, cfg1, None, LifecycleOptions::default())
+        .expect("start_ollama with inherited env");
+    wait_for_running(&manager, Duration::from_secs(10));
+    let expected_models = models_dir.to_string_lossy().into_owned();
+    assert!(
+        snap1
+            .env_vars
+            .contains(&("OLLAMA_MODELS".to_owned(), expected_models.clone()))
+    );
+    assert!(
+        snap1
+            .command_line
+            .as_deref()
+            .is_some_and(|cl| cl.contains("OLLAMA_MODELS="))
+    );
+    let logs1 = manager.logs_since(None, 200);
+    let text1: String = logs1
+        .lines
+        .iter()
+        .map(|l| l.line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !text1.contains("FAKE_OLLAMA_ENV OLLAMA_ORIGINS="),
+        "OLLAMA_ORIGINS must be stripped:\n{text1}"
+    );
+    assert!(
+        !text1.contains("FAKE_OLLAMA_ENV OLLAMA_DEBUG="),
+        "OLLAMA_DEBUG must be stripped:\n{text1}"
+    );
+    assert!(
+        text1.contains(&format!("FAKE_OLLAMA_ENV OLLAMA_MODELS={expected_models}")),
+        "valid OLLAMA_MODELS must be forwarded:\n{text1}"
+    );
+    manager.stop().expect("stop case 1");
+
+    // Case 2: UNC OLLAMA_MODELS must be dropped completely.
+    // SAFETY: Serialized by `ENV_LOCK` within this test binary.
+    unsafe {
+        std::env::set_var("OLLAMA_MODELS", r"\\evil-server\share\models");
+    }
+    let port2 = free_loopback_port();
+    let cfg2 = EngineConfig {
+        host: "127.0.0.1".to_owned(),
+        port: port2,
+        ..EngineConfig::default()
+    };
+    let snap2 = manager
+        .start_ollama(&fake_bin, cfg2, None, LifecycleOptions::default())
+        .expect("start_ollama with UNC OLLAMA_MODELS");
+    wait_for_running(&manager, Duration::from_secs(10));
+    assert!(
+        !snap2.env_vars.iter().any(|(k, _)| k == "OLLAMA_MODELS"),
+        "UNC OLLAMA_MODELS must not appear in snapshot.env_vars"
+    );
+    let logs2 = manager.logs_since(Some(logs1.next_seq), 200);
+    let text2: String = logs2
+        .lines
+        .iter()
+        .map(|l| l.line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !text2.contains("FAKE_OLLAMA_ENV OLLAMA_MODELS="),
+        "UNC OLLAMA_MODELS must be stripped:\n{text2}"
+    );
+    manager.stop().expect("stop case 2");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

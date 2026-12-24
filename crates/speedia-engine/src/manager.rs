@@ -575,7 +575,7 @@ impl EngineManager {
         let run_start_seq = self.logs.next_seq();
         let spawn_args = built.args.get(1..).unwrap_or(&[]);
         let (child, job_guard, pipe_readers) =
-            spawn_process_with_env(&resolved_bin, spawn_args, &built.env_vars, &self.logs)?;
+            spawn_process_with_env(&resolved_bin, spawn_args, &built.env_vars, true, &self.logs)?;
         let pid = child.id();
 
         self.logs.append(
@@ -1232,7 +1232,7 @@ fn supervisor_loop(
                             engine: bin.display().to_string(),
                         })
                         .and_then(|resolved| {
-                            spawn_process_with_env(&resolved, &args, &env_vars, &logs)
+                            spawn_process_with_env(&resolved, &args, &env_vars, true, &logs)
                         }),
                 });
 
@@ -1612,13 +1612,14 @@ fn spawn_server_process(
     args: &[String],
     logs: &EngineLogStore,
 ) -> Result<(Child, ProcessJobGuard, PipeReaderHandles), EngineError> {
-    spawn_process_with_env(binary.as_path(), args, &[], logs)
+    spawn_process_with_env(binary.as_path(), args, &[], false, logs)
 }
 
 fn spawn_process_with_env(
     binary_path: &Path,
     args: &[String],
     env_vars: &[(String, String)],
+    strip_ollama_env: bool,
     logs: &EngineLogStore,
 ) -> Result<(Child, ProcessJobGuard, PipeReaderHandles), EngineError> {
     let mut cmd = Command::new(binary_path);
@@ -1626,6 +1627,13 @@ fn spawn_process_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if strip_ollama_env {
+        for (k, _) in std::env::vars_os() {
+            if crate::ollama::should_strip_inherited_ollama_env(&k) {
+                cmd.env_remove(k);
+            }
+        }
+    }
     for (k, v) in env_vars {
         cmd.env(k, v);
     }

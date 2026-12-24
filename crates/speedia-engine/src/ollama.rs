@@ -196,10 +196,62 @@ fn kv_cache_rank(kv: KvCacheType) -> u8 {
     }
 }
 
+fn has_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Returns `true` for any inherited environment variable in the `OLLAMA_*` namespace
+/// (case-insensitive) that must be stripped before spawning `ollama serve` (Decision D42).
+pub fn should_strip_inherited_ollama_env(key: &std::ffi::OsStr) -> bool {
+    key.to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with("OLLAMA_")
+}
+
+/// Validates an inherited `OLLAMA_MODELS` value (Decision D42).
+///
+/// Only non-empty UTF-8 local directory paths without control/BiDi characters, UNC/device prefixes,
+/// or symlink targets are preserved.
+pub fn sanitized_inherited_ollama_models_from_env(
+    raw: Option<std::ffi::OsString>,
+) -> Option<String> {
+    let os_val = raw?;
+    let val = os_val.to_str()?.trim();
+    if val.is_empty() || has_control_or_bidi(val) {
+        return None;
+    }
+    let path = Path::new(val);
+    if validate_local_path(path).is_err() {
+        return None;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    }
+    Some(val.to_owned())
+}
+
+/// Reads and validates the current process's `OLLAMA_MODELS` environment variable (Decision D42).
+pub fn sanitized_inherited_ollama_models() -> Option<String> {
+    sanitized_inherited_ollama_models_from_env(std::env::var_os("OLLAMA_MODELS"))
+}
+
 /// Builds verified `OLLAMA_*` environment variables and transparent preview command from `config`.
 ///
-/// Enforces strict loopback `127.0.0.1:<port>` (Decision D3) and reports `llama.cpp`-only flags
-/// in `omitted_flags` so command transparency remains accurate.
+/// Enforces strict loopback `127.0.0.1:<port>` (Decision D3), validates all catalog parameters
+/// (H5-03 / H6-02), preserves only a validated local `OLLAMA_MODELS` path (Decision D42), and
+/// reports `llama.cpp`-only flags in `omitted_flags` so command transparency remains accurate.
 pub fn build_ollama_env(
     binary: &str,
     config: &EngineConfig,
@@ -210,6 +262,14 @@ pub fn build_ollama_env(
     if binary.is_empty() {
         return Err(EngineError::InvalidConfig(
             "Ollama binary path must not be empty".to_owned(),
+        ));
+    }
+    config
+        .validate_parameters()
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+    if !config.model_path.is_empty() && has_control_or_bidi(&config.model_path) {
+        return Err(EngineError::InvalidConfig(
+            "model_path must not contain control or bidirectional override characters".to_owned(),
         ));
     }
     if config.host != DEFAULT_HOST {
@@ -306,6 +366,11 @@ pub fn build_ollama_env(
     env_vars.push(("OLLAMA_NUM_PARALLEL".to_owned(), "1".to_owned()));
     env_vars.push(("OLLAMA_MAX_LOADED_MODELS".to_owned(), "1".to_owned()));
     env_vars.push(("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()));
+
+    // Preserve inherited OLLAMA_MODELS explicitly only if it is a valid local directory (Decision D42).
+    if let Some(models_dir) = sanitized_inherited_ollama_models() {
+        env_vars.push(("OLLAMA_MODELS".to_owned(), models_dir));
+    }
 
     // Record llama.cpp-specific flags that Ollama does not expose via environment variables.
     if config.ubatch_size.is_some() {
@@ -1284,5 +1349,106 @@ mod tests {
         assert!(validate_ollama_model_name("../escape").is_err());
         assert!(validate_ollama_model_name("bad model").is_err());
         assert!(validate_ollama_model_name("model;rm").is_err());
+    }
+
+    #[test]
+    fn build_ollama_env_rejects_out_of_range_catalog_parameters_and_bad_schema() {
+        let invalid_cases = [
+            EngineConfig {
+                threads: Some(0),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                threads: Some(257),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                ctx_size: Some(64),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                ctx_size: Some(2_000_000),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                batch_size: Some(0),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                batch_size: Some(20_000),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                ubatch_size: Some(0),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                gpu_layers: Some(1000),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                n_cpu_moe: Some(257),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                schema: "wrong.schema.v9".to_owned(),
+                ..EngineConfig::default()
+            },
+            EngineConfig {
+                model_path: "qwen2.5:3b\u{202E}evil".to_owned(),
+                ..EngineConfig::default()
+            },
+        ];
+
+        for bad in invalid_cases {
+            assert!(
+                build_ollama_env("ollama", &bad, Some("qwen2.5:3b"), None).is_err(),
+                "expected invalid Ollama config to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_inherited_ollama_vars_and_validates_ollama_models_dir() {
+        assert!(should_strip_inherited_ollama_env(std::ffi::OsStr::new(
+            "OLLAMA_ORIGINS"
+        )));
+        assert!(should_strip_inherited_ollama_env(std::ffi::OsStr::new(
+            "ollama_debug"
+        )));
+        assert!(!should_strip_inherited_ollama_env(std::ffi::OsStr::new(
+            "PATH"
+        )));
+
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_ollama_models_env_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp models dir");
+
+        let valid = sanitized_inherited_ollama_models_from_env(Some(dir.as_os_str().to_os_string()));
+        assert_eq!(valid, Some(dir.to_string_lossy().into_owned()));
+
+        assert_eq!(
+            sanitized_inherited_ollama_models_from_env(Some(std::ffi::OsString::from(
+                r"\\server\share\models"
+            ))),
+            None
+        );
+        assert_eq!(
+            sanitized_inherited_ollama_models_from_env(Some(std::ffi::OsString::from(
+                "C:\\models\nInjected=1"
+            ))),
+            None
+        );
+        assert_eq!(
+            sanitized_inherited_ollama_models_from_env(Some(std::ffi::OsString::from(
+                dir.join("missing_subdir").as_os_str()
+            ))),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
