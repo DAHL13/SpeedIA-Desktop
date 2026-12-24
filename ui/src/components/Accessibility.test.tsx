@@ -1020,6 +1020,7 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
   it("WebPanelSettingsPanel validates ports, displays token URL/rotate controls, and passes axe-core", async () => {
     await i18n.changeLanguage("en");
     const onConfigure = vi.fn().mockResolvedValue(null);
+    const onGenerateLink = vi.fn().mockResolvedValue(null);
     const onRotateToken = vi.fn().mockResolvedValue(null);
     const activeStatus: WebPanelStatusSnapshot = {
       enabled: true,
@@ -1033,13 +1034,14 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
       last_error: null,
     };
 
-    const { container } = render(
+    const { container, rerender } = render(
       <I18nextProvider i18n={i18n}>
         <main>
           <h1>SpeedIA</h1>
           <WebPanelSettingsPanel
             status={activeStatus}
             onConfigure={onConfigure}
+            onGenerateLink={onGenerateLink}
             onRotateToken={onRotateToken}
             onRefresh={vi.fn().mockResolvedValue(undefined)}
           />
@@ -1053,9 +1055,40 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     expect(screen.getByRole("alert")).toHaveTextContent(/1 and 65535/i);
     expect(onConfigure).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: /Rotate Token/i }));
-    expect(onRotateToken).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Generate New Link/i }));
+    await waitFor(() => {
+      expect(onGenerateLink).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Rotate Token/i }),
+      ).toBeEnabled();
+    });
 
+    fireEvent.click(screen.getByRole("button", { name: /Rotate Token/i }));
+    await waitFor(() => {
+      expect(onRotateToken).toHaveBeenCalledTimes(1);
+    });
+
+    await expectNoAxeViolations(container);
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <h1>SpeedIA</h1>
+          <WebPanelSettingsPanel
+            status={{ ...activeStatus, url_with_token: null }}
+            onConfigure={onConfigure}
+            onGenerateLink={onGenerateLink}
+            onRotateToken={onRotateToken}
+            onRefresh={vi.fn().mockResolvedValue(undefined)}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/already been used/i),
+    ).toBeInTheDocument();
     await expectNoAxeViolations(container);
   });
 

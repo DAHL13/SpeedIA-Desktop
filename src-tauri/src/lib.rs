@@ -3430,6 +3430,13 @@ async fn configure_web_panel(
 }
 
 #[tauri::command]
+fn generate_web_panel_link(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<WebPanelStatusSnapshot, String> {
+    state.web_panel.generate_access_link()
+}
+
+#[tauri::command]
 fn rotate_web_panel_token(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<WebPanelStatusSnapshot, String> {
@@ -3775,6 +3782,7 @@ pub fn run() {
             get_telemetry_snapshot,
             get_web_panel_status,
             configure_web_panel,
+            generate_web_panel_link,
             rotate_web_panel_token,
             get_onboarding_completed,
             set_onboarding_completed

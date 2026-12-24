@@ -26,8 +26,8 @@ The Local Web Panel (`src-tauri/src/web_panel/`) is **disabled by default** and 
 - Each activation generates a fresh **32-byte token** from the OS cryptographic random number generator (`getrandom`).
 - The token is kept **exclusively in memory**: it is never written to `engine.json` or any other file, never written to logs, and redacted (`[REDACTED]`) in `Debug`/`Display` implementations.
 - Verification uses constant-time comparison (`SHA-256` digest + `subtle::ConstantTimeEq`).
-- First access via `GET /?t=<token>` exchanges the token for a random session cookie (`HttpOnly; SameSite=Strict; Path=/`) and returns `303 See Other` to `/` so the token is stripped from the browser URL bar.
-- Every API route and SSE stream requires a valid session cookie.
+- First access via `GET /?t=<token>` consumes the one-time token immediately (subsequent reuse returns `401 Unauthorized`), exchanges it for a random session cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, **12-hour absolute expiration**), and redirects to `/` so the token is stripped from the browser URL bar. Use **Generate New Link** in the desktop app to issue a fresh one-time URL without invalidating existing sessions.
+- Every API route and SSE stream requires a valid, unexpired session cookie. Sessions evicted by the 16-session cap or reaching their 12-hour expiration have their open SSE streams terminated immediately.
 - Clicking **Rotate Token** (or disabling the panel / quitting SpeedIA) immediately invalidates all active sessions and disconnects open SSE streams.
 
 ### 3. Anti-DNS-Rebinding, Anti-CSRF & Strict Headers (D26, D28)

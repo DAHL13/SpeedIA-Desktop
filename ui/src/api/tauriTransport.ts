@@ -152,6 +152,8 @@ export function createTauriTransport(): DesktopTransport {
       invoke<WebPanelStatusSnapshot>("get_web_panel_status"),
     configureWebPanel: (enabled, port) =>
       invoke<WebPanelStatusSnapshot>("configure_web_panel", { enabled, port }),
+    generateWebPanelLink: () =>
+      invoke<WebPanelStatusSnapshot>("generate_web_panel_link"),
     rotateWebPanelToken: () =>
       invoke<WebPanelStatusSnapshot>("rotate_web_panel_token"),
     getOnboardingCompleted: () => invoke<boolean>("get_onboarding_completed"),

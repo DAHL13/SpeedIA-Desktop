@@ -754,6 +754,16 @@ function App() {
     return snap;
   };
 
+  const handleGenerateWebPanelLink = async (): Promise<
+    WebPanelStatusSnapshot | null
+  > => {
+    const desktop = desktopRef.current;
+    if (!desktop) return null;
+    const snap = await desktop.generateWebPanelLink();
+    setWebPanelStatus(snap);
+    return snap;
+  };
+
   const handleRotateWebPanelToken = async (): Promise<
     WebPanelStatusSnapshot | null
   > => {
@@ -1785,6 +1795,7 @@ function App() {
           <WebPanelSettingsPanel
             status={webPanelStatus}
             onConfigure={handleConfigureWebPanel}
+            onGenerateLink={handleGenerateWebPanelLink}
             onRotateToken={handleRotateWebPanelToken}
             onRefresh={loadWebPanelStatus}
           />
@@ -2510,6 +2521,7 @@ function App() {
           <WebPanelSettingsPanel
             status={webPanelStatus}
             onConfigure={handleConfigureWebPanel}
+            onGenerateLink={handleGenerateWebPanelLink}
             onRotateToken={handleRotateWebPanelToken}
             onRefresh={loadWebPanelStatus}
           />

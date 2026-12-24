@@ -11,6 +11,7 @@ interface WebPanelSettingsPanelProps {
     enabled: boolean,
     port: number | null,
   ) => Promise<WebPanelStatusSnapshot | null>;
+  onGenerateLink: () => Promise<WebPanelStatusSnapshot | null>;
   onRotateToken: () => Promise<WebPanelStatusSnapshot | null>;
   onRefresh: () => Promise<void>;
 }
@@ -18,6 +19,7 @@ interface WebPanelSettingsPanelProps {
 export function WebPanelSettingsPanel({
   status,
   onConfigure,
+  onGenerateLink,
   onRotateToken,
   onRefresh,
 }: WebPanelSettingsPanelProps) {
@@ -28,6 +30,7 @@ export function WebPanelSettingsPanel({
   const [busy, setBusy] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [rotatedNotice, setRotatedNotice] = useState(false);
+  const [newLinkNotice, setNewLinkNotice] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -52,6 +55,7 @@ export function WebPanelSettingsPanel({
   const handleToggle = async (nextEnabled: boolean) => {
     setErrorMsg(null);
     setRotatedNotice(false);
+    setNewLinkNotice(false);
     const parsed = parsePort();
     if (!parsed.ok) {
       setErrorMsg(t("webPanel.invalidPortError"));
@@ -73,8 +77,28 @@ export function WebPanelSettingsPanel({
     await handleToggle(Boolean(status?.running));
   };
 
+  const handleGenerateLink = async () => {
+    setErrorMsg(null);
+    setRotatedNotice(false);
+    setNewLinkNotice(false);
+    setBusy(true);
+    try {
+      const updated = await onGenerateLink();
+      if (updated) {
+        setNewLinkNotice(true);
+      }
+    } catch (err) {
+      setErrorMsg(
+        formatUserError(err instanceof Error ? err.message : String(err), t),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRotate = async () => {
     setErrorMsg(null);
+    setNewLinkNotice(false);
     setBusy(true);
     try {
       const updated = await onRotateToken();
@@ -149,6 +173,12 @@ export function WebPanelSettingsPanel({
         </p>
       )}
 
+      {newLinkNotice && (
+        <p className="note-muted" role="status">
+          {t("webPanel.newLinkGeneratedNotice")}
+        </p>
+      )}
+
       <div className="stack-md web-panel-settings-body">
         <div className="controls-row">
           <label className="checkbox-row">
@@ -207,11 +237,11 @@ export function WebPanelSettingsPanel({
               </div>
             </dl>
 
-            {status.url_with_token && (
-              <div className="form-row">
-                <label className="field-label" htmlFor="web-panel-url-input">
-                  {t("webPanel.accessUrlLabel")}
-                </label>
+            <div className="form-row">
+              <label className="field-label" htmlFor="web-panel-url-input">
+                {t("webPanel.accessUrlLabel")}
+              </label>
+              {status.url_with_token ? (
                 <div className="path-input-group">
                   <input
                     id="web-panel-url-input"
@@ -232,14 +262,44 @@ export function WebPanelSettingsPanel({
                     type="button"
                     className="btn btn-secondary"
                     disabled={busy}
+                    onClick={() => void handleGenerateLink()}
+                  >
+                    {t("webPanel.generateNewLink")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
                     onClick={() => void handleRotate()}
                   >
                     {t("webPanel.rotateToken")}
                   </button>
                 </div>
-                <p className="note-muted">{t("webPanel.urlTokenHint")}</p>
-              </div>
-            )}
+              ) : (
+                <div className="path-input-group">
+                  <span className="note-muted">
+                    {t("webPanel.accessUrlConsumedNotice")}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy}
+                    onClick={() => void handleGenerateLink()}
+                  >
+                    {t("webPanel.generateNewLink")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={() => void handleRotate()}
+                  >
+                    {t("webPanel.rotateToken")}
+                  </button>
+                </div>
+              )}
+              <p className="note-muted">{t("webPanel.urlTokenHint")}</p>
+            </div>
           </div>
         )}
       </div>

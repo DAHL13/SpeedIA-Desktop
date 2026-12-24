@@ -255,6 +255,7 @@ export interface DesktopTransport {
     enabled: boolean,
     port: number | null,
   ): Promise<WebPanelStatusSnapshot>;
+  generateWebPanelLink(): Promise<WebPanelStatusSnapshot>;
   rotateWebPanelToken(): Promise<WebPanelStatusSnapshot>;
   getOnboardingCompleted(): Promise<boolean>;
   setOnboardingCompleted(completed: boolean): Promise<boolean>;

@@ -30,6 +30,9 @@ pub const MAX_SSE_CLIENTS: usize = 4;
 /// Maximum active authenticated sessions held in memory.
 pub const MAX_ACTIVE_SESSIONS: usize = 16;
 
+/// Absolute lifetime for an authenticated web panel session (Decision D38: 12 hours).
+pub const SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
 /// Maximum total bytes accepted for HTTP request line + headers (Decision D27: 8 KiB).
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 
@@ -369,10 +372,10 @@ pub fn extract_query_token(query: Option<&str>) -> Option<String> {
     found
 }
 
-/// Formats the `Set-Cookie` header value with `HttpOnly; SameSite=Strict; Path=/` (Decision D25).
-pub fn format_session_set_cookie(session_id: &SecretToken) -> String {
+/// Formats the `Set-Cookie` header value with `HttpOnly; SameSite=Strict; Path=/; Max-Age=<secs>` (Decisions D25 & D38).
+pub fn format_session_set_cookie(session_id: &SecretToken, max_age_secs: u64) -> String {
     format!(
-        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}",
         session_id.expose_secret()
     )
 }

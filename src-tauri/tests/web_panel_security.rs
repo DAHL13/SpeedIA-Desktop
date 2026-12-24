@@ -1317,3 +1317,158 @@ fn h4_02_telemetry_http_and_sse_redact_local_paths() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn h4_06_one_time_token_is_consumed_and_evicted_or_expired_sessions_close_sse() {
+    let (root, state) = make_test_state("h4_06_token_ttl");
+    let snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+
+    // First exchange succeeds.
+    let (cookie1, _csrf1) = login_and_get_session(port, &token);
+    assert!(
+        state.web_panel.snapshot().url_with_token.is_none(),
+        "consumed one-time token URL must be cleared from snapshot"
+    );
+
+    // Reusing the same token must return 401 Unauthorized.
+    let reuse = send_raw_http(
+        port,
+        &format!(
+            "GET /?t={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("reuse token");
+    assert_eq!(reuse.status, 401, "one-time token must not be reusable");
+
+    // Existing session remains valid.
+    let status_ok = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("status with cookie1");
+    assert_eq!(status_ok.status, 200);
+
+    // Connect SSE stream for session 1.
+    let mut sse1 = TcpStream::connect(("127.0.0.1", port)).expect("connect sse1");
+    sse1.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set sse1 timeout");
+    sse1.write_all(
+        format!(
+            "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write sse1");
+    let mut sse_init = [0u8; 2048];
+    let _ = sse1.read(&mut sse_init);
+    assert_eq!(state.telemetry.web_client_count(), 1);
+
+    // Generate 16 additional one-time links without invalidating active sessions until FIFO evicts session 1.
+    for i in 0..16 {
+        let next_snap = state
+            .web_panel
+            .generate_access_link()
+            .expect("generate access link");
+        let next_token =
+            extract_token_from_url(next_snap.url_with_token.as_deref().expect("next url"));
+        let (_c, _csrf) = login_and_get_session(port, &next_token);
+        if i == 0 {
+            // Session 1 must still be alive when only 2 sessions exist.
+            let still_ok = send_raw_http(
+                port,
+                &format!(
+                    "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .expect("session1 still valid");
+            assert_eq!(still_ok.status, 200);
+        }
+    }
+
+    // After 17 total sessions, session 1 must be evicted AND its SSE stream closed.
+    let evicted_http = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie1}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("evicted session1");
+    assert_eq!(evicted_http.status, 401);
+
+    let evict_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.telemetry.web_client_count() > 0 && std::time::Instant::now() < evict_deadline {
+        let mut drain = [0u8; 256];
+        let _ = sse1.read(&mut drain);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        state.telemetry.web_client_count(),
+        0,
+        "evicted session must close its SSE stream"
+    );
+    drop(sse1);
+
+    // Short session TTL expires both HTTP cookie requests and open SSE streams.
+    state.web_panel.stop();
+    let short_cfg = WebPanelConfig {
+        session_ttl: Duration::from_millis(250),
+        ..WebPanelConfig::default()
+    };
+    let snap_ttl = state
+        .web_panel
+        .start_with_config(state.clone(), short_cfg)
+        .expect("start short ttl panel");
+    let port_ttl = snap_ttl.active_port.expect("port ttl");
+    let token_ttl = extract_token_from_url(snap_ttl.url_with_token.as_deref().expect("url ttl"));
+    let (cookie_ttl, _csrf_ttl) = login_and_get_session(port_ttl, &token_ttl);
+
+    let mut sse_ttl = TcpStream::connect(("127.0.0.1", port_ttl)).expect("connect sse ttl");
+    sse_ttl
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set sse ttl timeout");
+    sse_ttl
+        .write_all(
+            format!(
+                "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port_ttl}\r\nCookie: {cookie_ttl}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write sse ttl");
+    let _ = sse_ttl.read(&mut sse_init);
+    assert_eq!(state.telemetry.web_client_count(), 1);
+
+    std::thread::sleep(Duration::from_millis(400));
+
+    let expired_http = send_raw_http(
+        port_ttl,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port_ttl}\r\nCookie: {cookie_ttl}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("expired session http");
+    assert_eq!(expired_http.status, 401);
+
+    let ttl_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while state.telemetry.web_client_count() > 0 && std::time::Instant::now() < ttl_deadline {
+        let mut drain = [0u8; 256];
+        let _ = sse_ttl.read(&mut drain);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        state.telemetry.web_client_count(),
+        0,
+        "expired session must close its SSE stream"
+    );
+    drop(sse_ttl);
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

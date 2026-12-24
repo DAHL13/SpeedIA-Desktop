@@ -137,6 +137,16 @@ impl WebPanelController {
         }
     }
 
+    /// Generates a fresh one-time access link without invalidating existing sessions (Decision D38).
+    pub fn generate_access_link(&self) -> Result<WebPanelStatusSnapshot, String> {
+        let guard = self.lock_inner();
+        let Some(running) = guard.running.as_ref() else {
+            return Err("Local web panel is not running.".to_owned());
+        };
+        let _ = running.shared.generate_access_link()?;
+        Ok(build_snapshot(&guard))
+    }
+
     /// Rotates the 32-byte access token, invalidating all active cookies and closing all SSE streams (Decision D29).
     pub fn rotate_token(&self) -> Result<WebPanelStatusSnapshot, String> {
         let guard = self.lock_inner();
@@ -218,7 +228,7 @@ fn build_snapshot(inner: &ControllerInner) -> WebPanelStatusSnapshot {
             bind_host: WEB_PANEL_BIND_HOST.to_owned(),
             configured_port: inner.configured_port,
             active_port: Some(running.shared.port),
-            url_with_token: Some(running.shared.access_token_url()),
+            url_with_token: running.shared.access_token_url(),
             active_sessions: running.shared.active_session_count(),
             sse_clients: running.shared.sse_client_count(),
             last_error: inner.last_error.clone(),

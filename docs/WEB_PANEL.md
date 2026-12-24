@@ -15,7 +15,7 @@ SpeedIA includes an optional, hardened **Local Web Panel** that lets you monitor
    - Only your enabled preference and optional port number are persisted in `engine.json`.
    - The 32-byte access token is generated fresh in memory from the OS cryptographic RNG on every activation and is **never** written to disk or logs.
 5. Click **Copy URL** next to **One-time access URL** (`http://127.0.0.1:<port>/?t=<token>`) and paste it into a local browser (Edge, Chrome, Firefox, etc.).
-6. On first load, SpeedIA verifies the token in constant time, sets a session cookie (`HttpOnly; SameSite=Strict; Path=/`), and immediately redirects to `http://127.0.0.1:<port>/` so the token is stripped from the address bar and browser history.
+6. On first load, SpeedIA verifies the token in constant time, **consumes the one-time token** immediately so the URL cannot be reused, sets a session cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, valid for 12 hours), and redirects to `http://127.0.0.1:<port>/` so the token is stripped from the address bar and browser history. To open another browser session without closing existing ones, click **Generate New Link**.
 
 ---
 

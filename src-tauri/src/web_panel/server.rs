@@ -39,11 +39,12 @@ use crate::web_panel::dto::{
 use crate::web_panel::security::{
     AuthRateLimiter, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     MAX_ACTIVE_SESSIONS, MAX_BODY_BYTES, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES,
-    MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SecretToken, SessionCookiePresence,
-    WEB_PANEL_BIND_HOST, apply_security_headers, collect_redaction_roots_with_settings,
-    derive_opaque_id, extract_query_token, format_session_set_cookie, inspect_session_cookie,
-    is_valid_opaque_id, redact_local_paths, validate_bind_host, validate_fetch_site_before_auth,
-    validate_host_header, validate_json_content_type, validate_mutating_headers,
+    MAX_HEADERS_COUNT, MAX_SSE_CLIENTS, MAX_SSE_EVENT_BYTES, SESSION_ABSOLUTE_TTL, SecretToken,
+    SessionCookiePresence, WEB_PANEL_BIND_HOST, apply_security_headers,
+    collect_redaction_roots_with_settings, derive_opaque_id, extract_query_token,
+    format_session_set_cookie, inspect_session_cookie, is_valid_opaque_id, redact_local_paths,
+    validate_bind_host, validate_fetch_site_before_auth, validate_host_header,
+    validate_json_content_type, validate_mutating_headers,
 };
 use crate::{
     AppEngineState, build_app_info, build_profile_catalog_for_state, launch_with_profile_for_state,
@@ -66,6 +67,7 @@ pub struct WebPanelConfig {
     pub auth_max_failures: usize,
     pub auth_window: Duration,
     pub auth_lockout: Duration,
+    pub session_ttl: Duration,
 }
 
 impl Default for WebPanelConfig {
@@ -80,6 +82,7 @@ impl Default for WebPanelConfig {
             auth_max_failures: crate::web_panel::security::MAX_AUTH_FAILURES_PER_MINUTE,
             auth_window: crate::web_panel::security::AUTH_FAILURE_WINDOW,
             auth_lockout: crate::web_panel::security::AUTH_LOCKOUT_DURATION,
+            session_ttl: SESSION_ABSOLUTE_TTL,
         }
     }
 }
@@ -89,6 +92,8 @@ impl Default for WebPanelConfig {
 struct WebSession {
     id: SecretToken,
     csrf_token: SecretToken,
+    expires_at: Instant,
+    revoked_tx: Arc<watch::Sender<bool>>,
 }
 
 /// In-memory opaque identifier maps ensuring file paths never cross the HTTP boundary (Decision D23).
@@ -160,9 +165,10 @@ pub(crate) struct SseBroadcastEvent {
 }
 
 struct SessionStore {
-    access_token: SecretToken,
+    access_token: Option<SecretToken>,
     sessions: VecDeque<WebSession>,
     rate_limiter: AuthRateLimiter,
+    session_ttl: Duration,
 }
 
 impl SessionStore {
@@ -171,15 +177,31 @@ impl SessionStore {
         max_failures: usize,
         window: Duration,
         lockout: Duration,
+        session_ttl: Duration,
     ) -> Self {
         Self {
-            access_token,
+            access_token: Some(access_token),
             sessions: VecDeque::new(),
             rate_limiter: AuthRateLimiter::new(max_failures, window, lockout),
+            session_ttl,
         }
     }
 
-    fn find_session(&self, cookie_val: &str) -> Option<WebSession> {
+    fn purge_expired(&mut self, now: Instant) {
+        let mut idx = 0;
+        while idx < self.sessions.len() {
+            if now >= self.sessions[idx].expires_at {
+                if let Some(expired) = self.sessions.remove(idx) {
+                    let _ = expired.revoked_tx.send(true);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn find_session(&mut self, cookie_val: &str, now: Instant) -> Option<WebSession> {
+        self.purge_expired(now);
         // Scan every active session using constant-time equality so session lookup never short-circuits.
         let mut matched: Option<WebSession> = None;
         for sess in &self.sessions {
@@ -190,22 +212,39 @@ impl SessionStore {
         matched
     }
 
-    fn issue_session(&mut self) -> Result<WebSession, String> {
+    fn issue_session(&mut self, now: Instant) -> Result<WebSession, String> {
+        self.purge_expired(now);
+        let (revoked_tx, _) = watch::channel(false);
+        let expires_at = now
+            .checked_add(self.session_ttl)
+            .unwrap_or_else(|| now + SESSION_ABSOLUTE_TTL);
         let session = WebSession {
             id: SecretToken::generate()?,
             csrf_token: SecretToken::generate()?,
+            expires_at,
+            revoked_tx: Arc::new(revoked_tx),
         };
         while self.sessions.len() >= MAX_ACTIVE_SESSIONS {
-            self.sessions.pop_front();
+            if let Some(evicted) = self.sessions.pop_front() {
+                let _ = evicted.revoked_tx.send(true);
+            }
         }
         self.sessions.push_back(session.clone());
         Ok(session)
     }
 
+    fn generate_access_token(&mut self) -> Result<SecretToken, String> {
+        let next = SecretToken::generate()?;
+        self.access_token = Some(next.clone());
+        Ok(next)
+    }
+
     fn rotate(&mut self) -> Result<SecretToken, String> {
         let next = SecretToken::generate()?;
-        self.access_token = next.clone();
-        self.sessions.clear();
+        self.access_token = Some(next.clone());
+        for sess in self.sessions.drain(..) {
+            let _ = sess.revoked_tx.send(true);
+        }
         self.rate_limiter.reset();
         Ok(next)
     }
@@ -225,18 +264,33 @@ pub(crate) struct SharedServerState {
 }
 
 impl SharedServerState {
-    pub fn access_token_url(&self) -> String {
+    pub fn access_token_url(&self) -> Option<String> {
         let guard = lock_unpoisoned(&self.sessions);
-        format!(
+        guard.access_token.as_ref().map(|token| {
+            format!(
+                "http://{}:{}/?t={}",
+                WEB_PANEL_BIND_HOST,
+                self.port,
+                token.expose_secret()
+            )
+        })
+    }
+
+    pub fn generate_access_link(&self) -> Result<String, String> {
+        let mut guard = lock_unpoisoned(&self.sessions);
+        let token = guard.generate_access_token()?;
+        Ok(format!(
             "http://{}:{}/?t={}",
             WEB_PANEL_BIND_HOST,
             self.port,
-            guard.access_token.expose_secret()
-        )
+            token.expose_secret()
+        ))
     }
 
     pub fn active_session_count(&self) -> usize {
-        lock_unpoisoned(&self.sessions).sessions.len()
+        let mut guard = lock_unpoisoned(&self.sessions);
+        guard.purge_expired(Instant::now());
+        guard.sessions.len()
     }
 
     pub fn sse_client_count(&self) -> usize {
@@ -672,6 +726,7 @@ impl RunningWebPanel {
                 config.auth_max_failures,
                 config.auth_window,
                 config.auth_lockout,
+                config.session_ttl,
             )),
             opaque_ids: Mutex::new(opaque_ids),
             sse_clients: AtomicUsize::new(0),
@@ -968,7 +1023,7 @@ async fn handle_request(
             if method != Method::GET {
                 return method_not_allowed("GET");
             }
-            handle_sse_events(shared)
+            handle_sse_events(shared, session)
         }
         "/api/engine/start" => {
             if method != Method::POST {
@@ -1015,8 +1070,10 @@ fn handle_token_handshake(
     if let Some(rem) = store.rate_limiter.lockout_remaining_secs(now) {
         return too_many_requests(rem);
     }
-    let valid = extract_query_token(raw_query)
-        .is_some_and(|candidate| store.access_token.ct_matches(&candidate));
+    let valid = match (store.access_token.as_ref(), extract_query_token(raw_query)) {
+        (Some(expected), Some(candidate)) => expected.ct_matches(&candidate),
+        _ => false,
+    };
     if !valid {
         if let Some(rem) = store.rate_limiter.record_failure(now) {
             return too_many_requests(rem);
@@ -1024,13 +1081,16 @@ fn handle_token_handshake(
         return json_error_response(StatusCode::UNAUTHORIZED, "Invalid access token.");
     }
 
-    let Ok(session) = store.issue_session() else {
+    // Consume the one-time access token immediately upon successful exchange (Decision D38).
+    let max_age_secs = store.session_ttl.as_secs().max(1);
+    let Ok(session) = store.issue_session(now) else {
         return json_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to establish session.",
         );
     };
-    let cookie_val = format_session_set_cookie(&session.id);
+    store.access_token = None;
+    let cookie_val = format_session_set_cookie(&session.id, max_age_secs);
     let Ok(cookie_header) = HeaderValue::from_str(&cookie_val) else {
         return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
@@ -1060,7 +1120,7 @@ fn authenticate_cookie(
 
     let mut store = lock_unpoisoned(&shared.sessions);
     if let SessionCookiePresence::Present(ref cookie_val) = cookie_state
-        && let Some(session) = store.find_session(cookie_val)
+        && let Some(session) = store.find_session(cookie_val, now)
     {
         return Ok(session);
     }
@@ -1412,7 +1472,13 @@ async fn handle_post_engine_stop(
     }
 }
 
-fn handle_sse_events(shared: Arc<SharedServerState>) -> Response<PanelBody> {
+fn handle_sse_events(shared: Arc<SharedServerState>, session: WebSession) -> Response<PanelBody> {
+    let mut session_revoked_rx = session.revoked_tx.subscribe();
+    let expires_at = session.expires_at;
+    if Instant::now() >= expires_at || *session_revoked_rx.borrow() {
+        return json_error_response(StatusCode::UNAUTHORIZED, "Session expired or revoked.");
+    }
+
     // Atomically reserve an SSE client slot under MAX_SSE_CLIENTS.
     let reserved = shared
         .sse_clients
@@ -1439,8 +1505,10 @@ fn handle_sse_events(shared: Arc<SharedServerState>) -> Response<PanelBody> {
     let mut event_rx = shared.sse_tx.subscribe();
     let mut gen_rx = shared.generation_tx.subscribe();
     let initial_status = shared.sanitize_status(&shared.app_state.manager.snapshot());
+    let expiry_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at));
 
     tokio::spawn(async move {
+        tokio::pin!(expiry_sleep);
         let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
         if let Ok(json) = serde_json::to_string(&initial_status)
             && json.len() <= MAX_SSE_EVENT_BYTES
@@ -1459,6 +1527,15 @@ fn handle_sse_events(shared: Arc<SharedServerState>) -> Response<PanelBody> {
                 _ = tx.closed() => break,
                 changed = gen_rx.changed() => {
                     let _ = changed;
+                    break;
+                }
+                changed = session_revoked_rx.changed() => {
+                    let _ = changed;
+                    if *session_revoked_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = &mut expiry_sleep => {
                     break;
                 }
                 ev = event_rx.recv() => {
