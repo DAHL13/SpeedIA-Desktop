@@ -66,6 +66,6 @@ The Local Web Panel (`src-tauri/src/web_panel/`) is **disabled by default** and 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Instead, report vulnerabilities privately through **GitHub Security Advisories** for this repository:
-- <https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher/security/advisories/new>
+- <https://github.com/DAHL13/SpeedIA-Desktop/security/advisories/new>
 
 Include steps to reproduce, affected version/commit, and any potential impact. We will acknowledge reports promptly and coordinate a fix before public disclosure.

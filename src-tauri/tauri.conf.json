@@ -35,7 +35,7 @@
     "active": true,
     "targets": "all",
     "publisher": "DAHL13",
-    "homepage": "https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher",
+    "homepage": "https://github.com/DAHL13/SpeedIA-Desktop",
     "license": "MIT",
     "licenseFile": "../LICENSE",
     "resources": {

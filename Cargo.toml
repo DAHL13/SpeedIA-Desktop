@@ -13,7 +13,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["DAHL13"]
-repository = "https://github.com/DAHL13/SpeedIA-local-AI-tuner-launcher"
+repository = "https://github.com/DAHL13/SpeedIA-Desktop"
 
 [workspace.dependencies]
 bytes = "1.12.2"
