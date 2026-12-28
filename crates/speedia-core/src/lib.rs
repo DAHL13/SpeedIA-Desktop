@@ -6,6 +6,7 @@ pub mod error;
 pub mod gguf;
 pub mod hardware;
 pub mod heuristics;
+pub mod hw_profile;
 pub mod models;
 pub mod planner;
 pub mod profile;
@@ -95,7 +96,7 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
         return Ok(None);
     }
     if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
+        if crate::models::is_symlink_or_junction(&meta) {
             return Err(CoreError::Validation(format!(
                 "refusing symlinked SpeedIA data directory '{}'",
                 dir.display()
@@ -110,7 +111,7 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
     }
     fs::create_dir_all(dir)?;
     let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::models::is_symlink_or_junction(&meta) || !meta.is_dir() {
         return Err(CoreError::Validation(format!(
             "refusing non-directory or symlinked SpeedIA data directory '{}'",
             dir.display()
@@ -138,11 +139,36 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` using a process/counter-unique temporary file,
-/// `sync_all()`, RAII cleanup on error, and safe replacement retries on Windows.
+/// Atomically writes `bytes` to `path` inside a private SpeedIA directory (enforcing `0o700` on
+/// Unix and refusing symlink/junction parent directories), using a process/counter-unique
+/// temporary file, `sync_all()`, RAII cleanup on error, and safe replacement retries on Windows.
 pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    write_atomic_unique_inner(path, bytes, true)
+}
+
+/// Atomically writes `bytes` to a user-selected destination path without creating parent
+/// directories or modifying parent directory permissions (never runs `chmod 0700` on user folders).
+/// Refuses to overwrite an existing symlink destination.
+pub fn write_atomic_user_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && crate::models::is_symlink_or_junction(&meta)
+    {
+        return Err(CoreError::Validation(format!(
+            "refusing to overwrite symlink destination '{}'",
+            path.display()
+        )));
+    }
+    write_atomic_unique_inner(path, bytes, false)
+}
+
+fn write_atomic_unique_inner(
+    path: &Path,
+    bytes: &[u8],
+    secure_parent: bool,
+) -> Result<(), CoreError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && secure_parent
     {
         ensure_private_dir(parent)?;
     }
@@ -756,6 +782,18 @@ mod tests {
             StateFileSchemaStatus::CorruptOrInvalid
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_user_file_writes_in_existing_dir_without_error() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_user_export_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let dest = dir.join("profile.json");
+        write_atomic_user_file(&dest, br#"{"ok":true}"#).expect("write user file");
+        assert_eq!(fs::read_to_string(&dest).expect("read"), r#"{"ok":true}"#);
         let _ = fs::remove_dir_all(&dir);
     }
 }

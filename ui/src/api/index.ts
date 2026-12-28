@@ -26,15 +26,6 @@ export async function detectSpeediaTransport(): Promise<DetectedTransport> {
     } catch {
       // Fall through to HTTP check if Tauri invoke fails.
     }
-  } else {
-    // Also try Tauri invoke in test environments that mock @tauri-apps/api.
-    try {
-      const desktop = createTauriTransport();
-      const appInfo = await desktop.getAppInfo();
-      return { kind: "tauri", desktop, appInfo };
-    } catch {
-      // Not running inside Tauri; probe local web panel session endpoint.
-    }
   }
 
   try {

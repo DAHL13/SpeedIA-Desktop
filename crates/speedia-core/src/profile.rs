@@ -165,10 +165,10 @@ impl Profile {
         Ok(profile)
     }
 
-    /// Atomically exports this profile to `path`.
+    /// Atomically exports this profile to a user-selected `path` without altering parent permissions.
     pub fn export_to_path(&self, path: &Path) -> Result<(), CoreError> {
         let payload = self.to_export_json()?;
-        write_atomic_unique(path, payload.as_bytes())
+        crate::write_atomic_user_file(path, payload.as_bytes())
     }
 
     /// Imports and validates a bounded profile JSON file from `path`.

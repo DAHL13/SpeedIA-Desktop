@@ -1324,14 +1324,19 @@ async fn handle_get_models(shared: Arc<SharedServerState>) -> Response<PanelBody
             "Local web panel is shutting down.",
         );
     }
-    let Ok(_scan_permit) = Arc::clone(&shared.model_scan_gate).try_acquire_owned() else {
-        return json_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "A model scan is already in progress. Try again shortly.",
-        );
+    let scan_permit = match Arc::clone(&shared.model_scan_gate).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return json_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "A model scan is already in progress. Try again shortly.",
+            );
+        }
     };
     let shared_for_blocking = Arc::clone(&shared);
     let scan_res = tokio::task::spawn_blocking(move || {
+        // Hold the single-flight permit for the entire blocking scan, even if the HTTP client disconnects.
+        let _scan_permit = scan_permit;
         let settings = shared_for_blocking.app_state.load_settings_synchronized();
         shared_for_blocking.refresh_redaction_roots(&settings);
         scan_models_for_state(
@@ -1535,7 +1540,9 @@ fn is_model_path_in_configured_folders(model_path: &Path, folders: &[PathBuf]) -
     let Ok(model_meta) = std::fs::symlink_metadata(model_path) else {
         return false;
     };
-    if model_meta.file_type().is_symlink() || !model_meta.file_type().is_file() {
+    if speedia_core::models::is_symlink_or_junction(&model_meta)
+        || !model_meta.file_type().is_file()
+    {
         return false;
     }
     let Ok(canon_model) = std::fs::canonicalize(model_path) else {
@@ -1545,7 +1552,9 @@ fn is_model_path_in_configured_folders(model_path: &Path, folders: &[PathBuf]) -
         let Ok(folder_meta) = std::fs::symlink_metadata(folder) else {
             continue;
         };
-        if folder_meta.file_type().is_symlink() || !folder_meta.file_type().is_dir() {
+        if speedia_core::models::is_symlink_or_junction(&folder_meta)
+            || !folder_meta.file_type().is_dir()
+        {
             continue;
         }
         let Ok(canon_folder) = std::fs::canonicalize(folder) else {
@@ -1554,12 +1563,12 @@ fn is_model_path_in_configured_folders(model_path: &Path, folders: &[PathBuf]) -
         if !canon_model.starts_with(&canon_folder) {
             continue;
         }
-        // Reject symlinks on any intermediate directory between the configured folder and model file.
+        // Reject symlinks and NTFS junctions on any intermediate directory.
         let mut safe = true;
         let mut cursor = model_path.parent();
         while let Some(dir) = cursor {
             if let Ok(meta) = std::fs::symlink_metadata(dir) {
-                if meta.file_type().is_symlink() {
+                if speedia_core::models::is_symlink_or_junction(&meta) {
                     safe = false;
                     break;
                 }

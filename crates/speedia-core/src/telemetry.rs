@@ -103,8 +103,12 @@ pub fn parse_llama_metrics(body: &str) -> Option<LlamaServerMetrics> {
             continue;
         }
 
-        let (metric_name, rest) = split_metric_name_and_value(line)?;
-        let value_str = rest.split_whitespace().next()?;
+        let Some((metric_name, rest)) = split_metric_name_and_value(line) else {
+            continue;
+        };
+        let Some(value_str) = rest.split_whitespace().next() else {
+            continue;
+        };
         let Ok(value) = value_str.parse::<f64>() else {
             continue;
         };
@@ -311,5 +315,20 @@ llamacpp:requests_deferred 0
         assert_eq!(parse_acpi_kelvin_to_celsius(3742.0), None);
         assert_eq!(parse_acpi_kelvin_to_celsius(0.0), None);
         assert_eq!(parse_acpi_kelvin_to_celsius(f64::NAN), None);
+    }
+
+    #[test]
+    fn parse_llama_metrics_skips_malformed_lines_and_keeps_valid_values() {
+        let body = "\
+llamacpp:prompt_tokens_total 42
+this_is_a_malformed_line_without_value
+another:broken:line
+llamacpp:tokens_predicted_total 128
+llamacpp:predicted_tokens_seconds 25.5
+";
+        let parsed = parse_llama_metrics(body).expect("valid metrics preserved");
+        assert_eq!(parsed.prompt_tokens_total, Some(42.0));
+        assert_eq!(parsed.tokens_predicted_total, Some(128.0));
+        assert_eq!(parsed.predicted_tokens_seconds, Some(25.5));
     }
 }

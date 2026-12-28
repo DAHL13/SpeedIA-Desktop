@@ -548,29 +548,48 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     expect(css).toContain(":focus-visible");
     expect(css).toContain(".skip-link:focus");
 
-    const getVar = (name: string): string => {
-      const match = css.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`));
-      expect(match, `CSS variable --${name} missing`).not.toBeNull();
-      return match![1];
+    const getBlockVars = (blockRegex: RegExp, label: string) => {
+      const blockMatch = css.match(blockRegex);
+      expect(blockMatch, `CSS block missing for ${label}`).not.toBeNull();
+      const block = blockMatch![1];
+      const getVar = (name: string): string => {
+        const match = block.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`));
+        expect(match, `CSS variable --${name} missing in ${label}`).not.toBeNull();
+        return match![1];
+      };
+      return {
+        surface: getVar("color-surface"),
+        elevated: getVar("color-surface-elevated"),
+        subtle: getVar("color-surface-subtle"),
+        text: getVar("color-text"),
+        secondary: getVar("color-text-secondary"),
+        accent: getVar("color-accent"),
+        accentContrast: getVar("color-accent-contrast"),
+        ok: getVar("color-comfortable-text"),
+        okBg: getVar("color-comfortable-bg"),
+        warn: getVar("color-tight-text"),
+        warnBg: getVar("color-tight-bg"),
+        err: getVar("color-no-fit-text"),
+        errBg: getVar("color-no-fit-bg"),
+        borderStrong: getVar("color-border-strong"),
+      };
     };
 
-    const bg = getVar("bg");
-    const surface = getVar("surface");
-    const surfaceAlt = getVar("surface-alt");
-    const text = getVar("text");
-    const muted = getVar("muted");
-    const accent = getVar("accent");
-    const ok = getVar("ok");
-    const warn = getVar("warn");
-    const err = getVar("err");
-
-    for (const containerBg of [bg, surface, surfaceAlt]) {
-      expect(contrastRatio(text, containerBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(muted, containerBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(accent, containerBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(ok, containerBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(warn, containerBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(err, containerBg)).toBeGreaterThanOrEqual(4.5);
+    for (const [label, regex] of [
+      ["light", /:root\s*\{([^}]*)\}/],
+      ["dark", /:root\[data-theme="dark"\]\s*\{([^}]*)\}/],
+    ] as const) {
+      const v = getBlockVars(regex, label);
+      for (const containerBg of [v.surface, v.elevated, v.subtle]) {
+        expect(contrastRatio(v.text, containerBg), `${label} text`).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(v.secondary, containerBg), `${label} secondary`).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(v.accent, containerBg), `${label} accent`).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(v.borderStrong, containerBg), `${label} borderStrong`).toBeGreaterThanOrEqual(3.0);
+      }
+      expect(contrastRatio(v.accentContrast, v.accent), `${label} accentContrast`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(v.ok, v.okBg), `${label} ok badge`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(v.warn, v.warnBg), `${label} warn badge`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(v.err, v.errBg), `${label} err badge`).toBeGreaterThanOrEqual(4.5);
     }
   });
 

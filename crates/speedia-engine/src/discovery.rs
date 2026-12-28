@@ -45,18 +45,29 @@ pub enum EngineSource {
 pub struct ApprovedEngineBinary(PathBuf);
 
 impl ApprovedEngineBinary {
-    /// Verifies `path` against `paths` (fail-closed for binaries inside `paths.engines_dir`).
+    /// Verifies `path` against `paths` (fail-closed for binaries inside `paths.engines_dir`),
+    /// canonicalizing the executable and rejecting symlinks that resolve to UNC/device targets.
     pub fn verify(paths: &SpeediaPaths, path: &Path) -> Result<Self, EngineError> {
-        verify_engine_execution_allowed(paths, path)?;
-        Ok(Self(path.to_path_buf()))
+        let canonical = verify_engine_execution_allowed_canonical(paths, path, None)?;
+        Ok(Self(canonical))
     }
 
-    /// Returns the verified executable path.
+    /// Verifies `path` against `paths` and ensures the canonical target filename matches `expected_exe`.
+    pub fn verify_expected_exe(
+        paths: &SpeediaPaths,
+        path: &Path,
+        expected_exe: &str,
+    ) -> Result<Self, EngineError> {
+        let canonical = verify_engine_execution_allowed_canonical(paths, path, Some(expected_exe))?;
+        Ok(Self(canonical))
+    }
+
+    /// Returns the verified canonical executable path.
     pub fn as_path(&self) -> &Path {
         &self.0
     }
 
-    /// Consumes the wrapper and returns the inner [`PathBuf`].
+    /// Consumes the wrapper and returns the inner canonical [`PathBuf`].
     pub fn into_path_buf(self) -> PathBuf {
         self.0
     }
@@ -160,7 +171,7 @@ impl Default for EngineSettings {
             max_restart_attempts: 2,
             switch_power_plan: true,
             switch_power_plan_on_battery: false,
-            process_priority: ProcessPriority::AboveNormal,
+            process_priority: default_process_priority(),
             system_dry_run: false,
             last_model_path: None,
             model_folders: Vec::new(),
@@ -373,13 +384,18 @@ pub fn validate_local_path(path: &Path) -> Result<(), EngineError> {
             "path must not contain control characters".to_owned(),
         ));
     }
-    let normalized = raw.trim_start();
-    if normalized.starts_with(r"\\") || normalized.starts_with("//") {
+    if raw.as_ref() != raw.trim() {
+        return Err(EngineError::InvalidConfig(
+            "path must not have leading or trailing whitespace".to_owned(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
         return Err(EngineError::InvalidConfig(format!(
             "network (UNC) or Windows device paths are not allowed: '{raw}'"
         )));
     }
-    for component in path.components() {
+    for component in Path::new(raw.as_ref()).components() {
         if let Component::Prefix(prefix) = component {
             match prefix.kind() {
                 Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
@@ -415,7 +431,12 @@ pub fn resolve_server_binary(path: &Path) -> Option<PathBuf> {
     }
     let exe_name = server_exe_name();
     if path.is_file() {
-        return matches_exe_name(path, exe_name).then(|| path.to_path_buf());
+        if !matches_exe_name(path, exe_name) {
+            return None;
+        }
+        let canon = std::fs::canonicalize(path).ok()?;
+        let normalized = crate::ollama::normalize_canonical_local_path(canon).ok()?;
+        return matches_exe_name(&normalized, exe_name).then_some(normalized);
     }
     if path.is_dir() {
         let direct = path.join(exe_name);
@@ -570,6 +591,15 @@ pub fn verify_engine_execution_allowed(
     paths: &SpeediaPaths,
     binary_path: &Path,
 ) -> Result<(), EngineError> {
+    let _ = verify_engine_execution_allowed_canonical(paths, binary_path, None)?;
+    Ok(())
+}
+
+fn verify_engine_execution_allowed_canonical(
+    paths: &SpeediaPaths,
+    binary_path: &Path,
+    expected_exe: Option<&str>,
+) -> Result<PathBuf, EngineError> {
     validate_local_path(binary_path)?;
     if !binary_path.is_file() {
         return Err(EngineError::NotFound {
@@ -577,15 +607,24 @@ pub fn verify_engine_execution_allowed(
         });
     }
 
-    let target_canon =
-        std::fs::canonicalize(binary_path).map_err(|_| EngineError::NotAccepted {
-            path: binary_path.display().to_string(),
-        })?;
+    let raw_canon = std::fs::canonicalize(binary_path).map_err(|_| EngineError::NotAccepted {
+        path: binary_path.display().to_string(),
+    })?;
+    let target_canon = crate::ollama::normalize_canonical_local_path(raw_canon.clone())?;
+    if let Some(expected) = expected_exe
+        && !matches_exe_name(&target_canon, expected)
+    {
+        return Err(EngineError::InvalidConfig(format!(
+            "executable '{}' resolves to '{}', expected '{expected}'",
+            binary_path.display(),
+            target_canon.display()
+        )));
+    }
 
     let engines_dir_canon = std::fs::canonicalize(&paths.engines_dir).ok();
     let is_under_engines_dir = engines_dir_canon
         .as_ref()
-        .is_some_and(|dir| target_canon.starts_with(dir))
+        .is_some_and(|dir| raw_canon.starts_with(dir))
         || binary_path.starts_with(&paths.engines_dir);
 
     let manifest_res = load_installed_manifest(paths);
@@ -601,10 +640,10 @@ pub fn verify_engine_execution_allowed(
             }
             let dir_matches = std::fs::canonicalize(&entry.install_dir)
                 .ok()
-                .is_some_and(|dir| target_canon.starts_with(&dir));
+                .is_some_and(|dir| raw_canon.starts_with(&dir));
             let bin_matches = std::fs::canonicalize(&entry.binary_path)
                 .ok()
-                .is_some_and(|bin| bin == target_canon);
+                .is_some_and(|bin| bin == raw_canon);
             dir_matches || bin_matches
         });
 
@@ -613,7 +652,7 @@ pub fn verify_engine_execution_allowed(
                 path: binary_path.display().to_string(),
             });
         }
-        return Ok(());
+        return Ok(target_canon);
     }
 
     // Outside `engines_dir`, still reject if the manifest explicitly lists this path as unaccepted.
@@ -624,10 +663,10 @@ pub fn verify_engine_execution_allowed(
             }
             let dir_matches = std::fs::canonicalize(&entry.install_dir)
                 .ok()
-                .is_some_and(|dir| target_canon.starts_with(&dir));
+                .is_some_and(|dir| raw_canon.starts_with(&dir));
             let bin_matches = std::fs::canonicalize(&entry.binary_path)
                 .ok()
-                .is_some_and(|bin| bin == target_canon);
+                .is_some_and(|bin| bin == raw_canon);
             if dir_matches || bin_matches {
                 return Err(EngineError::NotAccepted {
                     path: binary_path.display().to_string(),
@@ -636,7 +675,7 @@ pub fn verify_engine_execution_allowed(
         }
     }
 
-    Ok(())
+    Ok(target_canon)
 }
 
 #[cfg(test)]
@@ -1001,5 +1040,21 @@ mod tests {
         assert!(!parsed.web_panel_enabled);
         assert_eq!(parsed.web_panel_port, None);
         assert!(!parsed.onboarding_completed);
+    }
+
+    #[test]
+    fn validate_local_path_rejects_leading_whitespace_and_mixed_unc_slashes() {
+        for bad in [
+            r" \/host\share\model.gguf",
+            r"/\host/share/model.gguf",
+            r"\/host\share\model.gguf",
+            r" C:\models\m.gguf",
+            r"C:\models\m.gguf ",
+        ] {
+            assert!(
+                validate_local_path(Path::new(bad)).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
     }
 }

@@ -28,6 +28,8 @@ import {
 } from "../utils/format";
 import { formatEngineNote, formatUserError } from "../utils/localize";
 import { appendTelemetrySample } from "../utils/telemetry";
+import { BrandLogo } from "./BrandLogo";
+import { ThemeToggle } from "./ThemeToggle";
 import { formatTokensPerSec } from "../utils/tuner";
 import { TelemetryPanel } from "./TelemetryPanel";
 
@@ -163,8 +165,17 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
     if (sessionExpired) return;
     let active = true;
     let checkingSession = false;
+    let wasDisconnected = false;
     let unsubscribe: () => void = () => {};
     unsubscribe = transport.subscribeEvents({
+      onOpen: () => {
+        if (!active) return;
+        setSseDisconnected(false);
+        if (wasDisconnected) {
+          wasDisconnected = false;
+          void loadAll();
+        }
+      },
       onStatus: (next) => {
         setSseDisconnected(false);
         setStatus(next);
@@ -215,6 +226,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       },
       onError: () => {
         if (!active || checkingSession) return;
+        wasDisconnected = true;
         checkingSession = true;
         void transport
           .getSession()
@@ -222,9 +234,12 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
             if (active) setSseDisconnected(true);
           })
           .catch((err) => {
-            if (active && err instanceof WebSessionExpiredError) {
+            if (!active) return;
+            if (err instanceof WebSessionExpiredError) {
               unsubscribe();
               setSessionExpired(true);
+            } else {
+              setSseDisconnected(true);
             }
           })
           .finally(() => {
@@ -236,7 +251,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
       active = false;
       unsubscribe();
     };
-  }, [transport, sessionExpired, handleError]);
+  }, [transport, sessionExpired, handleError, loadAll]);
 
   const currentStatus: EngineStatus = status?.status ?? { state: "stopped" };
   const runningEngineKind: EngineKind = status?.engine_kind ?? "llama_cpp";
@@ -354,7 +369,8 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
 
       <header className="app-header">
         <div>
-          <div className="badge-row">
+          <div className="badge-row brand-title-row">
+            <BrandLogo idPrefix="web-header" size={32} />
             <h1 className="app-title">{t("app.title")}</h1>
             <span className="badge badge-ok">{t("webPanel.viewBadge")}</span>
           </div>
@@ -372,6 +388,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
           >
             {t("webPanel.refresh")}
           </button>
+          <ThemeToggle />
           <div
             className="lang-switcher"
             role="group"

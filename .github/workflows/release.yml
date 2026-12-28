@@ -180,6 +180,7 @@ jobs:
           cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
           cargo audit
           cargo deny check
+          python3 scripts/generate-third-party-licenses.py --check
 
       - name: Export resolved version for downstream jobs
         id: final_outputs
@@ -516,11 +517,14 @@ jobs:
             "SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe" \
             "SpeedIA-${RELEASE_VERSION}-windows-x64.msi" \
             "SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-cli.zip" \
             "SpeedIA-${RELEASE_VERSION}-linux-x64.AppImage" \
             "SpeedIA-${RELEASE_VERSION}-linux-x64.deb" \
             "SpeedIA-${RELEASE_VERSION}-linux-x64-portable.tar.gz" \
+            "SpeedIA-${RELEASE_VERSION}-linux-x64-cli.tar.gz" \
             "SpeedIA-${RELEASE_VERSION}-macos-arm64.dmg" \
             "SpeedIA-${RELEASE_VERSION}-macos-arm64-app.tar.gz" \
+            "SpeedIA-${RELEASE_VERSION}-macos-arm64-cli.tar.gz" \
             | LC_ALL=C sort)"
 
           actual_files="$(find release-staging/artifacts -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)"
@@ -611,6 +615,7 @@ jobs:
             "SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe" \
             "SpeedIA-${RELEASE_VERSION}-windows-x64.msi" \
             "SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip" \
+            "SpeedIA-${RELEASE_VERSION}-windows-x64-cli.zip" \
             | LC_ALL=C sort)"
 
           actual_files="$(find release-staging/artifacts -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)"

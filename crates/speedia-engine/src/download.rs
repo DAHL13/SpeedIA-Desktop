@@ -1020,7 +1020,28 @@ pub fn download_and_install_asset(
     })?;
     let mut staging_guard = DirCleanupGuard::new(staging_dir.clone());
 
-    let archive_path = paths.cache_dir.join(&option.asset_name);
+    let entry_id = format!("managed:{safe_dir_name}");
+    // Validate manifest writability and revoke any prior acceptance BEFORE promoting new binaries
+    // so an interrupted install can never leave unaccepted files marked accepted_by_user: true.
+    let mut pre_manifest = load_installed_manifest(paths)?;
+    let had_existing = pre_manifest.entries.iter().any(|e| e.id == entry_id);
+    if had_existing {
+        for existing in &mut pre_manifest.entries {
+            if existing.id == entry_id {
+                existing.accepted_by_user = false;
+            }
+        }
+        save_installed_manifest(paths, &pre_manifest)?;
+    }
+
+    let archive_nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let archive_path = paths.cache_dir.join(format!(
+        "dl_{}_{}_{}_{}",
+        std::process::id(),
+        now_unix_secs(),
+        archive_nonce,
+        option.asset_name
+    ));
     let _archive_guard = FileCleanupGuard::new(archive_path.clone());
     let sha256 = download_verified_file(
         &option.download_url,
@@ -1035,7 +1056,14 @@ pub fn download_and_install_asset(
         &option.companion_asset,
         companion_expected_sha256.as_deref(),
     ) {
-        let comp_path = paths.cache_dir.join(&companion.asset_name);
+        let comp_nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let comp_path = paths.cache_dir.join(format!(
+            "dl_{}_{}_{}_{}",
+            std::process::id(),
+            now_unix_secs(),
+            comp_nonce,
+            companion.asset_name
+        ));
         let _comp_guard = FileCleanupGuard::new(comp_path.clone());
         let comp_actual_sha = download_verified_file(
             &companion.download_url,
@@ -1058,7 +1086,7 @@ pub fn download_and_install_asset(
     };
 
     let entry = InstalledEngineEntry {
-        id: format!("managed:{safe_dir_name}"),
+        id: entry_id,
         tag: option.tag.clone(),
         backend: option.backend,
         backend_detail: option.backend_detail.clone(),
@@ -1264,11 +1292,55 @@ pub fn extract_archive_safe_with_limits(
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_relative_archive_path(rel: &Path) -> Result<PathBuf, EngineError> {
     let mut clean = PathBuf::new();
     for component in rel.components() {
         match component {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains(':')
+                    || s.chars().any(char::is_control)
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || is_windows_reserved_device_name(&s)
+                {
+                    return Err(EngineError::VerificationFailed(format!(
+                        "unsafe archive entry path '{}'",
+                        rel.display()
+                    )));
+                }
+                clean.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(EngineError::VerificationFailed(format!(
@@ -1467,7 +1539,12 @@ fn extract_tar_gz_safe_with_limits(
             archive_path.display()
         ))
     })?;
-    let decoder = GzDecoder::new(BufReader::new(file));
+    const TAR_HEADER_ALLOWANCE_BYTES: u64 = 64 * 1024 * 1024;
+    let decoder = GzDecoder::new(BufReader::new(file)).take(
+        limits
+            .max_total_bytes
+            .saturating_add(TAR_HEADER_ALLOWANCE_BYTES),
+    );
     let mut archive = Archive::new(decoder);
 
     let entries = archive.entries().map_err(|err| {
@@ -1499,6 +1576,12 @@ fn extract_tar_gz_safe_with_limits(
         let out_path = dest_dir.join(&rel);
 
         let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && entry.header().size().unwrap_or(0) > 0 {
+            return Err(EngineError::VerificationFailed(format!(
+                "non-file tar entry '{}' declares unexpected payload size",
+                rel.display()
+            )));
+        }
         if entry_type.is_hard_link() {
             return Err(EngineError::VerificationFailed(format!(
                 "hard links are not allowed in archive ('{}')",
@@ -1763,15 +1846,21 @@ fn find_file_recursive(root: &Path, file_name: &str) -> Option<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_file()
+            if ft.is_file()
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case(file_name))
             {
                 return Some(path);
-            } else if path.is_dir() {
+            } else if ft.is_dir() {
                 stack.push(path);
             }
         }
@@ -2477,5 +2566,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_relative_archive_path_rejects_reserved_ads_and_trailing_dots() {
+        for bad in [
+            "CON.txt",
+            "dir/NUL",
+            "com1.exe",
+            "foo:ads",
+            "trailing.",
+            "trailing ",
+            "bad\x07name.dll",
+        ] {
+            assert!(
+                validate_relative_archive_path(Path::new(bad)).is_err(),
+                "expected rejection for archive entry '{bad}'"
+            );
+        }
+        assert!(validate_relative_archive_path(Path::new("bin/llama-server.exe")).is_ok());
     }
 }

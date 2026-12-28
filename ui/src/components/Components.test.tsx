@@ -26,6 +26,8 @@ import type {
 import { AdvancedParamsPanel } from "./AdvancedParamsPanel";
 import { DirectoryPermissionsBanner } from "./DirectoryPermissionsBanner";
 import { EnginePanel } from "./EnginePanel";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { FirstRunWizard } from "./FirstRunWizard";
 import { ModelExplorerPanel } from "./ModelExplorerPanel";
 import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
@@ -358,9 +360,13 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
           model_fast_hash: "fast",
           quantization: "Q4_K_M",
           engine_version: "b13091",
+          engine_backends: ["cpu"],
           hardware_hash: "hw",
           power_state: "ac",
+          goal: "fast",
           allow_kv_quality_loss: false,
+          workload_signature: "pp512:tg128:r3",
+          baseline_reference: "defaults",
         },
         cache_key_digest: "abc",
         from_cache: false,
@@ -2711,5 +2717,148 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
       engineView.getByText(/no publica suma SHA-256 y no se puede descargar/i),
     ).toBeInTheDocument();
     engineView.unmount();
+  });
+
+  it("FirstRunWizard stays on step 2 when parent re-renders with a new onSkip callback", async () => {
+    await i18n.changeLanguage("en");
+    const makeProps = (onSkip: () => Promise<void>) => ({
+      open: true,
+      hardware: SAMPLE_HW,
+      hardwareLoading: false,
+      onRefreshHardware: vi.fn().mockResolvedValue(undefined),
+      selectedEngine: null,
+      onCheckReleases: vi.fn().mockResolvedValue(null),
+      onDownloadRelease: vi.fn().mockResolvedValue(null),
+      onAcceptEngine: vi.fn().mockResolvedValue(undefined),
+      onBrowseEngineBinary: vi.fn().mockResolvedValue(undefined),
+      modelScan: null,
+      modelsScanning: false,
+      onAddModelFolder: vi.fn().mockResolvedValue(undefined),
+      onComplete: vi.fn().mockResolvedValue(undefined),
+      onSkip,
+    });
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <FirstRunWizard {...makeProps(vi.fn().mockResolvedValue(undefined))} />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Next$/i }));
+    expect(screen.getByText(/Step 2 of 3/i)).toBeInTheDocument();
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <FirstRunWizard {...makeProps(vi.fn().mockResolvedValue(undefined))} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(/Step 2 of 3/i)).toBeInTheDocument();
+  });
+
+  it("ErrorBoundary renders localized alert fallback when a child throws", async () => {
+    await i18n.changeLanguage("en");
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const Boom = () => {
+      throw new Error("Simulated render crash");
+    };
+    try {
+      render(
+        <I18nextProvider i18n={i18n}>
+          <ErrorBoundary>
+            <Boom />
+          </ErrorBoundary>
+        </I18nextProvider>,
+      );
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(screen.getByText(/Something went wrong/i)).toBeInTheDocument();
+      expect(screen.getByText(/Simulated render crash/i)).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: /Reload interface/i }),
+      ).toBeInTheDocument();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it("WebPanelView shows disconnect notice when SSE errors and getSession fails with network error", async () => {
+    await i18n.changeLanguage("en");
+    let capturedOnError: (() => void) | undefined;
+    const status: WebStatusResponse = {
+      engine_kind: "llama_cpp",
+      preferred_engine_kind: "llama_cpp",
+      status: { state: "stopped" },
+      endpoint: null,
+      pid: null,
+      active_model_name: null,
+      active_model_id: null,
+      active_profile_id: "builtin:fast",
+      restart_attempts: 0,
+      max_restart_attempts: 2,
+      auto_restart_enabled: false,
+      idle_timeout_secs: null,
+      idle_remaining_secs: null,
+      last_note: null,
+      last_note_code: null,
+      safety_warnings: [],
+      metrics_enabled: false,
+      tuner_running: false,
+    };
+    const transport: WebPanelTransport = {
+      getSession: vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+      getStatus: vi.fn().mockResolvedValue(status),
+      getTelemetry: vi.fn().mockResolvedValue({
+        sampling_active: false,
+        panel_visible: false,
+        engine_active: false,
+        sample_count: 0,
+        history: [],
+        latest: null,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        models: [],
+        scanned_at_unix_ms: 0,
+      }),
+      getProfiles: vi.fn().mockResolvedValue({
+        active_profile_id: "builtin:fast",
+        profiles: [],
+      }),
+      getLogs: vi.fn().mockResolvedValue({ lines: [], next_seq: 1 }),
+      startEngine: vi.fn().mockResolvedValue(status),
+      stopEngine: vi.fn().mockResolvedValue(status),
+      subscribeEvents: (handlers) => {
+        capturedOnError = handlers.onError;
+        return () => {};
+      },
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <WebPanelView
+          transport={transport}
+          session={{
+            mode: "web",
+            csrf_token: "csrf-test",
+            app_info: {
+              name: "SpeedIA",
+              version: "0.2.0",
+              platform: "windows",
+              platform_supported: true,
+            },
+            active_profile_id: "builtin:fast",
+          }}
+        />
+      </I18nextProvider>,
+    );
+
+    await waitFor(() => expect(capturedOnError).toBeDefined());
+    act(() => {
+      capturedOnError?.();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Live updates stream is disconnected/i),
+      ).toBeInTheDocument();
+    });
   });
 });

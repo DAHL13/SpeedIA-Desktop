@@ -76,6 +76,8 @@ jobs:
         run: cargo audit
       - name: Check Rust licenses, bans, and sources
         run: cargo deny check
+      - name: Verify THIRD_PARTY_LICENSES.txt is in sync
+        run: python3 scripts/generate-third-party-licenses.py --check
 
   rust:
     name: Rust (${{ matrix.os }})

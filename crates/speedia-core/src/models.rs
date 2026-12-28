@@ -746,13 +746,16 @@ pub fn validate_local_scan_path(path: &Path) -> Result<(), String> {
     if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err("Folder path contains forbidden control characters.".to_owned());
     }
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    if raw.as_ref() != raw.trim() {
+        return Err("Folder path must not have leading or trailing whitespace.".to_owned());
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
         return Err(format!(
             "Network (UNC) or Windows device paths are not allowed: '{raw}'"
         ));
     }
-    for component in path.components() {
+    for component in Path::new(raw.as_ref()).components() {
         if let Component::Prefix(prefix) = component {
             match prefix.kind() {
                 Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_) => {
@@ -2164,5 +2167,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_local_scan_path_rejects_leading_whitespace_and_mixed_unc_slashes() {
+        for bad in [
+            r" \/host\share\models",
+            r"/\host/share/models",
+            r"\/host\share\models",
+            r" C:\models",
+            r"C:\models ",
+        ] {
+            assert!(
+                validate_local_scan_path(Path::new(bad)).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
     }
 }

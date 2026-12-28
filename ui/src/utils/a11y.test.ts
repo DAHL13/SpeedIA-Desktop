@@ -8,38 +8,66 @@ import simpleModeTsx from "../components/SimpleModePanel.tsx?raw";
 import systemSafetyTsx from "../components/SystemSafetyPanel.tsx?raw";
 import tunerPanelTsx from "../components/TunerPanel.tsx?raw";
 import {
-  compositeRgba,
   contrastRatio,
   getNextRadioIndex,
   getRadioTabIndex,
   parseHexRgb,
-  type Rgb,
 } from "./a11y";
 
-function extractCssVar(css: string, name: string): string {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = css.match(new RegExp(`${escaped}\\s*:\\s*([^;]+);`));
+function extractBlock(css: string, selectorRegex: RegExp): string {
+  const match = css.match(selectorRegex);
   if (!match) {
-    throw new Error(`CSS custom property ${name} not found in App.css`);
+    throw new Error(`CSS block matching ${selectorRegex} not found in App.css`);
+  }
+  return match[1];
+}
+
+function extractCssVar(block: string, name: string): string {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = block.match(new RegExp(`${escaped}\\s*:\\s*([^;]+);`));
+  if (!match) {
+    throw new Error(`CSS custom property ${name} not found in block`);
   }
   return match[1].trim();
 }
 
-function parseRgbaCss(value: string): { rgb: Rgb; alpha: number } {
-  const match = value.match(
-    /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/,
-  );
-  if (!match) {
-    throw new Error(`Expected rgba(...) value, got: ${value}`);
+function assertThemeWcagContrast(block: string, label: string): void {
+  const surface = parseHexRgb(extractCssVar(block, "--color-surface"));
+  const elevated = parseHexRgb(extractCssVar(block, "--color-surface-elevated"));
+  const subtle = parseHexRgb(extractCssVar(block, "--color-surface-subtle"));
+
+  const text = parseHexRgb(extractCssVar(block, "--color-text"));
+  const secondary = parseHexRgb(extractCssVar(block, "--color-text-secondary"));
+  for (const bg of [surface, elevated, subtle]) {
+    expect(contrastRatio(text, bg), `${label}: text`).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(secondary, bg), `${label}: secondary`).toBeGreaterThanOrEqual(4.5);
   }
-  return {
-    rgb: [
-      Number.parseInt(match[1], 10),
-      Number.parseInt(match[2], 10),
-      Number.parseInt(match[3], 10),
-    ],
-    alpha: Number.parseFloat(match[4]),
-  };
+
+  const accent = parseHexRgb(extractCssVar(block, "--color-accent"));
+  const accentContrast = parseHexRgb(extractCssVar(block, "--color-accent-contrast"));
+  expect(contrastRatio(accentContrast, accent), `${label}: accent button`).toBeGreaterThanOrEqual(4.5);
+
+  const accentSoftBg = parseHexRgb(extractCssVar(block, "--color-accent-soft"));
+  const accentSoftText = parseHexRgb(extractCssVar(block, "--color-accent-soft-text"));
+  expect(contrastRatio(accentSoftText, accentSoftBg), `${label}: accent soft`).toBeGreaterThanOrEqual(4.5);
+
+  const okFg = parseHexRgb(extractCssVar(block, "--color-comfortable-text"));
+  const okBg = parseHexRgb(extractCssVar(block, "--color-comfortable-bg"));
+  expect(contrastRatio(okFg, okBg), `${label}: comfortable`).toBeGreaterThanOrEqual(4.5);
+
+  const warnFg = parseHexRgb(extractCssVar(block, "--color-tight-text"));
+  const warnBg = parseHexRgb(extractCssVar(block, "--color-tight-bg"));
+  expect(contrastRatio(warnFg, warnBg), `${label}: tight`).toBeGreaterThanOrEqual(4.5);
+
+  const errFg = parseHexRgb(extractCssVar(block, "--color-no-fit-text"));
+  const errBg = parseHexRgb(extractCssVar(block, "--color-no-fit-bg"));
+  expect(contrastRatio(errFg, errBg), `${label}: no-fit`).toBeGreaterThanOrEqual(4.5);
+
+  // WCAG 2.1 SC 1.4.11 Non-text Contrast (>= 3.0:1 for interactive control boundaries)
+  const borderControl = parseHexRgb(extractCssVar(block, "--color-border-strong"));
+  for (const bg of [surface, elevated, subtle]) {
+    expect(contrastRatio(borderControl, bg), `${label}: border-strong`).toBeGreaterThanOrEqual(3.0);
+  }
 }
 
 describe("WAI-ARIA radio group keyboard helpers (H3-14)", () => {
@@ -64,54 +92,12 @@ describe("WAI-ARIA radio group keyboard helpers (H3-14)", () => {
 });
 
 describe("WCAG 2.1 AA accessibility & contrast invariants (H3-14)", () => {
-  it("meets WCAG AA contrast for status badges, muted text, and control borders", () => {
-    const bg = parseHexRgb(extractCssVar(appCss, "--bg"));
-    const surface = parseHexRgb(extractCssVar(appCss, "--surface"));
-    const surfaceAlt = parseHexRgb(extractCssVar(appCss, "--surface-alt"));
-    const accentBg = parseRgbaCss(extractCssVar(appCss, "--accent-bg"));
-    const activeCard = compositeRgba(accentBg.rgb, accentBg.alpha, surface);
+  it("meets WCAG AA contrast in both Light and Dark themes for texts, badges, and control borders", () => {
+    const lightBlock = extractBlock(appCss, /:root\s*\{([^}]*)\}/);
+    const darkBlock = extractBlock(appCss, /:root\[data-theme="dark"\]\s*\{([^}]*)\}/);
 
-    const errFg = parseHexRgb(extractCssVar(appCss, "--err"));
-    const errBg = parseRgbaCss(extractCssVar(appCss, "--err-bg"));
-    expect(
-      contrastRatio(errFg, compositeRgba(errBg.rgb, errBg.alpha, surface)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(errFg, compositeRgba(errBg.rgb, errBg.alpha, surfaceAlt)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(errFg, compositeRgba(errBg.rgb, errBg.alpha, activeCard)),
-    ).toBeGreaterThanOrEqual(4.5);
-
-    const okFg = parseHexRgb(extractCssVar(appCss, "--ok"));
-    const okBg = parseRgbaCss(extractCssVar(appCss, "--ok-bg"));
-    expect(
-      contrastRatio(okFg, compositeRgba(okBg.rgb, okBg.alpha, surface)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(okFg, compositeRgba(okBg.rgb, okBg.alpha, surfaceAlt)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(okFg, compositeRgba(okBg.rgb, okBg.alpha, activeCard)),
-    ).toBeGreaterThanOrEqual(4.5);
-
-    const warnFg = parseHexRgb(extractCssVar(appCss, "--warn"));
-    const warnBg = parseRgbaCss(extractCssVar(appCss, "--warn-bg"));
-    expect(
-      contrastRatio(warnFg, compositeRgba(warnBg.rgb, warnBg.alpha, surface)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(warnFg, compositeRgba(warnBg.rgb, warnBg.alpha, surfaceAlt)),
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrastRatio(warnFg, compositeRgba(warnBg.rgb, warnBg.alpha, activeCard)),
-    ).toBeGreaterThanOrEqual(4.5);
-
-    // WCAG 2.1 SC 1.4.11 Non-text Contrast (>= 3.0:1 for interactive control boundaries)
-    const borderControl = parseHexRgb(extractCssVar(appCss, "--border-control"));
-    expect(contrastRatio(borderControl, bg)).toBeGreaterThanOrEqual(3.0);
-    expect(contrastRatio(borderControl, surface)).toBeGreaterThanOrEqual(3.0);
-    expect(contrastRatio(borderControl, surfaceAlt)).toBeGreaterThanOrEqual(3.0);
+    assertThemeWcagContrast(lightBlock, "light");
+    assertThemeWcagContrast(darkBlock, "dark");
 
     // .catalog-param-unsupported must not dim text with opacity: 0.75
     const unsupportedBlock = appCss.match(/\.catalog-param-unsupported\s*\{[^}]*\}/);

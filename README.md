@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/brand/speedia-desktop-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/brand/speedia-desktop-lockup-light.svg" />
+    <img alt="SpeedIA Desktop" src="docs/img/brand/speedia-desktop-lockup-light.svg" width="320" />
+  </picture>
+</p>
+
 # SpeedIA — Local AI Tuner & Launcher
 
 [Leer en español (README.es.md)](README.es.md)
@@ -36,8 +44,9 @@ Download the Windows package from the GitHub Releases page and verify its hash a
   - **NSIS Installer (recommended):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **MSI Installer:** `SpeedIA-<version>-windows-x64.msi`
   - **Portable Archive:** `SpeedIA-<version>-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
+  - **Standalone CLI Archive:** `SpeedIA-<version>-windows-x64-cli.zip` — headless `speedia-cli.exe` for scripting, planning, benchmarking, and exporting `speedia-hw-profile` v1 JSON (`speedia-cli hw-profile`).
 - **Linux & macOS (experimental — built from source):**
-  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.0` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
+  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.0` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
 
 ### Unsigned Release Notice (Windows SmartScreen & Local macOS Builds)
 
@@ -95,7 +104,7 @@ Independent `llama-bench` verification from [`docs/pruebas/REPORTE_PRUEBAS_Speed
 - **Hardened Local Web Panel (`127.0.0.1`):** Optional, disabled by default, one-time 32-byte in-memory token (**Generate New Link** for extra tabs) -> `HttpOnly; SameSite=Strict` cookie (12-hour absolute expiration), `Host`/`Origin`/CSRF/`Sec-Fetch-Site` protection, closed allowlist with opaque IDs, live SSE updates with explicit `Measured`/`Partial`/`Estimated` badges, and `llama.cpp`-only engine control (neither starts nor stops Ollama, returning `409`). See [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
 - **Multi-Engine Support (`llama.cpp` + `Ollama`):** Switch between managed/local `llama.cpp` builds and a local `Ollama` installation in both the desktop UI and `speedia-cli` (`--engine ollama`). SpeedIA strips inherited `OLLAMA_*` variables (preserving only a validated local `OLLAMA_MODELS`), configures Ollama strictly on `127.0.0.1` via verified `OLLAMA_*` variables (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), discovers local Ollama models, and transparently lists any `llama.cpp`-only flags that are omitted.
 - **OS Safety & System Tray (Windows primary; Linux & macOS experimental from source):** Temporary power-plan (`powercfg` on Windows, `powerprofilesctl` on Linux; safely skipped without `sudo` on macOS) and process-priority (`SetPriorityClass` / POSIX `nice`, defaulting to `Normal` without privileges on Linux/macOS per D44) changes are journaled in `restore.json` and reverted automatically on stop, exit, or crash recovery. Child processes are contained via Windows Job Objects or Unix process groups (`setpgid`/`killpg` + Linux `PR_SET_PDEATHSIG`; **macOS caveat (D43):** `PR_SET_PDEATHSIG` does not exist on macOS, so a force-killed SpeedIA process cannot guarantee stopping child engines).
-- **Accessible & Bilingual (`en` / `es`):** Keyboard navigation, managed modal focus, screen-reader chart summaries, `prefers-reduced-motion`, WCAG AA contrast, and automated `axe-core` + hardcoded-string test suites.
+- **Accessible, Bilingual (`en` / `es`) & Official Ecosystem Design:** Light & Dark themes (Petróleo & Cian on Zinc canvas, `Orbital-S` brand mark, and `Orbi` mascot following `SPEEDIA_DESIGN_SYSTEM.md`), keyboard navigation, managed modal focus, screen-reader chart summaries, `prefers-reduced-motion`, WCAG AA contrast in both themes, automated `axe-core` + hardcoded-string test suites, and one-click `speedia-hw-profile` v1 JSON export (`hw_profile.json` + clipboard) for **SpeedIA Web** and **SpeedIA Router**.
 
 ---
 

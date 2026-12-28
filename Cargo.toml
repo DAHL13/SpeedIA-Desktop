@@ -45,3 +45,8 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 speedia-core = { path = "crates/speedia-core" }
 speedia-engine = { path = "crates/speedia-engine" }
 speedia-platform = { path = "crates/speedia-platform" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

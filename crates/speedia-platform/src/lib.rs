@@ -12,7 +12,9 @@ pub mod windows;
 
 pub use error::PlatformError;
 pub use hardware::detect_hardware;
-pub use instance_lock::{InstanceLock, JournalFileLock};
+pub use instance_lock::{
+    InstanceLock, JournalFileLock, take_app_focus_signal, write_app_focus_signal,
+};
 pub use linux::LinuxPlatform;
 pub use macos::MacOsPlatform;
 pub use mock::{MockPlatform, MockPlatformCall};
@@ -86,9 +88,9 @@ pub(crate) mod unix_proc {
                     if libc::prctl(
                         libc::PR_SET_PDEATHSIG,
                         libc::SIGTERM as libc::c_ulong,
-                        0,
-                        0,
-                        0,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
                     ) != 0
                     {
                         return Err(std::io::Error::last_os_error());
@@ -160,7 +162,9 @@ pub(crate) mod unix_proc {
         let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
 
-    /// Non-blocking poll that terminates the child's process group before reaping its PID.
+    /// Non-blocking poll that sends `SIGTERM` to the child's process group while the zombie PID/PGID
+    /// is still reserved, reaps the leader so it does not keep `kill(-pgid, 0)` returning `0`, and
+    /// escalates to `SIGKILL` only if non-leader descendants remain alive.
     pub(crate) fn poll_exit_and_cleanup_group(
         child: &mut Child,
         grace: Duration,
@@ -168,8 +172,40 @@ pub(crate) mod unix_proc {
         if !child_has_exited_nowait(child.id())? {
             return Ok(None);
         }
-        terminate_process_group_bounded(child.id(), grace);
-        child.try_wait()
+        let pid = child.id();
+        if let Ok(pgid) = i32::try_from(pid)
+            && pgid > 1
+        {
+            // SAFETY: Targets only the isolated process group reserved by the unreaped zombie.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            let reaped = child.try_wait();
+            // After reaping the leader, `kill(-pgid, 0)` returns ESRCH immediately when no
+            // grandchildren remain, avoiding a mandatory grace sleep and spurious SIGKILL.
+            // SAFETY: Signal 0 probes whether any non-leader member remains in `-pgid`.
+            let has_members = unsafe { libc::kill(-pgid, 0) } == 0;
+            if has_members {
+                let deadline = Instant::now() + grace;
+                let mut still_alive = true;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                    // SAFETY: Signal 0 probes remaining members in `-pgid`.
+                    if unsafe { libc::kill(-pgid, 0) } != 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::ESRCH || err == libc::EPERM {
+                            still_alive = false;
+                            break;
+                        }
+                    }
+                }
+                if still_alive {
+                    // SAFETY: Escalate to `SIGKILL` for stubborn descendants.
+                    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+            }
+            reaped
+        } else {
+            child.try_wait()
+        }
     }
 
     /// Terminates the child's process group before killing and reaping the child itself.

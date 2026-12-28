@@ -113,10 +113,33 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
-    /// Attempts to acquire exclusive ownership for `scope_dir` without blocking.
+    /// Attempts to acquire exclusive engine ownership for `scope_dir` without blocking.
     ///
-    /// Returns an error if another SpeedIA instance (GUI or CLI) already holds the lock.
+    /// Returns an error if another SpeedIA instance (GUI or CLI) already holds the engine lock.
     pub fn try_acquire(scope_dir: &Path) -> Result<Self, PlatformError> {
+        Self::try_acquire_named(
+            scope_dir,
+            "SpeedIA-Engine",
+            "speedia-instance.lock",
+            "engine",
+        )
+    }
+
+    /// Attempts to acquire exclusive desktop-app ownership for `scope_dir` without blocking.
+    ///
+    /// Uses a distinct namespace (`SpeedIA-App` / `speedia-app.lock`) so the desktop shell
+    /// lock coexists cleanly with the `EngineManager` lock (replaces `tauri-plugin-single-instance`
+    /// to eliminate the `zbus` / `RUSTSEC-2026-0724` dependency).
+    pub fn try_acquire_app(scope_dir: &Path) -> Result<Self, PlatformError> {
+        Self::try_acquire_named(scope_dir, "SpeedIA-App", "speedia-app.lock", "application")
+    }
+
+    fn try_acquire_named(
+        scope_dir: &Path,
+        win_prefix: &str,
+        unix_file_name: &str,
+        kind_label: &str,
+    ) -> Result<Self, PlatformError> {
         speedia_core::ensure_private_dir(scope_dir).map_err(|err| {
             PlatformError::CommandFailed(format!(
                 "failed to prepare instance lock directory '{}': {err}",
@@ -125,30 +148,66 @@ impl InstanceLock {
         })?;
         #[cfg(target_os = "windows")]
         {
-            let name = windows_mutex_name(scope_dir);
-            let _inner = win32_mutex::Win32NamedMutex::try_create(&name)?;
+            let _ = (unix_file_name, kind_label);
+            let name = windows_mutex_name(win_prefix, scope_dir);
+            let _inner = win32_mutex::Win32NamedMutex::try_create(&name, kind_label)?;
             Ok(Self { _inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let lock_path = scope_dir.join("speedia-instance.lock");
+            let _ = win_prefix;
+            let lock_path = scope_dir.join(unix_file_name);
             let file = open_secure_lock_file(&lock_path)?;
             match file.try_lock() {
                 Ok(()) => Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) => Err(PlatformError::InvalidState(
-                    "Another SpeedIA instance is already running an engine for this data directory."
-                        .to_owned(),
-                )),
-                Err(std::fs::TryLockError::Error(err)) => Err(PlatformError::CommandFailed(
-                    format!("failed to acquire instance lock '{}': {err}", lock_path.display()),
-                )),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    Err(PlatformError::InstanceAlreadyRunning(format!(
+                        "Another SpeedIA instance is already running an {kind_label} for this data directory."
+                    )))
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    Err(PlatformError::CommandFailed(format!(
+                        "failed to acquire instance lock '{}': {err}",
+                        lock_path.display()
+                    )))
+                }
             }
         }
     }
 }
 
+/// Atomically writes a focus-handoff signal file so the running desktop window restores and focuses.
+pub fn write_app_focus_signal(signal_path: &Path, timestamp_ms: u64) -> Result<(), PlatformError> {
+    if let Ok(meta) = fs::symlink_metadata(signal_path)
+        && (speedia_core::models::is_symlink_or_junction(&meta) || !meta.is_file())
+    {
+        return Err(PlatformError::InvalidState(format!(
+            "refusing non-regular or symlinked focus signal '{}'",
+            signal_path.display()
+        )));
+    }
+    let payload = format!("{{\"requested_at_unix_ms\":{timestamp_ms}}}\n");
+    speedia_core::write_atomic_unique(signal_path, payload.as_bytes()).map_err(|err| {
+        PlatformError::CommandFailed(format!(
+            "failed to write focus signal '{}': {err}",
+            signal_path.display()
+        ))
+    })
+}
+
+/// Consumes a pending focus-handoff signal file if present as a regular (non-symlink) file.
+pub fn take_app_focus_signal(signal_path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(signal_path) else {
+        return false;
+    };
+    if speedia_core::models::is_symlink_or_junction(&meta) || !meta.is_file() {
+        return false;
+    }
+    fs::remove_file(signal_path).is_ok()
+}
+
 #[cfg(target_os = "windows")]
-fn windows_mutex_name(scope_dir: &Path) -> String {
+fn windows_mutex_name(prefix: &str, scope_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
 
     let normalized = fs::canonicalize(scope_dir)
@@ -161,7 +220,7 @@ fn windows_mutex_name(scope_dir: &Path) -> String {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    format!("Local\\SpeedIA-Engine-{hex}")
+    format!("Local\\{prefix}-{hex}")
 }
 
 #[cfg(target_os = "windows")]
@@ -185,7 +244,7 @@ mod win32_mutex {
     unsafe impl Sync for Win32NamedMutex {}
 
     impl Win32NamedMutex {
-        pub(super) fn try_create(name: &str) -> Result<Self, PlatformError> {
+        pub(super) fn try_create(name: &str, kind_label: &str) -> Result<Self, PlatformError> {
             let wide: Vec<u16> = OsStr::new(name)
                 .encode_wide()
                 .chain(std::iter::once(0))
@@ -206,10 +265,9 @@ mod win32_mutex {
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                return Err(PlatformError::InvalidState(
-                    "Another SpeedIA instance is already running an engine for this data directory."
-                        .to_owned(),
-                ));
+                return Err(PlatformError::InstanceAlreadyRunning(format!(
+                    "Another SpeedIA instance is already running an {kind_label} for this data directory."
+                )));
             }
 
             Ok(Self(handle))
@@ -253,6 +311,34 @@ mod tests {
             InstanceLock::try_acquire(&dir).expect("instance lock succeeds again after drop");
         drop(third);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_lock_coexists_with_engine_lock_and_focus_signal_is_single_use() {
+        let dir =
+            std::env::temp_dir().join(format!("speedia_app_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let app_lock = InstanceLock::try_acquire_app(&dir).expect("app lock succeeds");
+        let dup_app = InstanceLock::try_acquire_app(&dir);
+        assert!(matches!(
+            dup_app,
+            Err(PlatformError::InstanceAlreadyRunning(_))
+        ));
+
+        // Engine lock uses a distinct namespace so it can coexist with the app shell lock.
+        let engine_lock =
+            InstanceLock::try_acquire(&dir).expect("engine lock must coexist with app lock");
+
+        let signal = dir.join("app_focus.signal");
+        assert!(!take_app_focus_signal(&signal));
+        write_app_focus_signal(&signal, 1_766_800_000_000).expect("write focus signal");
+        assert!(take_app_focus_signal(&signal));
+        assert!(!take_app_focus_signal(&signal));
+
+        drop(engine_lock);
+        drop(app_lock);
         let _ = fs::remove_dir_all(&dir);
     }
 

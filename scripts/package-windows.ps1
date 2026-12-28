@@ -143,6 +143,54 @@ if (Test-Path $PortableZipPath) {
 }
 Compress-Archive -Path (Join-Path $StagingDir "*") -DestinationPath $PortableZipPath -CompressionLevel Optimal
 
+# Build & package standalone speedia-cli archive
+Push-Location $RepoRoot
+try {
+    Invoke-Checked { cargo build --release --locked -p speedia-cli } "speedia-cli release build failed"
+}
+finally {
+    Pop-Location
+}
+
+$CliExePath = Join-Path $TargetReleaseDir "speedia-cli.exe"
+if (-not (Test-Path $CliExePath)) {
+    throw "Expected CLI release binary not found at $CliExePath"
+}
+
+$CliStagingDir = Join-Path $DistRoot ("staging\SpeedIA-$Version-windows-x64-cli")
+if (Test-Path $CliStagingDir) {
+    Remove-Item -Recurse -Force $CliStagingDir
+}
+New-Item -ItemType Directory -Force -Path $CliStagingDir | Out-Null
+
+Copy-Item -Path $CliExePath -Destination (Join-Path $CliStagingDir "speedia-cli.exe") -Force
+Copy-Item -Path (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $CliStagingDir "LICENSE") -Force
+Copy-Item -Path (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.txt") -Destination (Join-Path $CliStagingDir "THIRD_PARTY_LICENSES.txt") -Force
+
+$CliReadme = @'
+SpeedIA CLI v__VERSION__ — Standalone Windows x64 Binary
+=======================================================
+
+English:
+- Run `.\speedia-cli.exe info` or `.\speedia-cli.exe --help` to inspect hardware, plan models, run benchmarks, or export `speedia-hw-profile` v1 JSON (`.\speedia-cli.exe hw-profile`).
+- Verify downloaded files against `SHA256SUMS.txt` on GitHub Releases before running.
+
+Español:
+- Ejecuta `.\speedia-cli.exe info` o `.\speedia-cli.exe --help` para detectar hardware, planificar modelos, ejecutar benchmarks o exportar el perfil `speedia-hw-profile` v1 (`.\speedia-cli.exe hw-profile`).
+- Verifica los archivos descargados contra `SHA256SUMS.txt` en GitHub Releases antes de ejecutarlos.
+'@.Replace('__VERSION__', $Version)
+[System.IO.File]::WriteAllText(
+    (Join-Path $CliStagingDir "README-CLI.txt"),
+    ($CliReadme -replace "`r`n", "`n" -replace "`n", "`r`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
+$CliZipPath = Join-Path $ReleaseDir ("SpeedIA-$Version-windows-x64-cli.zip")
+if (Test-Path $CliZipPath) {
+    Remove-Item -Force $CliZipPath
+}
+Compress-Archive -Path (Join-Path $CliStagingDir "*") -DestinationPath $CliZipPath -CompressionLevel Optimal
+
 $BundleRoot = Join-Path $TargetReleaseDir "bundle"
 if ($RequestedBundles -contains "nsis") {
     $NsisDir = Join-Path $BundleRoot "nsis"

@@ -756,7 +756,11 @@ pub fn thread_candidates(hardware: &HardwareFingerprint) -> Vec<u32> {
     selected.into_iter().take(3).collect()
 }
 
-/// Generates GPU layer candidates (`0`, `max_fitting / 2`, `max_fitting`) when a GPU backend exists.
+/// Generates GPU layer candidates (`max_fitting`, `max_fitting / 2`, `0`) when a GPU backend exists.
+///
+/// Orders full offload (`max_fitting`) first; Step 2 evaluates all three regimes (full offload,
+/// hybrid, and CPU-only `-ngl 0`) without early-stop pruning so neither full GPU offload nor
+/// CPU-only is silently skipped.
 pub fn gpu_layers_candidates(
     hardware: &HardwareFingerprint,
     model: &ModelInfo,
@@ -793,9 +797,12 @@ pub fn gpu_layers_candidates(
         return Vec::new();
     }
 
-    let mut out = vec![0, (max_fitting / 2).max(1), max_fitting];
-    out.sort_unstable();
-    out.dedup();
+    let mut out = Vec::with_capacity(3);
+    for candidate in [max_fitting, (max_fitting / 2).max(1), 0] {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
     out
 }
 
@@ -803,7 +810,7 @@ pub fn gpu_layers_candidates(
 ///
 /// Orders `1024` and `512` ahead of smaller batches and `2048` (which matches the llama.cpp and
 /// heuristic default) so early-stopping after two consecutive non-improving trials explores the
-/// most plausible alternatives first and prunes slow small batches.
+/// most plausible alternatives first and never prunes `-b 512`.
 pub fn batch_candidates(limit: u32) -> Vec<u32> {
     let base = [1024_u32, 512, 256, 128, 2048];
     let filtered: Vec<u32> = base.into_iter().filter(|&v| v <= limit).collect();
@@ -1472,6 +1479,8 @@ pub struct TunerCheckpoint {
     pub oom_ngl_ceiling: Option<u32>,
     #[serde(default)]
     pub last_ok_ngl: Option<u32>,
+    #[serde(default)]
+    pub step3_batch_done: bool,
     pub warnings: Vec<String>,
 }
 
@@ -1920,6 +1929,7 @@ where
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,
             last_ok_ngl: None,
+            step3_batch_done: false,
             warnings: initial_warnings,
         }
     };
@@ -2994,7 +3004,6 @@ where
             .count();
         progress_plan.borrow_mut().step2_remaining = u32::try_from(step2_runnable).unwrap_or(0);
 
-        let mut consecutive_non_improving = 0_u32;
         for ngl in step2_cands {
             if cp.oom_ngl_ceiling.is_some_and(|ceil| ngl >= ceil) {
                 continue;
@@ -3029,7 +3038,6 @@ where
                             "Discarded -ngl {ngl} after out-of-memory error; backing off."
                         ));
                         let mut hi = ngl;
-                        let mut backoff_improved = false;
                         for _ in 0..3 {
                             let mid = last_ok_ngl.midpoint(hi);
                             if mid <= last_ok_ngl || mid >= hi {
@@ -3058,9 +3066,6 @@ where
                             );
                             match b_res.action {
                                 RunTrialAction::Continue => {
-                                    if b_res.improved {
-                                        backoff_improved = true;
-                                    }
                                     if let Some(BenchFailureKind::OutOfMemory { .. }) =
                                         b_res.failure
                                     {
@@ -3099,32 +3104,9 @@ where
                         if budget_exhausted {
                             break;
                         }
-                        if backoff_improved {
-                            consecutive_non_improving = 0;
-                        } else {
-                            consecutive_non_improving += 1;
-                            if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
-                                break;
-                            }
-                        }
-                    } else if res.failure.is_none() {
-                        if res.executed {
-                            last_ok_ngl = last_ok_ngl.max(ngl);
-                            cp.last_ok_ngl = Some(last_ok_ngl);
-                            if res.improved {
-                                consecutive_non_improving = 0;
-                            } else {
-                                consecutive_non_improving += 1;
-                                if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
-                                    break;
-                                }
-                            }
-                        }
-                    } else if res.executed {
-                        consecutive_non_improving += 1;
-                        if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
-                            break;
-                        }
+                    } else if res.failure.is_none() && res.executed {
+                        last_ok_ngl = last_ok_ngl.max(ngl);
+                        cp.last_ok_ngl = Some(last_ok_ngl);
                     }
                 }
                 RunTrialAction::BudgetExhausted => {
@@ -3241,90 +3223,97 @@ where
 
     // Step 3: Batch (-b) and Ubatch (-ub) with early-stop after 2 consecutive non-improving trials
     if cp.current_step_index <= 3 && !budget_exhausted {
-        let step_entry_config = best_config.clone();
-        let step_entry_meas = best_meas.clone();
-        let mut step_best: Option<StepBest> = None;
-        let ctx_cap = step_entry_config.ctx_size.unwrap_or(8192);
-        let b_cands = batch_candidates(ctx_cap);
-        let step3a_runnable = b_cands
-            .iter()
-            .filter(|&&b| {
+        if !cp.step3_batch_done {
+            let step_entry_config = best_config.clone();
+            let step_entry_meas = best_meas.clone();
+            let mut step_best: Option<StepBest> = None;
+            let ctx_cap = step_entry_config.ctx_size.unwrap_or(8192);
+            let b_cands = batch_candidates(ctx_cap);
+            let step3a_runnable = b_cands
+                .iter()
+                .filter(|&&b| {
+                    let mut cand = step_entry_config.clone();
+                    cand.batch_size = Some(b);
+                    if cand.ubatch_size.unwrap_or(512) > b {
+                        cand.ubatch_size = Some(b);
+                    }
+                    !tested_set.contains(&config_bench_signature(&cand))
+                })
+                .count();
+            progress_plan.borrow_mut().step3a_remaining =
+                u32::try_from(step3a_runnable).unwrap_or(0);
+            let mut consecutive_non_improving = 0_u32;
+            for b in b_cands {
                 let mut cand = step_entry_config.clone();
                 cand.batch_size = Some(b);
                 if cand.ubatch_size.unwrap_or(512) > b {
                     cand.ubatch_size = Some(b);
                 }
-                !tested_set.contains(&config_bench_signature(&cand))
-            })
-            .count();
-        progress_plan.borrow_mut().step3a_remaining = u32::try_from(step3a_runnable).unwrap_or(0);
-        let mut consecutive_non_improving = 0_u32;
-        for b in b_cands {
-            let mut cand = step_entry_config.clone();
-            cand.batch_size = Some(b);
-            if cand.ubatch_size.unwrap_or(512) > b {
-                cand.ubatch_size = Some(b);
-            }
-            let res = try_candidate(
-                TunerStep::BatchSize,
-                format!("Batch size: -b {b}"),
-                cand,
-                StepCriterion::Pp,
-                &step_entry_meas,
-                peak_tg,
-                peak_pp,
-                &mut step_best,
-                &workload,
-                model_n_layers,
-                runner,
-                &mut cp,
-                &mut tested_set,
-                &remaining_budget,
-                &save_cp,
-                &mut emit_progress,
-                &mut on_progress,
-            );
-            match res.action {
-                RunTrialAction::Continue => {
-                    if res.executed {
-                        if res.improved {
-                            consecutive_non_improving = 0;
-                        } else {
-                            consecutive_non_improving += 1;
-                            if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
-                                break;
+                let res = try_candidate(
+                    TunerStep::BatchSize,
+                    format!("Batch size: -b {b}"),
+                    cand,
+                    StepCriterion::Pp,
+                    &step_entry_meas,
+                    peak_tg,
+                    peak_pp,
+                    &mut step_best,
+                    &workload,
+                    model_n_layers,
+                    runner,
+                    &mut cp,
+                    &mut tested_set,
+                    &remaining_budget,
+                    &save_cp,
+                    &mut emit_progress,
+                    &mut on_progress,
+                );
+                match res.action {
+                    RunTrialAction::Continue => {
+                        if res.executed {
+                            if res.improved {
+                                consecutive_non_improving = 0;
+                            } else {
+                                consecutive_non_improving += 1;
+                                if consecutive_non_improving >= MAX_CONSECUTIVE_NON_IMPROVING {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                RunTrialAction::BudgetExhausted => {
-                    budget_exhausted = true;
-                    break;
-                }
-                RunTrialAction::Cancelled => {
-                    commit_step_best(
-                        step_best,
-                        &mut best_config,
-                        &mut best_meas,
-                        &mut peak_tg,
-                        &mut peak_pp,
-                        &mut cp,
-                    );
-                    save_cp(&mut cp);
-                    return Ok(TunerOutcome::Cancelled {
-                        checkpoint: Box::new(cp),
-                    });
+                    RunTrialAction::BudgetExhausted => {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    RunTrialAction::Cancelled => {
+                        commit_step_best(
+                            step_best,
+                            &mut best_config,
+                            &mut best_meas,
+                            &mut peak_tg,
+                            &mut peak_pp,
+                            &mut cp,
+                        );
+                        save_cp(&mut cp);
+                        return Ok(TunerOutcome::Cancelled {
+                            checkpoint: Box::new(cp),
+                        });
+                    }
                 }
             }
+            commit_step_best(
+                step_best,
+                &mut best_config,
+                &mut best_meas,
+                &mut peak_tg,
+                &mut peak_pp,
+                &mut cp,
+            );
+            if !budget_exhausted {
+                cp.step3_batch_done = true;
+                save_cp(&mut cp);
+            }
         }
-        commit_step_best(
-            step_best,
-            &mut best_config,
-            &mut best_meas,
-            &mut peak_tg,
-            &mut peak_pp,
-            &mut cp,
-        );
 
         if !budget_exhausted {
             progress_plan.borrow_mut().step3a_remaining = 0;
@@ -3618,7 +3607,13 @@ where
         } else {
             0.0
         };
-        if tg_ratio < NOISE_THRESHOLD_RATIO && pp_ratio < NOISE_THRESHOLD_RATIO {
+        let primary_regressed = match input.options.goal {
+            OptimizationGoal::LongContext => pp_ratio < 0.0,
+            OptimizationGoal::Fast | OptimizationGoal::Lightweight => tg_ratio < 0.0,
+        };
+        if (tg_ratio < NOISE_THRESHOLD_RATIO && pp_ratio < NOISE_THRESHOLD_RATIO)
+            || primary_regressed
+        {
             best_config = dc.clone();
             best_meas = dm.clone();
         }
@@ -3656,14 +3651,12 @@ where
 
     let tg_delta_vs_defaults_percent = defaults_meas
         .as_ref()
-        .map(|dm| pct_delta(best_meas.tg_tokens_per_sec, dm.tg_tokens_per_sec));
+        .map(|dm| pct_delta(chosen_tg_tps, dm.tg_tokens_per_sec));
     let pp_delta_vs_defaults_percent = defaults_meas
         .as_ref()
-        .map(|dm| pct_delta(best_meas.pp_tokens_per_sec, dm.pp_tokens_per_sec));
-    let tg_delta_vs_heuristic_percent =
-        pct_delta(best_meas.tg_tokens_per_sec, baseline_meas.tg_tokens_per_sec);
-    let pp_delta_vs_heuristic_percent =
-        pct_delta(best_meas.pp_tokens_per_sec, baseline_meas.pp_tokens_per_sec);
+        .map(|dm| pct_delta(chosen_pp_tps, dm.pp_tokens_per_sec));
+    let tg_delta_vs_heuristic_percent = pct_delta(chosen_tg_tps, baseline_meas.tg_tokens_per_sec);
+    let pp_delta_vs_heuristic_percent = pct_delta(chosen_pp_tps, baseline_meas.pp_tokens_per_sec);
     let tg_improvement_percent =
         tg_delta_vs_defaults_percent.unwrap_or(tg_delta_vs_heuristic_percent);
     let pp_improvement_percent =
@@ -4714,8 +4707,8 @@ usage: llama-bench.exe [options]
         let model = sample_model();
         let plan = plan_memory(&hw, &model, &PlanRequest::default());
         let gpus = gpu_layers_candidates(&hw, &model, &plan, &["cuda".to_owned()]);
-        // n_layer = 28 -> full offload recommends -ngl 29 (blocks + output layer).
-        assert_eq!(gpus, vec![0, 14, 29]);
+        // n_layer = 28 -> full offload recommends -ngl 29 (blocks + output layer) first.
+        assert_eq!(gpus, vec![29, 14, 0]);
 
         let cpu_only = gpu_layers_candidates(&hw, &model, &plan, &["cpu".to_owned()]);
         assert!(cpu_only.is_empty() || !hw.gpus.is_empty());
@@ -4982,6 +4975,7 @@ usage: llama-bench.exe [options]
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,
             last_ok_ngl: None,
+            step3_batch_done: false,
             warnings: Vec::new(),
         };
         assert!(
@@ -6384,6 +6378,7 @@ usage: llama-bench.exe [options]
             ],
             oom_ngl_ceiling: None,
             last_ok_ngl: None,
+            step3_batch_done: false,
             warnings: Vec::new(),
         };
         cp.save_to_path(&cp_path).expect("save checkpoint");

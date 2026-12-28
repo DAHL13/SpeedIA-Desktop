@@ -1240,6 +1240,15 @@ impl SystemGuard {
             ..Default::default()
         };
         let mut remaining = Vec::new();
+        let any_active_engine = journal.entries.iter().any(|entry| {
+            Self::entry_liveness_pid(entry).is_some_and(|pid| {
+                self.platform.is_matching_process_running(
+                    pid,
+                    entry.engine_process_created_at_100ns,
+                    entry.engine_image_name.as_deref(),
+                )
+            })
+        });
 
         for entry in journal.entries.drain(..).rev() {
             if let Some(pid) = Self::entry_liveness_pid(&entry)
@@ -1258,6 +1267,11 @@ impl SystemGuard {
                         ),
                     });
                 }
+                remaining.push(entry);
+                continue;
+            }
+
+            if any_active_engine && matches!(entry.action, RestoreAction::PowerPlan { .. }) {
                 remaining.push(entry);
                 continue;
             }

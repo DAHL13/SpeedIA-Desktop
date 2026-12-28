@@ -10,6 +10,7 @@ import {
   type WebSessionResponse,
 } from "./api";
 import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
+import { BrandLogo } from "./components/BrandLogo";
 import { DirectoryPermissionsBanner } from "./components/DirectoryPermissionsBanner";
 import { EnginePanel } from "./components/EnginePanel";
 import { FirstRunWizard } from "./components/FirstRunWizard";
@@ -17,6 +18,7 @@ import { ModelExplorerPanel } from "./components/ModelExplorerPanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
 import { TelemetryPanel } from "./components/TelemetryPanel";
+import { ThemeToggle } from "./components/ThemeToggle";
 import { TunerPanel } from "./components/TunerPanel";
 import { WebPanelSettingsPanel } from "./components/WebPanelSettingsPanel";
 import { WebPanelView } from "./components/WebPanelView";
@@ -204,7 +206,38 @@ function App() {
   const [webPanelStatus, setWebPanelStatus] =
     useState<WebPanelStatusSnapshot | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [hwProfileStatus, setHwProfileStatus] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
+  const hwProfileTimerRef = useRef<number | null>(null);
   const backgroundShellRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (hwProfileTimerRef.current !== null) {
+        window.clearTimeout(hwProfileTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyHwProfile = useCallback(async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    try {
+      const exported = await desktop.exportHwProfileV1();
+      await navigator.clipboard.writeText(exported.json);
+      setHwProfileStatus("copied");
+    } catch {
+      setHwProfileStatus("failed");
+    }
+    if (hwProfileTimerRef.current !== null) {
+      window.clearTimeout(hwProfileTimerRef.current);
+    }
+    hwProfileTimerRef.current = window.setTimeout(() => {
+      setHwProfileStatus("idle");
+      hwProfileTimerRef.current = null;
+    }, 2600);
+  }, []);
 
   useEffect(() => {
     if (backgroundShellRef.current) {
@@ -221,6 +254,11 @@ function App() {
   const wizardAutoCheckedRef = useRef(false);
   const modelPathRef = useRef(modelPath);
   modelPathRef.current = modelPath;
+  const draftDirtyRef = useRef(draftDirty);
+  draftDirtyRef.current = draftDirty;
+  const planSeqRef = useRef(0);
+  const profilesSeqRef = useRef(0);
+  const tunerSeqRef = useRef(0);
 
   const currentLang: SupportedLanguage =
     i18n.resolvedLanguage === "es" ? "es" : "en";
@@ -355,17 +393,19 @@ function App() {
     async (targetModelPath: string, forceSyncDraft = false) => {
       const desktop = desktopRef.current;
       if (!desktop) return;
+      const reqId = ++profilesSeqRef.current;
       try {
         const res = await desktop.listProfiles(
           targetModelPath.trim() ? targetModelPath.trim() : null,
         );
+        if (reqId !== profilesSeqRef.current) return;
         setProfilesResponse(res);
         setActiveProfileId(res.active_profile_id);
         setHardware({ kind: "ready", data: res.hardware });
         const matched =
           res.profiles.find((p) => p.profile.id === res.active_profile_id) ??
           res.profiles[0];
-        if (matched && (forceSyncDraft || !draftDirty)) {
+        if (matched && (forceSyncDraft || !draftDirtyRef.current)) {
           setDraftConfig({
             ...matched.profile.config,
             model_path: targetModelPath.trim() || "model.gguf",
@@ -373,10 +413,11 @@ function App() {
           setDraftDirty(false);
         }
       } catch (err) {
+        if (reqId !== profilesSeqRef.current) return;
         setEngineError(err instanceof Error ? err.message : String(err));
       }
     },
-    [draftDirty],
+    [],
   );
 
   const runPlan = useCallback(
@@ -390,15 +431,18 @@ function App() {
       if (!desktop || !trimmed) {
         return;
       }
+      const reqId = ++planSeqRef.current;
       const targetCtx =
         CONTEXT_OPTIONS.find((opt) => opt.value === selectedCtx)?.tokens ??
         null;
       setPlanner({ kind: "loading" });
       try {
         const result = await desktop.planModel(trimmed, targetCtx, selectedKv);
+        if (reqId !== planSeqRef.current) return;
         setPlanner({ kind: "ready", data: result });
         setHardware({ kind: "ready", data: result.hardware });
       } catch (err) {
+        if (reqId !== planSeqRef.current) return;
         setPlanner({
           kind: "error",
           message: err instanceof Error ? err.message : String(err),
@@ -545,10 +589,12 @@ function App() {
   const loadTunerStatus = useCallback(async (targetModelPath: string) => {
     const desktop = desktopRef.current;
     if (!desktop) return;
+    const reqId = ++tunerSeqRef.current;
     try {
       const res = await desktop.getTunerStatus(
         targetModelPath.trim() ? targetModelPath.trim() : null,
       );
+      if (reqId !== tunerSeqRef.current) return;
       setTunerSnapshot(res);
     } catch {
       // Ignore outside Tauri runtime.
@@ -557,8 +603,11 @@ function App() {
 
   useEffect(() => {
     if (backend.kind !== "ready") return;
-    void loadProfiles(modelPath, false);
-    void loadTunerStatus(modelPath);
+    const timer = window.setTimeout(() => {
+      void loadProfiles(modelPath, false);
+      void loadTunerStatus(modelPath);
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [
     backend.kind,
     modelPath,
@@ -570,7 +619,10 @@ function App() {
 
   useEffect(() => {
     if (backend.kind !== "ready" || !modelPath.trim()) return;
-    void runPlan(modelPath, ctxOption, kvType);
+    const timer = window.setTimeout(() => {
+      void runPlan(modelPath, ctxOption, kvType);
+    }, 250);
+    return () => window.clearTimeout(timer);
   }, [backend.kind, modelPath, ctxOption, kvType, runPlan]);
 
   useEffect(() => {
@@ -585,12 +637,11 @@ function App() {
           : 11434;
       const idleMins = Number.parseInt(idleMinutes, 10) || 0;
       const idleSecs = idleMins > 0 ? idleMins * 60 : null;
-      const effectiveConfig: EngineConfig = {
-        ...draftConfig,
-        model_path: ollamaModel.trim(),
-        host: "127.0.0.1",
-        port: effectivePort,
-      };
+      const effectiveConfig = sanitizeConfigForOllamaLaunch(
+        draftConfig,
+        ollamaModel,
+        effectivePort,
+      );
       desktop
         .previewOllamaCommand(
           effectiveConfig,
@@ -643,97 +694,74 @@ function App() {
   useEffect(() => {
     if (backend.kind !== "ready") return;
     const desktop = backend.desktop;
-    let unlistenSafety: (() => void) | undefined;
-    let unlistenTrayStart: (() => void) | undefined;
-    let unlistenStatus: (() => void) | undefined;
-    let unlistenLog: (() => void) | undefined;
-    let unlistenProfile: (() => void) | undefined;
-    let unlistenTunerProgress: (() => void) | undefined;
-    let unlistenTunerFinished: (() => void) | undefined;
-    let unlistenQuarantine: (() => void) | undefined;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
 
-    void desktop
-      .listen<SystemSafetySnapshot>("system://safety-updated", (payload) => {
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisteners.push(fn);
+        }
+      });
+    };
+
+    register(
+      desktop.listen<SystemSafetySnapshot>("system://safety-updated", (payload) => {
         setSafety(payload);
-      })
-      .then((fn) => {
-        unlistenSafety = fn;
-      });
-
-    void desktop
-      .listen("tray://start-requested", () => {
+      }),
+    );
+    register(
+      desktop.listen("tray://start-requested", () => {
         setTrayStartNote(true);
-      })
-      .then((fn) => {
-        unlistenTrayStart = fn;
-      });
-
-    void desktop
-      .listen<EngineRuntimeSnapshot>("engine://status", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<EngineRuntimeSnapshot>("engine://status", (payload) => {
         setSnapshot(payload);
-      })
-      .then((fn) => {
-        unlistenStatus = fn;
-      });
-
-    void desktop
-      .listen<LogEntry>("engine://log", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<LogEntry>("engine://log", (payload) => {
         setLogs((prev) => {
           const next = [...prev, payload];
           return next.length > 1000 ? next.slice(next.length - 1000) : next;
         });
-      })
-      .then((fn) => {
-        unlistenLog = fn;
-      });
-
-    void desktop
-      .listen<ProfileChangedEvent>("profiles://active-changed", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<ProfileChangedEvent>("profiles://active-changed", (payload) => {
         setActiveProfileId(payload.active_profile_id);
         setDraftDirty(false);
         void loadProfiles(modelPathRef.current, true);
-      })
-      .then((fn) => {
-        unlistenProfile = fn;
-      });
-
-    void desktop
-      .listen<TunerRuntimeSnapshot>("tuner://progress", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<TunerRuntimeSnapshot>("tuner://progress", (payload) => {
         setTunerSnapshot(payload);
-      })
-      .then((fn) => {
-        unlistenTunerProgress = fn;
-      });
-
-    void desktop
-      .listen<TunerRuntimeSnapshot>("tuner://finished", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<TunerRuntimeSnapshot>("tuner://finished", (payload) => {
         setTunerSnapshot(payload);
         if (payload.state === "completed") {
           void loadProfiles(modelPathRef.current, true);
           void loadModels(false);
         }
-      })
-      .then((fn) => {
-        unlistenTunerFinished = fn;
-      });
-
-    void desktop
-      .listen<string[]>("state://quarantined", (payload) => {
+      }),
+    );
+    register(
+      desktop.listen<string[]>("state://quarantined", (payload) => {
         setQuarantineNotices(payload);
-      })
-      .then((fn) => {
-        unlistenQuarantine = fn;
-      });
+      }),
+    );
 
     return () => {
-      if (unlistenSafety) unlistenSafety();
-      if (unlistenTrayStart) unlistenTrayStart();
-      if (unlistenStatus) unlistenStatus();
-      if (unlistenLog) unlistenLog();
-      if (unlistenProfile) unlistenProfile();
-      if (unlistenTunerProgress) unlistenTunerProgress();
-      if (unlistenTunerFinished) unlistenTunerFinished();
-      if (unlistenQuarantine) unlistenQuarantine();
+      cancelled = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, [backend, loadProfiles, loadModels]);
 
@@ -742,14 +770,14 @@ function App() {
     void desktopRef.current?.setUiLanguage(lang).catch(() => {});
   };
 
-  const handleCompleteWizard = async () => {
+  const handleCompleteWizard = useCallback(async () => {
     setWizardOpen(false);
     try {
       await desktopRef.current?.setOnboardingCompleted(true);
     } catch {
       // Ignore outside Tauri runtime.
     }
-  };
+  }, []);
 
   const handleConfigureWebPanel = async (
     enabled: boolean,
@@ -1428,27 +1456,33 @@ function App() {
         </a>
         <header className="app-header">
           <div>
-            <h1 className="app-title">{t("app.title")}</h1>
+            <div className="brand-title-row">
+              <BrandLogo idPrefix="unauth-header" size={32} />
+              <h1 className="app-title">{t("app.title")}</h1>
+            </div>
             <p className="app-subtitle">{t("webPanel.viewBadge")}</p>
           </div>
-          <div
-            className="lang-switcher"
-            role="group"
-            aria-label={t("language.label")}
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <button
-                key={lang}
-                type="button"
-                className={
-                  currentLang === lang ? "lang-btn active" : "lang-btn"
-                }
-                aria-pressed={currentLang === lang}
-                onClick={() => void i18n.changeLanguage(lang)}
-              >
-                {t(`language.${lang}`)}
-              </button>
-            ))}
+          <div className="header-controls">
+            <ThemeToggle />
+            <div
+              className="lang-switcher"
+              role="group"
+              aria-label={t("language.label")}
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  className={
+                    currentLang === lang ? "lang-btn active" : "lang-btn"
+                  }
+                  aria-pressed={currentLang === lang}
+                  onClick={() => void i18n.changeLanguage(lang)}
+                >
+                  {t(`language.${lang}`)}
+                </button>
+              ))}
+            </div>
           </div>
         </header>
         <main id="main-content" className="stack-md">
@@ -1478,7 +1512,8 @@ function App() {
 
       <header className="app-header">
         <div>
-          <div className="badge-row">
+          <div className="badge-row brand-title-row">
+            <BrandLogo idPrefix="header" size={32} />
             <h1 className="app-title">{t("app.title")}</h1>
             {webPanelStatus?.running && webPanelStatus.active_port && (
               <span className="badge badge-ok">
@@ -1525,6 +1560,8 @@ function App() {
               {t("mode.advanced")}
             </button>
           </div>
+
+          <ThemeToggle />
 
           <div
             className="lang-switcher"
@@ -1867,17 +1904,44 @@ function App() {
               <h2 id="hardware-heading" className="card-title">
                 {t("hardware.heading")}
               </h2>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={hardware.kind === "loading"}
-                onClick={() => void loadHardware()}
-              >
-                {hardware.kind === "loading"
-                  ? t("hardware.refreshing")
-                  : t("hardware.refresh")}
-              </button>
+              <div className="badge-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={hardware.kind !== "ready"}
+                  onClick={() => void handleCopyHwProfile()}
+                >
+                  {t("hwProfile.copyButton")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={hardware.kind === "loading"}
+                  onClick={() => void loadHardware()}
+                >
+                  {hardware.kind === "loading"
+                    ? t("hardware.refreshing")
+                    : t("hardware.refresh")}
+                </button>
+              </div>
             </div>
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+              {hwProfileStatus === "copied"
+                ? t("hwProfile.copied")
+                : hwProfileStatus === "failed"
+                  ? t("hwProfile.copyFailed")
+                  : ""}
+            </div>
+            {hwProfileStatus === "copied" && (
+              <p className="success-banner" role="status">
+                {t("hwProfile.copied")}
+              </p>
+            )}
+            {hwProfileStatus === "failed" && (
+              <p className="error-banner" role="alert">
+                {t("hwProfile.copyFailed")}
+              </p>
+            )}
 
             {hardware.kind === "loading" && (
               <p className="card-muted">{t("hardware.loading")}</p>
@@ -2571,6 +2635,8 @@ function App() {
           refreshingOllama={refreshingOllama}
           onRefreshOllama={handleRefreshOllama}
           onBrowseOllamaBinary={handleBrowseOllamaBinary}
+          onCopyHwProfile={handleCopyHwProfile}
+          hwProfileStatus={hwProfileStatus}
         />
       )}
     </div>

@@ -7,8 +7,8 @@
 | Fecha y hora de inicio y fin de las pruebas | `2026-12-11` — primera medición guardada en disco `13:17:18` (`datos/salidas/vainilla_ligero_1.md`); última evidencia recolectada `21:17:06` (`datos/salidas/postfix_dryrun_Llama-3.2-3B-Instruct-Q4_K_M.txt`) |
 | Versión de SpeedIA probada (PRE-FIX) | `v0.1.1` (preparación de release en commit `a0b2914b77e189f6943fb85801e1553cd936e095`; `HEAD` probado PRE-FIX: `61d29b707e423cc5b067023d899b631c69c60f7f`, `2026-12-11 00:59:14 -0600`, `fix(ci): pass GH_REPO and --verify-tag in publish-release job`; fuente: `datos/salidas/entorno_y_git.txt`) |
 | Versión con la corrección del bug (POST-FIX) | Commit `a0242ca1f9c7afcb311ec96c61ce55c91f60e62f` (`2026-12-11 20:40:16 -0600`) — `fix(cli): hydrate built-in profiles from bench_cache via shared engine helpers` (fuente: `datos/salidas/entorno_y_git.txt`) |
-| Cómo se ejecutó SpeedIA | Desde el código fuente mediante `cargo run -p speedia-cli -- ...` (perfil `dev`, binario `target\debug\speedia-cli.exe`) en `C:\Users\Pcrz\Documents\SpeedIA` |
-| `llama.cpp` | `version: 1.1.1-dev (build 13091, commit 7c02357ab)`, compilado con `Clang 22.1.8 for Windows x86_64`; backends cargados: `Vulkan` (`ggml-vulkan.dll`), `CPU` (`ggml-cpu-haswell.dll`) y `RPC` (`ggml-rpc.dll`); ruta: `C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan` (fuente: `datos/salidas/llama_version.txt`) |
+| Cómo se ejecutó SpeedIA | Desde el código fuente mediante `cargo run -p speedia-cli -- ...` (perfil `dev`, binario `target\debug\speedia-cli.exe`) en `C:\Users\<USER>\Documents\SpeedIA` |
+| `llama.cpp` | `version: 1.1.1-dev (build 13091, commit 7c02357ab)`, compilado con `Clang 22.1.8 for Windows x86_64`; backends cargados: `Vulkan` (`ggml-vulkan.dll`), `CPU` (`ggml-cpu-haswell.dll`) y `RPC` (`ggml-rpc.dll`); ruta: `C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan` (fuente: `datos/salidas/llama_version.txt`) |
 | Equipo | CPU: `AMD Ryzen 5 7530U with Radeon Graphics` (6 núcleos físicos, 12 hilos lógicos); RAM: 32 GiB DDR4-3200 en doble canal (`2 × 17179869184 bytes`: `Samsung M471A2G43BB2-CWE` + `Ramaxel Technology RMSA3330MJ78HBF-3200`); GPU: integrada `AMD Radeon (TM) Graphics` (driver `31.0.21923.11000`, Vulkan `uma: 1`, `fp16: 1`, `bf16: 0`, `fp4: 0`, `matrix cores: none`); SO: `Microsoft Windows 11 Pro 10.0.26300` (build `26300`) (fuentes: `datos/salidas/entorno_y_git.txt`, `datos/salidas/llama_version.txt`) |
 | Energía | Conectado a corriente alterna (`power_state: "ac"` en `datos/bench_cache.json`); plan de energía activo de Windows: `Equilibrado` (`381b4222-f694-41f0-9685-ff5bb260df2e`), sistema con Modern Standby sin plan *High Performance* (fuentes: `datos/salidas/entorno_y_git.txt`, `datos/salidas/postfix_dryrun_gpt-oss-20b-MXFP4.txt`). Modo de rendimiento de Windows en Configuración: no medido en archivo literal. |
 | Estado inicial | En el autoajuste pesado (`datos/bench_cache.json`): RAM total `32045785088 bytes` (~29.85 GiB visibles al SO), RAM disponible `23548661760 bytes` (~21.93 GiB). Estado inicial exacto antes de las pruebas vainilla de las 13:17: no medido en archivo literal (en la sesión se verificó CPU < 5 % y cierre de aplicaciones pesadas, salvo el incidente documentado en `speedia_pesado_3.md`). |
@@ -68,7 +68,7 @@ Fuente: `datos/salidas/modelos_sha256.txt` y sección 3.3 de `MANUAL_PRUEBAS_Spe
 1. **Preparación de entorno (2026-12-11, previo a 13:17):**
    - Variables de sesión en PowerShell:
      ```powershell
-     $LLAMA  = "C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan"
+     $LLAMA  = "C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan"
      $LIGERO = "C:\Modelos\Llama-3.2-3B-Instruct-Q4_K_M.gguf"
      $PESADO = "C:\Modelos\gpt-oss-20b-MXFP4.gguf"
      ```
@@ -121,11 +121,11 @@ Fuente: `datos/salidas/llama_version.txt`.
 
 ```text
 === llama-bench --version ===
-load_backend: loaded RPC backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
+load_backend: loaded RPC backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
 ggml_vulkan: Found 1 Vulkan devices:
 ggml_vulkan: 0 = AMD Radeon (TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none
-load_backend: loaded Vulkan backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
-load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
+load_backend: loaded Vulkan backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
 version: 1.1.1-dev (build 13091, commit 7c02357ab)
 built with Clang 22.1.8 for Windows x86_64
 === llama-server --version ===
@@ -455,7 +455,7 @@ build: 7c02357ab (13091)
 - **Advertencia:** esta corrida se realizó **antes de corregir el bug P-01**. `speedia-cli run` ignoró `bench_cache.json` y lanzó el servidor **sin `-ngl 0`**, por lo que la configuración ejecutada **NO era la afinada** sino la heurística con descarga automática a Vulkan.
 - Comando realmente lanzado (`datos/salidas/prefix_dryrun_y_run_pesado.txt`, `capturas/06_cli_prefix_dryrun_y_run_sin_ngl0.png`):
   ```powershell
-  C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
+  C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
   ```
 - Resultados de las 3 pasadas (`capturas/04_server_prefix_pesado_en_ejecucion.jpg`, `capturas/05_server_prefix_pesado_resultados.jpg`, `datos/salidas/prefix_server_ligero_y_pesado.txt`):
   ```text
@@ -508,7 +508,7 @@ Startup recovery (dry_run=true, recovered=false, remaining_entries=1):
   Warning (DryRunSimulated): Dry-run mode active: simulated startup recovery without modifying Windows or restore.json.
   [dry-run] Would remove stale process priority entry for dead PID 17048.
 Profile: builtin:fast (source: heuristic)
-Command: C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\Llama-3.2-3B-Instruct-Q4_K_M.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
+Command: C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\Llama-3.2-3B-Instruct-Q4_K_M.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
 [dry-run] High Performance power plan absent; would keep 'Equilibrado' (381b4222-f694-41f0-9685-ff5bb260df2e).
 [dry-run] Would journal and set process priority of PID 0 to 'above_normal'.
 Safety note (PowerPlanMissing): No High Performance power plan exists on this system (Modern Standby); keeping current power plan.
@@ -525,7 +525,7 @@ Notice: detected pending restore journal entries from a previous unexpected shut
 Startup recovery (dry_run=true, recovered=false, remaining_entries=1):
   [dry-run] Would remove stale process priority entry for dead PID 17048.
 Profile: builtin:fast (source: cache)
-Command: C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -ngl 0 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
+Command: C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -ngl 0 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
 [dry-run] High Performance power plan absent; would keep 'Equilibrado' (381b4222-f694-41f0-9685-ff5bb260df2e).
 [dry-run] Would journal and set process priority of PID 0 to 'above_normal'.
 Safety note (PowerPlanMissing): No High Performance power plan exists on this system (Modern Standby); keeping current power plan.
@@ -672,7 +672,7 @@ Fórmula aplicada sobre medianas:
   * [builtin:long_context] Long Context (builtin) - ctx=32768 threads=6 ngl=auto
     [builtin:lightweight] Lightweight (builtin) - ctx=2048 threads=3 ngl=auto
 
-  Command: C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
+  Command: C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\llama-server.exe -m C:\Modelos\gpt-oss-20b-MXFP4.gguf --host 127.0.0.1 --port 8080 -t 6 -c 8192 -b 2048 -ub 512 -fa on -lm mlock
   ```
 - **Causa raíz confirmada:** en `crates/speedia-cli/src/main.rs` (líneas 622 y 677 antes del parche, `capturas/10_busqueda_resolve_builtin_profiles.png`), tanto `resolve_profile_config_by_id` como `ProfileCommand::List` llamaban directamente a `resolve_builtin_profiles(...)` sin consultar `BenchCacheStore::find_for_environment`, a pesar de que `bench_cache.json` sí contenía `"gpu_layers": 0`.
 - **Corrección aplicada:** commit `a0242ca1f9c7afcb311ec96c61ce55c91f60e62f` añadió auxiliares compartidos (`hydrate_builtin_profiles_from_report`, `BenchCacheIdentity`, `resolve_builtin_profiles_with_cache`) entre `speedia-core`, `speedia-engine`, `speedia-app` y `speedia-cli`, e incorporó etiquetas visibles `source: cache|heuristic|custom`. Validado en POST-FIX (`12.8 t/s`, `+13.27 %` sobre PRE-FIX).

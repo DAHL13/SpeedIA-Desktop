@@ -402,7 +402,7 @@ En Windows PowerShell (con `%USERPROFILE%\.cargo\bin` en `PATH` y Microsoft C++ 
 
 ### Etapa 8
 - **Dependencias verificadas (`Cargo.lock`):** promovido `libc 0.2.191` (ya presente en `Cargo.lock`) a `[workspace.dependencies]` y vinculado junto con `serde_json` a `speedia-platform` y `speedia-engine` bajo `cfg(unix)` -> **0 crates externos nuevos** añadidos a `Cargo.lock` (527 dependencias escaneadas en `cargo audit`, 0 vulnerabilidades; `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`).
-- **Verificación real en vivo contra `ollama.exe` (`0.33.2`) instalado en este equipo (`C:\Users\Pcrz\AppData\Local\Programs\Ollama\ollama.exe`):**
+- **Verificación real en vivo contra `ollama.exe` (`0.33.2`) instalado en este equipo (`C:\Users\<USER>\AppData\Local\Programs\Ollama\ollama.exe`):**
   - `ollama serve --help` confirmó las variables `OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`, `OLLAMA_MODELS`, `OLLAMA_LOAD_TIMEOUT`.
   - `speedia-cli engine list` y `speedia-cli engine probe --engine ollama` detectaron `ollama.exe` v`0.33.2` y descubrieron sin red los **5 modelos locales** con sus tamaños reales (`dolphin-llama3:latest` 4.34 GiB, `fluffy/l3-8b-stheno-v3.2:q5_K_M` 5.34 GiB, `llama2-uncensored:latest` 3.56 GiB, `openhermes:latest` 3.83 GiB, `qwen2.5:3b` 1.80 GiB).
   - `speedia-cli run --engine ollama qwen2.5:3b --port 11435 --ctx 8192 --flash-attn on --kv-type q8-0 --mlock --dry-run` emitió las variables `OLLAMA_*` exactas y avisó de la omisión de `--mlock`; `--host 0.0.0.0` fue rechazado con código de salida `1`.

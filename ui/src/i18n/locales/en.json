@@ -824,5 +824,23 @@
     "memoryUnknown": "Available memory could not be determined, so SpeedIA will not guess a recommended size range.",
     "quantizationExplanation": "What is quantization? It reduces the precision of a model's weights so the file uses less memory (for example, Q4 uses far less RAM than Q8 or F16, with a modest trade-off in precision).",
     "disclaimer": "This range is indicative only: available memory changes depending on the programs you have open, and larger context windows need more memory."
+  },
+  "errorBoundary": {
+    "title": "Something went wrong",
+    "description": "SpeedIA encountered an unexpected display error. Your local models and saved settings were not affected. Reload the interface to continue.",
+    "reload": "Reload interface"
+  },
+  "theme": {
+    "toggleToLight": "Switch to light theme",
+    "toggleToDark": "Switch to dark theme",
+    "lightLabel": "Light",
+    "darkLabel": "Dark",
+    "announcedLight": "Theme switched to light mode.",
+    "announcedDark": "Theme switched to dark mode."
+  },
+  "hwProfile": {
+    "copyButton": "Copy hardware profile (SpeedIA Web)",
+    "copied": "Hardware profile copied! Paste it into SpeedIA Web to check which official models fit your PC.",
+    "copyFailed": "Could not copy the hardware profile. Try again."
   }
 }

@@ -352,7 +352,7 @@ pub fn resolve_approved_bench_binary(
             })?
     };
 
-    ApprovedEngineBinary::verify(paths, &resolved)
+    ApprovedEngineBinary::verify_expected_exe(paths, &resolved, bench_name)
 }
 
 /// Resolves a `llama-bench` executable from an explicit path (file or directory),

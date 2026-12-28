@@ -98,6 +98,16 @@ impl SpeediaPaths {
 
     /// Creates all SpeedIA directories and collects non-fatal ACL hardening warnings.
     pub fn ensure_dirs_with_warnings(&self) -> Result<Vec<String>, EngineError> {
+        if self.portable
+            && let Some(data_root) = self.config_dir.parent()
+            && let Ok(meta) = std::fs::symlink_metadata(data_root)
+            && (speedia_core::models::is_symlink_or_junction(&meta) || !meta.is_dir())
+        {
+            return Err(EngineError::VerificationFailed(format!(
+                "refusing symlinked or non-directory portable data root '{}'",
+                data_root.display()
+            )));
+        }
         let mut warnings = Vec::new();
         for dir in [
             &self.config_dir,
@@ -157,6 +167,16 @@ impl SpeediaPaths {
         self.config_dir.join("profiles.json")
     }
 
+    /// Path to shared `speedia-hw-profile` v1 JSON export (`hw_profile.json`, consumed by Web & Router).
+    pub fn hw_profile_path(&self) -> PathBuf {
+        self.config_dir.join("hw_profile.json")
+    }
+
+    /// Path to the owner-only focus-handoff marker consumed by the running desktop window.
+    pub fn app_focus_signal_path(&self) -> PathBuf {
+        self.cache_dir.join("app_focus.signal")
+    }
+
     /// Path to persisted autotuner benchmark cache (`bench_cache.json`).
     pub fn bench_cache_path(&self) -> PathBuf {
         self.cache_dir.join("bench_cache.json")
@@ -176,6 +196,21 @@ impl SpeediaPaths {
     pub fn default_log_path(&self) -> PathBuf {
         self.logs_dir.join("llama-server.log")
     }
+}
+
+/// Persists a privacy-preserving `speedia-hw-profile` v1 JSON export to `paths.hw_profile_path()`.
+pub fn save_hw_profile(
+    paths: &SpeediaPaths,
+    hw: &speedia_core::hardware::HardwareFingerprint,
+) -> Result<speedia_core::hw_profile::HwProfileV1, EngineError> {
+    let profile = speedia_core::hw_profile::HwProfileV1::from_hardware(hw)
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+    let json = profile
+        .to_json_pretty()
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+    speedia_core::write_atomic_unique(&paths.hw_profile_path(), format!("{json}\n").as_bytes())
+        .map_err(|err| EngineError::Runtime(format!("failed to save hw_profile.json: {err}")))?;
+    Ok(profile)
 }
 
 static WRITE_PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

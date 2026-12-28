@@ -879,9 +879,12 @@ impl EngineManager {
     }
 
     fn emit_status(&self, snap: &EngineRuntimeSnapshot) {
-        if let Ok(guard) = self.status_listener.lock()
-            && let Some(cb) = guard.as_ref()
-        {
+        let cb = self
+            .status_listener
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        if let Some(cb) = cb {
             cb(snap);
         }
     }

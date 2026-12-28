@@ -169,6 +169,35 @@ EOF
   esac
 done
 
+# Build & package standalone speedia-cli tarball
+(cd "$REPO_ROOT" && cargo build --release --locked -p speedia-cli)
+CLI_BIN_PATH="$TARGET_RELEASE_DIR/speedia-cli"
+if [[ ! -f "$CLI_BIN_PATH" ]]; then
+  echo "Expected CLI release binary not found at $CLI_BIN_PATH" >&2
+  exit 1
+fi
+CLI_STAGING_DIR="$DIST_ROOT/staging/SpeedIA-${VERSION}-macos-${ARCH}-cli"
+rm -rf "$CLI_STAGING_DIR"
+mkdir -p "$CLI_STAGING_DIR"
+cp -f "$CLI_BIN_PATH" "$CLI_STAGING_DIR/speedia-cli"
+chmod 755 "$CLI_STAGING_DIR/speedia-cli"
+cp -f "$REPO_ROOT/LICENSE" "$CLI_STAGING_DIR/LICENSE"
+cp -f "$REPO_ROOT/THIRD_PARTY_LICENSES.txt" "$CLI_STAGING_DIR/THIRD_PARTY_LICENSES.txt"
+cat > "$CLI_STAGING_DIR/README-CLI.txt" <<EOF
+SpeedIA CLI v${VERSION} — Standalone macOS (${ARCH}) Binary
+==========================================================
+
+English:
+- Run \`./speedia-cli info\` or \`./speedia-cli --help\` to inspect hardware, plan models, run benchmarks, or export \`speedia-hw-profile\` v1 JSON (\`./speedia-cli hw-profile\`).
+- Verify downloaded files against \`SHA256SUMS.txt\` on GitHub Releases before executing.
+
+Español:
+- Ejecuta \`./speedia-cli info\` o \`./speedia-cli --help\` para detectar hardware, planificar modelos, ejecutar benchmarks o exportar el perfil \`speedia-hw-profile\` v1 (\`./speedia-cli hw-profile\`).
+- Verifica los archivos descargados contra \`SHA256SUMS.txt\` en GitHub Releases antes de ejecutarlos.
+EOF
+chmod 644 "$CLI_STAGING_DIR/LICENSE" "$CLI_STAGING_DIR/THIRD_PARTY_LICENSES.txt" "$CLI_STAGING_DIR/README-CLI.txt"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$DIST_ROOT/staging" -czf "$RELEASE_DIR/SpeedIA-${VERSION}-macos-${ARCH}-cli.tar.gz" "SpeedIA-${VERSION}-macos-${ARCH}-cli"
+
 CHECKSUM_FILE="$RELEASE_DIR/SHA256SUMS-macos.txt"
 (
   cd "$RELEASE_DIR"

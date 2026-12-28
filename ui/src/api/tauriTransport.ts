@@ -8,6 +8,7 @@ import type {
   EngineProbeResult,
   EngineRuntimeSnapshot,
   HardwareFingerprint,
+  HwProfileExportResponse,
   InstalledEngineEntry,
   LogSnapshot,
   ModelScanResult,
@@ -27,6 +28,8 @@ export function createTauriTransport(): DesktopTransport {
   return {
     getAppInfo: () => invoke<AppInfo>("get_app_info"),
     detectHardware: () => invoke<HardwareFingerprint>("detect_hardware"),
+    exportHwProfileV1: () =>
+      invoke<HwProfileExportResponse>("export_hw_profile_v1"),
     getModelSizeRecommendation: () =>
       invoke<ModelSizeRecommendation>("get_model_size_recommendation"),
     planModel: (modelPath, targetCtx, kvCacheType) =>

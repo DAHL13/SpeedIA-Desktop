@@ -59,7 +59,7 @@ pub use ollama::{
     parse_ollama_version, preload_ollama_model, probe_ollama_binary, probe_ollama_version,
     resolve_ollama_binary, select_home_dir_for_os, unload_ollama_model, validate_ollama_model_name,
 };
-pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths};
+pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths, save_hw_profile};
 pub use probe::{
     EngineFitCapability, EngineProbeResult, discover_llama_binary, discover_llama_binary_for_paths,
     probe_engine_devices, probe_engine_devices_approved, probe_engine_devices_for_paths,

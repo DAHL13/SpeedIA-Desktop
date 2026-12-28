@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/brand/speedia-desktop-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/brand/speedia-desktop-lockup-light.svg" />
+    <img alt="SpeedIA Desktop" src="docs/img/brand/speedia-desktop-lockup-light.svg" width="320" />
+  </picture>
+</p>
+
 # SpeedIA — Optimizador y lanzador de IA local
 
 [Read in English (README.md)](README.md)
@@ -36,8 +44,9 @@ Descarga el paquete de Windows desde GitHub Releases y verifica su hash con `SHA
   - **Instalador NSIS (recomendado):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **Instalador MSI:** `SpeedIA-<version>-windows-x64.msi`
   - **Versión portable (ZIP):** `SpeedIA-<version>-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
+  - **CLI independiente (ZIP):** `SpeedIA-<version>-windows-x64-cli.zip` — binario `speedia-cli.exe` sin ventana para scripting, planificación, benchmarks y exportación de `speedia-hw-profile` v1 (`speedia-cli hw-profile`).
 - **Linux y macOS (experimentales — compilación desde el código fuente):**
-  - El soporte para Linux y macOS aún no ha sido verificado en hardware real y **no se adjunta a los releases `v0.2.0` en GitHub**. Los ensayos en CI (`release.yml` con `dry_run: true`) comprueban el empaquetado para `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`) y `macos-arm64` (`.dmg`, `-app.tar.gz`). `linux-arm64` y `macos-x64` se compilan únicamente desde el código fuente. Consulta las instrucciones de compilación más abajo.
+  - El soporte para Linux y macOS aún no ha sido verificado en hardware real y **no se adjunta a los releases `v0.2.0` en GitHub**. Los ensayos en CI (`release.yml` con `dry_run: true`) comprueban el empaquetado para `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) y `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` y `macos-x64` se compilan únicamente desde el código fuente. Consulta las instrucciones de compilación más abajo.
 
 ### Aviso de versiones sin firma (Windows SmartScreen y compilaciones locales en macOS)
 
@@ -95,7 +104,7 @@ Verificación independiente con `llama-bench` documentada en [`docs/pruebas/REPO
 - **Panel web local endurecido (`127.0.0.1`):** Opcional, desactivado por defecto, token de un solo uso de 32 bytes en memoria (**Generar nuevo enlace** para otras pestañas) → cookie `HttpOnly; SameSite=Strict` (expiración absoluta de 12 h), validación de `Host`/`Origin`/CSRF/`Sec-Fetch-Site`, lista cerrada de rutas con IDs opacos, eventos SSE en vivo con etiquetas explícitas `Medido`/`Parcial`/`Estimado` y control exclusivo de `llama.cpp` (ni inicia ni detiene Ollama, devolviendo `409`). Ver [`docs/WEB_PANEL.md`](docs/WEB_PANEL.md).
 - **Soporte multi-motor (`llama.cpp` + `Ollama`):** Cambia entre compilaciones locales/gestionadas de `llama.cpp` y una instalación local de `Ollama` tanto en la interfaz de escritorio como en `speedia-cli` (`--engine ollama`). SpeedIA limpia las variables heredadas `OLLAMA_*` (conservando solo `OLLAMA_MODELS` si es directorio local válido), configura Ollama estrictamente en `127.0.0.1` con variables verificadas (`OLLAMA_HOST`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_KEEP_ALIVE`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_NO_CLOUD`), detecta modelos locales y reporta de forma transparente los flags exclusivos de `llama.cpp` omitidos.
 - **Seguridad reversible y bandeja (Windows principal; Linux y macOS experimentales desde fuente):** Los cambios temporales de plan de energía (`powercfg` en Windows, `powerprofilesctl` en Linux; omitido sin `sudo` en macOS) y prioridad de proceso (`SetPriorityClass` / `nice` POSIX, con valor `Normal` por defecto sin privilegios en Linux/macOS según D44) se registran en `restore.json` y se revierten al detener, salir o tras un cierre inesperado. Los subprocesos se contienen con Windows Job Objects o grupos de procesos Unix (`setpgid`/`killpg` + `PR_SET_PDEATHSIG` en Linux; **limitación en macOS (D43):** no existe `PR_SET_PDEATHSIG`, por lo que ante un cierre forzado `SIGKILL` no se garantiza detener el proceso hijo).
-- **Accesible y bilingüe (`es` / `en`):** Navegación completa por teclado, foco gestionado en diálogos, resumen textual para gráficas, respeto a `prefers-reduced-motion`, contraste WCAG AA y pruebas automatizadas con `axe-core` y detección de textos fijos.
+- **Accesible, bilingüe (`es` / `en`) y sistema de diseño oficial:** Modos Claro y Oscuro (paleta Petróleo & Cian sobre lienzo Zinc, marca `Orbital-S` y mascota `Orbi` según `SPEEDIA_DESIGN_SYSTEM.md`), navegación completa por teclado, foco gestionado en diálogos, resumen textual para gráficas, respeto a `prefers-reduced-motion`, contraste WCAG AA en ambos temas, pruebas automatizadas con `axe-core` + detección de textos fijos y exportación en un clic de `speedia-hw-profile` v1 (`hw_profile.json` + portapapeles) para **SpeedIA Web** y **SpeedIA Router**.
 
 ---
 

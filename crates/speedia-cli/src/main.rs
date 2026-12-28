@@ -464,6 +464,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export the shared privacy-preserving `speedia-hw-profile` v1 JSON (for SpeedIA Web & Router).
+    HwProfile {
+        /// Persist the profile to `<config_dir>/hw_profile.json`.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -558,6 +564,9 @@ fn run_command(cli: Cli) -> ExitCode {
         }
         Command::Detect { json, engine_bin } => {
             let hardware = gather_hardware(engine_bin.as_deref());
+            if let Ok(paths) = resolve_cli_paths() {
+                let _ = speedia_engine::save_hw_profile(&paths, &hardware);
+            }
             if json {
                 match serde_json::to_string_pretty(&hardware) {
                     Ok(serialized) => println!("{serialized}"),
@@ -664,7 +673,39 @@ fn run_command(cli: Cli) -> ExitCode {
         Command::Models { action } => handle_models_command(action),
         Command::Telemetry { json } => handle_telemetry_command(json),
         Command::Catalog { markdown, json } => handle_catalog_command(markdown, json),
+        Command::HwProfile { write } => handle_hw_profile_command(write),
     }
+}
+
+fn handle_hw_profile_command(write: bool) -> ExitCode {
+    let hardware = gather_hardware(None);
+    let profile = match speedia_core::hw_profile::HwProfileV1::from_hardware(&hardware) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Failed to build speedia-hw-profile v1: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let json = match profile.to_json_pretty() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to serialize speedia-hw-profile v1: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if write {
+        match resolve_cli_paths() {
+            Ok(paths) => {
+                if let Err(err) = speedia_engine::save_hw_profile(&paths, &hardware) {
+                    eprintln!("Failed to write hw_profile.json: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(code) => return code,
+        }
+    }
+    println!("{json}");
+    ExitCode::SUCCESS
 }
 
 fn handle_catalog_command(markdown: bool, json: bool) -> ExitCode {

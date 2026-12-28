@@ -326,9 +326,9 @@ pub fn validate_fetch_site_before_auth(
                 if mode_str != "navigate" {
                     return Err("Sec-Fetch-Site: none requires navigate mode");
                 }
-            } else if !is_token_handshake {
-                // Allow absent Sec-Fetch-Mode for direct navigation clients.
-                return Ok(());
+            } else if is_token_handshake {
+                // Token handshake navigations with Sec-Fetch-Site: none must advertise navigate mode.
+                return Err("Sec-Fetch-Site: none handshake requires Sec-Fetch-Mode: navigate");
             }
             Ok(())
         }

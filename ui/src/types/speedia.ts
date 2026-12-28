@@ -75,6 +75,24 @@ export type GpuDetectionNoteCode =
   | "engine_reported_no_gpus"
   | "probe_and_os_failed";
 
+export interface HwProfileV1 {
+  schema: "speedia-hw-profile";
+  schemaVersion: 1;
+  ramGb: number;
+  ramType?: "ddr4" | "ddr5" | "lpddr" | "unified" | "unknown";
+  gpuMemoryType: "dedicated" | "uma" | "unified" | "none";
+  vramGb?: number;
+  cpuVendor?: "intel" | "amd" | "apple" | "other";
+  cpuCores?: number;
+  cpuModel?: string;
+}
+
+export interface HwProfileExportResponse {
+  profile: HwProfileV1;
+  json: string;
+  saved_to_config: boolean;
+}
+
 export interface HardwareFingerprint {
   schema: string;
   cpu: CpuInfo;
@@ -232,6 +250,7 @@ export interface OllamaModelInfo {
   family: string | null;
   parameter_size: string | null;
   quantization_level: string | null;
+  modified_at?: string | null;
   source: OllamaModelSource;
   size_fit_estimate?: SizeFitEstimate;
 }
@@ -798,9 +817,13 @@ export interface BenchCacheKey {
   model_fast_hash: string;
   quantization: string;
   engine_version: string;
+  engine_backends: string[];
   hardware_hash: string;
   power_state: string;
+  goal: OptimizationGoal;
   allow_kv_quality_loss: boolean;
+  workload_signature: string;
+  baseline_reference: string;
 }
 
 export interface TunerReport {

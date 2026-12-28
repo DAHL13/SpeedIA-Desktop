@@ -140,10 +140,9 @@ pub fn terminate_child_and_guard(child: &mut Child, job_guard: Option<&mut Proce
     let _ = child.wait();
 }
 
-/// Non-blocking check for child exit that cleans up and disarms `job_guard` **before** reaping.
-///
-/// On Unix, uses `waitid(P_PID, pid, &mut siginfo, WEXITED | WNOHANG | WNOWAIT)` so the exited
-/// child stays a zombie reserving its PID/PGID until `terminate_and_disarm()` completes.
+/// Non-blocking check for child exit that signals `SIGTERM` to the isolated process group while
+/// the leader's PID/PGID is still reserved, reaps the zombie leader, and only waits/escalates to
+/// `SIGKILL` if non-leader descendants remain alive.
 pub fn poll_child_exit_and_cleanup(
     child: &mut Child,
     job_guard: Option<&mut ProcessJobGuard>,
@@ -154,8 +153,19 @@ pub fn poll_child_exit_and_cleanup(
         if !exited {
             return Ok(None);
         }
-        if let Some(guard) = job_guard {
-            guard.terminate_and_disarm();
+        let pgid_opt = job_guard.and_then(|g| g.pgid.take());
+        if let Some(pgid) = pgid_opt
+            && pgid > 1
+        {
+            // SAFETY: Negative PID targets the dedicated child process group while zombie reserves PGID.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            let reaped = child.try_wait();
+            // After reaping the leader, `kill(-pgid, 0)` returns ESRCH immediately if no grandchildren remain.
+            // SAFETY: Signal `0` probes whether any non-leader process remains in `-pgid`.
+            if unsafe { libc::kill(-pgid, 0) } == 0 {
+                unix_impl::wait_and_kill_group(pgid);
+            }
+            return reaped;
         }
         child.try_wait()
     }
@@ -211,9 +221,9 @@ mod unix_impl {
                     if libc::prctl(
                         libc::PR_SET_PDEATHSIG,
                         libc::SIGTERM as libc::c_ulong,
-                        0,
-                        0,
-                        0,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
                     ) != 0
                     {
                         return Err(std::io::Error::last_os_error());
@@ -375,6 +385,10 @@ mod unix_impl {
             }
         }
 
+        wait_and_kill_group(pgid);
+    }
+
+    pub(super) fn wait_and_kill_group(pgid: i32) {
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             // SAFETY: Signal `0` probes whether any process remains in `-pgid`.

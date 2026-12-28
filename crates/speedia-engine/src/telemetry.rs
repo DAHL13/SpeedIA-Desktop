@@ -74,6 +74,7 @@ pub type WebTelemetryListener = Arc<dyn Fn(&TelemetrySample) + Send + Sync>;
 struct SamplerSharedState {
     panel_visible: bool,
     engine_active: bool,
+    engine_active_gen: u64,
     web_clients: usize,
     shutdown: bool,
     history: VecDeque<TelemetrySample>,
@@ -122,6 +123,7 @@ impl TelemetrySampler {
         let state = Arc::new(Mutex::new(SamplerSharedState {
             panel_visible: false,
             engine_active: is_engine_status_active(&manager.snapshot().status),
+            engine_active_gen: 0,
             web_clients: 0,
             shutdown: false,
             history: VecDeque::with_capacity(TELEMETRY_HISTORY_CAPACITY),
@@ -214,6 +216,7 @@ impl TelemetrySampler {
     pub fn set_engine_active(&self, active: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.engine_active = active;
+            guard.engine_active_gen = guard.engine_active_gen.wrapping_add(1);
             self.wake.notify_all();
         }
     }
@@ -350,7 +353,7 @@ fn telemetry_worker_loop(ctx: TelemetryWorkerCtx) {
     let mut prev_metrics: Option<(Option<u32>, LlamaServerMetrics)> = None;
 
     loop {
-        let (panel_visible, had_web_clients) = {
+        let (panel_visible, had_web_clients, engine_active_gen_before) = {
             let Ok(mut guard) = state.lock() else {
                 return;
             };
@@ -366,7 +369,11 @@ fn telemetry_worker_loop(ctx: TelemetryWorkerCtx) {
             if guard.shutdown {
                 return;
             }
-            (guard.panel_visible, guard.web_clients > 0)
+            (
+                guard.panel_visible,
+                guard.web_clients > 0,
+                guard.engine_active_gen,
+            )
         };
 
         if sys.is_none() {
@@ -396,8 +403,11 @@ fn telemetry_worker_loop(ctx: TelemetryWorkerCtx) {
                 guard.history.pop_front();
             }
             guard.history.push_back(sample.clone());
-            // Keep engine_active synchronized with actual runtime status so idle stop is guaranteed.
-            guard.engine_active = is_engine_status_active(&sample.engine_status);
+            // Only sync engine_active from this sample if no newer set_engine_active() arrived
+            // while OS/HTTP telemetry sampling was in flight.
+            if guard.engine_active_gen == engine_active_gen_before {
+                guard.engine_active = is_engine_status_active(&sample.engine_status);
+            }
             (guard.panel_visible, guard.web_clients > 0)
         };
 

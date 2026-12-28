@@ -21,6 +21,7 @@ import {
   type SortDirection,
 } from "../utils/models";
 import { ModelSizeGuidance } from "./ModelSizeGuidance";
+import { OrbiMascot } from "./OrbiMascot";
 
 interface ModelExplorerPanelProps {
   embedded?: boolean;
@@ -413,7 +414,10 @@ export function ModelExplorerPanel({
       )}
 
       {!scanning && allModels.length === 0 && (
-        <ModelSizeGuidance recommendation={sizeRecommendation} />
+        <div className="empty-state-with-orbi">
+          <OrbiMascot variant="thinking" size={72} />
+          <ModelSizeGuidance recommendation={sizeRecommendation} />
+        </div>
       )}
 
       {allModels.length > 0 && visibleModels.length === 0 && (

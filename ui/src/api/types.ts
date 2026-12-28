@@ -10,6 +10,7 @@ import type {
   EngineStatus,
   FitStatus,
   HardwareFingerprint,
+  HwProfileExportResponse,
   InstalledEngineEntry,
   KvCacheType,
   LifecycleOptions,
@@ -132,6 +133,7 @@ export interface WebLogsResponse {
 }
 
 export interface WebEventHandlers {
+  onOpen?: () => void;
   onStatus?: (status: WebStatusResponse) => void;
   onTelemetry?: (sample: TelemetrySample) => void;
   onLog?: (entry: LogEntry) => void;
@@ -166,6 +168,7 @@ export interface WebPanelTransport {
 export interface DesktopTransport {
   getAppInfo(): Promise<AppInfo>;
   detectHardware(): Promise<HardwareFingerprint>;
+  exportHwProfileV1(): Promise<HwProfileExportResponse>;
   getModelSizeRecommendation(): Promise<ModelSizeRecommendation>;
   planModel(
     modelPath: string,

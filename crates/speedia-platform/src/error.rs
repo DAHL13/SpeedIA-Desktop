@@ -24,4 +24,8 @@ pub enum PlatformError {
     /// Platform state or input is invalid.
     #[error("invalid platform state: {0}")]
     InvalidState(String),
+
+    /// Another SpeedIA instance already holds the single-instance lock.
+    #[error("{0}")]
+    InstanceAlreadyRunning(String),
 }

@@ -659,19 +659,33 @@ pub fn setup_tray(
                                 | EngineStatus::Unhealthy { .. }
                         );
                         if is_active {
+                            let _coord = state
+                                .engine_lifecycle_coord
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
                             let _ = state.manager.stop();
                         } else if state.tuner.is_running() {
                             show_main_window(&handle);
                         } else {
-                            let snap = state.manager.snapshot();
-                            let preferred = state.load_settings_checked().active_engine_kind;
-                            let restarted =
-                                if crate::tray_should_restart_last_engine(&snap, preferred) {
-                                    state.manager.restart().is_ok()
-                                } else {
+                            let started = {
+                                let _coord = state
+                                    .engine_lifecycle_coord
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if state.tuner.is_running() {
                                     false
-                                };
-                            if !restarted && !crate::launch_active_profile_from_tray(&handle) {
+                                } else {
+                                    let snap = state.manager.snapshot();
+                                    let preferred =
+                                        state.load_settings_synchronized().active_engine_kind;
+                                    if crate::tray_should_restart_last_engine(&snap, preferred) {
+                                        state.manager.restart().is_ok()
+                                    } else {
+                                        false
+                                    }
+                                }
+                            };
+                            if !started && !crate::launch_active_profile_from_tray(&handle) {
                                 show_main_window(&handle);
                                 let _ = handle.emit("tray://start-requested", ());
                             }
@@ -683,7 +697,9 @@ pub fn setup_tray(
                 TRAY_ID_QUIT => {
                     let handle = app.clone();
                     let state = handle.state::<AppEngineState>();
-                    state.exiting.store(true, Ordering::SeqCst);
+                    if state.exiting.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
                     tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppEngineState>();
                         state.web_panel.shutdown();

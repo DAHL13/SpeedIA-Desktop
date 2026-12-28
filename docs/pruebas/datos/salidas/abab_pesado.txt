@@ -1,10 +1,10 @@
-﻿**********************
+**********************
 Inicio de la transcripción de Windows PowerShell
 Hora de inicio: 20261214203049
-Nombre de usuario: DESKTOP-0J71GVF\Pcrz
-Usuario RunAs: DESKTOP-0J71GVF\Pcrz
+Nombre de usuario: <HOST>\<USER>
+Usuario RunAs: <HOST>\<USER>
 Nombre de la configuración: 
-Máquina: DESKTOP-0J71GVF (Microsoft Windows NT 10.0.26300.0)
+Máquina: <HOST> (Microsoft Windows NT 10.0.26300.0)
 Aplicación host: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
 Id. de proceso: 11080
 PSVersion: 5.1.26100.10248
@@ -17,17 +17,17 @@ PSRemotingProtocolVersion: 2.3
 SerializationVersion: 1.1.0.1
 **********************
 La transcripción ha comenzado. El archivo de salida es C:\Modelos\resultados\abab_pesado.txt
-PS C:\Users\Pcrz> "=== Calentamiento (se descarta) ==="
+PS C:\Users\<USER>> "=== Calentamiento (se descarta) ==="
 === Calentamiento (se descarta) ===
-PS C:\Users\Pcrz> & "$LLAMA\llama-bench.exe" -m $PESADO -p 64 -n 16 -r 1 -o md
-load_backend: loaded RPC backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\g
+PS C:\Users\<USER>> & "$LLAMA\llama-bench.exe" -m $PESADO -p 64 -n 16 -r 1 -o md
+load_backend: loaded RPC backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\g
 gml-rpc.dll
 ggml_vulkan: Found 1 Vulkan devices:
 ggml_vulkan: 0 = AMD Radeon (TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | wa
 rp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none
-load_backend: loaded Vulkan backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulka
+load_backend: loaded Vulkan backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulka
 n\ggml-vulkan.dll
-load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\g
+load_backend: loaded CPU backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\g
 gml-cpu-haswell.dll
 | model                          |       size |     params | backend    | ngl |            test |                  t/s |
 | ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
@@ -35,7 +35,7 @@ gml-cpu-haswell.dll
 | gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | Vulkan     |  -1 |            tg16 |         11.62 ± 0.00 |
 
 build: 7c02357ab (13091)
-PS C:\Users\Pcrz> 1..2 | ForEach-Object {
+PS C:\Users\<USER>> 1..2 | ForEach-Object {
   "=== Ronda $_ | A (vainilla) | $(Get-Date -Format 'HH:mm:ss') ==="
   & "$LLAMA\llama-bench.exe" -m $PESADO -p 512 -n 128 -r 3 -o md
   Start-Sleep -Seconds 120
@@ -46,11 +46,11 @@ PS C:\Users\Pcrz> 1..2 | ForEach-Object {
 === Ronda 1 | A (vainilla) | 20:31:05 ===
 
 === Ronda 1 | B (SpeedIA) | 20:34:07 ===
-load_backend: loaded RPC backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
+load_backend: loaded RPC backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
 ggml_vulkan: Found 1 Vulkan devices:
 ggml_vulkan: 0 = AMD Radeon (TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none
-load_backend: loaded Vulkan backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
-load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
+load_backend: loaded Vulkan backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
 | model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
 | ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
 | gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | Vulkan     |   0 |   1 |           pp512 |         78.96 ± 1.42 |
@@ -58,11 +58,11 @@ load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedI
 
 build: 7c02357ab (13091)
 === Ronda 2 | A (vainilla) | 20:37:10 ===
-load_backend: loaded RPC backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
+load_backend: loaded RPC backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-rpc.dll
 ggml_vulkan: Found 1 Vulkan devices:
 ggml_vulkan: 0 = AMD Radeon (TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none
-load_backend: loaded Vulkan backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
-load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
+load_backend: loaded Vulkan backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-vulkan.dll
+load_backend: loaded CPU backend from C:\Users\<USER>\AppData\Local\SpeedIA\SpeedIA\data\engines\llama.cpp\b13091-vulkan\ggml-cpu-haswell.dll
 | model                          |       size |     params | backend    | ngl |            test |                  t/s |
 | ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |
 | gpt-oss 20B MXFP4 MoE          |  11.27 GiB |    20.91 B | Vulkan     |  -1 |           pp512 |         83.54 ± 1.03 |
@@ -71,7 +71,7 @@ load_backend: loaded CPU backend from C:\Users\Pcrz\AppData\Local\SpeedIA\SpeedI
 build: 7c02357ab (13091)
 === Ronda 2 | B (SpeedIA) | 20:40:14 ===
 
-PS C:\Users\Pcrz> Stop-Transcript
+PS C:\Users\<USER>> Stop-Transcript
 **********************
 Fin de la transcripción de Windows PowerShell
 Hora de finalización: 20261214204317

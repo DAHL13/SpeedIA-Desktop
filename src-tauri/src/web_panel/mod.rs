@@ -222,6 +222,20 @@ impl WebPanelController {
         }
     }
 
+    /// Refreshes the redaction roots used by live SSE broadcasts when settings change.
+    pub fn refresh_redaction_roots(&self, settings: &speedia_engine::EngineSettings) {
+        let shared = {
+            let guard = self.lock_inner();
+            guard
+                .running
+                .as_ref()
+                .map(|r| std::sync::Arc::clone(&r.shared))
+        };
+        if let Some(shared) = shared {
+            shared.refresh_redaction_roots(settings);
+        }
+    }
+
     /// Broadcasts an active-profile change to active authenticated SSE clients (using opaque profile ID).
     pub fn broadcast_profile_changed(&self, real_profile_id: &str, restarted: bool) {
         let shared = {

@@ -824,5 +824,23 @@
     "memoryUnknown": "No se pudo determinar la memoria disponible, así que SpeedIA no inventará un rango de tamaño.",
     "quantizationExplanation": "¿Qué es la cuantización? Es reducir la precisión de los pesos de un modelo para que ocupe menos memoria (por ejemplo, Q4 ocupa bastante menos RAM que Q8 o F16, a cambio de una ligera pérdida de precisión).",
     "disclaimer": "Esta orientación es solo aproximada: la memoria disponible cambia según los programas que tengas abiertos y un contexto más grande consume más memoria."
+  },
+  "errorBoundary": {
+    "title": "Algo salió mal",
+    "description": "SpeedIA encontró un error inesperado al mostrar la interfaz. Tus modelos locales y ajustes guardados no se vieron afectados. Recarga la interfaz para continuar.",
+    "reload": "Recargar interfaz"
+  },
+  "theme": {
+    "toggleToLight": "Cambiar a modo claro",
+    "toggleToDark": "Cambiar a modo oscuro",
+    "lightLabel": "Claro",
+    "darkLabel": "Oscuro",
+    "announcedLight": "Tema cambiado a modo claro.",
+    "announcedDark": "Tema cambiado a modo oscuro."
+  },
+  "hwProfile": {
+    "copyButton": "Copiar perfil de hardware (SpeedIA Web)",
+    "copied": "¡Perfil de hardware copiado! Pégalo en SpeedIA Web para ver qué modelos oficiales caben en tu PC.",
+    "copyFailed": "No se pudo copiar el perfil de hardware. Inténtalo de nuevo."
   }
 }

@@ -55,8 +55,9 @@ use speedia_engine::{
     ollama_exe_name, probe_engine_devices, probe_engine_devices_for_paths,
     probe_llama_bench_approved, probe_ollama_version, resolve_active_server_binary,
     resolve_approved_bench_binary, resolve_builtin_profiles_with_cache, resolve_ollama_binary,
-    resolve_server_binary, run_autotune_with_engine_and_io_lock, save_settings, server_exe_name,
-    validate_asset_name, validate_local_path, validate_ollama_model_name, validate_release_tag,
+    resolve_server_binary, run_autotune_with_engine_and_io_lock, save_hw_profile, save_settings,
+    server_exe_name, validate_asset_name, validate_local_path, validate_ollama_model_name,
+    validate_release_tag,
 };
 use speedia_platform::{
     Platform, RecoveryReport, SystemGuard, SystemSafetySnapshot, current_platform,
@@ -265,6 +266,7 @@ impl AppEngineState {
         match save_settings(&self.paths, settings) {
             Ok(()) => {
                 *lock_unpoisoned(&self.in_memory_settings) = None;
+                self.web_panel.refresh_redaction_roots(settings);
                 Ok(())
             }
             Err(EngineError::NewerSchema {
@@ -273,6 +275,7 @@ impl AppEngineState {
                 found,
             }) => {
                 *lock_unpoisoned(&self.in_memory_settings) = Some(settings.clone());
+                self.web_panel.refresh_redaction_roots(settings);
                 self.record_quarantine_notice(format_newer_schema_notice(
                     &file_name, &found, &expected,
                 ));
@@ -945,6 +948,15 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
 
 fn validate_profile_export_path(paths: &SpeediaPaths, dest: &Path) -> Result<(), String> {
     validate_ipc_local_path(dest, "export destination")?;
+    if dest
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(
+            "Profile export destination must not contain parent directory traversal ('..')."
+                .to_owned(),
+        );
+    }
     if !has_json_extension(dest) {
         return Err("Profile export destination must have a .json extension.".to_owned());
     }
@@ -1484,36 +1496,39 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
     );
     let mut restarted = false;
     if is_active && !state.tuner.is_running() {
-        let settings = state.load_settings_checked();
-        let options = lifecycle_options_from_settings(&settings, &state.system_guard);
-        if snap.engine_kind == EngineKind::Ollama {
-            let model_name = snap
-                .active_model
-                .as_deref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty());
-            if let Some(bin) = snap.binary_path.as_deref()
-                && let Ok(cfg) =
-                    resolve_profile_ollama_config(&state, &canonical, model_name.as_deref())
-                && state
-                    .manager
-                    .start_ollama(bin, cfg, model_name, options)
-                    .is_ok()
+        let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
+        if !state.tuner.is_running() {
+            let settings = state.load_settings_synchronized();
+            let options = lifecycle_options_from_settings(&settings, &state.system_guard);
+            if snap.engine_kind == EngineKind::Ollama {
+                let model_name = snap
+                    .active_model
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(bin) = snap.binary_path.as_deref()
+                    && let Ok(cfg) =
+                        resolve_profile_ollama_config(&state, &canonical, model_name.as_deref())
+                    && state
+                        .manager
+                        .start_ollama(bin, cfg, model_name, options)
+                        .is_ok()
+                {
+                    restarted = true;
+                }
+            } else if let (Some(bin), Some(model)) =
+                (snap.binary_path.as_deref(), snap.active_model.as_deref())
+                && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
             {
-                restarted = true;
-            }
-        } else if let (Some(bin), Some(model)) =
-            (snap.binary_path.as_deref(), snap.active_model.as_deref())
-            && let Ok(cfg) = resolve_profile_launch_config(&state, &canonical, model, bin)
-        {
-            let mut opts = options;
-            if let Some(prio) =
-                resolve_lightweight_priority_override(&state, &canonical, model, bin)
-            {
-                opts.system_tuning.process_priority = prio;
-            }
-            if state.manager.start(bin, cfg, opts).is_ok() {
-                restarted = true;
+                let mut opts = options;
+                if let Some(prio) =
+                    resolve_lightweight_priority_override(&state, &canonical, model, bin)
+                {
+                    opts.system_tuning.process_priority = prio;
+                }
+                if state.manager.start(bin, cfg, opts).is_ok() {
+                    restarted = true;
+                }
             }
         }
     }
@@ -1545,12 +1560,13 @@ pub fn switch_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>, profi
 /// Launches the engine from the system tray using the last used model and active profile.
 pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>) -> bool {
     let state = app_handle.state::<AppEngineState>();
+    let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
     if state.tuner.is_running() {
         tracing::warn!("Skipped tray engine launch while autotuner is running");
         return false;
     }
-    let settings = state.load_settings_checked();
-    let store = state.load_profiles_checked();
+    let settings = state.load_settings_synchronized();
+    let store = state.load_profiles_synchronized();
     let active_id = store.resolve_active_profile_id();
     let options = lifecycle_options_from_settings(&settings, &state.system_guard);
 
@@ -1578,7 +1594,12 @@ pub fn launch_active_profile_from_tray(app_handle: &tauri::AppHandle<tauri::Wry>
     let Ok(cfg) = resolve_profile_launch_config(&state, &active_id, model_path, &bin) else {
         return false;
     };
-    state.manager.start(&bin, cfg, options).is_ok()
+    let mut opts = options;
+    if let Some(prio) = resolve_lightweight_priority_override(&state, &active_id, model_path, &bin)
+    {
+        opts.system_tuning.process_priority = prio;
+    }
+    state.manager.start(&bin, cfg, opts).is_ok()
 }
 
 #[tauri::command]
@@ -1586,11 +1607,57 @@ fn get_app_info() -> AppInfo {
     build_app_info()
 }
 
+/// Response payload returned by `export_hw_profile_v1` for copying into SpeedIA Web.
+#[derive(Debug, Clone, Serialize)]
+pub struct HwProfileExportResponse {
+    pub profile: speedia_core::hw_profile::HwProfileV1,
+    pub json: String,
+    pub saved_to_config: bool,
+}
+
 #[tauri::command]
-async fn detect_hardware() -> Result<HardwareFingerprint, String> {
-    tauri::async_runtime::spawn_blocking(collect_hardware_fingerprint)
-        .await
-        .map_err(|err| format!("Hardware detection task failed: {err}"))
+async fn detect_hardware(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<HardwareFingerprint, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let hw =
+            collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
+        if let Err(err) = save_hw_profile(&temp_state.paths, &hw) {
+            tracing::warn!("Could not persist hw_profile.json: {err}");
+        }
+        Ok(hw)
+    })
+    .await
+    .map_err(|err| format!("Hardware detection task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn export_hw_profile_v1(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<HwProfileExportResponse, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let hw =
+            collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
+        let profile = speedia_core::hw_profile::HwProfileV1::from_hardware(&hw)
+            .map_err(|err| err.to_string())?;
+        let json = profile.to_json_pretty().map_err(|err| err.to_string())?;
+        let saved_to_config = match save_hw_profile(&temp_state.paths, &hw) {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!("Could not persist hw_profile.json: {err}");
+                false
+            }
+        };
+        Ok(HwProfileExportResponse {
+            profile,
+            json,
+            saved_to_config,
+        })
+    })
+    .await
+    .map_err(|err| format!("Hardware profile export task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -1609,13 +1676,29 @@ async fn get_model_size_recommendation(
 
 #[tauri::command]
 async fn plan_model(
+    state: tauri::State<'_, AppEngineState>,
     model_path: String,
     target_ctx: Option<u32>,
     kv_cache_type: Option<KvCacheType>,
 ) -> Result<PlanModelResponse, String> {
+    let temp_state = state.inner().clone();
     let path = PathBuf::from(model_path);
     tauri::async_runtime::spawn_blocking(move || {
-        plan_model_for_path(&path, target_ctx, kv_cache_type)
+        validate_ipc_local_path(&path, "model_path")?;
+        let model = read_model_info(&path).map_err(|err| err.to_string())?;
+        let hardware =
+            collect_hardware_for_platform(temp_state.platform.as_ref(), &temp_state.paths, None);
+        let request = PlanRequest {
+            target_ctx,
+            kv_cache_type: kv_cache_type.unwrap_or_default(),
+            goal: None,
+        };
+        let plan = plan_memory(&hardware, &model, &request);
+        Ok(PlanModelResponse {
+            hardware,
+            model,
+            plan,
+        })
     })
     .await
     .map_err(|err| format!("Memory planning task failed: {err}"))?
@@ -2463,8 +2546,9 @@ async fn set_active_profile(
             EngineStatus::Starting | EngineStatus::Running { .. } | EngineStatus::Unhealthy { .. }
         );
         if apply_to_running.unwrap_or(false) && is_active {
+            let _coord = lock_unpoisoned(&temp_state.engine_lifecycle_coord);
             ensure_tuner_not_running(&temp_state.tuner)?;
-            let settings = temp_state.load_settings_checked();
+            let settings = temp_state.load_settings_synchronized();
             let options = lifecycle_options_from_settings(&settings, &temp_state.system_guard);
             if snap.engine_kind == EngineKind::Ollama {
                 if let Some(bin) = snap.binary_path.as_deref() {
@@ -2746,8 +2830,9 @@ pub(crate) fn launch_with_profile_for_state(
     })
 }
 
-/// Launches a profile from the local web panel while revalidating policy checks atomically under
-/// `engine_lifecycle_coord` BEFORE mutating persisted settings/profiles or touching any running engine.
+/// Launches a profile from the local web panel while validating policy checks both before
+/// reading model/binary files and atomically under `engine_lifecycle_coord` BEFORE mutating
+/// persisted settings/profiles or touching any running engine.
 pub(crate) fn launch_with_profile_for_web_panel<F>(
     state: &AppEngineState,
     profile_id: &str,
@@ -2756,7 +2841,7 @@ pub(crate) fn launch_with_profile_for_web_panel<F>(
     policy_check: F,
 ) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
 where
-    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
+    F: Fn(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
 {
     launch_with_profile_inner(
         state,
@@ -2777,17 +2862,25 @@ fn launch_with_profile_inner<F>(
     policy_check: Option<F>,
 ) -> Result<EngineRuntimeSnapshot, WebPanelLaunchError>
 where
-    F: FnOnce(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
+    F: Fn(&AppEngineState, &EngineSettings) -> Result<(), WebPanelLaunchError>,
 {
     validate_ipc_profile_id(profile_id).map_err(WebPanelLaunchError::Launch)?;
-    let bin = resolve_active_server_binary(&state.paths, None)
-        .map_err(|e| WebPanelLaunchError::Launch(e.to_string()))?;
     if model_path.as_os_str().is_empty() {
         return Err(WebPanelLaunchError::Launch(
             "Please select a .gguf model file before launching.".to_owned(),
         ));
     }
     validate_ipc_local_path(model_path, "model_path").map_err(WebPanelLaunchError::Launch)?;
+
+    // Pre-validate policy, folder containment, and profile existence BEFORE probing binaries
+    // or reading GGUF headers from disk (while keeping atomic revalidation under lifecycle lock).
+    if let Some(ref check) = policy_check {
+        let current_settings = state.load_settings_synchronized();
+        check(state, &current_settings)?;
+    }
+
+    let bin = resolve_active_server_binary(&state.paths, None)
+        .map_err(|e| WebPanelLaunchError::Launch(e.to_string()))?;
 
     // Read-only preparation (GGUF metadata, engine probe, benchmark cache lookup) happens OUTSIDE
     // `engine_lifecycle_coord` so policy revalidation runs immediately before mutating state or spawning.
@@ -3821,19 +3914,52 @@ pub fn run() {
         std::process::exit(1);
     };
 
+    // Clean-room single-instance exclusion (replaces tauri-plugin-single-instance to eliminate
+    // `zbus` / `RUSTSEC-2026-0724`). Distinct namespace from `EngineManager`'s InstanceLock.
+    let _app_lock = match speedia_platform::InstanceLock::try_acquire_app(&state.paths.config_dir) {
+        Ok(lock) => lock,
+        Err(speedia_platform::PlatformError::InstanceAlreadyRunning(_)) => {
+            let _ = speedia_platform::write_app_focus_signal(
+                &state.paths.app_focus_signal_path(),
+                now_unix_ms(),
+            );
+            tracing::info!("SpeedIA is already running; requested focus on existing window.");
+            return;
+        }
+        Err(err) => {
+            let msg =
+                format!("SpeedIA could not acquire its single-instance lock.\n\nCause: {err}");
+            show_fatal_startup_error("SpeedIA — Startup Error", &msg);
+            std::process::exit(1);
+        }
+    };
+    let focus_signal_path = state.paths.app_focus_signal_path();
+    let _ = speedia_platform::take_app_focus_signal(&focus_signal_path);
+
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             let state = app.state::<AppEngineState>();
             *lock_unpoisoned(&state.app_handle) = Some(app.handle().clone());
+
+            let focus_handle = app.handle().clone();
+            let focus_exiting = Arc::clone(&state.exiting);
+            let focus_path = focus_signal_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("speedia-focus-watcher".to_owned())
+                .spawn(move || {
+                    while !focus_exiting.load(Ordering::SeqCst) {
+                        if speedia_platform::take_app_focus_signal(&focus_path)
+                            && let Some(window) = focus_handle.get_webview_window("main")
+                        {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
 
             let startup_recovery = state.system_guard.recover_on_startup();
             if startup_recovery.found_pending_entries {
@@ -3986,10 +4112,8 @@ pub fn run() {
                         | EngineStatus::Unhealthy { .. }
                 );
                 let is_active = engine_active || state.tuner.is_running();
-                if state.platform.supports_tray()
-                    && !state.exiting.load(Ordering::SeqCst)
-                    && is_active
-                {
+                let has_tray = state.tray.lock().ok().is_some_and(|g| g.is_some());
+                if has_tray && !state.exiting.load(Ordering::SeqCst) && is_active {
                     api.prevent_close();
                     state.telemetry.set_panel_visible(false);
                     let _ = window.hide();
@@ -3999,6 +4123,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             detect_hardware,
+            export_hw_profile_v1,
             get_model_size_recommendation,
             plan_model,
             pick_model_file,
@@ -5192,6 +5317,7 @@ mod tests {
             "cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used",
             "cargo audit",
             "cargo deny check",
+            "generate-third-party-licenses.py --check",
             "gh release view",
         ] {
             assert!(
@@ -5228,11 +5354,14 @@ mod tests {
             release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64-setup.exe")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64.msi")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64-portable.zip")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-windows-x64-cli.zip")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64.AppImage")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64.deb")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64-portable.tar.gz")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-linux-x64-cli.tar.gz")
                 && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64.dmg")
-                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64-app.tar.gz"),
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64-app.tar.gz")
+                && release_yml.contains("SpeedIA-${RELEASE_VERSION}-macos-arm64-cli.tar.gz"),
             "release.yml must enforce exact expected artifact coverage"
         );
         // D45: publish-release must only download/publish Windows artifacts.
@@ -5895,6 +6024,7 @@ fn main() {
             current_best_config: Some(rep.chosen_config.clone()),
             current_best_measurement: None,
             current_step_index: 2,
+            step3_batch_done: false,
             completed_trials: Vec::new(),
             tested_signatures: Vec::new(),
             oom_ngl_ceiling: None,

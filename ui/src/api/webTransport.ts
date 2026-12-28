@@ -117,11 +117,16 @@ export function createWebPanelTransport(initialCsrfToken: string): WebPanelTrans
       source.addEventListener("telemetry_sample", onTelemetry as EventListener);
       source.addEventListener("engine_log", onLog as EventListener);
       source.addEventListener("profile_changed", onProfile as EventListener);
+      source.onopen = () => {
+        if (handlers.onOpen) handlers.onOpen();
+      };
       source.onerror = () => {
         if (handlers.onError) handlers.onError();
       };
 
       return () => {
+        source.onopen = null;
+        source.onerror = null;
         source.removeEventListener("engine_status", onStatus as EventListener);
         source.removeEventListener(
           "telemetry_sample",

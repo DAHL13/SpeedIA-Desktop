@@ -15,6 +15,7 @@ import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
 import { formatUserError } from "../utils/localize";
 import { ModelSizeGuidance } from "./ModelSizeGuidance";
+import { OrbiMascot } from "./OrbiMascot";
 
 const OLLAMA_DOWNLOAD_URL_TEXT = "https://ollama.com/download";
 
@@ -44,6 +45,8 @@ interface FirstRunWizardProps {
   refreshingOllama?: boolean;
   onRefreshOllama?: () => Promise<void>;
   onBrowseOllamaBinary?: () => Promise<void>;
+  onCopyHwProfile?: () => Promise<void>;
+  hwProfileStatus?: "idle" | "copied" | "failed";
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -71,6 +74,8 @@ export function FirstRunWizard({
   refreshingOllama = false,
   onRefreshOllama,
   onBrowseOllamaBinary,
+  onCopyHwProfile,
+  hwProfileStatus = "idle",
 }: FirstRunWizardProps) {
   const { t } = useTranslation();
   const [step, setStep] = useState<WizardStep>(1);
@@ -84,6 +89,8 @@ export function FirstRunWizard({
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const engineRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const prevStepRef = useRef<WizardStep>(1);
+  const onSkipRef = useRef(onSkip);
+  onSkipRef.current = onSkip;
 
   useEffect(() => {
     setConfirmAccept(false);
@@ -99,7 +106,7 @@ export function FirstRunWizard({
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
-        void onSkip();
+        void onSkipRef.current();
         return;
       }
       if (ev.key === "Tab" && dialogRef.current) {
@@ -131,7 +138,7 @@ export function FirstRunWizard({
       window.removeEventListener("keydown", handleKeyDown);
       prevFocus?.focus?.();
     };
-  }, [open, onSkip]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -236,13 +243,16 @@ export function FirstRunWizard({
         tabIndex={-1}
       >
         <div className="card-header-row">
-          <div>
-            <h2 id="wizard-title" className="card-title">
-              {t("wizard.title")}
-            </h2>
-            <p id="wizard-subtitle" className="card-muted">
-              {t("wizard.stepCounter", { current: step, total: 3 })}
-            </p>
+          <div className="wizard-header-brand">
+            <OrbiMascot variant="desktop" size={56} />
+            <div>
+              <h2 id="wizard-title" className="card-title">
+                {t("wizard.title")}
+              </h2>
+              <p id="wizard-subtitle" className="card-muted">
+                {t("wizard.stepCounter", { current: step, total: 3 })}
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -323,6 +333,16 @@ export function FirstRunWizard({
             )}
 
             <div className="engine-actions-bar">
+              {onCopyHwProfile && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={hardwareLoading || !hardware}
+                  onClick={() => void onCopyHwProfile()}
+                >
+                  {t("hwProfile.copyButton")}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -341,6 +361,16 @@ export function FirstRunWizard({
                 {t("wizard.nextButton")}
               </button>
             </div>
+            {hwProfileStatus === "copied" && (
+              <p className="success-banner" role="status">
+                {t("hwProfile.copied")}
+              </p>
+            )}
+            {hwProfileStatus === "failed" && (
+              <p className="error-banner" role="alert">
+                {t("hwProfile.copyFailed")}
+              </p>
+            )}
           </div>
         )}
 
