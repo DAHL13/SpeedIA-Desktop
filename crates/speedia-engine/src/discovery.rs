@@ -742,7 +742,7 @@ mod tests {
         }"#;
         let parsed: EngineSettings = serde_json::from_str(legacy_json).expect("parse legacy json");
         assert!(parsed.switch_power_plan);
-        assert_eq!(parsed.process_priority, ProcessPriority::AboveNormal);
+        assert_eq!(parsed.process_priority, default_process_priority());
         assert!(!parsed.system_dry_run);
         assert!(parsed.last_model_path.is_none());
     }

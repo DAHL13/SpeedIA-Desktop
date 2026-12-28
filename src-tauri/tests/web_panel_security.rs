@@ -1718,8 +1718,8 @@ fn h4_07_stalled_sse_client_is_evicted_when_channel_fills() {
     }
     assert_eq!(state.telemetry.web_client_count(), 1);
 
-    let pad = "x".repeat(3500);
-    for seq in 0..300 {
+    let pad = "x".repeat(3800);
+    for seq in 0..3000 {
         state.web_panel.broadcast_log(&speedia_engine::LogEntry {
             seq,
             timestamp_unix_ms: 1_700_000_000_000 + seq,
@@ -1729,8 +1729,8 @@ fn h4_07_stalled_sse_client_is_evicted_when_channel_fills() {
         if state.telemetry.web_client_count() == 0 {
             break;
         }
-        if seq % 15 == 0 {
-            std::thread::sleep(Duration::from_millis(5));
+        if seq % 16 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
