@@ -834,7 +834,7 @@ fn restart_refreshes_updated_system_guard_preferences() {
     let first_pid = first.pid.expect("first pid");
     assert_eq!(
         platform.recorded_priority(first_pid),
-        Some(ProcessPriority::AboveNormal)
+        Some(speedia_engine::EngineSettings::default().process_priority)
     );
 
     // Update user preferences to High priority and switch_power_plan = false, then call restart().
