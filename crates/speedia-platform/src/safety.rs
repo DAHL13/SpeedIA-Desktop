@@ -1454,6 +1454,13 @@ mod tests {
         (dir, path)
     }
 
+    fn windows_above_normal_options() -> SystemTuningOptions {
+        SystemTuningOptions {
+            process_priority: ProcessPriority::AboveNormal,
+            ..SystemTuningOptions::default()
+        }
+    }
+
     #[test]
     fn normal_apply_and_restore_switches_and_reverts_plan_and_priority() {
         let (dir, journal_path) = temp_journal("normal");
@@ -1461,7 +1468,7 @@ mod tests {
         platform.add_running_pid(4242, ProcessPriority::Normal);
 
         let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
-        let outcome = guard.apply_for_engine(4242, &SystemTuningOptions::default());
+        let outcome = guard.apply_for_engine(4242, &windows_above_normal_options());
 
         assert!(outcome.warnings.is_empty());
         assert_eq!(
@@ -1591,7 +1598,7 @@ mod tests {
         platform.add_running_pid(555, ProcessPriority::Normal);
 
         let guard = SystemGuard::new(journal_path.clone(), platform.clone(), false);
-        let outcome = guard.apply_for_engine(555, &SystemTuningOptions::default());
+        let outcome = guard.apply_for_engine(555, &windows_above_normal_options());
 
         assert!(
             outcome
@@ -1918,7 +1925,7 @@ mod tests {
         platform.add_running_pid(1001, ProcessPriority::Normal);
 
         let guard_a = SystemGuard::new(journal_path.clone(), platform.clone(), false);
-        guard_a.apply_for_engine(1001, &SystemTuningOptions::default());
+        guard_a.apply_for_engine(1001, &windows_above_normal_options());
         assert_eq!(
             platform.active_plan().map(|p| p.id).as_deref(),
             Some("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
@@ -2000,12 +2007,12 @@ mod tests {
         platform.add_running_pid(2003, ProcessPriority::Normal);
 
         let guard_a = SystemGuard::new(journal_path.clone(), platform.clone(), false);
-        guard_a.apply_for_engine(1001, &SystemTuningOptions::default());
+        guard_a.apply_for_engine(1001, &windows_above_normal_options());
 
         let guard_b = SystemGuard::new(journal_path.clone(), platform.clone(), false);
-        guard_b.apply_for_engine(2002, &SystemTuningOptions::default());
+        guard_b.apply_for_engine(2002, &windows_above_normal_options());
         let warnings =
-            guard_b.update_engine_process(Some(2002), 2003, &SystemTuningOptions::default());
+            guard_b.update_engine_process(Some(2002), 2003, &windows_above_normal_options());
         assert!(warnings.is_empty());
 
         let loaded = RestoreJournal::load_from_path(&journal_path).expect("load journal");
