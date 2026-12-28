@@ -1889,7 +1889,14 @@ where
     let had_loaded_cp = loaded_cp.is_some();
     let mut cp = if let Some(mut loaded) = loaded_cp
         && loaded.cache_key == cache_key
-        && loaded.binary_path == current_binary_path.as_ref()
+        && (loaded.binary_path == current_binary_path.as_ref()
+            || matches!(
+                (
+                    std::fs::canonicalize(&loaded.binary_path),
+                    std::fs::canonicalize(input.binary_path),
+                ),
+                (Ok(a), Ok(b)) if a == b
+            ))
         && loaded.options.goal == input.options.goal
         && loaded.options.allow_kv_quality_loss == input.options.allow_kv_quality_loss
         && loaded.options.extended_thermal_test == input.options.extended_thermal_test

@@ -886,7 +886,10 @@ mod tests {
 
         crate::download::accept_installed_engine(&paths, "managed:b13091-vulkan").expect("accept");
         let ok = resolve_bench_binary(&paths, Some(&bench)).expect("accepted bench resolves");
-        assert_eq!(ok, bench);
+        assert_eq!(
+            std::fs::canonicalize(&ok).expect("canon ok"),
+            std::fs::canonicalize(&bench).expect("canon bench")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -767,7 +767,11 @@ mod tests {
         };
         let valid = root.join(valid_name);
         std::fs::write(&valid, b"ok").expect("write valid");
-        assert_eq!(resolve_server_binary(&valid), Some(valid.clone()));
+        let resolved = resolve_server_binary(&valid).expect("valid server resolves");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).expect("canon resolved"),
+            std::fs::canonicalize(&valid).expect("canon valid")
+        );
 
         assert!(resolve_server_binary(Path::new(r"\\attacker\share\llama-server.exe")).is_none());
         assert!(validate_local_path(Path::new(r"\\attacker\share\model.gguf")).is_err());

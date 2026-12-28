@@ -895,6 +895,8 @@ mod linux_impl {
         if unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut rlim) } != 0 {
             return false;
         }
+        // `rlim_t` is `u64` on 64-bit Linux and `u32` on 32-bit Linux.
+        #[allow(clippy::unnecessary_cast)]
         linux_rlimit_allows_priority(rlim.rlim_cur as u64, false, ProcessPriority::AboveNormal)
     }
 

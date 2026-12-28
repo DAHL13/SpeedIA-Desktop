@@ -583,6 +583,16 @@ fn summarize_tuner_checkpoint(cp: &TunerCheckpoint, compatible: bool) -> TunerCh
     }
 }
 
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
+
 fn checkpoint_matches_runtime_env(
     cp: &TunerCheckpoint,
     base_key: &BenchCacheKey,
@@ -591,7 +601,7 @@ fn checkpoint_matches_runtime_env(
     let Some(bench_bin) = bench_binary_path else {
         return false;
     };
-    if cp.binary_path != bench_bin.to_string_lossy().as_ref() {
+    if !paths_refer_to_same_file(Path::new(&cp.binary_path), bench_bin) {
         return false;
     }
     let mut cp_key = base_key.clone();
