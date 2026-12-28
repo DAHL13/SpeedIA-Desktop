@@ -12,7 +12,7 @@
 
 **SpeedIA** es una aplicación de escritorio ligera y de código abierto que analiza el hardware de tu equipo, mide el rendimiento real con `llama-bench` y configura motores de inferencia local (`llama.cpp` y `Ollama`) para ejecutar modelos de forma segura y reproducible en Windows, Linux y macOS.
 
-> **Estado:** Etapas 0–8 completadas (`v0.2.0` publica únicamente binarios para **Windows x64** — Decisión **D45**; **Linux y macOS son experimentales** y se compilan desde el código fuente). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), selección de motor `llama.cpp` u `Ollama` estrictamente en `127.0.0.1`, Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad reversible por SO con bandeja del sistema y CLI (`speedia-cli`).
+> **Estado:** Etapas 0–8 completadas (`v0.2.1` publica únicamente binarios para **Windows x64** — Decisión **D45**; **Linux y macOS son experimentales** y se compilan desde el código fuente). Incluye asistente de primer uso en 3 pasos, Modo Simple unificado (`Elegir modelo → Optimizar → Lanzar`), selección de motor `llama.cpp` u `Ollama` estrictamente en `127.0.0.1`, Modo Avanzado basado en catálogo con tooltips, Explorador de modelos, Telemetría en vivo con cero sondeo en reposo, Panel web local endurecido (`127.0.0.1`), journal de seguridad reversible por SO con bandeja del sistema y CLI (`speedia-cli`).
 
 ---
 
@@ -25,28 +25,33 @@
 
 ## Capturas de pantalla
 
-> Marcadores de capturas pendientes (aún no subidas al repositorio) según la Decisión D31 — consulta [`docs/img/README.md`](docs/img/README.md) para ver la lista y rutas exactas.
+| Asistente inicial (Claro) | Modo Simple y Explorador (Claro) |
+| --- | --- |
+| ![Asistente inicial de SpeedIA Desktop](docs/img/wizard-hardware.png) | ![Modo Simple de SpeedIA Desktop](docs/img/simple-mode-overview.png) |
 
-- **Asistente de primer uso:** `docs/img/wizard-hardware.png`
-- **Modo Simple (Explorador de modelos + Meta + Optimizar):** `docs/img/simple-mode-overview.png`
-- **Resultado de Optimización y botón Lanzar / Chat:** `docs/img/simple-mode-optimize-result.png`
-- **Modo Avanzado (Catálogo y tooltips):** `docs/img/advanced-catalog-tooltips.png`
-- **Telemetría en vivo:** `docs/img/model-explorer-telemetry.png`
-- **Panel web local (`127.0.0.1`):** `docs/img/web-panel-local.png`
+| Resultado de Optimizar y perfiles (Oscuro) | Modo Avanzado y tooltips (Claro) |
+| --- | --- |
+| ![Resultado de optimización en SpeedIA Desktop](docs/img/simple-mode-optimize-result.png) | ![Modo Avanzado de SpeedIA Desktop](docs/img/advanced-catalog-tooltips.png) |
+
+| Telemetría en vivo y comando (Oscuro) | Panel web local `127.0.0.1` (Claro) |
+| --- | --- |
+| ![Telemetría en vivo en SpeedIA Desktop](docs/img/model-explorer-telemetry.png) | ![Panel web local de SpeedIA Desktop](docs/img/web-panel-local.png) |
+
+> Capturas obtenidas desde el build de producción `ui/dist/` bajo la CSP estricta de Tauri (`style-src 'self'`) con hardware y mediciones reales de [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md). Ver [`docs/img/README.md`](docs/img/README.md).
 
 ---
 
-## Instalación (`v0.2.0` — Windows x64; Linux y macOS experimentales)
+## Instalación (`v0.2.1` — Windows x64; Linux y macOS experimentales)
 
 Descarga el paquete de Windows desde GitHub Releases y verifica su hash con `SHA256SUMS.txt`:
 
-- **Windows x64 (publicado en los releases `v0.2.0` — Decisión D45):**
+- **Windows x64 (publicado en los releases `v0.2.1` — Decisión D45):**
   - **Instalador NSIS (recomendado):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **Instalador MSI:** `SpeedIA-<version>-windows-x64.msi`
   - **Versión portable (ZIP):** `SpeedIA-<version>-windows-x64-portable.zip` — descomprime en cualquier carpeta y conserva `portable.flag` junto a `speedia.exe` para que todos los ajustes, perfiles, cachés y motores descargados queden dentro de `./data/`.
   - **CLI independiente (ZIP):** `SpeedIA-<version>-windows-x64-cli.zip` — binario `speedia-cli.exe` sin ventana para scripting, planificación, benchmarks y exportación de `speedia-hw-profile` v1 (`speedia-cli hw-profile`).
 - **Linux y macOS (experimentales — compilación desde el código fuente):**
-  - El soporte para Linux y macOS aún no ha sido verificado en hardware real y **no se adjunta a los releases `v0.2.0` en GitHub**. Los ensayos en CI (`release.yml` con `dry_run: true`) comprueban el empaquetado para `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) y `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` y `macos-x64` se compilan únicamente desde el código fuente. Consulta las instrucciones de compilación más abajo.
+  - El soporte para Linux y macOS aún no ha sido verificado en hardware real y **no se adjunta a los releases `v0.2.1` en GitHub**. Los ensayos en CI (`release.yml` con `dry_run: true`) comprueban el empaquetado para `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) y `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` y `macos-x64` se compilan únicamente desde el código fuente. Consulta las instrucciones de compilación más abajo.
 
 ### Aviso de versiones sin firma (Windows SmartScreen y compilaciones locales en macOS)
 
@@ -96,7 +101,7 @@ Verificación independiente con `llama-bench` documentada en [`docs/pruebas/REPO
 
 ---
 
-## Funcionalidades principales en `v0.2.0`
+## Funcionalidades principales en `v0.2.1`
 
 - **Asistente inicial y Modo Simple unificado:** Resumen de hardware, descarga verificada de `llama.cpp`, Explorador de modelos integrado, advertencias de memoria con alternativas concretas, **Optimizar** en un clic y **Lanzar** con enlace directo **Abrir interfaz de chat**.
 - **Modo Avanzado desde catálogo:** Cada parámetro, rango, riesgo y tooltip bilingüe nace de [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (ver glosario autogenerado en [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).

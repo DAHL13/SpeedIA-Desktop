@@ -263,7 +263,7 @@
     "refreshingStatus": "Checking Ollama...",
     "binaryPathLabel": "Ollama executable path",
     "binaryPathPlaceholder": "Auto-detected from PATH or install folder",
-    "step1Heading": "1. Choose Ollama Model & Port",
+    "step1Heading": "Choose Ollama Model & Port",
     "step1Description": "Pick a locally installed Ollama model (optional — leave empty to start the server without preloading) and loopback port on 127.0.0.1.",
     "modelSelectLabel": "Local Ollama models",
     "modelNoneOption": "Start server without preloading a model",
@@ -398,13 +398,13 @@
     "engineMissingBadge": "Not installed",
     "downloadEngineAction": "Check llama.cpp Releases",
     "browseEngineAction": "Browse llama-server",
-    "step1Heading": "1. Choose Model",
+    "step1Heading": "Choose Model",
     "step1Description": "Pick a model from your folders below or browse a single .gguf file to inspect compatibility on your machine.",
     "singleFileFallbackLabel": "Or choose a single .gguf file directly",
     "modelDoesNotFitAdvice": "This model exceeds your safe memory budget. Try a smaller quantization (e.g. Q4_K_M) or switch to Lightweight.",
     "modelTightAdvice": "Memory headroom is tight for this model. Close heavy background apps or review the suggested alternatives below.",
     "alternativesSuggestionHeading": "Suggested alternatives",
-    "step2Heading": "2. Choose Goal & Optimize",
+    "step2Heading": "Choose Goal & Optimize",
     "step2Description": "Pick a goal (Fast, Long Context, or Lightweight) and run Optimize to measure real speeds on your hardware, or switch to Advanced mode.",
     "customizeAdvanced": "Customize in Advanced",
     "profileSpeedBadge": "{{prefix}}{{tg}} tok/s · {{tag}}",
@@ -412,7 +412,7 @@
     "metricCtx": "-c {{value}}",
     "metricNgl": "-ngl {{value}}",
     "metricKv": "KV {{value}}",
-    "step3Heading": "3. Launch Server",
+    "step3Heading": "Launch Server",
     "step3Description": "Launch llama-server on 127.0.0.1 using the tuned profile and inspect the exact generated command.",
     "launchButton": "Launch",
     "openChatLink": "Open Chat UI",
@@ -831,12 +831,53 @@
     "reload": "Reload interface"
   },
   "theme": {
-    "toggleToLight": "Switch to light theme",
-    "toggleToDark": "Switch to dark theme",
-    "lightLabel": "Light",
-    "darkLabel": "Dark",
-    "announcedLight": "Theme switched to light mode.",
-    "announcedDark": "Theme switched to dark mode."
+    "toggleLabel": "Toggle light or dark theme",
+    "switchToLight": "Light theme",
+    "switchToDark": "Dark theme",
+    "switchedToLight": "Light theme enabled",
+    "switchedToDark": "Dark theme enabled"
+  },
+  "headerMenu": {
+    "title": "Quick options",
+    "openLabel": "Open options menu",
+    "closeLabel": "Close options menu",
+    "appearanceLabel": "Appearance"
+  },
+  "advancedWarning": {
+    "badge": "Caution",
+    "title": "Enter Advanced Mode?",
+    "description": "You are about to enter Advanced Mode. Changing engine, memory, or system safety parameters without knowing what they do can negatively affect stability, performance, or prevent models from launching.",
+    "bulletPerformance": "Aggressive memory, context, or layer settings may cause crashes or slowdowns.",
+    "bulletSystem": "Power plan and process priority changes affect how your PC behaves while running.",
+    "bulletRevert": "You can always return to Simple Mode or reset to a built-in profile at any time.",
+    "cancelButton": "Stay in Simple",
+    "confirmButton": "Enter Advanced Mode"
+  },
+  "brand": {
+    "logoAlt": "SpeedIA logo",
+    "desktopTag": "Desktop",
+    "webTag": "Web Panel",
+    "versionTag": "v{{version}}",
+    "heroEyebrow": "Local-first · Loopback 127.0.0.1",
+    "heroTitle": "Ready to tune and launch local AI",
+    "heroDescription": "Pick a local model, verify it fits safely in your RAM/VRAM, benchmark optimal settings, and launch with full command transparency."
+  },
+  "footer": {
+    "license": "MIT License · Open Source",
+    "privacyHeading": "Local privacy",
+    "privacyBody": "Runs locally on this PC, bound to 127.0.0.1."
+  },
+  "nav": {
+    "quickJumpLabel": "Section navigation",
+    "models": "Models",
+    "telemetry": "Telemetry",
+    "hardware": "Hardware",
+    "planner": "Planner",
+    "tuner": "Tuner",
+    "params": "Parameters",
+    "engine": "Engine",
+    "webPanel": "Web Panel",
+    "safety": "Safety"
   },
   "hwProfile": {
     "copyButton": "Copy hardware profile (SpeedIA Web)",

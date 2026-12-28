@@ -33,6 +33,8 @@ import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
 import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
+import { AdvancedModeDialog } from "./ui/AdvancedModeDialog";
+import { HeaderMenu } from "./ui/HeaderMenu";
 import { WebPanelView } from "./WebPanelView";
 import type { WebPanelTransport, WebStatusResponse } from "../api/types";
 
@@ -2860,5 +2862,92 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
         screen.getByText(/Live updates stream is disconnected/i),
       ).toBeInTheDocument();
     });
+  });
+
+  it("HeaderMenu toggles mode, language, theme, and dismisses on Escape and outside click", async () => {
+    await i18n.changeLanguage("en");
+    delete document.documentElement.dataset.theme;
+    window.localStorage.removeItem("speedia-theme");
+
+    const onLanguageChange = vi.fn();
+    const onModeChange = vi.fn();
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <div>
+          <button type="button">Outside target</button>
+          <HeaderMenu
+            currentLang="en"
+            onLanguageChange={onLanguageChange}
+            mode="simple"
+            onModeChange={onModeChange}
+          />
+        </div>
+      </I18nextProvider>,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Open options menu/i });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+    // Language toggle
+    fireEvent.click(screen.getByRole("button", { name: /Español/i }));
+    expect(onLanguageChange).toHaveBeenCalledWith("es");
+
+    // Theme toggle persists dataset + localStorage
+    const themeBtn = screen.getByRole("button", {
+      name: /Toggle light or dark theme/i,
+    });
+    fireEvent.click(themeBtn);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(window.localStorage.getItem("speedia-theme")).toBe("dark");
+
+    // Escape closes and restores focus to trigger
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(document.activeElement).toBe(trigger);
+
+    // Reopen and click mode -> closes and invokes onModeChange
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: /^Advanced$/i }));
+    expect(onModeChange).toHaveBeenCalledWith("advanced");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Reopen and click outside pointerdown -> closes menu
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    fireEvent.pointerDown(screen.getByRole("button", { name: /Outside target/i }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("AdvancedModeDialog renders alertdialog semantics and handles Cancel, Confirm, and Escape", async () => {
+    await i18n.changeLanguage("en");
+    const onCancel = vi.fn();
+    const onConfirm = vi.fn();
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <AdvancedModeDialog
+          open={true}
+          onCancel={onCancel}
+          onConfirm={onConfirm}
+        />
+      </I18nextProvider>,
+    );
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAttribute("aria-labelledby", "adv-warning-title");
+
+    fireEvent.click(screen.getByRole("button", { name: /Stay in Simple/i }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Enter Advanced Mode/i }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,3 +1,10 @@
+import {
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash2,
+} from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -17,6 +24,7 @@ import {
   formatDurationSecs,
   formatTokensPerSec,
 } from "../utils/tuner";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 interface TunerPanelProps {
   compact?: boolean;
@@ -90,46 +98,8 @@ export function TunerPanel({
   const percent = progress ? Math.min(100, Math.max(0, progress.percent)) : 0;
   const SubHeading = compact ? "h4" : "h3";
 
-  return (
-    <section
-      className={compact ? "subsection tuner-embedded" : "card"}
-      aria-labelledby={compact ? undefined : "tuner-heading"}
-    >
-      <div className="card-header-row">
-        <div>
-          {compact ? (
-            <h3 className="subsection-title">{t("tuner.heading")}</h3>
-          ) : (
-            <h2 id="tuner-heading" className="card-title">
-              {t("tuner.heading")}
-            </h2>
-          )}
-          <p className={compact ? "note-muted" : "card-muted"}>
-            {t("tuner.description")}
-          </p>
-        </div>
-
-        <div className="badge-row">
-          {report && (!report.completed || report.budget_exhausted) && (
-            <span className="badge badge-warn">
-              {t("tuner.partialBadge", {
-                done: report.steps_done ?? report.trials.length,
-                total:
-                  report.steps_total ??
-                  report.steps_done ??
-                  report.trials.length,
-              })}
-            </span>
-          )}
-          {report?.from_cache && (
-            <span className="badge badge-ok">{t("tuner.fromCacheBadge")}</span>
-          )}
-          {snapshot?.state === "running" && (
-            <span className="badge badge-warn">{t("tuner.runningBadge")}</span>
-          )}
-        </div>
-      </div>
-
+  const bodyContent = (
+    <>
       <div className="engine-actions-bar">
         <button
           type="button"
@@ -137,6 +107,7 @@ export function TunerPanel({
           disabled={!canStart}
           onClick={() => void onStartOptimize(buildOptions())}
         >
+          <Sparkles size={14} aria-hidden="true" />
           {isRunning
             ? t("tuner.optimizingButton")
             : t("tuner.optimizeButton", {
@@ -150,6 +121,7 @@ export function TunerPanel({
             className="btn btn-secondary"
             onClick={() => void onCancelOptimize()}
           >
+            <Square size={14} aria-hidden="true" />
             {t("tuner.cancelButton")}
           </button>
         )}
@@ -165,6 +137,7 @@ export function TunerPanel({
                 void onStartOptimize(buildOptions({ resume: true }));
               }}
             >
+              <RotateCcw size={14} aria-hidden="true" />
               {t("tuner.resumeButton", {
                 trials: checkpoint.completed_trials,
               })}
@@ -175,6 +148,7 @@ export function TunerPanel({
               disabled={confirmingDiscard}
               onClick={() => setConfirmingDiscard(true)}
             >
+              <Trash2 size={14} aria-hidden="true" />
               {t("tuner.discardCheckpointButton")}
             </button>
           </>
@@ -189,6 +163,7 @@ export function TunerPanel({
               void onStartOptimize(buildOptions({ force_rerun: true }))
             }
           >
+            <RotateCcw size={14} aria-hidden="true" />
             {t("tuner.rerunIgnoreCacheButton")}
           </button>
         )}
@@ -200,6 +175,7 @@ export function TunerPanel({
             aria-expanded={showOptions}
             onClick={() => setShowOptions((prev) => !prev)}
           >
+            <SlidersHorizontal size={14} aria-hidden="true" />
             {showOptions ? t("tuner.hideOptions") : t("tuner.showOptions")}
           </button>
         )}
@@ -289,9 +265,10 @@ export function TunerPanel({
             {snapshot?.cached_report_available && !isRunning && (
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void onClearCache()}
               >
+                <Trash2 size={13} aria-hidden="true" />
                 {t("tuner.clearCacheButton")}
               </button>
             )}
@@ -314,7 +291,8 @@ export function TunerPanel({
       {isRunning && (
         <div className="tuner-progress-card" aria-live="polite">
           <div className="tuner-progress-header">
-            <strong>
+            <strong className="inline-flex items-center gap-2">
+              <OrbiMascot variant="bench" size={32} />
               {progress
                 ? t(`tuner.steps.${progress.phase}`, {
                     defaultValue: progress.phase,
@@ -359,7 +337,9 @@ export function TunerPanel({
       {report && !isRunning && (
         <div className="stack-sm tuner-report-card">
           <div className="tuner-headline-row">
-            <div>
+            <div className="flex items-start gap-3">
+              <OrbiMascot variant="happy" size={40} />
+              <div>
               <div className="tuner-headline">
                 {t("tuner.headline", {
                   tg: formatTokensPerSec(report.chosen_tg_tps),
@@ -419,6 +399,7 @@ export function TunerPanel({
                             report.trials.length,
                         })}
               </p>
+              </div>
             </div>
             <span
               className={
@@ -606,6 +587,57 @@ export function TunerPanel({
           )}
         </div>
       )}
+    </>
+  );
+
+  return (
+    <section
+      className={compact ? "subsection tuner-embedded" : "card"}
+      aria-labelledby={compact ? undefined : "tuner-heading"}
+    >
+      <div className="card-header-row">
+        <div className={compact ? undefined : "card-title-row"}>
+          {!compact && (
+            <span className="section-icon-box" aria-hidden="true">
+              <Sparkles size={16} />
+            </span>
+          )}
+          <div className={compact ? undefined : "card-title-text"}>
+            {compact ? (
+              <h3 className="subsection-title">{t("tuner.heading")}</h3>
+            ) : (
+              <h2 id="tuner-heading" className="card-title">
+                {t("tuner.heading")}
+              </h2>
+            )}
+            <p className={compact ? "note-muted" : "card-muted"}>
+              {t("tuner.description")}
+            </p>
+          </div>
+        </div>
+
+        <div className="badge-row">
+          {report && (!report.completed || report.budget_exhausted) && (
+            <span className="badge badge-warn">
+              {t("tuner.partialBadge", {
+                done: report.steps_done ?? report.trials.length,
+                total:
+                  report.steps_total ??
+                  report.steps_done ??
+                  report.trials.length,
+              })}
+            </span>
+          )}
+          {report?.from_cache && (
+            <span className="badge badge-ok">{t("tuner.fromCacheBadge")}</span>
+          )}
+          {snapshot?.state === "running" && (
+            <span className="badge badge-warn">{t("tuner.runningBadge")}</span>
+          )}
+        </div>
+      </div>
+
+      {compact ? bodyContent : <div className="card-body">{bodyContent}</div>}
     </section>
   );
 }

@@ -1,3 +1,12 @@
+import {
+  Activity,
+  Cpu,
+  Gauge,
+  MemoryStick,
+  Monitor,
+  Server,
+  Thermometer,
+} from "lucide-react";
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -111,11 +120,16 @@ export function TelemetryPanel({
   return (
     <section className="card" aria-labelledby="telemetry-heading">
       <div className="card-header-row">
-        <div>
-          <h2 id="telemetry-heading" className="card-title">
-            {t("telemetry.heading")}
-          </h2>
-          <p className="card-muted">{t("telemetry.description")}</p>
+        <div className="card-title-row">
+          <span className="section-icon-box" aria-hidden="true">
+            <Activity size={16} />
+          </span>
+          <div className="card-title-text">
+            <h2 id="telemetry-heading" className="card-title">
+              {t("telemetry.heading")}
+            </h2>
+            <p className="card-muted">{t("telemetry.description")}</p>
+          </div>
         </div>
         <div className="engine-actions-bar">
           <span
@@ -129,7 +143,7 @@ export function TelemetryPanel({
           </span>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             aria-expanded={visible}
             onClick={onToggleVisible}
           >
@@ -138,6 +152,7 @@ export function TelemetryPanel({
         </div>
       </div>
 
+      <div className="card-body">
       {!visible && (
         <p className="note-muted">
           {engineActive
@@ -155,7 +170,8 @@ export function TelemetryPanel({
           <div className="telemetry-grid">
             {/* Engine status */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <Server size={13} aria-hidden="true" />
                 {t("telemetry.engineStatus")}
               </div>
               <div className="telemetry-card-value">
@@ -172,7 +188,8 @@ export function TelemetryPanel({
 
             {/* Tokens/s */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <Gauge size={13} aria-hidden="true" />
                 {t("telemetry.throughput")}
               </div>
               {latest.tokens_per_sec.status === "known" ? (
@@ -208,7 +225,10 @@ export function TelemetryPanel({
 
             {/* RAM */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">{t("telemetry.ram")}</div>
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <MemoryStick size={13} aria-hidden="true" />
+                {t("telemetry.ram")}
+              </div>
               {latest.system_ram_used_bytes.status === "known" &&
               latest.system_ram_total_bytes.status === "known" ? (
                 <>
@@ -234,7 +254,10 @@ export function TelemetryPanel({
 
             {/* CPU */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">{t("telemetry.cpu")}</div>
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <Cpu size={13} aria-hidden="true" />
+                {t("telemetry.cpu")}
+              </div>
               {latest.system_cpu_percent.status === "known" ? (
                 <>
                   <div className="telemetry-card-value">
@@ -257,7 +280,8 @@ export function TelemetryPanel({
 
             {/* GPU */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <Monitor size={13} aria-hidden="true" />
                 {t("telemetry.gpu")}
                 {latest.hardware.gpu_name
                   ? ` · ${sanitizeDisplayText(latest.hardware.gpu_name)}`
@@ -312,7 +336,8 @@ export function TelemetryPanel({
 
             {/* Temperature */}
             <div className="telemetry-card">
-              <div className="telemetry-card-label">
+              <div className="telemetry-card-label inline-flex items-center gap-1.5">
+                <Thermometer size={13} aria-hidden="true" />
                 {t("telemetry.temperature")}
               </div>
               <div className="stack-xs">
@@ -481,6 +506,7 @@ export function TelemetryPanel({
           </div>
         </div>
       )}
+      </div>
     </section>
   );
 }

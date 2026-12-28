@@ -1,3 +1,4 @@
+import { RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -116,22 +117,30 @@ export function SystemSafetyPanel({
   return (
     <section className="card" aria-labelledby="safety-heading">
       <div className="card-header-row">
-        <div>
-          <h2 id="safety-heading" className="card-title">
-            {t("safety.heading")}
-          </h2>
-          <p className="card-muted">{t("safety.description")}</p>
+        <div className="card-title-row">
+          <span className="section-icon-box" aria-hidden="true">
+            <ShieldCheck size={16} />
+          </span>
+          <div className="card-title-text">
+            <h2 id="safety-heading" className="card-title">
+              {t("safety.heading")}
+            </h2>
+            <p className="card-muted">{t("safety.description")}</p>
+          </div>
         </div>
 
         <button
           type="button"
-          className="btn btn-secondary"
+          className="btn btn-secondary btn-sm"
           disabled={saving}
           onClick={() => void onRefresh()}
         >
+          <RefreshCw size={13} aria-hidden="true" />
           {t("safety.refresh")}
         </button>
       </div>
+
+      <div className="card-body">
 
       {errorMsg && (
         <p className="error-banner" role="alert">
@@ -323,9 +332,10 @@ export function SystemSafetyPanel({
               <h3 className="subsection-title">{t("safety.dryRunLogHeading")}</h3>
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void handleClearDryRunLog()}
               >
+                <Trash2 size={13} aria-hidden="true" />
                 {t("safety.clearDryRunLog")}
               </button>
             </div>
@@ -343,6 +353,7 @@ export function SystemSafetyPanel({
             </div>
           </div>
         )}
+      </div>
       </div>
     </section>
   );

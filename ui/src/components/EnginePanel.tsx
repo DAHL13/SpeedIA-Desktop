@@ -1,3 +1,11 @@
+import {
+  Download,
+  FolderOpen,
+  RefreshCw,
+  Search,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -176,11 +184,16 @@ export function EnginePanel({
   return (
     <section className="card" aria-labelledby="engine-heading">
       <div className="card-header-row">
-        <div>
-          <h2 id="engine-heading" className="card-title">
-            {t("engine.heading")}
-          </h2>
-          <p className="card-muted">{t("engine.description")}</p>
+        <div className="card-title-row">
+          <span className="section-icon-box" aria-hidden="true">
+            <Terminal size={16} />
+          </span>
+          <div className="card-title-text">
+            <h2 id="engine-heading" className="card-title">
+              {t("engine.heading")}
+            </h2>
+            <p className="card-muted">{t("engine.description")}</p>
+          </div>
         </div>
 
         <div className="badge-row">
@@ -216,6 +229,7 @@ export function EnginePanel({
         </div>
       </div>
 
+      <div className="card-body">
       {errorMsg && (
         <p className="error-banner" role="alert">
           {formatUserError(errorMsg, t)}
@@ -369,10 +383,11 @@ export function EnginePanel({
 
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               disabled={!selectedEngine || !selectedEngine.accepted || probing}
               onClick={() => void onProbe()}
             >
+              <Search size={13} aria-hidden="true" />
               {probing ? t("engine.probing") : t("engine.probe")}
             </button>
           </div>
@@ -437,9 +452,10 @@ export function EnginePanel({
               />
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void onBrowseBinary()}
               >
+                <FolderOpen size={13} aria-hidden="true" />
                 {t("engine.browse")}
               </button>
               <button
@@ -477,10 +493,11 @@ export function EnginePanel({
             <h3 className="subsection-title">{t("engine.downloadHeading")}</h3>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               disabled={fetchingReleases}
               onClick={() => void handleCheck()}
             >
+              <Download size={13} aria-hidden="true" />
               {fetchingReleases
                 ? t("engine.checkingReleases")
                 : t("engine.checkReleases")}
@@ -668,16 +685,18 @@ export function EnginePanel({
               </label>
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void onRefreshLogs()}
               >
+                <RefreshCw size={13} aria-hidden="true" />
                 {t("engine.refreshLogs")}
               </button>
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void onClearLogs()}
               >
+                <Trash2 size={13} aria-hidden="true" />
                 {t("engine.clearLogs")}
               </button>
             </div>
@@ -709,6 +728,7 @@ export function EnginePanel({
             )}
           </div>
         </div>
+      </div>
       </div>
     </section>
   );

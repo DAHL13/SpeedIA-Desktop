@@ -4,12 +4,12 @@ This guide walks a new user from installation to running an optimized local GGUF
 
 ---
 
-## 1. Install SpeedIA (`v0.2.0` — Windows x64; Linux & macOS Experimental)
+## 1. Install SpeedIA (`v0.2.1` — Windows x64; Linux & macOS Experimental)
 
 Download the Windows package from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
 
-- **Windows x64 (published in `v0.2.0` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
-- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.0` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
+- **Windows x64 (published in `v0.2.1` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
+- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.1` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
 
 > **Unsigned release notice:** Community release binaries are not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper (on locally built unsigned bundles) may warn on first run. Verify downloaded archives against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
 

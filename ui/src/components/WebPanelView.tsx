@@ -1,3 +1,17 @@
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Layers,
+  Play,
+  RefreshCw,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  XCircle,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -9,7 +23,7 @@ import {
   type WebSessionResponse,
   type WebStatusResponse,
 } from "../api/types";
-import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "../i18n";
+import { type SupportedLanguage } from "../i18n";
 import type {
   EngineKind,
   EngineStatus,
@@ -28,10 +42,11 @@ import {
 } from "../utils/format";
 import { formatEngineNote, formatUserError } from "../utils/localize";
 import { appendTelemetrySample } from "../utils/telemetry";
-import { BrandLogo } from "./BrandLogo";
-import { ThemeToggle } from "./ThemeToggle";
 import { formatTokensPerSec } from "../utils/tuner";
 import { TelemetryPanel } from "./TelemetryPanel";
+import { BrandLogo } from "./ui/BrandLogo";
+import { HeaderMenu } from "./ui/HeaderMenu";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 interface WebPanelViewProps {
   transport: WebPanelTransport;
@@ -350,11 +365,25 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
 
   if (sessionExpired) {
     return (
-      <div className="app-shell">
-        <main id="main-content" className="stack-md">
+      <div className="app-root">
+        <div className="app-topbar">
+          <header className="app-header">
+            <BrandLogo size={30} suffix={t("brand.webTag")} />
+            <HeaderMenu
+              currentLang={currentLang}
+              onLanguageChange={(lang) => void i18n.changeLanguage(lang)}
+            />
+          </header>
+        </div>
+        <main id="main-content" className="app-shell">
           <section className="card" role="alert">
-            <h1 className="card-title">{t("webPanel.sessionExpiredTitle")}</h1>
-            <p className="card-muted">{t("webPanel.sessionExpiredMessage")}</p>
+            <div className="card-body empty-state">
+              <OrbiMascot variant="error" size={84} />
+              <h1 className="card-title">{t("webPanel.sessionExpiredTitle")}</h1>
+              <p className="card-muted max-w-lg">
+                {t("webPanel.sessionExpiredMessage")}
+              </p>
+            </div>
           </section>
         </main>
       </div>
@@ -362,57 +391,54 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-root">
       <a className="skip-link" href="#main-content">
         {t("a11y.skipToContent")}
       </a>
 
-      <header className="app-header">
-        <div>
-          <div className="badge-row brand-title-row">
-            <BrandLogo idPrefix="web-header" size={32} />
-            <h1 className="app-title">{t("app.title")}</h1>
-            <span className="badge badge-ok">{t("webPanel.viewBadge")}</span>
+      <div className="app-topbar">
+        <header className="app-header">
+          <div className="brand-lockup">
+            <div className="brand-text-group">
+              <div className="badge-row">
+                <h1 className="app-title">
+                  <BrandLogo size={30} suffix={t("brand.webTag")} />
+                </h1>
+                <span className="badge badge-ok">{t("webPanel.viewBadge")}</span>
+              </div>
+              <p className="app-subtitle">
+                {t("webPanel.viewSubtitle", {
+                  version: session.app_info.version,
+                })}
+              </p>
+            </div>
           </div>
-          <p className="app-subtitle">
-            {t("webPanel.viewSubtitle", { version: session.app_info.version })}
-          </p>
-        </div>
 
-        <div className="header-controls">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={loading}
-            onClick={() => void loadAll()}
-          >
-            {t("webPanel.refresh")}
-          </button>
-          <ThemeToggle />
-          <div
-            className="lang-switcher"
-            role="group"
-            aria-label={t("language.label")}
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <button
-                key={lang}
-                type="button"
-                className={
-                  currentLang === lang ? "lang-btn active" : "lang-btn"
-                }
-                aria-pressed={currentLang === lang}
-                onClick={() => void i18n.changeLanguage(lang)}
-              >
-                {t(`language.${lang}`)}
-              </button>
-            ))}
+          <div className="header-controls">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={loading}
+              onClick={() => void loadAll()}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              {t("webPanel.refresh")}
+            </button>
+            <HeaderMenu
+              currentLang={currentLang}
+              onLanguageChange={(lang) => void i18n.changeLanguage(lang)}
+            />
           </div>
-        </div>
-      </header>
+        </header>
+      </div>
 
-      <main id="main-content" className="stack-md">
-        <p className="note-muted">{t("webPanel.scopeNotice")}</p>
+      <main id="main-content" className="app-shell">
+        <section className="card">
+          <div className="card-body flex items-center gap-3.5">
+            <OrbiMascot variant={isActive ? "happy" : "web"} size={48} />
+            <p className="card-muted">{t("webPanel.scopeNotice")}</p>
+          </div>
+        </section>
 
       {errorMsg && (
         <p className="error-banner" role="alert">
@@ -433,22 +459,29 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
         aria-labelledby="web-engine-heading"
       >
         <div className="card-header-row">
-          <div>
-            <h2 id="web-engine-heading" className="card-title">
-              {t("webPanel.engineControlHeading")}
-            </h2>
-            {status?.active_model_name && (
-              <p className="card-muted">
-                {t("webPanel.activeModelLabel", {
-                  model: sanitizeDisplayText(status.active_model_name),
-                })}
-              </p>
-            )}
+          <div className="card-title-row">
+            <span className="section-icon-box" aria-hidden="true">
+              <SlidersHorizontal size={16} />
+            </span>
+            <div className="card-title-text">
+              <h2 id="web-engine-heading" className="card-title">
+                {t("webPanel.engineControlHeading")}
+              </h2>
+              {status?.active_model_name && (
+                <p className="card-muted">
+                  {t("webPanel.activeModelLabel", {
+                    model: sanitizeDisplayText(status.active_model_name),
+                  })}
+                </p>
+              )}
+            </div>
           </div>
           <span className={statusBadgeClass(currentStatus)}>
             {t(`engine.status.${currentStatus.state}`)}
           </span>
         </div>
+
+        <div className="card-body stack-sm">
 
         {models.length === 0 && !isActive && !loading ? (
           <p className="note-muted">{t("webPanel.emptyModelsNotice")}</p>
@@ -522,6 +555,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 }
                 onClick={() => void handleStart()}
               >
+                <Play size={14} aria-hidden="true" />
                 {t("simple.launchButton")}
               </button>
               <button
@@ -530,6 +564,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 disabled={busyAction || !isActive || ollamaBlocksControl}
                 onClick={() => void handleStop()}
               >
+                <Square size={14} aria-hidden="true" />
                 {t("engine.stop")}
               </button>
 
@@ -543,19 +578,25 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                   </span>
                   {runningEngineKind === "llama_cpp" && (
                     <a
-                      className="btn btn-secondary"
+                      className="btn btn-secondary btn-sm"
                       href={safeRunningEndpoint}
                       target="_blank"
                       rel="noopener noreferrer"
                     >
+                      <ExternalLink size={13} aria-hidden="true" />
                       {t("simple.openChatLink")}
                     </a>
                   )}
                   <button
                     type="button"
-                    className="btn btn-secondary"
+                    className="btn btn-secondary btn-sm"
                     onClick={() => void handleCopyEndpoint(safeRunningEndpoint)}
                   >
+                    {copiedEndpoint ? (
+                      <Check size={13} aria-hidden="true" />
+                    ) : (
+                      <Copy size={13} aria-hidden="true" />
+                    )}
                     {copiedEndpoint
                       ? t("engine.copied")
                       : runningEngineKind === "ollama"
@@ -619,14 +660,23 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
             ))}
           </ul>
         )}
+        </div>
       </section>
 
       {/* Models summary table (opaque IDs, zero filesystem paths) */}
       {models.length > 0 && (
         <section className="card" aria-labelledby="web-models-heading">
-          <h2 id="web-models-heading" className="card-title">
-            {t("models.heading")}
-          </h2>
+          <div className="card-header-row">
+            <div className="card-title-row">
+              <span className="section-icon-box" aria-hidden="true">
+                <Layers size={16} />
+              </span>
+              <h2 id="web-models-heading" className="card-title">
+                {t("models.heading")}
+              </h2>
+            </div>
+          </div>
+          <div className="card-body">
           <div
             className="model-table-wrap"
             role="region"
@@ -650,9 +700,18 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                       </strong>
                       <div className="badge-row">
                         <span className={fitBadgeClass(m.fit_status)}>
+                          {m.fit_status === "fits" && (
+                            <CheckCircle2 size={12} aria-hidden="true" />
+                          )}
+                          {m.fit_status === "fits_tight" && (
+                            <AlertTriangle size={12} aria-hidden="true" />
+                          )}
+                          {m.fit_status === "does_not_fit" && (
+                            <XCircle size={12} aria-hidden="true" />
+                          )}
                           {t(`planner.verdict.${m.fit_status}`)}
                         </span>
-                        <span className="badge badge-neutral">
+                        <span className="badge badge-neutral mono-text">
                           {sanitizeDisplayText(m.quantization_label)}
                         </span>
                       </div>
@@ -670,7 +729,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                   <div className="model-row-right">
                     <button
                       type="button"
-                      className="btn btn-secondary"
+                      className="btn btn-secondary btn-sm"
                       onClick={() => setSelectedModelId(m.id)}
                     >
                       {m.id === selectedModelId
@@ -681,6 +740,7 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 </li>
               ))}
             </ul>
+          </div>
           </div>
         </section>
       )}
@@ -696,9 +756,17 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
 
       {/* Recent Engine Logs */}
       <section className="card" aria-labelledby="web-logs-heading">
-        <h2 id="web-logs-heading" className="card-title">
-          {t("engine.logsHeading")}
-        </h2>
+        <div className="card-header-row">
+          <div className="card-title-row">
+            <span className="section-icon-box" aria-hidden="true">
+              <Terminal size={16} />
+            </span>
+            <h2 id="web-logs-heading" className="card-title">
+              {t("engine.logsHeading")}
+            </h2>
+          </div>
+        </div>
+        <div className="card-body">
         <div
           ref={logBoxRef}
           className="log-viewer"
@@ -718,8 +786,22 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
             ))
           )}
         </div>
+        </div>
       </section>
       </main>
+
+      <footer className="app-footer">
+        <div className="app-footer-inner">
+          <div className="stack-xs">
+            <BrandLogo size={24} suffix={t("brand.webTag")} />
+            <p className="footer-copy">{t("footer.license")}</p>
+          </div>
+          <div>
+            <h2 className="footer-heading">{t("footer.privacyHeading")}</h2>
+            <p className="footer-copy">{t("footer.privacyBody")}</p>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

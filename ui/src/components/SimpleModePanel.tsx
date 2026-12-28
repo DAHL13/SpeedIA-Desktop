@@ -1,3 +1,23 @@
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Download,
+  ExternalLink,
+  Feather,
+  FolderOpen,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  XCircle,
+  Zap,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -339,28 +359,33 @@ export function SimpleModePanel({
       {/* Engine Readiness Bar */}
       <section className="card" aria-labelledby="simple-engine-heading">
         <div className="card-header-row">
-          <div>
-            <h2 id="simple-engine-heading" className="card-title">
-              {t("simple.engineReadyHeading")}
-            </h2>
-            <p className="card-muted">
-              {isOllama
-                ? ollamaReady
-                  ? ollamaInfo?.version
-                    ? t("ollama.readyDescription", {
-                        version: sanitizeDisplayText(ollamaInfo.version),
-                        count: ollamaInfo.models.length,
-                        port: ollamaPort || String(ollamaInfo.port),
-                      })
-                    : t("ollama.readyUnknownVersion", {
-                        count: ollamaInfo?.models.length ?? 0,
-                        port: ollamaPort || String(ollamaInfo?.port ?? 11434),
-                      })
-                  : t("ollama.missingDescription")
-                : selectedEngine
-                  ? sanitizeDisplayText(selectedEngine.label)
-                  : t("simple.engineMissingDescription")}
-            </p>
+          <div className="card-title-row">
+            <span className="section-icon-box" aria-hidden="true">
+              <Cpu size={16} />
+            </span>
+            <div className="card-title-text">
+              <h2 id="simple-engine-heading" className="card-title">
+                {t("simple.engineReadyHeading")}
+              </h2>
+              <p className="card-muted">
+                {isOllama
+                  ? ollamaReady
+                    ? ollamaInfo?.version
+                      ? t("ollama.readyDescription", {
+                          version: sanitizeDisplayText(ollamaInfo.version),
+                          count: ollamaInfo.models.length,
+                          port: ollamaPort || String(ollamaInfo.port),
+                        })
+                      : t("ollama.readyUnknownVersion", {
+                          count: ollamaInfo?.models.length ?? 0,
+                          port: ollamaPort || String(ollamaInfo?.port ?? 11434),
+                        })
+                    : t("ollama.missingDescription")
+                  : selectedEngine
+                    ? sanitizeDisplayText(selectedEngine.label)
+                    : t("simple.engineMissingDescription")}
+              </p>
+            </div>
           </div>
           <div className="badge-row">
             {onEngineKindChange && (
@@ -402,6 +427,13 @@ export function SimpleModePanel({
                       : "badge badge-err"
               }
             >
+              {(isOllama ? ollamaReady : selectedEngine?.accepted) ? (
+                <CheckCircle2 size={12} aria-hidden="true" />
+              ) : !isOllama && selectedEngine ? (
+                <AlertTriangle size={12} aria-hidden="true" />
+              ) : (
+                <XCircle size={12} aria-hidden="true" />
+              )}
               {isOllama
                 ? ollamaReady
                   ? t("simple.engineReadyBadge")
@@ -415,25 +447,31 @@ export function SimpleModePanel({
           </div>
         </div>
 
+        {(isOllama ||
+          (!isOllama && selectedEngine && !selectedEngine.accepted) ||
+          (!isOllama && !selectedEngine)) && (
+          <div className="card-body">
         {isOllama && (
-          <div className="stack-sm engine-onboarding-box">
+          <div className="stack-sm">
             <div className="engine-actions-bar">
               {onBrowseOllamaBinary && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   onClick={() => void onBrowseOllamaBinary()}
                 >
+                  <FolderOpen size={14} aria-hidden="true" />
                   {t("ollama.browseBinaryAction")}
                 </button>
               )}
               {onRefreshOllama && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   disabled={refreshingOllama}
                   onClick={() => void onRefreshOllama()}
                 >
+                  <RefreshCw size={14} aria-hidden="true" />
                   {refreshingOllama
                     ? t("ollama.refreshingStatus")
                     : t("ollama.refreshStatusAction")}
@@ -444,7 +482,7 @@ export function SimpleModePanel({
         )}
 
         {!isOllama && selectedEngine && !selectedEngine.accepted && (
-          <div className="stack-sm engine-onboarding-box">
+          <div className="stack-sm">
             <p className="note-muted mono-text">
               {t("engine.acceptDetails", {
                 tag: selectedEngine.tag
@@ -482,6 +520,7 @@ export function SimpleModePanel({
                 disabled={!confirmAccept}
                 onClick={() => void onAcceptEngine(selectedEngine.id)}
               >
+                <CheckCircle2 size={14} aria-hidden="true" />
                 {t("engine.acceptBinary")}
               </button>
             </div>
@@ -489,7 +528,7 @@ export function SimpleModePanel({
         )}
 
         {!isOllama && !selectedEngine && (
-          <div className="stack-sm engine-onboarding-box">
+          <div className="stack-sm">
             <div className="engine-actions-bar">
               <button
                 type="button"
@@ -497,6 +536,7 @@ export function SimpleModePanel({
                 disabled={checkingReleases}
                 onClick={() => void handleCheck()}
               >
+                <Download size={14} aria-hidden="true" />
                 {checkingReleases
                   ? t("engine.checkingReleases")
                   : t("simple.downloadEngineAction")}
@@ -506,6 +546,7 @@ export function SimpleModePanel({
                 className="btn btn-secondary"
                 onClick={() => void onBrowseEngineBinary()}
               >
+                <FolderOpen size={14} aria-hidden="true" />
                 {t("simple.browseEngineAction")}
               </button>
             </div>
@@ -597,24 +638,32 @@ export function SimpleModePanel({
             )}
           </div>
         )}
+          </div>
+        )}
       </section>
 
       {/* Step 1: Choose Model */}
       {isOllama ? (
         <section className="card" aria-labelledby="simple-step1-heading">
           <div className="card-header-row">
-            <div>
-              <h2 id="simple-step1-heading" className="card-title">
-                {t("ollama.step1Heading")}
-              </h2>
-              <p className="card-muted">{t("ollama.step1Description")}</p>
+            <div className="card-title-row">
+              <span className="step-num-badge" aria-hidden="true">1</span>
+              <div className="card-title-text">
+                <h2 id="simple-step1-heading" className="card-title step-card-title">
+                  {t("ollama.step1Heading")}
+                </h2>
+                <p className="card-muted">{t("ollama.step1Description")}</p>
+              </div>
             </div>
             {ollamaInfo?.server_running && (
               <span className="badge badge-ok">
+                <CheckCircle2 size={12} aria-hidden="true" />
                 {t("ollama.serverRunningBadge")}
               </span>
             )}
           </div>
+
+          <div className="card-body stack-sm">
 
           <div className="controls-row">
             <div className="control-field control-grow">
@@ -702,22 +751,37 @@ export function SimpleModePanel({
               <ModelSizeGuidance recommendation={sizeRecommendation} />
             </div>
           )}
+          </div>
         </section>
       ) : (
         <section className="card" aria-labelledby="simple-step1-heading">
         <div className="card-header-row">
-          <div>
-            <h2 id="simple-step1-heading" className="card-title">
-              {t("simple.step1Heading")}
-            </h2>
-            <p className="card-muted">{t("simple.step1Description")}</p>
+          <div className="card-title-row">
+            <span className="step-num-badge" aria-hidden="true">1</span>
+            <div className="card-title-text">
+              <h2 id="simple-step1-heading" className="card-title step-card-title">
+                {t("simple.step1Heading")}
+              </h2>
+              <p className="card-muted">{t("simple.step1Description")}</p>
+            </div>
           </div>
           {plannerResult && (
             <span className={fitBadgeClass(plannerResult.plan.status)}>
+              {plannerResult.plan.status === "fits" && (
+                <CheckCircle2 size={12} aria-hidden="true" />
+              )}
+              {plannerResult.plan.status === "fits_tight" && (
+                <AlertTriangle size={12} aria-hidden="true" />
+              )}
+              {plannerResult.plan.status === "does_not_fit" && (
+                <XCircle size={12} aria-hidden="true" />
+              )}
               {t(`planner.verdict.${plannerResult.plan.status}`)}
             </span>
           )}
         </div>
+
+        <div className="card-body stack-sm">
 
         {modelExplorer && (
           <ModelExplorerPanel
@@ -867,26 +931,33 @@ export function SimpleModePanel({
               )}
           </div>
         )}
+        </div>
       </section>
       )}
 
       {/* Step 2: Choose Profile */}
       <section className="card" aria-labelledby="simple-step2-heading">
         <div className="card-header-row">
-          <div>
-            <h2 id="simple-step2-heading" className="card-title">
-              {t("simple.step2Heading")}
-            </h2>
-            <p className="card-muted">{t("simple.step2Description")}</p>
+          <div className="card-title-row">
+            <span className="step-num-badge" aria-hidden="true">2</span>
+            <div className="card-title-text">
+              <h2 id="simple-step2-heading" className="card-title step-card-title">
+                {t("simple.step2Heading")}
+              </h2>
+              <p className="card-muted">{t("simple.step2Description")}</p>
+            </div>
           </div>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             onClick={onSwitchToAdvanced}
           >
+            <SlidersHorizontal size={13} aria-hidden="true" />
             {t("simple.customizeAdvanced")}
           </button>
         </div>
+
+        <div className="card-body">
 
         {!isOllama && profilesResponse?.partial_cache && (
           <p className="warning-banner" role="status">
@@ -938,7 +1009,18 @@ export function SimpleModePanel({
                 }}
               >
                 <div className="profile-card-top">
-                  <strong>{getProfileTitle(entry)}</strong>
+                  <strong className="inline-flex items-center gap-1.5">
+                    {entry.profile.goal === "fast" && (
+                      <Zap size={14} className="text-accent" aria-hidden="true" />
+                    )}
+                    {entry.profile.goal === "long_context" && (
+                      <BookOpen size={14} className="text-accent" aria-hidden="true" />
+                    )}
+                    {entry.profile.goal === "lightweight" && (
+                      <Feather size={14} className="text-accent" aria-hidden="true" />
+                    )}
+                    {getProfileTitle(entry)}
+                  </strong>
                   {!isOllama && (
                     <div className="badge-row">
                       {entry.profile.bench_result && (
@@ -1078,25 +1160,31 @@ export function SimpleModePanel({
             onSelectProfile={onSelectProfile}
           />
         )}
+        </div>
       </section>
 
       {/* Step 3: Launch & Command Transparency */}
       <section className="card" aria-labelledby="simple-step3-heading">
         <div className="card-header-row">
-          <div>
-            <h2 id="simple-step3-heading" className="card-title">
-              {t("simple.step3Heading")}
-            </h2>
-            <p className="card-muted">
-              {isOllama
-                ? t("ollama.step3Description")
-                : t("simple.step3Description")}
-            </p>
+          <div className="card-title-row">
+            <span className="step-num-badge" aria-hidden="true">3</span>
+            <div className="card-title-text">
+              <h2 id="simple-step3-heading" className="card-title step-card-title">
+                {t("simple.step3Heading")}
+              </h2>
+              <p className="card-muted">
+                {isOllama
+                  ? t("ollama.step3Description")
+                  : t("simple.step3Description")}
+              </p>
+            </div>
           </div>
           <span className={statusBadgeClass(currentStatus)}>
             {t(`engine.status.${currentStatus.state}`)}
           </span>
         </div>
+
+        <div className="card-body">
 
         {errorMsg && (
           <p className="error-banner" role="alert">
@@ -1119,6 +1207,7 @@ export function SimpleModePanel({
             }
             onClick={() => void onLaunch()}
           >
+            <Play size={14} aria-hidden="true" />
             {t("simple.launchButton")}
           </button>
           <button
@@ -1127,6 +1216,7 @@ export function SimpleModePanel({
             disabled={busyAction || !isActive}
             onClick={() => void onStop()}
           >
+            <Square size={14} aria-hidden="true" />
             {t("engine.stop")}
           </button>
           <button
@@ -1139,6 +1229,7 @@ export function SimpleModePanel({
             }
             onClick={() => void onRestart()}
           >
+            <RotateCcw size={14} aria-hidden="true" />
             {t("engine.restart")}
           </button>
 
@@ -1152,20 +1243,26 @@ export function SimpleModePanel({
               </span>
               {safeRunningEndpoint && runningEngineKind === "llama_cpp" && (
                 <a
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   href={safeRunningEndpoint}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
+                  <ExternalLink size={13} aria-hidden="true" />
                   {t("simple.openChatLink")}
                 </a>
               )}
               {safeRunningEndpoint && (
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   onClick={() => void handleCopy(safeRunningEndpoint, "endpoint")}
                 >
+                  {copiedEndpoint ? (
+                    <Check size={13} aria-hidden="true" />
+                  ) : (
+                    <Copy size={13} aria-hidden="true" />
+                  )}
                   {copiedEndpoint
                     ? t("engine.copied")
                     : runningEngineKind === "ollama"
@@ -1219,19 +1316,28 @@ export function SimpleModePanel({
         <div className="subsection">
           <div className="card-header-row">
             <div className="alt-main">
-              <h3 className="subsection-title">{t("engine.commandHeading")}</h3>
+              <h3 className="subsection-title inline-flex items-center gap-1.5">
+                <Terminal size={14} aria-hidden="true" />
+                {t("engine.commandHeading")}
+              </h3>
               {commandMatchesExecuted && (
                 <span className="badge badge-ok">
+                  <CheckCircle2 size={12} aria-hidden="true" />
                   {t("simple.commandVerifiedMatch")}
                 </span>
               )}
             </div>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               disabled={!displayedCommand}
               onClick={() => void handleCopy(displayedCommand, "command")}
             >
+              {copiedCommand ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Copy size={13} aria-hidden="true" />
+              )}
               {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
             </button>
           </div>
@@ -1310,6 +1416,7 @@ export function SimpleModePanel({
               )}
             </div>
           )}
+        </div>
         </div>
       </section>
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">

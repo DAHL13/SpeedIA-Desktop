@@ -1,9 +1,17 @@
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  KeyRound,
+  RefreshCw,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { WebPanelStatusSnapshot } from "../api/types";
 import { sanitizeDisplayText } from "../utils/format";
 import { formatUserError } from "../utils/localize";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 interface WebPanelSettingsPanelProps {
   status: WebPanelStatusSnapshot | null;
@@ -131,11 +139,14 @@ export function WebPanelSettingsPanel({
   return (
     <section className="card" aria-labelledby="web-panel-settings-heading">
       <div className="card-header-row">
-        <div>
-          <h2 id="web-panel-settings-heading" className="card-title">
-            {t("webPanel.settingsHeading")}
-          </h2>
-          <p className="card-muted">{t("webPanel.settingsDescription")}</p>
+        <div className="card-title-row">
+          <OrbiMascot variant="web" size={40} />
+          <div className="card-title-text">
+            <h2 id="web-panel-settings-heading" className="card-title">
+              {t("webPanel.settingsHeading")}
+            </h2>
+            <p className="card-muted">{t("webPanel.settingsDescription")}</p>
+          </div>
         </div>
         <div className="badge-row">
           <span className={isRunning ? "badge badge-ok" : "badge badge-neutral"}>
@@ -145,17 +156,22 @@ export function WebPanelSettingsPanel({
           </span>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             disabled={busy}
             onClick={() => void onRefresh()}
           >
+            <RefreshCw size={13} aria-hidden="true" />
             {t("webPanel.refresh")}
           </button>
         </div>
       </div>
 
+      <div className="card-body">
       <div className="warning-banner" role="note">
-        <strong>{t("webPanel.securityWarningTitle")}</strong>
+        <strong className="inline-flex items-center gap-2">
+          <AlertTriangle size={15} aria-hidden="true" />
+          {t("webPanel.securityWarningTitle")}
+        </strong>
         <p className="recovery-banner-body">
           {t("webPanel.securityWarningBody")}
         </p>
@@ -258,6 +274,11 @@ export function WebPanelSettingsPanel({
                     disabled={busy}
                     onClick={() => void handleCopyUrl()}
                   >
+                    {copiedUrl ? (
+                      <Check size={14} aria-hidden="true" />
+                    ) : (
+                      <Copy size={14} aria-hidden="true" />
+                    )}
                     {copiedUrl ? t("engine.copied") : t("webPanel.copyUrl")}
                   </button>
                   <button
@@ -274,6 +295,7 @@ export function WebPanelSettingsPanel({
                     disabled={busy}
                     onClick={() => void handleRotate()}
                   >
+                    <KeyRound size={14} aria-hidden="true" />
                     {t("webPanel.rotateToken")}
                   </button>
                 </div>
@@ -307,6 +329,7 @@ export function WebPanelSettingsPanel({
             </div>
           </div>
         )}
+      </div>
       </div>
     </section>
   );

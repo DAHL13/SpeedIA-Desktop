@@ -1,3 +1,14 @@
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FolderOpen,
+  FolderPlus,
+  RefreshCw,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -15,7 +26,7 @@ import { getNextRadioIndex, getRadioTabIndex } from "../utils/a11y";
 import { formatBytes, sanitizeDisplayText } from "../utils/format";
 import { formatUserError } from "../utils/localize";
 import { ModelSizeGuidance } from "./ModelSizeGuidance";
-import { OrbiMascot } from "./OrbiMascot";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 const OLLAMA_DOWNLOAD_URL_TEXT = "https://ollama.com/download";
 
@@ -243,9 +254,22 @@ export function FirstRunWizard({
         tabIndex={-1}
       >
         <div className="card-header-row">
-          <div className="wizard-header-brand">
-            <OrbiMascot variant="desktop" size={56} />
-            <div>
+          <div className="card-title-row items-center">
+            <OrbiMascot
+              variant={
+                step === 1
+                  ? "desktop"
+                  : step === 2
+                    ? (isOllama ? ollamaInfo?.installed : selectedEngine?.accepted)
+                      ? "happy"
+                      : "thinking"
+                    : (isOllama ? ollamaModels.length > 0 : folders.length > 0)
+                      ? "happy"
+                      : "desktop"
+              }
+              size={48}
+            />
+            <div className="card-title-text">
               <h2 id="wizard-title" className="card-title">
                 {t("wizard.title")}
               </h2>
@@ -256,7 +280,7 @@ export function FirstRunWizard({
           </div>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             onClick={() => void onSkip()}
           >
             {t("wizard.skipButton")}
@@ -284,6 +308,7 @@ export function FirstRunWizard({
           </li>
         </ol>
 
+        <div className="card-body stack-md">
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
           {copiedOllamaUrl ? t("a11y.copiedAnnouncement") : ""}
         </div>
@@ -340,6 +365,11 @@ export function FirstRunWizard({
                   disabled={hardwareLoading || !hardware}
                   onClick={() => void onCopyHwProfile()}
                 >
+                  {hwProfileStatus === "copied" ? (
+                    <Check size={14} aria-hidden="true" />
+                  ) : (
+                    <Copy size={14} aria-hidden="true" />
+                  )}
                   {t("hwProfile.copyButton")}
                 </button>
               )}
@@ -349,6 +379,7 @@ export function FirstRunWizard({
                 disabled={hardwareLoading}
                 onClick={() => void onRefreshHardware()}
               >
+                <RefreshCw size={14} aria-hidden="true" />
                 {hardwareLoading
                   ? t("hardware.refreshing")
                   : t("hardware.refresh")}
@@ -359,6 +390,7 @@ export function FirstRunWizard({
                 onClick={() => setStep(2)}
               >
                 {t("wizard.nextButton")}
+                <ArrowRight size={14} aria-hidden="true" />
               </button>
             </div>
             {hwProfileStatus === "copied" && (
@@ -584,6 +616,7 @@ export function FirstRunWizard({
                     disabled={checkingReleases}
                     onClick={() => void handleCheck()}
                   >
+                    <Download size={14} aria-hidden="true" />
                     {checkingReleases
                       ? t("engine.checkingReleases")
                       : t("simple.downloadEngineAction")}
@@ -593,6 +626,7 @@ export function FirstRunWizard({
                     className="btn btn-secondary"
                     onClick={() => void onBrowseEngineBinary()}
                   >
+                    <FolderOpen size={14} aria-hidden="true" />
                     {t("simple.browseEngineAction")}
                   </button>
                 </div>
@@ -690,6 +724,7 @@ export function FirstRunWizard({
                 className="btn btn-secondary"
                 onClick={() => setStep(1)}
               >
+                <ArrowLeft size={14} aria-hidden="true" />
                 {t("wizard.backButton")}
               </button>
               <button
@@ -698,6 +733,7 @@ export function FirstRunWizard({
                 onClick={() => setStep(3)}
               >
                 {t("wizard.nextButton")}
+                <ArrowRight size={14} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -775,6 +811,7 @@ export function FirstRunWizard({
                     disabled={modelsScanning}
                     onClick={() => void onAddModelFolder()}
                   >
+                    <FolderPlus size={14} aria-hidden="true" />
                     {modelsScanning ? t("models.scanning") : t("models.addFolder")}
                   </button>
                 </div>
@@ -820,6 +857,7 @@ export function FirstRunWizard({
                 className="btn btn-secondary"
                 onClick={() => setStep(2)}
               >
+                <ArrowLeft size={14} aria-hidden="true" />
                 {t("wizard.backButton")}
               </button>
               <button
@@ -827,11 +865,13 @@ export function FirstRunWizard({
                 className="btn btn-primary"
                 onClick={() => void onComplete()}
               >
+                <CheckCircle2 size={14} aria-hidden="true" />
                 {t("wizard.finishButton")}
               </button>
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

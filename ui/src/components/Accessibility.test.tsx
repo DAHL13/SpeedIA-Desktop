@@ -34,6 +34,8 @@ import { SimpleModePanel } from "./SimpleModePanel";
 import { SystemSafetyPanel } from "./SystemSafetyPanel";
 import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
+import { AdvancedModeDialog } from "./ui/AdvancedModeDialog";
+import { HeaderMenu } from "./ui/HeaderMenu";
 import { WebPanelSettingsPanel } from "./WebPanelSettingsPanel";
 import { WebPanelView } from "./WebPanelView";
 
@@ -1387,5 +1389,39 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     fireEvent.blur(tooltipBtn);
     fireEvent.focus(tooltipBtn);
     expect(wrap).not.toHaveClass("param-tooltip-dismissed");
+  });
+
+  it("HeaderMenu (expanded) and AdvancedModeDialog pass axe-core", async () => {
+    await i18n.changeLanguage("es");
+    const { container: menuContainer } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <HeaderMenu
+            currentLang="es"
+            onLanguageChange={vi.fn()}
+            mode="simple"
+            onModeChange={vi.fn()}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Abrir menú de opciones/i }),
+    );
+    await expectNoAxeViolations(menuContainer);
+    cleanup();
+
+    const { container: dialogContainer } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <AdvancedModeDialog
+            open={true}
+            onCancel={vi.fn()}
+            onConfirm={vi.fn()}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+    await expectNoAxeViolations(dialogContainer);
   });
 });

@@ -1,6 +1,6 @@
-# SpeedIA — README Screenshot Placeholders (Decision D31)
+# SpeedIA — README Screenshots (Decision D31)
 
-Per Decision **D31**, screenshot images are **not** fabricated or committed as synthetic placeholders. Capture real screenshots on Windows from a live SpeedIA desktop + local web panel session and place them at the exact paths below so the links in [`README.md`](../../README.md) and [`README.es.md`](../../README.es.md) render automatically.
+All 6 screenshots in this folder were captured from the production `ui/dist/` bundle under SpeedIA's strict CSP (`style-src 'self'`) using real hardware and benchmark measurements from [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](../pruebas/REPORTE_PRUEBAS_SpeedIA.md) (no PII, no active tokens). See [`README.md`](../../README.md) and [`README.es.md`](../../README.es.md).
 
 ## Required Screenshots
 

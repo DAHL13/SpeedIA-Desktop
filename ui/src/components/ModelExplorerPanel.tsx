@@ -1,3 +1,13 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FolderPlus,
+  FolderSearch,
+  Play,
+  RefreshCw,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -21,7 +31,7 @@ import {
   type SortDirection,
 } from "../utils/models";
 import { ModelSizeGuidance } from "./ModelSizeGuidance";
-import { OrbiMascot } from "./OrbiMascot";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 interface ModelExplorerPanelProps {
   embedded?: boolean;
@@ -204,42 +214,8 @@ export function ModelExplorerPanel({
   const WrapperTag = embedded ? "div" : "section";
   const HeadingTag = embedded ? "h3" : "h2";
 
-  return (
-    <WrapperTag
-      className={embedded ? "stack-sm embedded-explorer" : "card"}
-      aria-labelledby={embedded ? undefined : "models-explorer-heading"}
-    >
-      <div className="card-header-row">
-        <div>
-          <HeadingTag
-            id="models-explorer-heading"
-            className={embedded ? "subsection-title" : "card-title"}
-          >
-            {t("models.heading")}
-          </HeadingTag>
-          <p className={embedded ? "note-muted" : "card-muted"}>
-            {t("models.description")}
-          </p>
-        </div>
-        <div className="engine-actions-bar">
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={scanning}
-            onClick={() => void onAddFolder()}
-          >
-            {t("models.addFolder")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={scanning || folders.length === 0}
-            onClick={() => void onRescan()}
-          >
-            {scanning ? t("models.scanning") : t("models.rescan")}
-          </button>
-        </div>
-      </div>
+  const bodyContent = (
+    <>
 
       {errorMsg && (
         <p className="error-banner" role="alert">
@@ -414,14 +390,17 @@ export function ModelExplorerPanel({
       )}
 
       {!scanning && allModels.length === 0 && (
-        <div className="empty-state-with-orbi">
-          <OrbiMascot variant="thinking" size={72} />
+        <div className="empty-state empty-state-with-orbi">
+          <OrbiMascot variant="thinking" size={64} />
           <ModelSizeGuidance recommendation={sizeRecommendation} />
         </div>
       )}
 
       {allModels.length > 0 && visibleModels.length === 0 && (
-        <p className="note-muted">{t("models.noFilterMatches")}</p>
+        <div className="empty-state">
+          <OrbiMascot variant="thinking" size={56} />
+          <p className="note-muted">{t("models.noFilterMatches")}</p>
+        </div>
       )}
 
       {visibleModels.length > 0 && (
@@ -450,18 +429,27 @@ export function ModelExplorerPanel({
                       </strong>
                       <div className="badge-row">
                         <span className={fitBadgeClass(model.fit_status)}>
+                          {model.fit_status === "fits" && (
+                            <CheckCircle2 size={12} aria-hidden="true" />
+                          )}
+                          {model.fit_status === "fits_tight" && (
+                            <AlertTriangle size={12} aria-hidden="true" />
+                          )}
+                          {model.fit_status === "does_not_fit" && (
+                            <XCircle size={12} aria-hidden="true" />
+                          )}
                           {t(`planner.verdict.${model.fit_status}`)}
                         </span>
-                        <span className="badge badge-neutral">
+                        <span className="badge badge-neutral mono-text">
                           {sanitizeDisplayText(model.quantization_label)}
                         </span>
                         {model.parameter_label && (
-                          <span className="badge badge-neutral">
+                          <span className="badge badge-neutral mono-text">
                             {sanitizeDisplayText(model.parameter_label)}
                           </span>
                         )}
                         {model.architecture_kind.kind === "moe" ? (
-                          <span className="badge badge-neutral">
+                          <span className="badge badge-info">
                             {model.architecture_kind.expert_used_count !== null
                               ? t("models.archMoe", {
                                   active:
@@ -486,6 +474,7 @@ export function ModelExplorerPanel({
                         )}
                         {model.multipart.status === "incomplete" && (
                           <span className="badge badge-warn">
+                            <AlertTriangle size={12} aria-hidden="true" />
                             {t("models.multipartIncomplete", {
                               found: model.multipart.found,
                               expected: model.multipart.expected,
@@ -514,7 +503,7 @@ export function ModelExplorerPanel({
                     <div className="model-row-actions">
                       <button
                         type="button"
-                        className="btn btn-secondary"
+                        className="btn btn-secondary btn-sm"
                         onClick={() => onSelectModel(model.path)}
                       >
                         {isSelected
@@ -523,18 +512,20 @@ export function ModelExplorerPanel({
                       </button>
                       <button
                         type="button"
-                        className="btn btn-secondary"
+                        className="btn btn-secondary btn-sm"
                         disabled={tunerRunning || busyAction}
                         onClick={() => void onOptimizeModel(model.path)}
                       >
+                        <Sparkles size={13} aria-hidden="true" />
                         {t("models.optimizeAction")}
                       </button>
                       <button
                         type="button"
-                        className="btn btn-primary"
+                        className="btn btn-primary btn-sm"
                         disabled={busyAction || tunerRunning}
                         onClick={() => void onLaunchModel(model.path)}
                       >
+                        <Play size={13} aria-hidden="true" />
                         {t("models.launchAction")}
                       </button>
                     </div>
@@ -550,7 +541,7 @@ export function ModelExplorerPanel({
         <div className="subsection">
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             aria-expanded={showWarnings}
             onClick={() => setShowWarnings((prev) => !prev)}
           >
@@ -571,6 +562,60 @@ export function ModelExplorerPanel({
             </ul>
           )}
         </div>
+      )}
+    </>
+  );
+
+  return (
+    <WrapperTag
+      className={embedded ? "stack-sm embedded-explorer" : "card"}
+      aria-labelledby={embedded ? undefined : "models-explorer-heading"}
+    >
+      <div className="card-header-row">
+        <div className={embedded ? undefined : "card-title-row"}>
+          {!embedded && (
+            <span className="section-icon-box" aria-hidden="true">
+              <FolderSearch size={16} />
+            </span>
+          )}
+          <div className={embedded ? undefined : "card-title-text"}>
+            <HeadingTag
+              id="models-explorer-heading"
+              className={embedded ? "subsection-title" : "card-title"}
+            >
+              {t("models.heading")}
+            </HeadingTag>
+            <p className={embedded ? "note-muted" : "card-muted"}>
+              {t("models.description")}
+            </p>
+          </div>
+        </div>
+        <div className="engine-actions-bar">
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={scanning}
+            onClick={() => void onAddFolder()}
+          >
+            <FolderPlus size={14} aria-hidden="true" />
+            {t("models.addFolder")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={scanning || folders.length === 0}
+            onClick={() => void onRescan()}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            {scanning ? t("models.scanning") : t("models.rescan")}
+          </button>
+        </div>
+      </div>
+
+      {embedded ? (
+        bodyContent
+      ) : (
+        <div className="card-body stack-sm">{bodyContent}</div>
       )}
     </WrapperTag>
   );

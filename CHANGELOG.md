@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Post-`v0.2.0` work (large-file modularization per Decision D47, native Linux/macOS hardware validation, and community roadmap).
+- Post-`v0.2.1` work (large-file modularization per Decision D47, native Linux/macOS hardware validation, and community roadmap).
+
+## [0.2.1] - 2026-12-28
+
+> **Release scope (Decision D45):** `v0.2.1` publishes **Windows x64** binaries only (`-setup.exe`, `.msi`, `-portable.zip`, `-cli.zip`, `SHA256SUMS.txt`). Linux and macOS support remains **experimental** and built from source.
+
+### Added
+- **Official `coss ui` + Tailwind CSS v4 Visual Redesign:** Synced the visual redesign from `feat/ui-coss-redesign` onto `v0.2.0` while preserving 100% of Phase 8 Ollama UX, Phases 9–11 security/a11y hardening, `ErrorBoundary`, and `speedia-hw-profile` v1 export:
+  - Added `@tailwindcss/vite`, `tailwindcss` v4, `@base-ui/react`, `class-variance-authority`, `clsx`, `lucide-react`, and `tailwind-merge` with reusable primitives under `ui/src/components/ui/`.
+  - Added compact hamburger **`HeaderMenu`** (grouping Simple/Advanced mode, language, and Light/Dark theme controls with `Escape` close, outside-click dismissal, and focus restoration) and **`AdvancedModeDialog`** warning modal with centered Orbi mascot before switching into Advanced Mode.
+  - Added `lucide-react` iconography across Simple Mode, Advanced Mode, Model Explorer, Tuner, Engine, Telemetry, Safety, First-Run Wizard, and Local Web Panel views.
+  - Refined `App.css` container bevels/contrast, enlarged de-numbered step headings, fixed flex text-input stretching, restored list bullets on warnings/journals, and simplified the local footer.
+  - Expanded `ui/public/orbi/` to all 28 mascot SVG variants (`desktop`, `happy`, `bench`, `thinking`, `warn`, `error`, `web` × light/dark × animated/static).
+- **Real README Screenshots (`docs/img/*.png`):** Added 6 verified Light & Dark screenshots captured from the production `ui/dist/` bundle under the strict Tauri CSP (`style-src 'self'`).
+- **Expanded Tests & License Inventory:** Added functional and `axe-core` accessibility tests for `HeaderMenu` and `AdvancedModeDialog` in `Components.test.tsx` and `Accessibility.test.tsx`, and regenerated `THIRD_PARTY_LICENSES.txt` covering all 20 UI runtime packages and 494 Rust crates.
+
+### Changed
+- **Official `SpeedIA Desktop` Branding & Window Titles:** Wired the official transparent Orbital-S SVGs into `ui/public/brand/`, kept the solid primary badge as `ui/public/favicon.svg`, and updated the visible window and document titles (`src-tauri/tauri.conf.json`, `ui/index.html`, `ui/src/App.tsx`) to **`SpeedIA Desktop — Local AI Tuner & Launcher`** (preserving `productName: "SpeedIA"` for installer/path compatibility).
 
 ## [0.2.0] - 2026-12-28
 

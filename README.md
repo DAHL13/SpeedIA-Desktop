@@ -12,7 +12,7 @@
 
 **SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance with `llama-bench`, and configures local AI engines (`llama.cpp` and `Ollama`) so models run safely and reproducibly on Windows, Linux, and macOS.
 
-> **Status:** Stages 0–8 complete (`v0.2.0` publishes **Windows x64** binaries only — Decision **D45**; **Linux and macOS are experimental** and built from source). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
+> **Status:** Stages 0–8 complete (`v0.2.1` publishes **Windows x64** binaries only — Decision **D45**; **Linux and macOS are experimental** and built from source). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
 
 ---
 
@@ -25,28 +25,33 @@
 
 ## Screenshots
 
-> Pending screenshot placeholders (not yet committed to the repository) per Decision D31 — see [`docs/img/README.md`](docs/img/README.md) for the capture checklist and filenames.
+| First-Run Wizard (Light) | Simple Mode & Model Explorer (Light) |
+| --- | --- |
+| ![SpeedIA Desktop First-Run Wizard](docs/img/wizard-hardware.png) | ![SpeedIA Desktop Simple Mode](docs/img/simple-mode-overview.png) |
 
-- **First-Run Wizard:** `docs/img/wizard-hardware.png`
-- **Simple Mode (Model Explorer + Goal + Optimize):** `docs/img/simple-mode-overview.png`
-- **Optimization Result & Launch / Chat UI Link:** `docs/img/simple-mode-optimize-result.png`
-- **Advanced Mode Catalog & Tooltips:** `docs/img/advanced-catalog-tooltips.png`
-- **Live Telemetry:** `docs/img/model-explorer-telemetry.png`
-- **Local Web Panel (`127.0.0.1`):** `docs/img/web-panel-local.png`
+| Optimize Result & Profiles (Dark) | Advanced Mode Catalog & Tooltips (Light) |
+| --- | --- |
+| ![SpeedIA Desktop Optimize Result](docs/img/simple-mode-optimize-result.png) | ![SpeedIA Desktop Advanced Mode](docs/img/advanced-catalog-tooltips.png) |
+
+| Live Telemetry & Launch Command (Dark) | Local Web Panel `127.0.0.1` (Light) |
+| --- | --- |
+| ![SpeedIA Desktop Live Telemetry](docs/img/model-explorer-telemetry.png) | ![SpeedIA Desktop Local Web Panel](docs/img/web-panel-local.png) |
+
+> Captured from the production `ui/dist/` bundle under SpeedIA's strict CSP (`style-src 'self'`) using real hardware and benchmark measurements from [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md). See [`docs/img/README.md`](docs/img/README.md).
 
 ---
 
-## Installation (`v0.2.0` — Windows x64; Linux & macOS Experimental)
+## Installation (`v0.2.1` — Windows x64; Linux & macOS Experimental)
 
 Download the Windows package from the GitHub Releases page and verify its hash against `SHA256SUMS.txt`:
 
-- **Windows x64 (published in `v0.2.0` releases — Decision D45):**
+- **Windows x64 (published in `v0.2.1` releases — Decision D45):**
   - **NSIS Installer (recommended):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **MSI Installer:** `SpeedIA-<version>-windows-x64.msi`
   - **Portable Archive:** `SpeedIA-<version>-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
   - **Standalone CLI Archive:** `SpeedIA-<version>-windows-x64-cli.zip` — headless `speedia-cli.exe` for scripting, planning, benchmarking, and exporting `speedia-hw-profile` v1 JSON (`speedia-cli hw-profile`).
 - **Linux & macOS (experimental — built from source):**
-  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.0` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
+  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.1` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
 
 ### Unsigned Release Notice (Windows SmartScreen & Local macOS Builds)
 
@@ -96,7 +101,7 @@ Independent `llama-bench` verification from [`docs/pruebas/REPORTE_PRUEBAS_Speed
 
 ---
 
-## Core Features in `v0.2.0`
+## Core Features in `v0.2.1`
 
 - **First-Run Wizard & Unified Simple Mode:** Hardware summary, verified `llama.cpp` setup, embedded Model Explorer, memory-fit warnings with actionable alternatives, one-click **Optimize**, and **Launch** with an **Open Chat UI** link.
 - **Catalog-Driven Advanced Mode:** Every parameter, range, risk level, and bilingual tooltip comes from [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (see the auto-generated [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).

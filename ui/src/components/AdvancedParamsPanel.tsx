@@ -1,3 +1,15 @@
+import {
+  Check,
+  Copy,
+  Download,
+  Play,
+  RotateCcw,
+  Save,
+  SlidersHorizontal,
+  Square,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -206,16 +218,23 @@ export function AdvancedParamsPanel({
   return (
     <section className="card" aria-labelledby="advanced-params-heading">
       <div className="card-header-row">
-        <div>
-          <h2 id="advanced-params-heading" className="card-title">
-            {t("catalog.heading")}
-          </h2>
-          <p className="card-muted">{t("catalog.description")}</p>
+        <div className="card-title-row">
+          <span className="section-icon-box" aria-hidden="true">
+            <SlidersHorizontal size={16} />
+          </span>
+          <div className="card-title-text">
+            <h2 id="advanced-params-heading" className="card-title">
+              {t("catalog.heading")}
+            </h2>
+            <p className="card-muted">{t("catalog.description")}</p>
+          </div>
         </div>
-        <span className="badge badge-neutral">
+        <span className="badge badge-info mono-text">
           {catalog ? `${catalog.parameters.filter((p) => p.visible_in_advanced).length}` : "0"}
         </span>
       </div>
+
+      <div className="card-body">
 
       {/* Profile Management Bar */}
       <div className="subsection">
@@ -244,42 +263,47 @@ export function AdvancedParamsPanel({
 
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             onClick={onResetToProfile}
             disabled={!selectedResolved}
           >
+            <RotateCcw size={13} aria-hidden="true" />
             {t("profiles.resetToSuggested")}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-primary btn-sm"
             onClick={handleOpenSaveForm}
           >
+            <Save size={13} aria-hidden="true" />
             {t("profiles.saveAsCustom")}
           </button>
           {selectedResolved && !selectedResolved.profile.builtin && (
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               onClick={() =>
                 void onDeleteCustomProfile(selectedResolved.profile.id)
               }
             >
+              <Trash2 size={13} aria-hidden="true" />
               {t("profiles.deleteCustom")}
             </button>
           )}
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             onClick={() => void onExportProfile(activeProfileId)}
           >
+            <Download size={13} aria-hidden="true" />
             {t("profiles.exportJson")}
           </button>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             onClick={() => void onImportProfile()}
           >
+            <Upload size={13} aria-hidden="true" />
             {t("profiles.importJson")}
           </button>
         </div>
@@ -661,10 +685,15 @@ export function AdvancedParamsPanel({
           <h3 className="subsection-title">{t("engine.commandHeading")}</h3>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
             disabled={!commandLine}
             onClick={() => void handleCopyCommand()}
           >
+            {copiedCommand ? (
+              <Check size={13} aria-hidden="true" />
+            ) : (
+              <Copy size={13} aria-hidden="true" />
+            )}
             {copiedCommand ? t("engine.copied") : t("engine.copyCommand")}
           </button>
         </div>
@@ -706,6 +735,7 @@ export function AdvancedParamsPanel({
             }
             onClick={() => void onLaunch()}
           >
+            <Play size={14} aria-hidden="true" />
             {t("engine.start")}
           </button>
           <button
@@ -714,6 +744,7 @@ export function AdvancedParamsPanel({
             disabled={busyAction || !isActive}
             onClick={() => void onStop()}
           >
+            <Square size={14} aria-hidden="true" />
             {t("engine.stop")}
           </button>
           <button
@@ -726,9 +757,11 @@ export function AdvancedParamsPanel({
             }
             onClick={() => void onRestart()}
           >
+            <RotateCcw size={14} aria-hidden="true" />
             {t("engine.restart")}
           </button>
         </div>
+      </div>
       </div>
     </section>
   );

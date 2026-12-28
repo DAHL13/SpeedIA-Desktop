@@ -1,3 +1,23 @@
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Compass,
+  Copy,
+  Cpu,
+  FolderSearch,
+  Globe,
+  HardDrive,
+  Info,
+  RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Terminal,
+  XCircle,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -10,7 +30,6 @@ import {
   type WebSessionResponse,
 } from "./api";
 import { AdvancedParamsPanel } from "./components/AdvancedParamsPanel";
-import { BrandLogo } from "./components/BrandLogo";
 import { DirectoryPermissionsBanner } from "./components/DirectoryPermissionsBanner";
 import { EnginePanel } from "./components/EnginePanel";
 import { FirstRunWizard } from "./components/FirstRunWizard";
@@ -18,11 +37,15 @@ import { ModelExplorerPanel } from "./components/ModelExplorerPanel";
 import { SimpleModePanel } from "./components/SimpleModePanel";
 import { SystemSafetyPanel } from "./components/SystemSafetyPanel";
 import { TelemetryPanel } from "./components/TelemetryPanel";
-import { ThemeToggle } from "./components/ThemeToggle";
 import { TunerPanel } from "./components/TunerPanel";
+import { AdvancedModeDialog } from "./components/ui/AdvancedModeDialog";
+import { BrandLogo } from "./components/ui/BrandLogo";
+import { HeaderMenu } from "./components/ui/HeaderMenu";
+import { OrbiMascot } from "./components/ui/OrbiMascot";
+import { Spinner } from "./components/ui/spinner";
 import { WebPanelSettingsPanel } from "./components/WebPanelSettingsPanel";
 import { WebPanelView } from "./components/WebPanelView";
-import { SUPPORTED_LANGUAGES, type SupportedLanguage } from "./i18n";
+import { type SupportedLanguage } from "./i18n";
 import type {
   AppInfo,
   CommandPreviewResponse,
@@ -206,11 +229,34 @@ function App() {
   const [webPanelStatus, setWebPanelStatus] =
     useState<WebPanelStatusSnapshot | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [advancedWarningOpen, setAdvancedWarningOpen] = useState(false);
   const [hwProfileStatus, setHwProfileStatus] = useState<
     "idle" | "copied" | "failed"
   >("idle");
   const hwProfileTimerRef = useRef<number | null>(null);
   const backgroundShellRef = useRef<HTMLDivElement | null>(null);
+
+  const handleRequestModeChange = useCallback(
+    (nextMode: AppMode) => {
+      if (nextMode === "advanced") {
+        if (mode !== "advanced") {
+          setAdvancedWarningOpen(true);
+        }
+        return;
+      }
+      setMode("simple");
+    },
+    [mode],
+  );
+
+  const handleConfirmAdvancedMode = useCallback(() => {
+    setAdvancedWarningOpen(false);
+    setMode("advanced");
+  }, []);
+
+  const handleCancelAdvancedMode = useCallback(() => {
+    setAdvancedWarningOpen(false);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -265,7 +311,7 @@ function App() {
 
   useEffect(() => {
     document.documentElement.lang = currentLang;
-    document.title = `${t("app.title")} — ${t("app.subtitle")}`;
+    document.title = `${t("app.title")} ${t("brand.desktopTag")} — ${t("app.subtitle")}`;
   }, [currentLang, t]);
 
   const selectedEngine = useMemo(
@@ -1450,49 +1496,39 @@ function App() {
 
   if (backend.kind === "web_unauthenticated") {
     return (
-      <div className="app-shell">
+      <div className="app-root">
         <a className="skip-link" href="#main-content">
           {t("a11y.skipToContent")}
         </a>
-        <header className="app-header">
-          <div>
-            <div className="brand-title-row">
-              <BrandLogo idPrefix="unauth-header" size={32} />
-              <h1 className="app-title">{t("app.title")}</h1>
+        <div className="app-topbar">
+          <header className="app-header">
+            <div className="brand-lockup">
+              <div className="brand-text-group">
+                <h1 className="app-title">
+                  <BrandLogo size={30} suffix={t("brand.webTag")} />
+                </h1>
+                <p className="app-subtitle">{t("webPanel.viewBadge")}</p>
+              </div>
             </div>
-            <p className="app-subtitle">{t("webPanel.viewBadge")}</p>
-          </div>
-          <div className="header-controls">
-            <ThemeToggle />
-            <div
-              className="lang-switcher"
-              role="group"
-              aria-label={t("language.label")}
-            >
-              {SUPPORTED_LANGUAGES.map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={
-                    currentLang === lang ? "lang-btn active" : "lang-btn"
-                  }
-                  aria-pressed={currentLang === lang}
-                  onClick={() => void i18n.changeLanguage(lang)}
-                >
-                  {t(`language.${lang}`)}
-                </button>
-              ))}
+            <div className="header-controls">
+              <HeaderMenu
+                currentLang={currentLang}
+                onLanguageChange={(lang) => void i18n.changeLanguage(lang)}
+              />
             </div>
-          </div>
-        </header>
-        <main id="main-content" className="stack-md">
+          </header>
+        </div>
+        <main id="main-content" className="app-shell">
           <section className="card" role="alert">
-            <h2 className="card-title">{t("webPanel.authRequiredTitle")}</h2>
-            <p className="card-muted">
-              {backend.status === 429
-                ? t("webPanel.rateLimitedMessage")
-                : t("webPanel.authRequiredMessage")}
-            </p>
+            <div className="card-body empty-state">
+              <OrbiMascot variant="error" size={84} />
+              <h2 className="card-title">{t("webPanel.authRequiredTitle")}</h2>
+              <p className="card-muted max-w-lg">
+                {backend.status === 429
+                  ? t("webPanel.rateLimitedMessage")
+                  : t("webPanel.authRequiredMessage")}
+              </p>
+            </div>
           </section>
         </main>
       </div>
@@ -1500,90 +1536,61 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-root">
       <div
         ref={backgroundShellRef}
         className="app-background-shell"
-        aria-hidden={wizardOpen || undefined}
+        aria-hidden={wizardOpen || advancedWarningOpen || undefined}
       >
       <a className="skip-link" href="#main-content">
         {t("a11y.skipToContent")}
       </a>
 
-      <header className="app-header">
-        <div>
-          <div className="badge-row brand-title-row">
-            <BrandLogo idPrefix="header" size={32} />
-            <h1 className="app-title">{t("app.title")}</h1>
-            {webPanelStatus?.running && webPanelStatus.active_port && (
-              <span className="badge badge-ok">
-                {t("webPanel.activeHeaderBadge", {
-                  host: webPanelStatus.bind_host,
-                  port: webPanelStatus.active_port,
-                })}
-              </span>
-            )}
-          </div>
-          <p className="app-subtitle">{t("app.subtitle")}</p>
-        </div>
-
-        <div className="header-controls">
-          {backend.kind === "ready" && (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => setWizardOpen(true)}
-            >
-              {t("app.openWizard")}
-            </button>
-          )}
-
-          <div
-            className="lang-switcher"
-            role="group"
-            aria-label={t("mode.label")}
-          >
-            <button
-              type="button"
-              className={mode === "simple" ? "lang-btn active" : "lang-btn"}
-              aria-pressed={mode === "simple"}
-              onClick={() => setMode("simple")}
-            >
-              {t("mode.simple")}
-            </button>
-            <button
-              type="button"
-              className={mode === "advanced" ? "lang-btn active" : "lang-btn"}
-              aria-pressed={mode === "advanced"}
-              onClick={() => setMode("advanced")}
-            >
-              {t("mode.advanced")}
-            </button>
+      <div className="app-topbar">
+        <header className="app-header">
+          <div className="brand-lockup">
+            <div className="brand-text-group">
+              <div className="badge-row">
+                <h1 className="app-title">
+                  <BrandLogo size={30} suffix={t("brand.desktopTag")} />
+                </h1>
+                {webPanelStatus?.running && webPanelStatus.active_port && (
+                  <span className="badge badge-ok">
+                    <Globe size={12} aria-hidden="true" />
+                    {t("webPanel.activeHeaderBadge", {
+                      host: webPanelStatus.bind_host,
+                      port: webPanelStatus.active_port,
+                    })}
+                  </span>
+                )}
+              </div>
+              <p className="app-subtitle">{t("app.subtitle")}</p>
+            </div>
           </div>
 
-          <ThemeToggle />
-
-          <div
-            className="lang-switcher"
-            role="group"
-            aria-label={t("language.label")}
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
+          <div className="header-controls">
+            {backend.kind === "ready" && (
               <button
-                key={lang}
                 type="button"
-                className={currentLang === lang ? "lang-btn active" : "lang-btn"}
-                aria-pressed={currentLang === lang}
-                onClick={() => handleLanguageChange(lang)}
+                className="btn btn-secondary btn-sm"
+                onClick={() => setWizardOpen(true)}
               >
-                {t(`language.${lang}`)}
+                <Compass size={14} aria-hidden="true" />
+                {t("app.openWizard")}
               </button>
-            ))}
-          </div>
-        </div>
-      </header>
+            )}
 
-      <main id="main-content" className="stack-md">
+            <HeaderMenu
+              currentLang={currentLang}
+              onLanguageChange={handleLanguageChange}
+              mode={mode}
+              onModeChange={handleRequestModeChange}
+            />
+          </div>
+        </header>
+      </div>
+
+      <main id="main-content" className="app-shell">
 
       {(engineActive || modifiedPowerPlan !== null) && (
         <section className="active-session-banner" role="status">
@@ -1591,6 +1598,7 @@ function App() {
             <div className="badge-row">
               {engineActive && (
                 <span className="badge badge-ok">
+                  <CheckCircle2 size={12} aria-hidden="true" />
                   {activeEndpoint
                     ? t("safety.activeBannerEngineEndpoint", {
                         endpoint: sanitizeDisplayText(activeEndpoint),
@@ -1600,6 +1608,7 @@ function App() {
               )}
               {modifiedPowerPlan !== null && (
                 <span className="badge badge-warn">
+                  <AlertTriangle size={12} aria-hidden="true" />
                   {t("safety.activeBannerPowerModifiedBadge", {
                     plan: sanitizeDisplayText(modifiedPowerPlan.appliedName),
                   })}
@@ -1609,9 +1618,10 @@ function App() {
             {engineActive && (
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void handleStop()}
               >
+                <Square size={13} aria-hidden="true" />
                 {t("engine.stop")}
               </button>
             )}
@@ -1636,14 +1646,15 @@ function App() {
         !safety.recovery_dismissed && (
           <section className="recovery-banner" role="alert">
             <div className="recovery-banner-header">
-              <strong>
+              <strong className="inline-flex items-center gap-2">
+                <AlertTriangle size={16} aria-hidden="true" />
                 {safety.last_recovery.journal_error
                   ? t("recovery.corruptTitle")
                   : t("recovery.title")}
               </strong>
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-secondary btn-sm"
                 onClick={() => void handleDismissRecovery()}
               >
                 {t("recovery.dismiss")}
@@ -1742,18 +1753,63 @@ function App() {
 
       {backend.kind === "loading" && (
         <section className="card">
-          <p className="card-muted">{t("status.loading")}</p>
+          <div className="card-body flex items-center gap-4">
+            <OrbiMascot variant="thinking" size={56} />
+            <p className="card-muted inline-flex items-center gap-2">
+              <Spinner size={16} />
+              {t("status.loading")}
+            </p>
+          </div>
         </section>
       )}
 
       {backend.kind === "preview" && (
         <section className="card">
-          <p className="card-muted">{t("status.previewOnly")}</p>
+          <div className="card-body flex items-center gap-4">
+            <OrbiMascot variant="desktop" size={56} />
+            <p className="card-muted">{t("status.previewOnly")}</p>
+          </div>
         </section>
       )}
 
       {backend.kind === "ready" && mode === "simple" && (
         <>
+          <section className="card">
+            <div className="card-body mode-hero">
+              <div className="mode-hero-main">
+                <OrbiMascot
+                  variant={
+                    tunerSnapshot?.state === "running"
+                      ? "bench"
+                      : engineActive
+                        ? "happy"
+                        : "desktop"
+                  }
+                  size={64}
+                />
+                <div className="min-w-0">
+                  <span className="eyebrow-pill">
+                    <Sparkles size={11} aria-hidden="true" />
+                    {t("brand.heroEyebrow")}
+                  </span>
+                  <h2 className="mode-hero-title">{t("brand.heroTitle")}</h2>
+                  <p className="mode-hero-desc">{t("brand.heroDescription")}</p>
+                </div>
+              </div>
+              <div className="badge-row">
+                <span className="badge badge-info">
+                  <Terminal size={12} aria-hidden="true" />
+                  {engineKind === "ollama"
+                    ? t("engine.backendOllama")
+                    : t("engine.backendLlamaCpp")}
+                </span>
+                <span className="badge badge-neutral font-mono">
+                  {t("brand.versionTag", { version: backend.info.version })}
+                </span>
+              </div>
+            </div>
+          </section>
+
           <SimpleModePanel
             modelPath={modelPath}
             onModelPathChange={(nextPath) => {
@@ -1782,7 +1838,7 @@ function App() {
             onRestart={handleRestart}
             busyAction={busyAction}
             errorMsg={engineError}
-            onSwitchToAdvanced={() => setMode("advanced")}
+            onSwitchToAdvanced={() => handleRequestModeChange("advanced")}
             tunerSnapshot={tunerSnapshot}
             onStartOptimize={handleStartOptimize}
             onCancelOptimize={handleCancelOptimize}
@@ -1834,6 +1890,52 @@ function App() {
 
       {backend.kind === "ready" && mode === "advanced" && (
         <>
+          <nav
+            className="quick-jump-nav"
+            aria-label={t("nav.quickJumpLabel")}
+          >
+            {engineKind !== "ollama" && (
+              <a className="quick-jump-link" href="#models-explorer-heading">
+                <FolderSearch size={13} aria-hidden="true" />
+                {t("nav.models")}
+              </a>
+            )}
+            <a className="quick-jump-link" href="#telemetry-heading">
+              <Activity size={13} aria-hidden="true" />
+              {t("nav.telemetry")}
+            </a>
+            <a className="quick-jump-link" href="#hardware-heading">
+              <Cpu size={13} aria-hidden="true" />
+              {t("nav.hardware")}
+            </a>
+            <a className="quick-jump-link" href="#planner-heading">
+              <HardDrive size={13} aria-hidden="true" />
+              {t("nav.planner")}
+            </a>
+            {engineKind !== "ollama" && (
+              <a className="quick-jump-link" href="#tuner-heading">
+                <Sparkles size={13} aria-hidden="true" />
+                {t("nav.tuner")}
+              </a>
+            )}
+            <a className="quick-jump-link" href="#advanced-params-heading">
+              <SlidersHorizontal size={13} aria-hidden="true" />
+              {t("nav.params")}
+            </a>
+            <a className="quick-jump-link" href="#engine-heading">
+              <Terminal size={13} aria-hidden="true" />
+              {t("nav.engine")}
+            </a>
+            <a className="quick-jump-link" href="#web-panel-settings-heading">
+              <Globe size={13} aria-hidden="true" />
+              {t("nav.webPanel")}
+            </a>
+            <a className="quick-jump-link" href="#safety-heading">
+              <ShieldCheck size={13} aria-hidden="true" />
+              {t("nav.safety")}
+            </a>
+          </nav>
+
           {engineKind === "ollama" ? (
             <section className="card" role="note">
               <h2 className="card-title">
@@ -1871,60 +1973,87 @@ function App() {
             samples={telemetrySamples}
           />
           <section className="card" aria-labelledby="status-heading">
-            <h2 id="status-heading" className="card-title">
-              {t("status.heading")}
-            </h2>
-            <dl className="status-grid">
-              <div className="status-item">
-                <dt>{t("status.version")}</dt>
-                <dd>{backend.info.version}</dd>
+            <div className="card-header-row">
+              <div className="card-title-row">
+                <span className="section-icon-box" aria-hidden="true">
+                  <Info size={16} />
+                </span>
+                <h2 id="status-heading" className="card-title">
+                  {t("status.heading")}
+                </h2>
               </div>
-              <div className="status-item">
-                <dt>{t("status.platform")}</dt>
-                <dd className="status-platform">
-                  <span>{backend.info.platform}</span>
-                  <span
-                    className={
-                      backend.info.platform_supported
-                        ? "badge badge-ok"
-                        : "badge badge-warn"
-                    }
-                  >
-                    {backend.info.platform_supported
-                      ? t("status.supported")
-                      : t("status.unsupported")}
-                  </span>
-                </dd>
-              </div>
-            </dl>
+            </div>
+            <div className="card-body">
+              <dl className="status-grid">
+                <div className="status-item">
+                  <dt>{t("status.version")}</dt>
+                  <dd className="mono-text">{backend.info.version}</dd>
+                </div>
+                <div className="status-item">
+                  <dt>{t("status.platform")}</dt>
+                  <dd className="status-platform">
+                    <span>{backend.info.platform}</span>
+                    <span
+                      className={
+                        backend.info.platform_supported
+                          ? "badge badge-ok"
+                          : "badge badge-warn"
+                      }
+                    >
+                      {backend.info.platform_supported ? (
+                        <CheckCircle2 size={12} aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle size={12} aria-hidden="true" />
+                      )}
+                      {backend.info.platform_supported
+                        ? t("status.supported")
+                        : t("status.unsupported")}
+                    </span>
+                  </dd>
+                </div>
+              </dl>
+            </div>
           </section>
 
           <section className="card" aria-labelledby="hardware-heading">
             <div className="card-header-row">
-              <h2 id="hardware-heading" className="card-title">
-                {t("hardware.heading")}
-              </h2>
+              <div className="card-title-row">
+                <span className="section-icon-box" aria-hidden="true">
+                  <Cpu size={16} />
+                </span>
+                <h2 id="hardware-heading" className="card-title">
+                  {t("hardware.heading")}
+                </h2>
+              </div>
               <div className="badge-row">
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   disabled={hardware.kind !== "ready"}
                   onClick={() => void handleCopyHwProfile()}
                 >
+                  {hwProfileStatus === "copied" ? (
+                    <Check size={13} aria-hidden="true" />
+                  ) : (
+                    <Copy size={13} aria-hidden="true" />
+                  )}
                   {t("hwProfile.copyButton")}
                 </button>
                 <button
                   type="button"
-                  className="btn btn-secondary"
+                  className="btn btn-secondary btn-sm"
                   disabled={hardware.kind === "loading"}
                   onClick={() => void loadHardware()}
                 >
+                  <RefreshCw size={13} aria-hidden="true" />
                   {hardware.kind === "loading"
                     ? t("hardware.refreshing")
                     : t("hardware.refresh")}
                 </button>
               </div>
             </div>
+
+            <div className="card-body">
             <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
               {hwProfileStatus === "copied"
                 ? t("hwProfile.copied")
@@ -2129,13 +2258,25 @@ function App() {
                 </div>
               </div>
             )}
+            </div>
           </section>
 
           <section className="card" aria-labelledby="planner-heading">
-            <h2 id="planner-heading" className="card-title">
-              {t("planner.heading")}
-            </h2>
-            <p className="card-muted">{t("planner.description")}</p>
+            <div className="card-header-row">
+              <div className="card-title-row">
+                <span className="section-icon-box" aria-hidden="true">
+                  <HardDrive size={16} />
+                </span>
+                <div className="card-title-text">
+                  <h2 id="planner-heading" className="card-title">
+                    {t("planner.heading")}
+                  </h2>
+                  <p className="card-muted">{t("planner.description")}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="card-body">
 
             <form className="planner-form" onSubmit={handleFormSubmit}>
               <div className="form-row">
@@ -2233,6 +2374,15 @@ function App() {
                     <span
                       className={verdictBadgeClass(planner.data.plan.status)}
                     >
+                      {planner.data.plan.status === "fits" && (
+                        <CheckCircle2 size={12} aria-hidden="true" />
+                      )}
+                      {planner.data.plan.status === "fits_tight" && (
+                        <AlertTriangle size={12} aria-hidden="true" />
+                      )}
+                      {planner.data.plan.status === "does_not_fit" && (
+                        <XCircle size={12} aria-hidden="true" />
+                      )}
                       {t(`planner.verdict.${planner.data.plan.status}`)}
                     </span>
                     <div className="verdict-model-name">
@@ -2498,6 +2648,7 @@ function App() {
                 )}
               </div>
             )}
+            </div>
           </section>
 
           {engineKind !== "ollama" && (
@@ -2609,7 +2760,26 @@ function App() {
         </>
       )}
       </main>
+
+      <footer className="app-footer">
+        <div className="app-footer-inner">
+          <div className="stack-xs">
+            <BrandLogo size={24} suffix={t("brand.desktopTag")} />
+            <p className="footer-copy">{t("footer.license")}</p>
+          </div>
+          <div>
+            <h2 className="footer-heading">{t("footer.privacyHeading")}</h2>
+            <p className="footer-copy">{t("footer.privacyBody")}</p>
+          </div>
+        </div>
+      </footer>
       </div>
+
+      <AdvancedModeDialog
+        open={advancedWarningOpen}
+        onCancel={handleCancelAdvancedMode}
+        onConfirm={handleConfirmAdvancedMode}
+      />
 
       {backend.kind === "ready" && (
         <FirstRunWizard

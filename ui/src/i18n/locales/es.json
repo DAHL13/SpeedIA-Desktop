@@ -263,7 +263,7 @@
     "refreshingStatus": "Consultando Ollama...",
     "binaryPathLabel": "Ruta del ejecutable de Ollama",
     "binaryPathPlaceholder": "Detectado automáticamente desde PATH o carpeta de instalación",
-    "step1Heading": "1. Elegir modelo y puerto de Ollama",
+    "step1Heading": "Elegir modelo y puerto de Ollama",
     "step1Description": "Elige un modelo local de Ollama (opcional — déjalo vacío para iniciar el servidor sin precargar) y el puerto loopback en 127.0.0.1.",
     "modelSelectLabel": "Modelos locales de Ollama",
     "modelNoneOption": "Iniciar servidor sin precargar un modelo",
@@ -398,13 +398,13 @@
     "engineMissingBadge": "No instalado",
     "downloadEngineAction": "Buscar releases de llama.cpp",
     "browseEngineAction": "Seleccionar llama-server",
-    "step1Heading": "1. Elegir modelo",
+    "step1Heading": "Elegir modelo",
     "step1Description": "Elige un modelo de tus carpetas abajo o selecciona un archivo .gguf individual para comprobar si cabe en tu equipo.",
     "singleFileFallbackLabel": "O elige directamente un archivo .gguf individual",
     "modelDoesNotFitAdvice": "Este modelo supera el presupuesto seguro de memoria. Prueba una cuantización menor (p. ej. Q4_K_M) o cambia al perfil Ligero.",
     "modelTightAdvice": "El margen de memoria es justo para este modelo. Cierra aplicaciones pesadas en segundo plano o revisa las alternativas sugeridas abajo.",
     "alternativesSuggestionHeading": "Alternativas sugeridas",
-    "step2Heading": "2. Elegir meta y optimizar",
+    "step2Heading": "Elegir meta y optimizar",
     "step2Description": "Elige tu meta (Rápido, Contexto largo o Ligero) y pulsa Optimizar para medir la velocidad real en tu equipo, o pasa al modo Avanzado.",
     "customizeAdvanced": "Personalizar en Avanzado",
     "profileSpeedBadge": "{{prefix}}{{tg}} tok/s · {{tag}}",
@@ -412,7 +412,7 @@
     "metricCtx": "-c {{value}}",
     "metricNgl": "-ngl {{value}}",
     "metricKv": "KV {{value}}",
-    "step3Heading": "3. Lanzar servidor",
+    "step3Heading": "Lanzar servidor",
     "step3Description": "Inicia llama-server en 127.0.0.1 con el perfil ajustado y revisa el comando exacto generado.",
     "launchButton": "Lanzar",
     "openChatLink": "Abrir interfaz de chat",
@@ -831,12 +831,53 @@
     "reload": "Recargar interfaz"
   },
   "theme": {
-    "toggleToLight": "Cambiar a modo claro",
-    "toggleToDark": "Cambiar a modo oscuro",
-    "lightLabel": "Claro",
-    "darkLabel": "Oscuro",
-    "announcedLight": "Tema cambiado a modo claro.",
-    "announcedDark": "Tema cambiado a modo oscuro."
+    "toggleLabel": "Cambiar tema claro u oscuro",
+    "switchToLight": "Tema claro",
+    "switchToDark": "Tema oscuro",
+    "switchedToLight": "Tema claro activado",
+    "switchedToDark": "Tema oscuro activado"
+  },
+  "headerMenu": {
+    "title": "Opciones rápidas",
+    "openLabel": "Abrir menú de opciones",
+    "closeLabel": "Cerrar menú de opciones",
+    "appearanceLabel": "Apariencia"
+  },
+  "advancedWarning": {
+    "badge": "Precaución",
+    "title": "¿Entrar al modo avanzado?",
+    "description": "Estás a punto de entrar al modo avanzado. Modificar parámetros del motor, memoria o seguridad del sistema sin saber exactamente qué hacen puede afectar la estabilidad, el rendimiento o impedir que el modelo arranque.",
+    "bulletPerformance": "Valores agresivos de memoria, contexto o capas pueden provocar cierres o lentitud.",
+    "bulletSystem": "Los cambios en plan de energía y prioridad afectan el comportamiento del equipo.",
+    "bulletRevert": "Siempre puedes volver al modo simple o restablecer un perfil integrado cuando quieras.",
+    "cancelButton": "Seguir en Simple",
+    "confirmButton": "Entrar al modo avanzado"
+  },
+  "brand": {
+    "logoAlt": "Logotipo de SpeedIA",
+    "desktopTag": "Desktop",
+    "webTag": "Panel Web",
+    "versionTag": "v{{version}}",
+    "heroEyebrow": "100% local · Loopback 127.0.0.1",
+    "heroTitle": "Listo para optimizar y lanzar IA local",
+    "heroDescription": "Elige un modelo local, verifica que quepa en tu RAM/VRAM, encuentra los parámetros óptimos y lánzalo viendo el comando exacto."
+  },
+  "footer": {
+    "license": "Licencia MIT · Código abierto",
+    "privacyHeading": "Privacidad local",
+    "privacyBody": "Se ejecuta localmente en este equipo, ligado a 127.0.0.1."
+  },
+  "nav": {
+    "quickJumpLabel": "Navegación de secciones",
+    "models": "Modelos",
+    "telemetry": "Telemetría",
+    "hardware": "Hardware",
+    "planner": "Planificador",
+    "tuner": "Optimizador",
+    "params": "Parámetros",
+    "engine": "Motor",
+    "webPanel": "Panel Web",
+    "safety": "Seguridad"
   },
   "hwProfile": {
     "copyButton": "Copiar perfil de hardware (SpeedIA Web)",

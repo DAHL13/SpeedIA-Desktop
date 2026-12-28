@@ -1,3 +1,4 @@
+import { AlertTriangle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import type { SafetyWarning } from "../types/speedia";
@@ -21,10 +22,13 @@ export function DirectoryPermissionsBanner({
   return (
     <section className="warning-banner" role="alert">
       <div className="recovery-banner-header">
-        <strong>{t("recovery.dirPermissionsTitle")}</strong>
+        <strong className="inline-flex items-center gap-2">
+          <AlertTriangle size={16} aria-hidden="true" />
+          {t("recovery.dirPermissionsTitle")}
+        </strong>
         <button
           type="button"
-          className="btn btn-secondary"
+          className="btn btn-secondary btn-sm"
           onClick={onDismiss}
         >
           {t("recovery.dismiss")}

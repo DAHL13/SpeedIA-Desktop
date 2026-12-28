@@ -1,7 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 import i18n from "../i18n";
-import { OrbiMascot } from "./OrbiMascot";
+import { OrbiMascot } from "./ui/OrbiMascot";
 
 interface ErrorBoundaryProps {
   children: ReactNode;

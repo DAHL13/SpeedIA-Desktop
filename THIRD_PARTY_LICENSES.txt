@@ -10,7 +10,7 @@ packages bundled into the UI) using:
 Summary
 -------
 - Rust third-party crates (Cargo.lock): 494
-- UI runtime packages (ui/package-lock.json): 7
+- UI runtime packages (ui/package-lock.json): 20
 - Copyleft GPL/AGPL/LGPL/SSPL dependencies: 0
 
 ===============================================================================
@@ -72,8 +72,10 @@ Rust License Expression Counts:
   - CDLA-Permissive-2.0: 1
 
 UI Runtime License Counts:
-  - MIT: 6
+  - MIT: 17
+  - Apache-2.0: 1
   - Apache-2.0 OR MIT: 1
+  - ISC: 1
 
 ===============================================================================
 2. Complete Rust Dependency Inventory (Cargo.lock)
@@ -578,13 +580,26 @@ UI Runtime License Counts:
 3. Embedded UI Runtime Packages (from ui/package-lock.json)
 ===============================================================================
 
+- @babel/runtime 7.29.17 | MIT | https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.17.tgz
+- @base-ui/react 1.10.0 | MIT | https://registry.npmjs.org/@base-ui/react/-/react-1.10.0.tgz
+- @base-ui/utils 0.6.0 | MIT | https://registry.npmjs.org/@base-ui/utils/-/utils-0.6.0.tgz
+- @floating-ui/core 1.8.1 | MIT | https://registry.npmjs.org/@floating-ui/core/-/core-1.8.1.tgz
+- @floating-ui/dom 1.8.1 | MIT | https://registry.npmjs.org/@floating-ui/dom/-/dom-1.8.1.tgz
+- @floating-ui/react-dom 2.1.10 | MIT | https://registry.npmjs.org/@floating-ui/react-dom/-/react-dom-2.1.10.tgz
+- @floating-ui/utils 0.2.13 | MIT | https://registry.npmjs.org/@floating-ui/utils/-/utils-0.2.13.tgz
 - @tauri-apps/api 2.13.0 | Apache-2.0 OR MIT | https://registry.npmjs.org/@tauri-apps/api/-/api-2.13.0.tgz
+- class-variance-authority 0.7.1 | Apache-2.0 | https://registry.npmjs.org/class-variance-authority/-/class-variance-authority-0.7.1.tgz
+- clsx 2.1.1 | MIT | https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz
 - html-parse-stringify 4.0.1 | MIT | https://registry.npmjs.org/html-parse-stringify/-/html-parse-stringify-4.0.1.tgz
 - i18next 27.2.11 | MIT | https://registry.npmjs.org/i18next/-/i18next-27.2.11.tgz
+- lucide-react 1.95.0 | ISC | https://registry.npmjs.org/lucide-react/-/lucide-react-1.95.0.tgz
 - react 19.3.1 | MIT | https://registry.npmjs.org/react/-/react-19.3.1.tgz
 - react-dom 19.3.1 | MIT | https://registry.npmjs.org/react-dom/-/react-dom-19.3.1.tgz
 - react-i18next 18.0.3 | MIT | https://registry.npmjs.org/react-i18next/-/react-i18next-18.0.3.tgz
+- reselect 5.4.0 | MIT | https://registry.npmjs.org/reselect/-/reselect-5.4.0.tgz
 - scheduler 0.28.0 | MIT | https://registry.npmjs.org/scheduler/-/scheduler-0.28.0.tgz
+- tailwind-merge 3.7.3 | MIT | https://registry.npmjs.org/tailwind-merge/-/tailwind-merge-3.7.3.tgz
+- use-sync-external-store 1.7.0 | MIT | https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz
 
 ===============================================================================
 4. Standard License Notices
