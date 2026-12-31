@@ -45,9 +45,11 @@ pub use job_object::ProcessJobGuard;
 pub use llama_cpp::LlamaCppEngine;
 pub use logs::{EngineLogStore, LogEntry, LogSnapshot, LogStream};
 pub use manager::{
-    AutoRestartConfig, EngineManager, EngineNoteCode, EngineRuntimeSnapshot, HealthCheckResult,
-    LifecycleOptions, MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS, MIN_RESTART_BACKOFF_MS,
-    MIN_STARTUP_TIMEOUT_SECS, check_llama_health, check_llama_slots_busy,
+    AutoRestartConfig, ENGINE_SESSION_SCHEMA_V1, EngineManager, EngineNoteCode,
+    EngineRuntimeSnapshot, EngineSessionBridgeFile, HealthCheckResult, LifecycleOptions,
+    MAX_ENGINE_SESSION_BYTES, MAX_RESTART_BACKOFF_MS, MAX_STARTUP_TIMEOUT_SECS,
+    MIN_RESTART_BACKOFF_MS, MIN_STARTUP_TIMEOUT_SECS, check_llama_health, check_llama_slots_busy,
+    is_engine_session_file_present, remove_engine_session_file, write_engine_session_file,
 };
 pub use ollama::{
     DEFAULT_OLLAMA_PORT, MAX_OLLAMA_API_BYTES, MAX_OLLAMA_MODEL_NAME_LEN, OllamaEngine,
@@ -59,7 +61,10 @@ pub use ollama::{
     parse_ollama_version, preload_ollama_model, probe_ollama_binary, probe_ollama_version,
     resolve_ollama_binary, select_home_dir_for_os, unload_ollama_model, validate_ollama_model_name,
 };
-pub use paths::{PORTABLE_FLAG_FILE, SpeediaPaths, save_hw_profile};
+pub use paths::{
+    PORTABLE_FLAG_FILE, SpeediaPaths, detect_local_router_in_dir, detect_local_router_installed,
+    save_hw_profile,
+};
 pub use probe::{
     EngineFitCapability, EngineProbeResult, discover_llama_binary, discover_llama_binary_for_paths,
     probe_engine_devices, probe_engine_devices_approved, probe_engine_devices_for_paths,

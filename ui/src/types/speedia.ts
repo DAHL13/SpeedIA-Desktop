@@ -430,6 +430,14 @@ export interface EngineSettings {
   web_panel_port?: number | null;
   onboarding_completed?: boolean;
   require_api_key?: boolean;
+  allow_local_router_bridge?: boolean;
+}
+
+export interface LocalRouterBridgeStatus {
+  enabled: boolean;
+  router_detected: boolean;
+  session_file_active: boolean;
+  desktop_portable: boolean;
 }
 
 export interface EngineListResponse {
@@ -685,6 +693,7 @@ export interface LifecycleOptions {
   startup_timeout_secs: number;
   system_tuning?: SystemTuningOptions;
   require_api_key?: boolean;
+  allow_local_router_bridge?: boolean;
 }
 
 export type EngineStatus =
@@ -723,6 +732,7 @@ export interface EngineRuntimeSnapshot {
   safety_warnings?: SafetyWarning[];
   metrics_enabled?: boolean;
   api_key_protected?: boolean;
+  router_bridge_active?: boolean;
 }
 
 export type LogStream = "stdout" | "stderr" | "system";

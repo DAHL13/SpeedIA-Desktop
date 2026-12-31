@@ -507,6 +507,9 @@ function App() {
                 webPanelRunning={Boolean(safetyPanel.webPanelStatus?.running)}
                 onOpenWebPanelChat={safetyPanel.handleOpenWebPanelChat}
                 onCopyApiKey={engine.handleCopyApiKey}
+                routerBridgeStatus={engine.routerBridgeStatus}
+                routerBridgeBusy={engine.routerBridgeBusy}
+                onToggleRouterBridge={engine.handleToggleRouterBridge}
               />
 
               <TelemetryPanel
@@ -545,6 +548,8 @@ function App() {
               autoRestart={engine.autoRestart}
               maxRestarts={engine.maxRestarts}
               requireApiKey={engine.requireApiKey}
+              routerBridgeStatus={engine.routerBridgeStatus}
+              routerBridgeBusy={engine.routerBridgeBusy}
               ollamaInfo={engine.ollamaInfo}
               ollamaPort={engine.ollamaPort}
               ollamaModel={engine.ollamaModel}
@@ -626,6 +631,7 @@ function App() {
               onMaxRestartsChange={engine.setMaxRestarts}
               onRequireApiKeyChange={engine.handleRequireApiKeyChange}
               onCopyApiKey={engine.handleCopyApiKey}
+              onToggleRouterBridge={engine.handleToggleRouterBridge}
               onRefreshLogs={engine.handleRefreshLogs}
               onClearLogs={engine.handleClearLogs}
               onEngineKindChange={engine.handleEngineKindChange}

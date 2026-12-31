@@ -2950,4 +2950,158 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(2);
   });
+
+  it("renders local SpeedIA Router bridge conditionally in Simple Mode and permanently in Advanced Mode", async () => {
+    await i18n.changeLanguage("es");
+    const onToggleRouterBridge = vi.fn().mockResolvedValue(undefined);
+    const acceptedEngine = {
+      id: "managed:1",
+      label: "llama.cpp b13091",
+      source: "managed_download" as const,
+      binary_path: "C:\\engines\\llama-server.exe",
+      tag: "b13091",
+      backend: "vulkan",
+      accepted: true,
+    };
+
+    const baseSimpleProps = {
+      modelPath: "C:\\models\\demo.gguf",
+      onModelPathChange: vi.fn(),
+      onBrowseModel: vi.fn().mockResolvedValue(undefined),
+      onAnalyzeModel: vi.fn().mockResolvedValue(undefined),
+      plannerLoading: false,
+      plannerError: null,
+      plannerResult: null,
+      selectedEngine: acceptedEngine,
+      onAcceptEngine: vi.fn().mockResolvedValue(undefined),
+      onBrowseEngineBinary: vi.fn().mockResolvedValue(undefined),
+      onCheckReleases: vi.fn().mockResolvedValue(null),
+      onDownloadRelease: vi.fn().mockResolvedValue(null),
+      profilesResponse: SAMPLE_PROFILES,
+      activeProfileId: "builtin:fast",
+      onSelectProfile: vi.fn().mockResolvedValue(undefined),
+      preview: null,
+      snapshot: null,
+      logs: [],
+      busyAction: false,
+      errorMsg: null,
+      onLaunch: vi.fn().mockResolvedValue(undefined),
+      onStop: vi.fn().mockResolvedValue(undefined),
+      onRestart: vi.fn().mockResolvedValue(undefined),
+      onClearLogs: vi.fn().mockResolvedValue(undefined),
+      onSwitchToAdvanced: vi.fn(),
+      tunerSnapshot: null,
+      onStartOptimize: vi.fn().mockResolvedValue(undefined),
+      onCancelOptimize: vi.fn().mockResolvedValue(undefined),
+      onDiscardCheckpoint: vi.fn().mockResolvedValue(undefined),
+      onClearBenchCache: vi.fn().mockResolvedValue(undefined),
+      onToggleRouterBridge,
+    };
+
+    // 1. Simple Mode hides the bridge when neither detected nor enabled.
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          {...baseSimpleProps}
+          routerBridgeStatus={{
+            enabled: false,
+            router_detected: false,
+            session_file_active: false,
+            desktop_portable: false,
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+
+    // 2. Simple Mode shows the bridge when router_detected is true and toggles cleanly.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          {...baseSimpleProps}
+          routerBridgeStatus={{
+            enabled: false,
+            router_detected: true,
+            session_file_active: false,
+            desktop_portable: true,
+          }}
+        />
+      </I18nextProvider>,
+    );
+    const simpleSwitch = screen.getByRole("switch", {
+      name: /Permitir enlace local/i,
+    });
+    expect(simpleSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText(/data\/config/i)).not.toBeInTheDocument();
+    fireEvent.click(simpleSwitch);
+    expect(onToggleRouterBridge).toHaveBeenCalledWith(true);
+
+    // 3. Portable hint renders when desktop_portable && enabled.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <SimpleModePanel
+          {...baseSimpleProps}
+          routerBridgeStatus={{
+            enabled: true,
+            router_detected: true,
+            session_file_active: true,
+            desktop_portable: true,
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(/data\/config/i)).toBeInTheDocument();
+    cleanup();
+
+    // 4. Advanced Mode EnginePanel shows the bridge permanently even when not detected.
+    const onAdvToggle = vi.fn().mockResolvedValue(undefined);
+    render(
+      <I18nextProvider i18n={i18n}>
+        <EnginePanel
+          engines={[acceptedEngine]}
+          selectedEngine={acceptedEngine}
+          customPathInput=""
+          onSelectEngine={vi.fn().mockResolvedValue(undefined)}
+          onClearCustomPath={vi.fn().mockResolvedValue(undefined)}
+          onBrowseBinary={vi.fn().mockResolvedValue(undefined)}
+          onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+          probe={null}
+          probing={false}
+          onProbe={vi.fn().mockResolvedValue(undefined)}
+          onCheckReleases={vi.fn().mockResolvedValue(null)}
+          onDownloadRelease={vi.fn().mockResolvedValue(null)}
+          idleMinutes="0"
+          onIdleMinutesChange={vi.fn()}
+          autoRestart={false}
+          onAutoRestartChange={vi.fn()}
+          maxRestarts="2"
+          onMaxRestartsChange={vi.fn()}
+          requireApiKey={true}
+          onRequireApiKeyChange={vi.fn().mockResolvedValue(undefined)}
+          routerBridgeStatus={{
+            enabled: false,
+            router_detected: false,
+            session_file_active: false,
+            desktop_portable: false,
+          }}
+          onToggleRouterBridge={onAdvToggle}
+          snapshot={null}
+          logs={[]}
+          logFilePath=""
+          onRefreshLogs={vi.fn().mockResolvedValue(undefined)}
+          onClearLogs={vi.fn().mockResolvedValue(undefined)}
+          errorMsg={null}
+        />
+      </I18nextProvider>,
+    );
+    expect(
+      screen.getByText(/SpeedIA Router no detectado/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/^Inactivo$/i)).toBeInTheDocument();
+    const advSwitch = screen.getByRole("switch", {
+      name: /Permitir enlace local/i,
+    });
+    fireEvent.click(advSwitch);
+    expect(onAdvToggle).toHaveBeenCalledWith(true);
+  });
 });

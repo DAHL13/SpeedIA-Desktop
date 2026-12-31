@@ -26,6 +26,7 @@ use super::process::{
     recent_logs_indicate_mlock_failure, restore_and_log, spawn_process_with_env,
     spawn_server_process, take_process_for_termination,
 };
+use super::session_bridge::{next_session_timestamp_ms, sync_session_bridge_from_state};
 use super::types::{
     AutoRestartConfig, EngineNoteCode, HealthCheckResult, ManagerState, StatusListener, clear_note,
     set_note,
@@ -38,6 +39,7 @@ struct SupervisorCtx {
     logs: EngineLogStore,
     system_guard: Arc<SystemGuard>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
+    session_bridge_io_lock: Arc<Mutex<()>>,
     http_client: Option<Client>,
     last_health_check: Option<Instant>,
     last_slots_check: Option<Instant>,
@@ -72,6 +74,7 @@ impl SupervisorCtx {
         let logs = &self.logs;
         let system_guard = &self.system_guard;
         let status_listener = &self.status_listener;
+        let session_bridge_io_lock = &self.session_bridge_io_lock;
         let active_kind = tick.active_kind;
         let host = &tick.host;
         let port = tick.port;
@@ -177,7 +180,7 @@ impl SupervisorCtx {
                                 format!("{} (respawned PID {new_pid})", mlock_warning.message),
                             );
 
-                            let snap = {
+                            let updated_ok = {
                                 let Ok(mut guard) = state.lock() else {
                                     terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                                     new_readers.join_with_timeout(Duration::from_millis(200));
@@ -199,6 +202,9 @@ impl SupervisorCtx {
                                 guard.idle_unload_suspended = false;
                                 guard.status = EngineStatus::Starting;
                                 guard.last_activity = Instant::now();
+                                guard.session_started_at_unix_ms = Some(next_session_timestamp_ms(
+                                    guard.session_started_at_unix_ms,
+                                ));
                                 set_note(
                                     &mut guard,
                                     EngineNoteCode::RetryingWithoutMlock,
@@ -211,21 +217,36 @@ impl SupervisorCtx {
                                 last_slots_check = None;
                                 consecutive_slots_unavailable = 0;
                                 idle_unload_suspended = false;
-                                build_snapshot_from_state(&guard, logs.log_file_path())
+                                true
                             };
-                            emit_status_snapshot(status_listener, &snap);
-                            return true;
+                            if updated_ok {
+                                sync_session_bridge_from_state(
+                                    paths,
+                                    session_bridge_io_lock,
+                                    state,
+                                    logs,
+                                );
+                                if let Ok(guard) = state.lock() {
+                                    let snap =
+                                        build_snapshot_from_state(&guard, logs.log_file_path());
+                                    drop(guard);
+                                    emit_status_snapshot(status_listener, &snap);
+                                }
+                                return true;
+                            }
+                            return false;
                         }
                     }
                 }
             }
 
-            let (should_restart, restart_snap) = {
+            let should_restart = {
                 let Ok(mut guard) = state.lock() else {
                     return false;
                 };
                 guard.child = None;
                 guard.job_guard = None;
+                guard.router_bridge_active = false;
                 if !guard.stop_requested
                     && auto_restart.enabled
                     && guard.restart_attempts < auto_restart.max_attempts
@@ -242,16 +263,20 @@ impl SupervisorCtx {
                         },
                         format!("Restarting automatically (attempt {attempt}/{max_attempts})"),
                     );
-                    (
-                        true,
-                        Some(build_snapshot_from_state(&guard, logs.log_file_path())),
-                    )
+                    true
                 } else {
-                    (false, None)
+                    false
                 }
             };
-            if let Some(snap) = restart_snap {
-                emit_status_snapshot(status_listener, &snap);
+            sync_session_bridge_from_state(paths, session_bridge_io_lock, state, logs);
+            if should_restart {
+                let restart_snap = state
+                    .lock()
+                    .ok()
+                    .map(|guard| build_snapshot_from_state(&guard, logs.log_file_path()));
+                if let Some(snap) = restart_snap {
+                    emit_status_snapshot(status_listener, &snap);
+                }
             }
 
             if !should_restart {
@@ -261,6 +286,9 @@ impl SupervisorCtx {
                         return None;
                     }
                     guard.status = EngineStatus::Failed { reason };
+                    guard.active_api_key = None;
+                    guard.session_started_at_unix_ms = None;
+                    guard.router_bridge_active = false;
                     guard.safety_warnings.extend(restore_warnings);
                     Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                 });
@@ -333,7 +361,7 @@ impl SupervisorCtx {
                     );
                     let mut prio_warnings =
                         system_guard.update_engine_process(pid, new_pid, system_tuning);
-                    let respawn_snap = {
+                    let respawn_updated = {
                         let Ok(mut guard) = state.lock() else {
                             terminate_child_and_guard(&mut new_child, Some(&mut new_job));
                             new_readers.join_with_timeout(Duration::from_millis(200));
@@ -349,13 +377,23 @@ impl SupervisorCtx {
                         guard.pipe_readers = Some(new_readers);
                         guard.run_start_seq = respawn_start_seq;
                         guard.last_activity = Instant::now();
+                        guard.session_started_at_unix_ms =
+                            Some(next_session_timestamp_ms(guard.session_started_at_unix_ms));
                         guard.safety_warnings.append(&mut prio_warnings);
                         phase_started = Instant::now();
                         last_health_check = None;
                         last_slots_check = None;
-                        build_snapshot_from_state(&guard, logs.log_file_path())
+                        true
                     };
-                    emit_status_snapshot(status_listener, &respawn_snap);
+                    if respawn_updated {
+                        sync_session_bridge_from_state(paths, session_bridge_io_lock, state, logs);
+                        if let Ok(guard) = state.lock() {
+                            let respawn_snap =
+                                build_snapshot_from_state(&guard, logs.log_file_path());
+                            drop(guard);
+                            emit_status_snapshot(status_listener, &respawn_snap);
+                        }
+                    }
                 }
                 Err(err) => {
                     let restore_warnings = restore_and_log(system_guard, logs);
@@ -366,9 +404,13 @@ impl SupervisorCtx {
                         guard.status = EngineStatus::Failed {
                             reason: format!("auto-restart failed: {err}"),
                         };
+                        guard.active_api_key = None;
+                        guard.session_started_at_unix_ms = None;
+                        guard.router_bridge_active = false;
                         guard.safety_warnings.extend(restore_warnings);
                         Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                     });
+                    sync_session_bridge_from_state(paths, session_bridge_io_lock, state, logs);
                     if let Some(snap) = failed_snap {
                         emit_status_snapshot(status_listener, &snap);
                     }
@@ -418,9 +460,13 @@ impl SupervisorCtx {
                     return None;
                 }
                 guard.status = EngineStatus::Failed { reason };
+                guard.active_api_key = None;
+                guard.session_started_at_unix_ms = None;
+                guard.router_bridge_active = false;
                 guard.safety_warnings.extend(restore_warnings);
                 Some(build_snapshot_from_state(&guard, logs.log_file_path()))
             });
+            sync_session_bridge_from_state(&self.paths, &self.session_bridge_io_lock, state, logs);
             if let Some(snap) = failed_snap {
                 emit_status_snapshot(status_listener, &snap);
             }
@@ -657,6 +703,9 @@ impl SupervisorCtx {
                             return None;
                         }
                         guard.status = EngineStatus::Stopped;
+                        guard.active_api_key = None;
+                        guard.session_started_at_unix_ms = None;
+                        guard.router_bridge_active = false;
                         set_note(
                             &mut guard,
                             EngineNoteCode::UnloadedDueToInactivity,
@@ -665,6 +714,12 @@ impl SupervisorCtx {
                         guard.safety_warnings.extend(restore_warnings);
                         Some(build_snapshot_from_state(&guard, logs.log_file_path()))
                     });
+                    sync_session_bridge_from_state(
+                        &self.paths,
+                        &self.session_bridge_io_lock,
+                        state,
+                        logs,
+                    );
                     if let Some(snap) = stopped_snap {
                         emit_status_snapshot(status_listener, &snap);
                     }
@@ -747,10 +802,14 @@ pub(super) fn supervisor_loop(
     logs: EngineLogStore,
     system_guard: Arc<SystemGuard>,
     status_listener: Arc<Mutex<Option<StatusListener>>>,
+    session_bridge_io_lock: Arc<Mutex<()>>,
 ) {
     crate::download::ensure_rustls_provider();
     let _release_instance_lock = ClearInstanceLockOnExit {
+        paths: paths.clone(),
+        session_bridge_io_lock: Arc::clone(&session_bridge_io_lock),
         state: Arc::clone(&state),
+        logs: logs.clone(),
     };
     let http_client = crate::loopback_http::build_loopback_http_client(None).ok();
 
@@ -761,6 +820,7 @@ pub(super) fn supervisor_loop(
         logs,
         system_guard,
         status_listener,
+        session_bridge_io_lock,
         http_client,
         last_health_check: None,
         last_slots_check: None,

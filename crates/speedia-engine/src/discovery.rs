@@ -163,6 +163,9 @@ pub struct EngineSettings {
     /// Require an ephemeral per-session API key on `llama-server` (SPD-01, default: enabled).
     #[serde(default = "default_require_api_key")]
     pub require_api_key: bool,
+    /// Allow local same-user SpeedIA Router to read ephemeral loopback session metadata (opt-in, default: false).
+    #[serde(default)]
+    pub allow_local_router_bridge: bool,
 }
 
 impl Default for EngineSettings {
@@ -190,6 +193,7 @@ impl Default for EngineSettings {
             ollama_port: DEFAULT_OLLAMA_PORT,
             ollama_model: None,
             require_api_key: true,
+            allow_local_router_bridge: false,
         }
     }
 }
@@ -1062,6 +1066,8 @@ mod tests {
         assert!(!parsed.web_panel_enabled);
         assert_eq!(parsed.web_panel_port, None);
         assert!(!parsed.onboarding_completed);
+        assert!(parsed.require_api_key);
+        assert!(!parsed.allow_local_router_bridge);
     }
 
     #[test]

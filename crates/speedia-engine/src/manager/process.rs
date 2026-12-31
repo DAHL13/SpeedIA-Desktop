@@ -14,18 +14,34 @@ use crate::job_object::{ProcessJobGuard, terminate_child_and_guard};
 use crate::logs::{EngineLogStore, LogStream, PipeReaderHandles, spawn_pipe_readers};
 use crate::ollama::format_ollama_command_preview;
 use crate::probe::configure_background_command;
+use crate::telemetry::is_engine_status_active;
 use crate::traits::{EngineKind, EngineStatus};
 
+use super::session_bridge::sync_session_bridge_from_state;
 use super::types::{EngineRuntimeSnapshot, ManagerState, StatusListener};
 
 pub(super) struct ClearInstanceLockOnExit {
+    pub(super) paths: crate::paths::SpeediaPaths,
+    pub(super) session_bridge_io_lock: Arc<Mutex<()>>,
     pub(super) state: Arc<Mutex<ManagerState>>,
+    pub(super) logs: EngineLogStore,
 }
 
 impl Drop for ClearInstanceLockOnExit {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
+        let should_sync_remove = if let Ok(mut guard) = self.state.lock() {
             guard.instance_lock = None;
+            guard.child.is_none() || !is_engine_status_active(&guard.status)
+        } else {
+            false
+        };
+        if should_sync_remove {
+            sync_session_bridge_from_state(
+                &self.paths,
+                &self.session_bridge_io_lock,
+                &self.state,
+                &self.logs,
+            );
         }
     }
 }
@@ -207,6 +223,7 @@ pub(super) fn build_snapshot_from_state(
         safety_warnings: guard.safety_warnings.clone(),
         metrics_enabled: guard.metrics_enabled,
         api_key_protected: guard.active_api_key.is_some(),
+        router_bridge_active: guard.router_bridge_active,
     }
 }
 

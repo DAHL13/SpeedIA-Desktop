@@ -18,6 +18,7 @@ import type {
   EngineRuntimeSnapshot,
   EngineStatus,
   InstalledEngineEntry,
+  LocalRouterBridgeStatus,
   LogEntry,
   OllamaDiscoveryInfo,
   ReleaseCatalog,
@@ -54,6 +55,9 @@ interface EnginePanelProps {
   requireApiKey?: boolean;
   onRequireApiKeyChange?: (val: boolean) => Promise<void>;
   onCopyApiKey?: () => Promise<boolean>;
+  routerBridgeStatus?: LocalRouterBridgeStatus | null;
+  routerBridgeBusy?: boolean;
+  onToggleRouterBridge?: (enabled: boolean) => Promise<void>;
   snapshot: EngineRuntimeSnapshot | null;
   logs: LogEntry[];
   logFilePath: string;
@@ -109,6 +113,9 @@ export function EnginePanel({
   requireApiKey = true,
   onRequireApiKeyChange,
   onCopyApiKey,
+  routerBridgeStatus = null,
+  routerBridgeBusy = false,
+  onToggleRouterBridge,
   snapshot,
   logs,
   logFilePath,
@@ -662,6 +669,69 @@ export function EnginePanel({
                   {t("engine.requireApiKeyDisabledWarning")}
                 </p>
               )}
+            </div>
+          )}
+
+          {routerBridgeStatus && onToggleRouterBridge && (
+            <div className="subsection stack-sm">
+              <div className="card-header-row">
+                <h4 className="subsection-title">
+                  {t("engine.routerBridge.advancedHeading")}
+                </h4>
+                <div className="badge-row">
+                  <span
+                    className={
+                      routerBridgeStatus.enabled
+                        ? "badge badge-ok"
+                        : "badge badge-neutral"
+                    }
+                  >
+                    {routerBridgeStatus.enabled
+                      ? t("engine.routerBridge.statusActive")
+                      : t("engine.routerBridge.statusInactive")}
+                  </span>
+                  <span
+                    className={
+                      routerBridgeStatus.router_detected
+                        ? "badge badge-info"
+                        : "badge badge-neutral"
+                    }
+                  >
+                    {routerBridgeStatus.router_detected
+                      ? t("engine.routerBridge.detectedBadge")
+                      : t("engine.routerBridge.notDetectedBadge")}
+                  </span>
+                  {routerBridgeStatus.session_file_active && (
+                    <span className="badge badge-ok">
+                      {t("engine.routerBridge.sessionFileActiveBadge")}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <label className="checkbox-row">
+                <input
+                  id="engine-router-bridge-switch"
+                  type="checkbox"
+                  role="switch"
+                  aria-checked={routerBridgeStatus.enabled}
+                  aria-describedby="engine-router-bridge-desc"
+                  checked={routerBridgeStatus.enabled}
+                  disabled={routerBridgeBusy}
+                  onChange={(e) =>
+                    void onToggleRouterBridge(e.target.checked)
+                  }
+                />
+                <span>{t("engine.routerBridge.toggleLabel")}</span>
+              </label>
+              <p id="engine-router-bridge-desc" className="note-muted">
+                {t("engine.routerBridge.description")}
+              </p>
+              {routerBridgeStatus.desktop_portable &&
+                routerBridgeStatus.enabled && (
+                  <p className="note-muted" role="note">
+                    {t("engine.routerBridge.portableHint")}
+                  </p>
+                )}
             </div>
           )}
 

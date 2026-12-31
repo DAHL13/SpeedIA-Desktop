@@ -15,6 +15,7 @@ import type {
   EngineProbeResult,
   EngineRuntimeSnapshot,
   InstalledEngineEntry,
+  LocalRouterBridgeStatus,
   LogEntry,
   OllamaDiscoveryInfo,
   ProfileCatalogResponse,
@@ -69,6 +70,9 @@ export function useEngineState({
   const [autoRestart, setAutoRestart] = useState(false);
   const [maxRestarts, setMaxRestarts] = useState("2");
   const [requireApiKey, setRequireApiKey] = useState(true);
+  const [routerBridgeRaw, setRouterBridgeRaw] =
+    useState<LocalRouterBridgeStatus | null>(null);
+  const [routerBridgeBusy, setRouterBridgeBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<EngineRuntimeSnapshot | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logFilePath, setLogFilePath] = useState("");
@@ -87,10 +91,11 @@ export function useEngineState({
     const desktop = desktopRef.current;
     if (!desktop) return null;
     try {
-      const [listRes, statusRes, logRes] = await Promise.all([
+      const [listRes, statusRes, logRes, bridgeRes] = await Promise.all([
         desktop.listEngines(),
         desktop.getEngineStatus(),
         desktop.getEngineLogs(null, 300),
+        desktop.getLocalRouterBridgeStatus().catch(() => null),
       ]);
       setEngines(listRes.engines);
       setEngineKind(listRes.settings.active_engine_kind ?? "llama_cpp");
@@ -120,6 +125,9 @@ export function useEngineState({
       setAutoRestart(listRes.settings.auto_restart);
       setMaxRestarts(String(listRes.settings.max_restart_attempts ?? 2));
       setRequireApiKey(listRes.settings.require_api_key ?? true);
+      if (bridgeRes) {
+        setRouterBridgeRaw(bridgeRes);
+      }
       if (
         !initialModelAppliedRef.current &&
         !modelPathRef.current &&
@@ -354,6 +362,32 @@ export function useEngineState({
     }
   };
 
+  const routerBridgeStatus = useMemo<LocalRouterBridgeStatus | null>(() => {
+    if (!routerBridgeRaw) return null;
+    if (snapshot?.router_bridge_active !== undefined) {
+      return {
+        ...routerBridgeRaw,
+        session_file_active: snapshot.router_bridge_active,
+      };
+    }
+    return routerBridgeRaw;
+  }, [routerBridgeRaw, snapshot?.router_bridge_active]);
+
+  const handleToggleRouterBridge = async (enabled: boolean) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setRouterBridgeBusy(true);
+    setEngineError(null);
+    try {
+      const updated = await desktop.setLocalRouterBridge(enabled);
+      setRouterBridgeRaw(updated);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRouterBridgeBusy(false);
+    }
+  };
+
   const buildLifecycleOptions = () => {
     const idleMins = Number.parseInt(idleMinutes, 10) || 0;
     return {
@@ -365,6 +399,7 @@ export function useEngineState({
       },
       startup_timeout_secs: 120,
       require_api_key: requireApiKey,
+      allow_local_router_bridge: routerBridgeRaw?.enabled ?? false,
       ...(safety
         ? {
             system_tuning: {
@@ -514,6 +549,8 @@ export function useEngineState({
     maxRestarts,
     setMaxRestarts,
     requireApiKey,
+    routerBridgeStatus,
+    routerBridgeBusy,
     snapshot,
     setSnapshot,
     logs,
@@ -539,6 +576,7 @@ export function useEngineState({
     handleDownloadRelease,
     handleRequireApiKeyChange,
     handleCopyApiKey,
+    handleToggleRouterBridge,
     handleLaunch,
     handleStop,
     handleRestart,

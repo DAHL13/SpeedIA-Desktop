@@ -10,6 +10,7 @@ import type {
   HardwareFingerprint,
   HwProfileExportResponse,
   InstalledEngineEntry,
+  LocalRouterBridgeStatus,
   LogSnapshot,
   ModelScanResult,
   ModelSizeRecommendation,
@@ -48,6 +49,10 @@ export function createTauriTransport(): DesktopTransport {
       }),
     getActiveEngineApiKey: () =>
       invoke<string | null>("get_active_engine_api_key"),
+    getLocalRouterBridgeStatus: () =>
+      invoke<LocalRouterBridgeStatus>("get_local_router_bridge_status"),
+    setLocalRouterBridge: (enabled) =>
+      invoke<LocalRouterBridgeStatus>("set_local_router_bridge", { enabled }),
     getOllamaStatus: () => invoke<OllamaDiscoveryInfo>("get_ollama_status"),
     pickOllamaBinary: () =>
       invoke<EngineListResponse | null>("pick_ollama_binary"),

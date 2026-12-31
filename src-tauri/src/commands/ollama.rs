@@ -337,6 +337,7 @@ pub(crate) fn start_ollama_engine_blocking(
         process_priority: settings.process_priority,
         dry_run: options.system_tuning.dry_run || settings.system_dry_run,
     };
+    options.allow_local_router_bridge = settings.allow_local_router_bridge;
 
     state
         .manager

@@ -108,3 +108,12 @@ pub struct HwProfileExportResponse {
     pub json: String,
     pub saved_to_config: bool,
 }
+
+/// Status of the opt-in local bridge between SpeedIA Desktop and same-user SpeedIA Router.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalRouterBridgeStatus {
+    pub enabled: bool,
+    pub router_detected: bool,
+    pub session_file_active: bool,
+    pub desktop_portable: bool,
+}

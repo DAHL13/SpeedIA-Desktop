@@ -1431,4 +1431,91 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
     );
     await expectNoAxeViolations(dialogContainer);
   });
+
+  it("SimpleModePanel and EnginePanel with local Router bridge pass axe-core", async () => {
+    await i18n.changeLanguage("es");
+    const bridgeOn = {
+      enabled: true,
+      router_detected: true,
+      session_file_active: true,
+      desktop_portable: true,
+    };
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <h1>SpeedIA</h1>
+          <SimpleModePanel
+            modelPath=""
+            onModelPathChange={vi.fn()}
+            onBrowseModel={vi.fn().mockResolvedValue(undefined)}
+            onAnalyzeModel={vi.fn().mockResolvedValue(undefined)}
+            plannerLoading={false}
+            plannerError={null}
+            plannerResult={null}
+            selectedEngine={null}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            onBrowseEngineBinary={vi.fn().mockResolvedValue(undefined)}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            profilesResponse={SAMPLE_PROFILES}
+            activeProfileId="builtin:fast"
+            onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+            preview={null}
+            snapshot={null}
+            logs={[]}
+            busyAction={false}
+            errorMsg={null}
+            onLaunch={vi.fn().mockResolvedValue(undefined)}
+            onStop={vi.fn().mockResolvedValue(undefined)}
+            onRestart={vi.fn().mockResolvedValue(undefined)}
+            onClearLogs={vi.fn().mockResolvedValue(undefined)}
+            onSwitchToAdvanced={vi.fn()}
+            tunerSnapshot={null}
+            onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+            onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+            onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+            onClearBenchCache={vi.fn().mockResolvedValue(undefined)}
+            routerBridgeStatus={bridgeOn}
+            onToggleRouterBridge={vi.fn().mockResolvedValue(undefined)}
+          />
+          <EnginePanel
+            engines={[]}
+            selectedEngine={null}
+            customPathInput=""
+            onSelectEngine={vi.fn().mockResolvedValue(undefined)}
+            onClearCustomPath={vi.fn().mockResolvedValue(undefined)}
+            onBrowseBinary={vi.fn().mockResolvedValue(undefined)}
+            onAcceptEngine={vi.fn().mockResolvedValue(undefined)}
+            probe={null}
+            probing={false}
+            onProbe={vi.fn().mockResolvedValue(undefined)}
+            onCheckReleases={vi.fn().mockResolvedValue(null)}
+            onDownloadRelease={vi.fn().mockResolvedValue(null)}
+            idleMinutes="0"
+            onIdleMinutesChange={vi.fn()}
+            autoRestart={false}
+            onAutoRestartChange={vi.fn()}
+            maxRestarts="2"
+            onMaxRestartsChange={vi.fn()}
+            requireApiKey={true}
+            onRequireApiKeyChange={vi.fn().mockResolvedValue(undefined)}
+            routerBridgeStatus={{
+              enabled: false,
+              router_detected: true,
+              session_file_active: false,
+              desktop_portable: false,
+            }}
+            onToggleRouterBridge={vi.fn().mockResolvedValue(undefined)}
+            snapshot={null}
+            logs={[]}
+            logFilePath=""
+            onRefreshLogs={vi.fn().mockResolvedValue(undefined)}
+            onClearLogs={vi.fn().mockResolvedValue(undefined)}
+            errorMsg={null}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+    await expectNoAxeViolations(container);
+  });
 });

@@ -157,6 +157,11 @@ impl SpeediaPaths {
         self.config_dir.join("engine.json")
     }
 
+    /// Path to ephemeral opt-in local SpeedIA Router session metadata (`engine_session.json`).
+    pub fn engine_session_path(&self) -> PathBuf {
+        self.config_dir.join("engine_session.json")
+    }
+
     /// Path to the Section 6.4 system restoration journal (`restore.json`).
     pub fn restore_journal_path(&self) -> PathBuf {
         self.config_dir.join("restore.json")
@@ -196,6 +201,33 @@ impl SpeediaPaths {
     pub fn default_log_path(&self) -> PathBuf {
         self.logs_dir.join("llama-server.log")
     }
+}
+
+/// Checks in strictly read-only mode whether `dir` looks like an existing local SpeedIA Router
+/// configuration directory (never follows symlinks/junctions and never creates or writes files).
+pub fn detect_local_router_in_dir(dir: &Path) -> bool {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(parent_meta) = std::fs::symlink_metadata(parent)
+        && speedia_core::models::is_symlink_or_junction(&parent_meta)
+    {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    !speedia_core::models::is_symlink_or_junction(&meta) && meta.is_dir()
+}
+
+/// Checks in strictly read-only mode whether SpeedIA Router is installed for the current OS user.
+///
+/// Queries `ProjectDirs::from("io.github.dahl13", "SpeedIA", "SpeedIA-Router").config_local_dir()`
+/// without creating, modifying, or following symlinks/junctions.
+pub fn detect_local_router_installed() -> bool {
+    let Some(proj) = ProjectDirs::from("io.github.dahl13", "SpeedIA", "SpeedIA-Router") else {
+        return false;
+    };
+    detect_local_router_in_dir(proj.config_local_dir())
 }
 
 /// Persists a privacy-preserving `speedia-hw-profile` v1 JSON export to `paths.hw_profile_path()`.
@@ -882,5 +914,66 @@ mod tests {
             msg.contains(&dir.display().to_string()) && msg.contains("not writable"),
             "fatal error must include directory path and writability cause, got: {msg}"
         );
+    }
+
+    #[test]
+    fn engine_session_path_and_read_only_local_router_detection() {
+        let root =
+            std::env::temp_dir().join(format!("speedia_router_detect_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = SpeediaPaths::from_base_dir(&root);
+        assert_eq!(
+            paths.engine_session_path(),
+            paths.config_dir.join("engine_session.json")
+        );
+
+        let missing = root.join("SpeedIA-Router").join("config");
+        assert!(!detect_local_router_in_dir(&missing));
+        assert!(
+            !missing.exists(),
+            "read-only detection must never create the router directory"
+        );
+
+        // Regular file occupying config path -> false.
+        let as_file = root.join("router_file");
+        std::fs::create_dir_all(&root).expect("create temp root");
+        std::fs::write(&as_file, b"not a dir").expect("write file");
+        assert!(!detect_local_router_in_dir(&as_file));
+
+        // Fresh empty directory -> true.
+        let real_router_dir = root.join("router_real");
+        std::fs::create_dir_all(&real_router_dir).expect("create real router dir");
+        assert!(detect_local_router_in_dir(&real_router_dir));
+
+        // Directory with router_config.json / node_identity.json -> true.
+        std::fs::write(real_router_dir.join("router_config.json"), b"{}").expect("write cfg");
+        std::fs::write(real_router_dir.join("node_identity.json"), b"{}").expect("write id");
+        assert!(detect_local_router_in_dir(&real_router_dir));
+
+        // Symlink or Windows NTFS junction must be rejected without following.
+        #[cfg(unix)]
+        {
+            let link = root.join("router_symlink");
+            if std::os::unix::fs::symlink(&real_router_dir, &link).is_ok() {
+                assert!(!detect_local_router_in_dir(&link));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let junction = root.join("router_junction");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&real_router_dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(!detect_local_router_in_dir(&junction));
+                let _ = std::fs::remove_dir(&junction);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

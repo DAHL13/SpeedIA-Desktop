@@ -14,6 +14,7 @@ import type {
   InstalledEngineEntry,
   KvCacheType,
   LifecycleOptions,
+  LocalRouterBridgeStatus,
   LogEntry,
   LogSnapshot,
   ModelArchitectureKind,
@@ -181,6 +182,8 @@ export interface DesktopTransport {
   setEngineKind(kind: EngineKind): Promise<EngineListResponse>;
   setEngineRequireApiKey(requireApiKey: boolean): Promise<EngineListResponse>;
   getActiveEngineApiKey(): Promise<string | null>;
+  getLocalRouterBridgeStatus(): Promise<LocalRouterBridgeStatus>;
+  setLocalRouterBridge(enabled: boolean): Promise<LocalRouterBridgeStatus>;
   getOllamaStatus(): Promise<OllamaDiscoveryInfo>;
   pickOllamaBinary(): Promise<EngineListResponse | null>;
   clearOllamaBinary(): Promise<EngineListResponse>;

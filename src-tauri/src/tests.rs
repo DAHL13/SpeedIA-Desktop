@@ -2605,6 +2605,7 @@ fn h6_03_tray_should_restart_last_engine_checks_matching_kind_and_binary() {
         safety_warnings: Vec::new(),
         metrics_enabled: false,
         api_key_protected: false,
+        router_bridge_active: false,
     };
     assert!(!tray_should_restart_last_engine(
         &snap,
@@ -2702,4 +2703,103 @@ fn spd_08_configure_web_panel_rejects_engine_port_collision_and_rolls_back_on_sa
 
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_cleans_orphaned_engine_session_and_preserves_locked_active_session() {
+    use speedia_engine::{
+        ENGINE_SESSION_SCHEMA_V1, EngineSessionBridgeFile, write_engine_session_file,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "speedia_router_bridge_startup_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+
+    let session = EngineSessionBridgeFile {
+        schema: ENGINE_SESSION_SCHEMA_V1.to_owned(),
+        engine_kind: EngineKind::LlamaCpp,
+        host: "127.0.0.1".to_owned(),
+        port: 8080,
+        pid: 4242,
+        api_key: Some("ab".repeat(32)),
+        started_at_unix_ms: 1_798_687_691_000,
+    };
+    write_engine_session_file(&paths, &session).expect("seed session file");
+    assert!(paths.engine_session_path().is_file());
+
+    // 1. When another instance holds the engine lock, startup must preserve engine_session.json.
+    let active_lock =
+        speedia_platform::InstanceLock::try_acquire(&paths.config_dir).expect("hold engine lock");
+    let state_locked = prepare_startup_state_with_hooks(
+        || Ok(paths.clone()),
+        SpeediaPaths::ensure_dirs_with_warnings,
+        Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        |title, msg| panic!("unexpected fatal error: {title}: {msg}"),
+    )
+    .expect("startup succeeds with active lock");
+    assert!(
+        paths.engine_session_path().is_file(),
+        "must not delete active engine_session.json held by another instance"
+    );
+    state_locked.telemetry.shutdown();
+    drop(active_lock);
+
+    // 2. When no engine lock is held, startup must delete orphaned engine_session.json.
+    let state_clean = prepare_startup_state_with_hooks(
+        || Ok(paths.clone()),
+        SpeediaPaths::ensure_dirs_with_warnings,
+        Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        |title, msg| panic!("unexpected fatal error: {title}: {msg}"),
+    )
+    .expect("startup succeeds cleanly");
+    assert!(
+        !paths.engine_session_path().exists(),
+        "orphaned engine_session.json must be removed on startup"
+    );
+    state_clean.telemetry.shutdown();
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_router_bridge_ipc_persists_setting_and_forwards_lifecycle_options() {
+    let root =
+        std::env::temp_dir().join(format!("speedia_router_bridge_ipc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+    let state = AppEngineState::with_platform(
+        paths.clone(),
+        Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+    );
+
+    let initial = get_local_router_bridge_status_for_state(&state);
+    assert!(!initial.enabled);
+    assert!(!initial.session_file_active);
+    assert!(!initial.desktop_portable);
+
+    let enabled = set_local_router_bridge_for_state(&state, true).expect("enable bridge");
+    assert!(enabled.enabled);
+    assert!(!enabled.session_file_active);
+    let saved_on = speedia_engine::load_settings(&paths).expect("load engine.json");
+    assert!(saved_on.allow_local_router_bridge);
+    assert!(
+        lifecycle_options_from_settings(&saved_on, &state.system_guard).allow_local_router_bridge
+    );
+
+    let disabled = set_local_router_bridge_for_state(&state, false).expect("disable bridge");
+    assert!(!disabled.enabled);
+    assert!(!disabled.session_file_active);
+    let saved_off = speedia_engine::load_settings(&paths).expect("load engine.json");
+    assert!(!saved_off.allow_local_router_bridge);
+    assert!(
+        !lifecycle_options_from_settings(&saved_off, &state.system_guard).allow_local_router_bridge
+    );
+
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }

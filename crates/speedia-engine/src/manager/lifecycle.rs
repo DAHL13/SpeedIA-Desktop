@@ -21,6 +21,9 @@ use super::process::{
     log_tuning_outcome, restore_and_log, spawn_process_with_env, spawn_server_process,
     supported_flags_support_catalog_metrics, take_process_for_termination,
 };
+use super::session_bridge::{
+    next_session_timestamp_ms, remove_engine_session_file, sync_session_bridge_from_state,
+};
 use super::supervisor::supervisor_loop;
 use super::types::{
     CachedProbe, EngineRuntimeSnapshot, LifecycleOptions, ManagerState, StatusListener, clear_note,
@@ -39,6 +42,7 @@ pub struct EngineManager {
     pub(super) probe_cache: Mutex<Option<CachedProbe>>,
     pub(super) status_listener: Arc<Mutex<Option<StatusListener>>>,
     pub(super) session_lock: Mutex<Option<InstanceLock>>,
+    pub(super) session_bridge_io_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for EngineManager {
@@ -95,6 +99,8 @@ impl EngineManager {
                 last_note_code: None,
                 safety_warnings: Vec::new(),
                 metrics_enabled: false,
+                session_started_at_unix_ms: None,
+                router_bridge_active: false,
             })),
             wake: Arc::new(Condvar::new()),
             lifecycle_lock: Mutex::new(()),
@@ -102,6 +108,7 @@ impl EngineManager {
             probe_cache: Mutex::new(None),
             status_listener: Arc::new(Mutex::new(None)),
             session_lock: Mutex::new(None),
+            session_bridge_io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -319,7 +326,17 @@ impl EngineManager {
             clear_note(&mut guard);
             guard.safety_warnings.clear();
             guard.metrics_enabled = metrics_enabled;
+            guard.session_started_at_unix_ms =
+                Some(next_session_timestamp_ms(guard.session_started_at_unix_ms));
+            guard.router_bridge_active = false;
         }
+
+        sync_session_bridge_from_state(
+            &self.paths,
+            &self.session_bridge_io_lock,
+            &self.state,
+            &self.logs,
+        );
 
         let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
         log_tuning_outcome(&self.logs, &outcome);
@@ -443,7 +460,17 @@ impl EngineManager {
             clear_note(&mut guard);
             guard.safety_warnings.clear();
             guard.metrics_enabled = false;
+            guard.session_started_at_unix_ms =
+                Some(next_session_timestamp_ms(guard.session_started_at_unix_ms));
+            guard.router_bridge_active = false;
         }
+
+        sync_session_bridge_from_state(
+            &self.paths,
+            &self.session_bridge_io_lock,
+            &self.state,
+            &self.logs,
+        );
 
         let outcome = self.system_guard.apply_for_engine(pid, &tuning_options);
         log_tuning_outcome(&self.logs, &outcome);
@@ -556,9 +583,18 @@ impl EngineManager {
             guard.idle_unload_suspended = false;
             guard.metrics_enabled = false;
             guard.active_api_key = None;
+            guard.router_bridge_active = false;
+            guard.session_started_at_unix_ms = None;
             clear_note(&mut guard);
             guard.safety_warnings = restore_warnings;
         }
+
+        sync_session_bridge_from_state(
+            &self.paths,
+            &self.session_bridge_io_lock,
+            &self.state,
+            &self.logs,
+        );
 
         let snap = self.snapshot();
         self.emit_status(&snap);
@@ -670,6 +706,29 @@ impl EngineManager {
         }
     }
 
+    /// Enables or disables the opt-in local SpeedIA Router session bridge immediately
+    /// without restarting the active engine process.
+    pub fn set_router_bridge_enabled(&self, enabled: bool) -> EngineRuntimeSnapshot {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(ref mut opts) = guard.active_options
+        {
+            opts.allow_local_router_bridge = enabled;
+        }
+        sync_session_bridge_from_state(
+            &self.paths,
+            &self.session_bridge_io_lock,
+            &self.state,
+            &self.logs,
+        );
+        let snap = self.snapshot();
+        self.emit_status(&snap);
+        snap
+    }
+
     /// Resets the inactivity timer (for example when inference activity is detected).
     pub fn record_activity(&self) {
         if let Ok(mut guard) = self.state.lock() {
@@ -717,6 +776,7 @@ impl EngineManager {
                 safety_warnings: Vec::new(),
                 metrics_enabled: false,
                 api_key_protected: false,
+                router_bridge_active: false,
             };
         };
         build_snapshot_from_state(&guard, self.logs.log_file_path())
@@ -746,9 +806,18 @@ impl EngineManager {
         let logs = self.logs.clone();
         let system_guard = Arc::clone(&self.system_guard);
         let status_listener = Arc::clone(&self.status_listener);
+        let session_bridge_io_lock = Arc::clone(&self.session_bridge_io_lock);
 
         let handle = std::thread::spawn(move || {
-            supervisor_loop(paths, state, wake, logs, system_guard, status_listener);
+            supervisor_loop(
+                paths,
+                state,
+                wake,
+                logs,
+                system_guard,
+                status_listener,
+                session_bridge_io_lock,
+            );
         });
 
         if let Ok(mut sup_guard) = self.supervisor.lock() {
@@ -760,5 +829,6 @@ impl EngineManager {
 impl Drop for EngineManager {
     fn drop(&mut self) {
         let _ = self.stop();
+        let _ = remove_engine_session_file(&self.paths);
     }
 }

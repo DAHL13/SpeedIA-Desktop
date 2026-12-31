@@ -5,6 +5,7 @@ import type {
   EngineRuntimeSnapshot,
   EngineStatus,
   InstalledEngineEntry,
+  LocalRouterBridgeStatus,
   LogEntry,
   ModelScanResult,
   ModelSizeRecommendation,
@@ -81,6 +82,9 @@ interface SimpleModePanelProps {
   webPanelRunning?: boolean;
   onOpenWebPanelChat?: () => Promise<void>;
   onCopyApiKey?: () => Promise<boolean>;
+  routerBridgeStatus?: LocalRouterBridgeStatus | null;
+  routerBridgeBusy?: boolean;
+  onToggleRouterBridge?: (enabled: boolean) => Promise<void>;
 }
 
 export function SimpleModePanel({
@@ -129,6 +133,9 @@ export function SimpleModePanel({
   webPanelRunning = false,
   onOpenWebPanelChat,
   onCopyApiKey,
+  routerBridgeStatus = null,
+  routerBridgeBusy = false,
+  onToggleRouterBridge,
 }: SimpleModePanelProps) {
   const isOllama = engineKind === "ollama";
   const ollamaReady = Boolean(ollamaInfo?.installed);
@@ -156,6 +163,9 @@ export function SimpleModePanel({
         onBrowseEngineBinary={onBrowseEngineBinary}
         onCheckReleases={onCheckReleases}
         onDownloadRelease={onDownloadRelease}
+        routerBridgeStatus={routerBridgeStatus}
+        routerBridgeBusy={routerBridgeBusy}
+        onToggleRouterBridge={onToggleRouterBridge}
       />
 
       <ModelStep

@@ -14,6 +14,7 @@ import type {
   DiscoveredEngine,
   EngineKind,
   InstalledEngineEntry,
+  LocalRouterBridgeStatus,
   OllamaDiscoveryInfo,
   ReleaseCatalog,
 } from "../../types/speedia";
@@ -38,6 +39,9 @@ interface EngineReadinessBarProps {
     catalog: ReleaseCatalog,
     assetName: string,
   ) => Promise<InstalledEngineEntry | null>;
+  routerBridgeStatus?: LocalRouterBridgeStatus | null;
+  routerBridgeBusy?: boolean;
+  onToggleRouterBridge?: (enabled: boolean) => Promise<void>;
 }
 
 export function EngineReadinessBar({
@@ -56,6 +60,9 @@ export function EngineReadinessBar({
   onBrowseEngineBinary,
   onCheckReleases,
   onDownloadRelease,
+  routerBridgeStatus = null,
+  routerBridgeBusy = false,
+  onToggleRouterBridge,
 }: EngineReadinessBarProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -70,6 +77,11 @@ export function EngineReadinessBar({
 
   const selectedReleaseAsset =
     releases?.assets.find((a) => a.asset_name === selectedAssetName) ?? null;
+  const showRouterBridge = Boolean(
+    routerBridgeStatus &&
+      (routerBridgeStatus.router_detected || routerBridgeStatus.enabled) &&
+      onToggleRouterBridge,
+  );
 
   const handleCheck = async () => {
     setCheckingReleases(true);
@@ -189,7 +201,8 @@ export function EngineReadinessBar({
 
       {(isOllama ||
         (!isOllama && selectedEngine && !selectedEngine.accepted) ||
-        (!isOllama && !selectedEngine)) && (
+        (!isOllama && !selectedEngine) ||
+        showRouterBridge) && (
         <div className="card-body">
           {isOllama && (
             <div className="stack-sm">
@@ -376,6 +389,53 @@ export function EngineReadinessBar({
                   )}
                 </div>
               )}
+            </div>
+          )}
+
+          {showRouterBridge && routerBridgeStatus && onToggleRouterBridge && (
+            <div className="subsection stack-sm">
+              <div className="card-header-row">
+                <h3 className="subsection-title">
+                  {routerBridgeStatus.router_detected
+                    ? t("engine.routerBridge.simpleTitleDetected")
+                    : t("engine.routerBridge.simpleTitleEnabled")}
+                </h3>
+                <span
+                  className={
+                    routerBridgeStatus.enabled
+                      ? "badge badge-ok"
+                      : "badge badge-neutral"
+                  }
+                >
+                  {routerBridgeStatus.enabled
+                    ? t("engine.routerBridge.statusActive")
+                    : t("engine.routerBridge.statusInactive")}
+                </span>
+              </div>
+              <label className="checkbox-row">
+                <input
+                  id="simple-router-bridge-switch"
+                  type="checkbox"
+                  role="switch"
+                  aria-checked={routerBridgeStatus.enabled}
+                  aria-describedby="simple-router-bridge-desc"
+                  checked={routerBridgeStatus.enabled}
+                  disabled={routerBridgeBusy}
+                  onChange={(e) =>
+                    void onToggleRouterBridge(e.target.checked)
+                  }
+                />
+                <span>{t("engine.routerBridge.toggleLabel")}</span>
+              </label>
+              <p id="simple-router-bridge-desc" className="note-muted">
+                {t("engine.routerBridge.description")}
+              </p>
+              {routerBridgeStatus.desktop_portable &&
+                routerBridgeStatus.enabled && (
+                  <p className="note-muted" role="note">
+                    {t("engine.routerBridge.portableHint")}
+                  </p>
+                )}
             </div>
           )}
         </div>

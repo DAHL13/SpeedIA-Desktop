@@ -445,3 +445,64 @@ fn failed_ollama_preload_clears_active_model_and_sets_visible_note_code() {
     manager.stop().expect("stop ollama");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn router_bridge_emits_ollama_session_without_api_key_and_removes_on_stop() {
+    use speedia_engine::{ENGINE_SESSION_SCHEMA_V1, EngineSessionBridgeFile};
+
+    let root = std::env::temp_dir().join(format!(
+        "speedia_ollama_router_bridge_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root);
+    paths.ensure_dirs().expect("ensure dirs");
+    let session_path = paths.engine_session_path();
+
+    let fake_bin = compile_fake_ollama(&root.join("bin"));
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+    platform.set_auto_register_pids(true);
+    let sys_guard = Arc::new(SystemGuard::new(
+        paths.restore_journal_path(),
+        platform,
+        true,
+    ));
+    let manager = EngineManager::with_system_guard(paths, sys_guard);
+    let port = free_loopback_port();
+    let cfg = EngineConfig {
+        host: "127.0.0.1".to_owned(),
+        port,
+        ..EngineConfig::default()
+    };
+
+    let opts = LifecycleOptions {
+        allow_local_router_bridge: true,
+        ..LifecycleOptions::default()
+    };
+    let start_snap = manager
+        .start_ollama(&fake_bin, cfg, Some("qwen2.5:3b".to_owned()), opts)
+        .expect("start_ollama with bridge");
+    assert!(start_snap.router_bridge_active);
+    assert!(session_path.is_file());
+
+    let raw = std::fs::read_to_string(&session_path).expect("read session file");
+    assert!(
+        !raw.contains("api_key"),
+        "ollama engine_session.json must omit api_key: {raw}"
+    );
+    let session: EngineSessionBridgeFile =
+        serde_json::from_str(&raw).expect("parse ollama session");
+    assert_eq!(session.schema, ENGINE_SESSION_SCHEMA_V1);
+    assert_eq!(session.engine_kind, EngineKind::Ollama);
+    assert_eq!(session.host, "127.0.0.1");
+    assert_eq!(session.port, port);
+    assert!(session.pid > 0);
+    assert!(session.api_key.is_none());
+    assert!(session.started_at_unix_ms > 0);
+
+    wait_for_running(&manager, Duration::from_secs(10));
+    manager.stop().expect("stop ollama");
+    assert!(!session_path.exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

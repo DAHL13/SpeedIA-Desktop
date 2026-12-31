@@ -7,9 +7,10 @@ use speedia_engine::{
     AutoRestartConfig, EngineError, EngineKind, EngineManager, EngineProbeResult,
     EngineRuntimeSnapshot, EngineSettings, InstalledEngineEntry, LifecycleOptions, LogSnapshot,
     ReleaseAssetOption, ReleaseCatalog, SpeediaPaths, TargetArch, TargetOs,
-    accept_installed_engine, discover_engines, download_and_install_asset,
-    fetch_llama_release_catalog, resolve_active_server_binary, resolve_server_binary,
-    server_exe_name, validate_asset_name, validate_release_tag,
+    accept_installed_engine, detect_local_router_installed, discover_engines,
+    download_and_install_asset, fetch_llama_release_catalog, is_engine_session_file_present,
+    resolve_active_server_binary, resolve_server_binary, server_exe_name, validate_asset_name,
+    validate_release_tag,
 };
 use speedia_platform::SystemGuard;
 use tauri_plugin_dialog::DialogExt;
@@ -18,7 +19,7 @@ use crate::commands::hardware::collect_hardware_for_platform;
 use crate::commands::ollama::{
     build_ollama_discovery_info_for_state, populate_ollama_size_estimates,
 };
-use crate::dto::{CommandPreviewResponse, EngineListResponse};
+use crate::dto::{CommandPreviewResponse, EngineListResponse, LocalRouterBridgeStatus};
 use crate::state::{AppEngineState, lock_unpoisoned};
 use crate::tray::TrayLanguage;
 use crate::tuner_controller::TunerController;
@@ -71,6 +72,7 @@ pub(crate) fn lifecycle_options_from_settings(
             dry_run: settings.system_dry_run || guard.is_dry_run(),
         },
         require_api_key: settings.require_api_key,
+        allow_local_router_bridge: settings.allow_local_router_bridge,
     }
 }
 
@@ -175,6 +177,67 @@ pub(crate) async fn set_engine_require_api_key(
 #[tauri::command]
 pub(crate) fn get_active_engine_api_key(state: tauri::State<'_, AppEngineState>) -> Option<String> {
     state.manager.active_api_key()
+}
+
+pub(crate) fn build_local_router_bridge_status(
+    state: &AppEngineState,
+    settings: &EngineSettings,
+) -> LocalRouterBridgeStatus {
+    LocalRouterBridgeStatus {
+        enabled: settings.allow_local_router_bridge,
+        router_detected: detect_local_router_installed(),
+        session_file_active: state.manager.snapshot().router_bridge_active
+            && is_engine_session_file_present(&state.paths),
+        desktop_portable: state.paths.portable,
+    }
+}
+
+/// Reads the current opt-in local SpeedIA Router bridge status (desktop-only IPC).
+pub fn get_local_router_bridge_status_for_state(state: &AppEngineState) -> LocalRouterBridgeStatus {
+    let settings = state.load_settings_synchronized();
+    build_local_router_bridge_status(state, &settings)
+}
+
+/// Persists `allow_local_router_bridge` and applies it immediately to any active engine.
+pub fn set_local_router_bridge_for_state(
+    state: &AppEngineState,
+    enabled: bool,
+) -> Result<LocalRouterBridgeStatus, String> {
+    let _coord = lock_unpoisoned(&state.engine_lifecycle_coord);
+    let settings = {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.allow_local_router_bridge = enabled;
+        state.save_settings_checked(&settings)?;
+        settings
+    };
+    let _ = state.manager.set_router_bridge_enabled(enabled);
+    Ok(build_local_router_bridge_status(state, &settings))
+}
+
+#[tauri::command]
+pub(crate) async fn get_local_router_bridge_status(
+    state: tauri::State<'_, AppEngineState>,
+) -> Result<LocalRouterBridgeStatus, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(get_local_router_bridge_status_for_state(&temp_state))
+    })
+    .await
+    .map_err(|err| format!("Reading local router bridge status failed: {err}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn set_local_router_bridge(
+    state: tauri::State<'_, AppEngineState>,
+    enabled: bool,
+) -> Result<LocalRouterBridgeStatus, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_local_router_bridge_for_state(&temp_state, enabled)
+    })
+    .await
+    .map_err(|err| format!("Updating local router bridge setting failed: {err}"))?
 }
 
 #[tauri::command]
@@ -484,6 +547,7 @@ pub(crate) fn start_engine_blocking_coordinated(
         process_priority: priority_override.unwrap_or(settings.process_priority),
         dry_run: options.system_tuning.dry_run || settings.system_dry_run,
     };
+    options.allow_local_router_bridge = settings.allow_local_router_bridge;
 
     state
         .manager

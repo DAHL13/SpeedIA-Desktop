@@ -1244,3 +1244,169 @@ fn spd_01_api_key_ephemeral_protects_slots_and_metrics_without_leaking() {
     manager.stop().expect("stop open server");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn router_bridge_opt_in_lifecycle_live_toggle_restart_and_crash_cleanup() {
+    use speedia_engine::{ENGINE_SESSION_SCHEMA_V1, EngineSessionBridgeFile};
+
+    let _env_guard = ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let _reset = EnvReset(&["SPEEDIA_FAKE_SRV_CRASH_AFTER_MS"]);
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("router_bridge_llama");
+    let session_path = paths.engine_session_path();
+    let manager = Arc::new(EngineManager::new(paths.clone()));
+
+    let raw_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("client");
+
+    // 1. Default opt-in = false with SPD-01 active MUST NOT write engine_session.json.
+    let mut cfg = EngineConfig::new("bridge_off.gguf");
+    cfg.port = free_loopback_port();
+    let opts_off = LifecycleOptions::default();
+    assert!(!opts_off.allow_local_router_bridge);
+    assert!(opts_off.require_api_key);
+    let snap_off = manager
+        .start(bin, cfg, opts_off)
+        .expect("start with bridge off");
+    assert!(snap_off.api_key_protected);
+    assert!(!snap_off.router_bridge_active);
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+    assert!(
+        !session_path.exists(),
+        "engine_session.json must NEVER be created when allow_local_router_bridge is false"
+    );
+
+    // 2. Live toggle ON creates valid session file immediately WITHOUT restarting child PID.
+    let pid_before = manager.snapshot().pid.expect("running pid");
+    let live_on = manager.set_router_bridge_enabled(true);
+    assert!(live_on.router_bridge_active);
+    assert_eq!(live_on.pid, Some(pid_before));
+    assert!(session_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&session_path)
+            .expect("session metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let raw_json = std::fs::read_to_string(&session_path).expect("read session file");
+    let session: EngineSessionBridgeFile =
+        serde_json::from_str(&raw_json).expect("parse engine_session.json");
+    assert_eq!(session.schema, ENGINE_SESSION_SCHEMA_V1);
+    assert_eq!(session.engine_kind, speedia_engine::EngineKind::LlamaCpp);
+    assert_eq!(session.host, "127.0.0.1");
+    assert_eq!(session.pid, pid_before);
+    assert!(session.started_at_unix_ms > 0);
+    let session_key = session.api_key.clone().expect("api_key present");
+    assert_eq!(session_key.len(), 64);
+    assert_eq!(Some(session_key.clone()), manager.active_api_key());
+
+    // Key from engine_session.json authenticates protected /metrics endpoint.
+    let auth_metrics = raw_client
+        .get(format!("http://127.0.0.1:{}/metrics", session.port))
+        .bearer_auth(&session_key)
+        .send()
+        .expect("auth metrics");
+    assert_eq!(auth_metrics.status().as_u16(), 200);
+
+    // Debug/Display and engine logs/snapshots never expose raw key.
+    assert!(!format!("{session:?}").contains(&session_key));
+    assert!(!format!("{session}").contains(&session_key));
+    let logs = manager.logs_since(None, 500);
+    assert!(!logs.lines.iter().any(|l| l.line.contains(&session_key)));
+    assert!(
+        !serde_json::to_string(&manager.snapshot())
+            .expect("serialize snapshot")
+            .contains(&session_key)
+    );
+
+    // 3. Live toggle OFF immediately removes engine_session.json without restarting child PID.
+    let live_off = manager.set_router_bridge_enabled(false);
+    assert!(!live_off.router_bridge_active);
+    assert_eq!(live_off.pid, Some(pid_before));
+    assert!(!session_path.exists());
+
+    // 4. Stop removes session file cleanly when bridge is enabled.
+    let _ = manager.set_router_bridge_enabled(true);
+    assert!(session_path.is_file());
+    let stopped = manager.stop().expect("stop");
+    assert!(!stopped.router_bridge_active);
+    assert!(!session_path.exists());
+
+    // 5. Auto-restart updates engine_session.json with new PID and monotonic timestamp.
+    let mut cfg_restart = EngineConfig::new("bridge_restart.gguf");
+    cfg_restart.port = free_loopback_port();
+    let restart_opts = LifecycleOptions {
+        auto_restart: AutoRestartConfig {
+            enabled: true,
+            max_attempts: 1,
+            backoff_ms: 80,
+        },
+        allow_local_router_bridge: true,
+        require_api_key: true,
+        ..LifecycleOptions::default()
+    };
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS", "250") };
+    manager
+        .start(bin, cfg_restart, restart_opts)
+        .expect("start crash-restart server");
+    let first_session: EngineSessionBridgeFile =
+        serde_json::from_str(&std::fs::read_to_string(&session_path).expect("read first session"))
+            .expect("parse first session");
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS") };
+
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            let Ok(raw) = std::fs::read_to_string(&session_path) else {
+                return false;
+            };
+            let Ok(s) = serde_json::from_str::<EngineSessionBridgeFile>(&raw) else {
+                return false;
+            };
+            s.pid != first_session.pid && s.started_at_unix_ms > first_session.started_at_unix_ms
+        }),
+        "auto-restart must refresh engine_session.json with new pid and advancing timestamp"
+    );
+    manager.stop().expect("stop after restart");
+    assert!(!session_path.exists());
+
+    // 6. Unexpected crash without auto-restart removes engine_session.json.
+    let mut cfg_crash = EngineConfig::new("bridge_crash.gguf");
+    cfg_crash.port = free_loopback_port();
+    let crash_opts = LifecycleOptions {
+        allow_local_router_bridge: true,
+        require_api_key: true,
+        ..LifecycleOptions::default()
+    };
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::set_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS", "150") };
+    manager
+        .start(bin, cfg_crash, crash_opts)
+        .expect("start crash server");
+    assert!(session_path.is_file());
+    // SAFETY: Protected by `ENV_LOCK.write()`.
+    unsafe { std::env::remove_var("SPEEDIA_FAKE_SRV_CRASH_AFTER_MS") };
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Failed { .. })
+    }));
+    assert!(
+        !session_path.exists(),
+        "engine_session.json must be removed after unexpected process crash"
+    );
+
+    manager.stop().expect("cleanup");
+    let _ = std::fs::remove_dir_all(&root);
+}

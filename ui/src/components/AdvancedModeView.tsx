@@ -26,6 +26,7 @@ import type {
   EngineRuntimeSnapshot,
   InstalledEngineEntry,
   KvCacheType,
+  LocalRouterBridgeStatus,
   LogEntry,
   ModelScanResult,
   ModelSizeRecommendation,
@@ -65,6 +66,8 @@ interface AdvancedModeViewProps {
   autoRestart: boolean;
   maxRestarts: string;
   requireApiKey: boolean;
+  routerBridgeStatus: LocalRouterBridgeStatus | null;
+  routerBridgeBusy: boolean;
   ollamaInfo: OllamaDiscoveryInfo | null;
   ollamaPort: string;
   ollamaModel: string;
@@ -145,6 +148,7 @@ interface AdvancedModeViewProps {
   onMaxRestartsChange: (val: string) => void;
   onRequireApiKeyChange: (next: boolean) => Promise<void>;
   onCopyApiKey: () => Promise<boolean>;
+  onToggleRouterBridge: (enabled: boolean) => Promise<void>;
   onRefreshLogs: () => Promise<void>;
   onClearLogs: () => Promise<void>;
   onEngineKindChange: (kind: EngineKind) => Promise<void>;
@@ -374,6 +378,9 @@ export function AdvancedModeView(props: AdvancedModeViewProps) {
         requireApiKey={props.requireApiKey}
         onRequireApiKeyChange={props.onRequireApiKeyChange}
         onCopyApiKey={props.onCopyApiKey}
+        routerBridgeStatus={props.routerBridgeStatus}
+        routerBridgeBusy={props.routerBridgeBusy}
+        onToggleRouterBridge={props.onToggleRouterBridge}
         snapshot={props.snapshot}
         logs={props.logs}
         logFilePath={props.logFilePath}

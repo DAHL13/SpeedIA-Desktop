@@ -1527,3 +1527,47 @@ fn stage8_cli_parses_ollama_run_and_probe_flags() {
         other => panic!("expected Engine Probe command, got {other:?}"),
     }
 }
+
+#[test]
+fn parses_router_bridge_cli_flags_and_resolves_precedence() {
+    use crate::commands::run::resolve_cli_router_bridge;
+
+    let enabled = Cli::try_parse_from(["speedia-cli", "run", "model.gguf", "--router-bridge"])
+        .expect("parse --router-bridge");
+    assert!(matches!(
+        enabled.command,
+        Command::Run(RunArgs {
+            router_bridge: true,
+            no_router_bridge: false,
+            ..
+        })
+    ));
+
+    let disabled = Cli::try_parse_from(["speedia-cli", "run", "model.gguf", "--no-router-bridge"])
+        .expect("parse --no-router-bridge");
+    assert!(matches!(
+        disabled.command,
+        Command::Run(RunArgs {
+            router_bridge: false,
+            no_router_bridge: true,
+            ..
+        })
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            "speedia-cli",
+            "run",
+            "model.gguf",
+            "--router-bridge",
+            "--no-router-bridge",
+        ])
+        .is_err(),
+        "conflicting router-bridge flags must be rejected"
+    );
+
+    assert!(!resolve_cli_router_bridge(false, false, false));
+    assert!(resolve_cli_router_bridge(false, false, true));
+    assert!(resolve_cli_router_bridge(true, false, false));
+    assert!(!resolve_cli_router_bridge(false, true, true));
+}

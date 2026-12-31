@@ -24,6 +24,20 @@ use crate::commands::system::{print_recovery_report, run_startup_recovery_if_app
 use crate::format::format_dry_run_safety_output;
 use crate::{gather_hardware_for_paths, load_cli_profiles, load_cli_settings, resolve_cli_paths};
 
+pub(crate) fn resolve_cli_router_bridge(
+    router_bridge: bool,
+    no_router_bridge: bool,
+    settings_default: bool,
+) -> bool {
+    if router_bridge {
+        true
+    } else if no_router_bridge {
+        false
+    } else {
+        settings_default
+    }
+}
+
 pub(crate) fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> ExitCode {
     let settings = load_cli_settings(&paths);
     let explicit_bin = args
@@ -248,6 +262,11 @@ pub(crate) fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> E
     });
     let _ = ready_rx.recv_timeout(Duration::from_secs(2));
 
+    let allow_local_router_bridge = resolve_cli_router_bridge(
+        args.router_bridge,
+        args.no_router_bridge,
+        settings.allow_local_router_bridge,
+    );
     let options = LifecycleOptions {
         idle_timeout_secs: args.idle_timeout,
         auto_restart: AutoRestartConfig {
@@ -258,6 +277,7 @@ pub(crate) fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> E
         startup_timeout_secs: 120,
         system_tuning: tuning,
         require_api_key: true,
+        allow_local_router_bridge,
     };
 
     if let Err(err) = manager.start_ollama(&binary, config, model_name, options) {
@@ -337,6 +357,13 @@ pub(crate) fn handle_run_command(args: RunArgs) -> ExitCode {
         }
     };
 
+    let settings = load_cli_settings(&paths);
+    let allow_local_router_bridge = resolve_cli_router_bridge(
+        args.router_bridge,
+        args.no_router_bridge,
+        settings.allow_local_router_bridge,
+    );
+
     let kv = args.kv_type.map(KvCacheType::from);
     let mut resolved_profile_info: Option<(String, CliProfileSource, Option<PartialCacheNotice>)> =
         None;
@@ -349,7 +376,6 @@ pub(crate) fn handle_run_command(args: RunArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let settings = load_cli_settings(&paths);
         let hardware = gather_hardware_for_paths(&paths, Some(&binary));
         let server_probe = probe_llama_server_for_paths(&paths, &binary).ok();
         let cache_identity =
@@ -539,6 +565,7 @@ pub(crate) fn handle_run_command(args: RunArgs) -> ExitCode {
         startup_timeout_secs: 120,
         system_tuning: tuning,
         require_api_key: true,
+        allow_local_router_bridge,
     };
 
     if let Err(err) = manager.start(&binary, config, options) {

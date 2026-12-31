@@ -868,6 +868,7 @@ mod tests {
             safety_warnings: Vec::new(),
             metrics_enabled: false,
             api_key_protected: false,
+            router_bridge_active: false,
         };
         let mut prev = None;
         let (gen_tps, _pp, code, _req) = poll_server_metrics(&snap, None, None, &mut prev);

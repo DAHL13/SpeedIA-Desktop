@@ -72,6 +72,9 @@ pub struct LifecycleOptions {
     /// Generate and pass an ephemeral per-session `--api-key` to `llama-server` when supported (SPD-01).
     #[serde(default = "default_require_api_key")]
     pub require_api_key: bool,
+    /// Write ephemeral owner-only `engine_session.json` while running so same-user SpeedIA Router can connect (opt-in, default: false).
+    #[serde(default)]
+    pub allow_local_router_bridge: bool,
 }
 
 impl LifecycleOptions {
@@ -118,6 +121,7 @@ impl Default for LifecycleOptions {
             startup_timeout_secs: 120,
             system_tuning: SystemTuningOptions::default(),
             require_api_key: true,
+            allow_local_router_bridge: false,
         }
     }
 }
@@ -165,6 +169,9 @@ pub struct EngineRuntimeSnapshot {
     /// The key itself is NEVER serialized in snapshots or logs.
     #[serde(default)]
     pub api_key_protected: bool,
+    /// True when ephemeral `engine_session.json` is actively published for local SpeedIA Router (never exposes the key).
+    #[serde(default)]
+    pub router_bridge_active: bool,
 }
 
 pub(super) type StatusListener = Arc<dyn Fn(&EngineRuntimeSnapshot) + Send + Sync>;
@@ -204,6 +211,8 @@ pub(super) struct ManagerState {
     pub(super) last_note_code: Option<EngineNoteCode>,
     pub(super) safety_warnings: Vec<SafetyWarning>,
     pub(super) metrics_enabled: bool,
+    pub(super) session_started_at_unix_ms: Option<u64>,
+    pub(super) router_bridge_active: bool,
 }
 
 pub(super) fn set_note(guard: &mut ManagerState, code: EngineNoteCode, note: impl Into<String>) {

@@ -23,8 +23,9 @@ use tauri::{Emitter, Manager};
 
 pub(crate) use crate::commands::engine::lifecycle_options_from_settings;
 pub use crate::commands::engine::{
-    preview_command_for_state, restart_engine_for_state, set_engine_kind_for_state,
-    set_engine_require_api_key_for_state,
+    get_local_router_bridge_status_for_state, preview_command_for_state, restart_engine_for_state,
+    set_engine_kind_for_state, set_engine_require_api_key_for_state,
+    set_local_router_bridge_for_state,
 };
 pub use crate::commands::hardware::{collect_hardware_fingerprint, plan_model_for_path};
 pub use crate::commands::models::{
@@ -40,8 +41,8 @@ pub(crate) use crate::commands::profiles::{
 pub use crate::commands::web_panel::configure_web_panel_for_state;
 pub use crate::dto::{
     AppInfo, CommandPreviewResponse, EngineListResponse, HwProfileExportResponse,
-    OllamaDiscoveryInfo, PlanModelResponse, ProfileCatalogResponse, ProfileChangedEvent,
-    build_app_info,
+    LocalRouterBridgeStatus, OllamaDiscoveryInfo, PlanModelResponse, ProfileCatalogResponse,
+    ProfileChangedEvent, build_app_info,
 };
 use crate::startup::{prepare_startup_state_with_hooks, show_fatal_startup_error};
 pub use crate::state::AppEngineState;
@@ -290,6 +291,8 @@ pub fn run() {
             commands::engine::set_engine_kind,
             commands::engine::set_engine_require_api_key,
             commands::engine::get_active_engine_api_key,
+            commands::engine::get_local_router_bridge_status,
+            commands::engine::set_local_router_bridge,
             commands::ollama::get_ollama_status,
             commands::ollama::pick_ollama_binary,
             commands::ollama::clear_ollama_binary,

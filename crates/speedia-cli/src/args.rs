@@ -344,6 +344,12 @@ pub(crate) struct RunArgs {
     /// Launch llama-server while simulating OS power-plan and priority changes in dry-run mode.
     #[arg(long)]
     pub(crate) system_dry_run: bool,
+    /// Enable the opt-in local SpeedIA Router session bridge (overrides engine.json).
+    #[arg(long, conflicts_with = "no_router_bridge")]
+    pub(crate) router_bridge: bool,
+    /// Disable the local SpeedIA Router session bridge for this run (overrides engine.json).
+    #[arg(long, conflicts_with = "router_bridge")]
+    pub(crate) no_router_bridge: bool,
 }
 
 #[derive(Debug, Subcommand)]

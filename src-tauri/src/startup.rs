@@ -70,9 +70,29 @@ where
             return None;
         }
     };
+    cleanup_orphaned_engine_session_file(&paths);
     Some(AppEngineState::with_platform_and_dir_warnings(
         paths,
         platform,
         dir_warnings,
     ))
+}
+
+fn cleanup_orphaned_engine_session_file(paths: &SpeediaPaths) {
+    match speedia_platform::InstanceLock::try_acquire(&paths.config_dir) {
+        Ok(lock) => {
+            if let Err(err) = speedia_engine::remove_engine_session_file(paths) {
+                tracing::warn!("Could not clean up orphaned engine_session.json: {err}");
+            }
+            drop(lock);
+        }
+        Err(speedia_platform::PlatformError::InstanceAlreadyRunning(_)) => {
+            // Leave engine_session.json untouched when another Desktop or CLI instance holds the engine lock.
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Could not probe engine lock during startup session cleanup; continuing: {err}"
+            );
+        }
+    }
 }
