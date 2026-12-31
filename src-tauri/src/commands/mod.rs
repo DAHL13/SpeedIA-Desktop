@@ -1,0 +1,9 @@
+pub(crate) mod engine;
+pub(crate) mod hardware;
+pub(crate) mod models;
+pub(crate) mod ollama;
+pub(crate) mod profiles;
+pub(crate) mod safety;
+pub(crate) mod telemetry;
+pub(crate) mod tuner;
+pub(crate) mod web_panel;
