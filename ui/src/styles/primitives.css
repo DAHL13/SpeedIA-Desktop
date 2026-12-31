@@ -1,0 +1,177 @@
+@layer components {
+  /* --------------------------------------------------------------------------
+   * coss ui signature primitives
+   * ------------------------------------------------------------------------ */
+  .coss-frame-shell {
+    background-color: var(--color-surface-tray);
+    border: 1px solid var(--color-border-tray);
+    border-radius: 1rem;
+    padding: 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .coss-frame-header {
+    padding: 0.75rem 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  @media (min-width: 640px) {
+    .coss-frame-header {
+      padding: 0.85rem 1.25rem;
+    }
+  }
+
+  .coss-frame-panel {
+    background-color: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    box-shadow: var(--shadow-card);
+    border-radius: 0.75rem;
+    padding: 1rem;
+  }
+
+  @media (min-width: 640px) {
+    .coss-frame-panel {
+      padding: 1.25rem;
+    }
+  }
+
+  .coss-frame-footer {
+    padding: 0.625rem 1rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    color: var(--color-text-secondary);
+    font-size: 0.75rem;
+  }
+
+  @media (min-width: 640px) {
+    .coss-frame-footer {
+      padding: 0.625rem 1.25rem;
+    }
+  }
+
+  .coss-card {
+    background-color: var(--color-surface-elevated);
+    border: 1px solid var(--color-border);
+    box-shadow: var(--shadow-card);
+    border-radius: 1rem;
+  }
+
+  .coss-segmented-active {
+    background-color: var(--color-surface-elevated);
+    color: var(--color-text);
+    box-shadow:
+      0 1px 2px 0 rgb(0 0 0 / 0.08),
+      0 0 0 1px var(--color-border);
+  }
+
+  .coss-btn-primary {
+    box-shadow: var(--coss-shadow-btn-primary);
+  }
+
+  .coss-btn-primary:active:not(:disabled) {
+    box-shadow: var(--coss-shadow-btn-primary-active);
+  }
+
+  .coss-btn-outline {
+    box-shadow: var(--coss-shadow-btn-outline);
+  }
+
+  .coss-control {
+    box-shadow: var(--coss-shadow-control);
+  }
+
+  .coss-dialog {
+    box-shadow: var(--coss-shadow-dialog);
+  }
+
+  .card-interactive {
+    transition:
+      border-color 150ms ease,
+      box-shadow 150ms ease,
+      background-color 150ms ease,
+      transform 150ms ease;
+  }
+
+  @media (hover: hover) {
+    .card-interactive:hover {
+      border-color: var(--color-accent);
+      box-shadow: var(--shadow-card-hover);
+      transform: translateY(-2px);
+    }
+  }
+
+  .btn-press {
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease,
+      opacity 150ms ease,
+      transform 100ms ease;
+  }
+
+  .btn-press:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  @media (hover: hover) {
+    .btn-outline-hover:hover:not(:disabled) {
+      border-color: var(--color-accent);
+      background-color: var(--color-surface-subtle);
+    }
+  }
+
+  .disclosure-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    list-style: none;
+    cursor: pointer;
+    border-radius: 0.5rem;
+    transition:
+      background-color 150ms ease,
+      color 150ms ease;
+  }
+
+  .disclosure-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .disclosure-summary::after {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    flex-shrink: 0;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    opacity: 0.75;
+    transform: translateY(-2px) rotate(45deg);
+    transition:
+      transform 150ms ease,
+      opacity 150ms ease;
+  }
+
+  details[open] > .disclosure-summary::after {
+    transform: translateY(2px) rotate(-135deg);
+  }
+
+  .hover-arrow {
+    display: inline-block;
+    transition: transform 150ms ease;
+  }
+
+  @media (hover: hover) {
+    .group:hover .hover-arrow {
+      transform: translateX(3px);
+    }
+  }
+}

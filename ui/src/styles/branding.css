@@ -1,0 +1,153 @@
+@layer components {
+  /* --------------------------------------------------------------------------
+   * Pure CSS theme-aware BrandLogo, ThemeToggle & OrbiMascot slots (zero FOUC)
+   * ------------------------------------------------------------------------ */
+  .theme-icon-dark {
+    display: none;
+  }
+
+  .theme-icon-light {
+    display: inline-flex;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .theme-icon-light {
+      display: none;
+    }
+    :root:not([data-theme="light"]) .theme-icon-dark {
+      display: inline-flex;
+    }
+  }
+
+  :root[data-theme="dark"] .theme-icon-light {
+    display: none;
+  }
+
+  :root[data-theme="dark"] .theme-icon-dark {
+    display: inline-flex;
+  }
+
+  :root[data-theme="light"] .theme-icon-light {
+    display: inline-flex;
+  }
+
+  :root[data-theme="light"] .theme-icon-dark {
+    display: none;
+  }
+
+  .brand-logo-img {
+    display: block;
+    flex-shrink: 0;
+  }
+
+  .brand-logo-dark {
+    display: none;
+  }
+
+  .brand-logo-light {
+    display: block;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .brand-logo-light {
+      display: none;
+    }
+    :root:not([data-theme="light"]) .brand-logo-dark {
+      display: block;
+    }
+  }
+
+  :root[data-theme="dark"] .brand-logo-light {
+    display: none;
+  }
+
+  :root[data-theme="dark"] .brand-logo-dark {
+    display: block;
+  }
+
+  :root[data-theme="light"] .brand-logo-light {
+    display: block;
+  }
+
+  :root[data-theme="light"] .brand-logo-dark {
+    display: none;
+  }
+
+  /* Orbi Mascot: 4-way CSS swap (light/dark × animated/static) */
+  .orbi-slot {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .orbi-size-28 { width: 28px; height: 28px; }
+  .orbi-size-32 { width: 32px; height: 32px; }
+  .orbi-size-40 { width: 40px; height: 40px; }
+  .orbi-size-48 { width: 48px; height: 48px; }
+  .orbi-size-56 { width: 56px; height: 56px; }
+  .orbi-size-64 { width: 64px; height: 64px; }
+  .orbi-size-84 { width: 84px; height: 84px; }
+
+  .orbi-slot > .orbi-img {
+    display: none;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  /* Default: light + animated */
+  .orbi-slot > .orbi-light-anim {
+    display: block;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .orbi-slot > .orbi-light-anim {
+      display: none;
+    }
+    :root:not([data-theme="light"]) .orbi-slot > .orbi-dark-anim {
+      display: block;
+    }
+  }
+
+  :root[data-theme="dark"] .orbi-slot > .orbi-light-anim {
+    display: none;
+  }
+
+  :root[data-theme="dark"] .orbi-slot > .orbi-dark-anim {
+    display: block;
+  }
+
+  :root[data-theme="light"] .orbi-slot > .orbi-dark-anim {
+    display: none;
+  }
+
+  :root[data-theme="light"] .orbi-slot > .orbi-light-anim {
+    display: block;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .orbi-slot > .orbi-light-anim,
+    .orbi-slot > .orbi-dark-anim {
+      display: none !important;
+    }
+    .orbi-slot > .orbi-light-static {
+      display: block;
+    }
+    :root[data-theme="dark"] .orbi-slot > .orbi-light-static {
+      display: none;
+    }
+    :root[data-theme="dark"] .orbi-slot > .orbi-dark-static {
+      display: block;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) .orbi-slot > .orbi-light-static {
+        display: none;
+      }
+      :root:not([data-theme="light"]) .orbi-slot > .orbi-dark-static {
+        display: block;
+      }
+    }
+  }
+}

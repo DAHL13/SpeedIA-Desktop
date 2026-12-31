@@ -6,7 +6,14 @@ import axe from "axe-core";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import appCssRaw from "../App.css?raw";
+import appCssEntry from "../App.css?raw";
+
+const stylePartials = import.meta.glob<string>("../styles/*.css", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+const appCssRaw = [appCssEntry, ...Object.values(stylePartials)].join("\n");
 
 import {
   WebSessionExpiredError,

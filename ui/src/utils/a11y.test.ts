@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import appCss from "../App.css?raw";
+import appCssEntry from "../App.css?raw";
 import appTsx from "../App.tsx?raw";
+
+const stylePartials = import.meta.glob<string>("../styles/*.css", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+const appCss = [appCssEntry, ...Object.values(stylePartials)].join("\n");
 import advancedParamsTsx from "../components/AdvancedParamsPanel.tsx?raw";
 import enginePanelTsx from "../components/EnginePanel.tsx?raw";
 import simpleModeTsx from "../components/SimpleModePanel.tsx?raw";

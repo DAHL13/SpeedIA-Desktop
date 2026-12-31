@@ -1,0 +1,171 @@
+@layer components {
+  /* --------------------------------------------------------------------------
+   * Form Controls (Inputs, Selects, Search)
+   * ------------------------------------------------------------------------ */
+  .planner-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .form-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .field-label {
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--color-text-secondary);
+  }
+
+  .path-input-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .text-input,
+  .select-input {
+    height: 2.375rem;
+    min-height: 2.375rem;
+    background-color: var(--color-surface-elevated);
+    color: var(--color-text);
+    border: 1px solid var(--color-border-strong);
+    border-radius: 0.5rem;
+    padding: 0.45rem 0.75rem;
+    font-size: 0.875rem;
+    box-shadow: var(--coss-shadow-control);
+    transition:
+      border-color 150ms ease,
+      background-color 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .text-input::placeholder {
+    color: var(--color-text-secondary);
+    opacity: 0.85;
+  }
+
+  .text-input:hover:not(:disabled):not(:focus),
+  .select-input:hover:not(:disabled):not(:focus) {
+    border-color: var(--color-accent);
+  }
+
+  .text-input:focus-visible,
+  .select-input:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+    border-color: var(--color-accent);
+  }
+
+  .text-input:disabled,
+  .select-input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .text-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .path-input-group > .text-input {
+    width: auto;
+    flex: 1 1 200px;
+  }
+
+  .controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem;
+  }
+
+  .control-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    min-width: 155px;
+  }
+
+  .control-grow {
+    flex: 1 1 220px;
+    min-width: 200px;
+  }
+
+  .control-action {
+    margin-left: auto;
+  }
+
+  .checkbox-group {
+    margin-top: 0.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.85rem 1.25rem;
+  }
+
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.85rem;
+    font-weight: 500;
+    color: var(--color-text);
+    cursor: pointer;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Alerts & Status Banners
+   * ------------------------------------------------------------------------ */
+  .error-banner {
+    margin: 0.5rem 0 0;
+    padding: 0.75rem 1rem;
+    border-radius: 0.75rem;
+    background-color: var(--color-no-fit-bg);
+    border: 1px solid var(--color-no-fit-border);
+    color: var(--color-no-fit-text);
+    font-size: 0.86rem;
+    font-weight: 500;
+  }
+
+  .recovery-banner,
+  .warning-banner {
+    padding: 0.85rem 1.05rem;
+    border-radius: 0.75rem;
+    background-color: var(--color-tight-bg);
+    border: 1px solid var(--color-tight-border);
+    color: var(--color-tight-text);
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    font-size: 0.86rem;
+  }
+
+  .active-session-banner {
+    padding: 0.85rem 1.05rem;
+    border-radius: 0.75rem;
+    background-color: var(--color-accent-soft);
+    border: 1px solid color-mix(in srgb, var(--color-accent) 40%, transparent);
+    color: var(--color-text);
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    font-size: 0.86rem;
+  }
+
+  .recovery-banner-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .recovery-banner-body {
+    margin: 0;
+    font-size: 0.85rem;
+    line-height: 1.45;
+  }
+}
