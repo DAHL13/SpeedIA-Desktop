@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "speedia-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "speedia-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "clap",
  "serde",
@@ -3456,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "speedia-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "serde",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "speedia-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "directories",
  "flate2",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "speedia-platform"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "serde",

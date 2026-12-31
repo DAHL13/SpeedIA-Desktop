@@ -4,12 +4,12 @@ This guide walks a new user from installation to running an optimized local GGUF
 
 ---
 
-## 1. Install SpeedIA (`v0.2.1` — Windows x64; Linux & macOS Experimental)
+## 1. Install SpeedIA (`v0.2.2` — Windows x64; Linux & macOS Experimental)
 
 Download the Windows package from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
 
-- **Windows x64 (published in `v0.2.1` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
-- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.1` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
+- **Windows x64 (published in `v0.2.2` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
+- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.2` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
 
 > **Unsigned release notice:** Community release binaries are not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper (on locally built unsigned bundles) may warn on first run. Verify downloaded archives against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
 
@@ -59,7 +59,7 @@ Simple Mode is the default screen and unifies the entire workflow:
 - Click **Launch** to start `llama-server` strictly on `127.0.0.1` with your tuned profile.
 - Inspect the **Generated Command** box (marked **Matches running command** while active) or copy it to run manually.
 - Once status turns **Running**:
-  - With **`llama.cpp`** running, click **Open Chat UI** to open `llama-server`'s built-in local chat interface in your browser, or click **Copy URL** to connect any OpenAI-compatible local client to `http://127.0.0.1:<port>`.
+  - With **`llama.cpp`** running, click **Open Chat UI** to open `llama-server`'s built-in local chat interface in your browser, or click **Copy URL** to connect any OpenAI-compatible local client to `http://127.0.0.1:<port>`. Note that `llama-server` enables an ephemeral `--api-key` by default (`SPD-01`): click **Copy API key** for external clients, enable the opt-in **Allow local bridge** switch for same-user **SpeedIA Router**, or disable API-key protection in **Advanced Mode** if desired.
   - With **`Ollama`** running, SpeedIA hides **Open Chat UI** (since Ollama's root URL is an API status endpoint, not a chat page), shows **Copy API URL**, and prints the terminal command to chat (`ollama run <model>`, adding `OLLAMA_HOST=127.0.0.1:<port>` whenever the port differs from `11434`).
 
 ---

@@ -7,7 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Post-`v0.2.1` work (large-file modularization per Decision D47, native Linux/macOS hardware validation, and community roadmap).
+- Post-`v0.2.2` work (native Linux/macOS hardware validation and community roadmap).
+
+## [0.2.2] - 2026-12-30
+
+> **Release scope (Public Beta — Decision D45):** `v0.2.2` publishes **Windows x64** binaries only (`-setup.exe`, `.msi`, `-portable.zip`, `-cli.zip`, `SHA256SUMS.txt`). Linux and macOS support remains **experimental** and built from source.
+
+> **Important Notice — `llama-server` now enables `--api-key` protection by default (`SPD-01`):**
+> To protect local models from unauthorized access by other local apps or browser tabs, SpeedIA now launches `llama-server` with an **ephemeral 256-bit Bearer `--api-key` enabled by default**. External local clients (Open WebUI, Continue, `curl`, Python scripts, etc.) calling `/v1/models`, `/v1/chat/completions`, `/props`, or `/slots` without `Authorization: Bearer <api_key>` will receive **`401 Unauthorized`** (while `/health` still responds `200 OK`).
+>
+> Three ways to connect cleanly:
+> 1. **Copy API key (*Copiar API key*):** Click the button next to the running endpoint in Simple Mode or Advanced Mode and paste the key into your client.
+> 2. **1-click local bridge with SpeedIA Router:** Enable **Allow local bridge** (*Permitir enlace local*, opt-in `speedia.engine_session.v1`) so same-user SpeedIA Router authenticates automatically without disabling `SPD-01`.
+> 3. **Advanced Mode toggle:** Switch off **Require API key on llama-server** (*Requerir API key en llama-server*) in the Engine panel if you intentionally prefer unauthenticated `127.0.0.1` access.
+>
+> The built-in **Local Web Panel** chat continues to work automatically through the authenticated same-origin `/chat/` reverse proxy.
+
+### Added
+- **Opt-In Local SpeedIA Router Bridge (`speedia.engine_session.v1`):**
+  - Strict opt-in (`allow_local_router_bridge: false` by default) keeping `SPD-01` (`require_api_key: true`) active at all times; when disabled, `EngineApiKey` never touches disk.
+  - Writes ephemeral, owner-only `<config_dir>/engine_session.json` (`0o600` on Unix / protected NTFS DACL on Windows, `4096`-byte cap, strict `127.0.0.1` loopback, `#[serde(deny_unknown_fields)]`, zero PII or local model/binary paths, redacted `[REDACTED]` `Debug`/`Display`), with fail-closed symlink/NTFS junction rejection and D18 newer-schema preservation.
+  - Supports live enable/disable without restarting the active engine, updates on `mlock` fallback/auto-restart, cleans up immediately on stop/crash/idle unload/exit, and cleans orphaned files on startup only when no `InstanceLock` is held.
+  - Read-only local SpeedIA Router detection (`detect_local_router_installed`), desktop-only Tauri IPC (`get_local_router_bridge_status`, `set_local_router_bridge` — excluded from the Local Web Panel per Decision D22), CLI `--router-bridge` / `--no-router-bridge` flags on `speedia-cli run`, and bilingual (`es`/`en`) WCAG 2.1 AA switches in Simple Mode (shown when Router is detected or bridge enabled) and Advanced Mode (permanent control).
+- **Community & Governance Docs (`22837fc`):** Added `CODE_OF_CONDUCT.md`, pull request template, and repository social preview.
+
+### Security
+- **Security Audit Remediation `SPD-01`..`SPD-08` (`c5d7c4a`):**
+  - **`SPD-01`:** Enabled ephemeral 256-bit Bearer `--api-key` on `llama-server` by default (redacted across logs, snapshots, and command previews), authenticated internal telemetry/slots checks, added desktop-only **Copy API key**, and routed Local Web Panel chat through an authenticated same-origin `/chat/` reverse proxy.
+  - **`SPD-02` / `SPD-03`:** Hardened loopback-only HTTP timeouts, redirect policies, and absolute `PATH` resolution (`CWE-426`) across `llama.cpp` and `Ollama`.
+  - **`SPD-04` / `SPD-05` / `SPD-06`:** Enforced symlink/NTFS junction checks, owner-only private directory permissions, and strict GGUF/archive parsing bounds.
+  - **`SPD-07` / `SPD-08`:** Restricted tray/IPC inputs, redacted sensitive paths/keys across logs and HTTP responses, prevented Web Panel / engine port collisions with atomic settings rollback, and hardened Web Panel session/CSRF/SSE controls.
+
+### Changed
+- **Codebase Modularization (Decision D47):** Split large monolithic files into focused, maintainable modules without changing public contracts across `speedia-cli` (`args`/`commands`/`format`), `speedia-core` (`tuner/`), `speedia-engine` (`manager/` and `download/`), `src-tauri` (`state`/`commands`/`dto`/`startup`/`tray_actions`/`validation` and `web_panel/server/`), and `ui/` (`styles/`, domain hooks, and `components/simple/`).
+
+### Fixed
+- **Unix `flock` Unlock on Drop (`3cd70db`):** Explicitly unlocked `flock` (`LOCK_UN`) before closing descriptors in `InstanceLock::drop` and `JournalFileLock::drop` so concurrently forked child processes cannot retain stale locks across `execve()`.
 
 ## [0.2.1] - 2026-12-28
 

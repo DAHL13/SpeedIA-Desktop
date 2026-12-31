@@ -12,7 +12,7 @@
 
 **SpeedIA** is a lightweight, open-source desktop application that inspects your hardware, measures real inference performance with `llama-bench`, and configures local AI engines (`llama.cpp` and `Ollama`) so models run safely and reproducibly on Windows, Linux, and macOS.
 
-> **Status:** Stages 0–8 complete (`v0.2.1` publishes **Windows x64** binaries only — Decision **D45**; **Linux and macOS are experimental** and built from source). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1`, catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
+> **Status:** Stages 0–8 complete (`v0.2.2` Public Beta publishes **Windows x64** binaries only — Decision **D45**; **Linux and macOS are experimental** and built from source). Includes the 3-step First-Run Wizard, unified Simple Mode (`Choose Model → Optimize → Launch`), selectable `llama.cpp` and `Ollama` backends strictly on `127.0.0.1` (`llama-server` enables ephemeral `--api-key` protection by default — `SPD-01` — with a **Copy API key** button, Advanced Mode toggle, and opt-in 1-click **SpeedIA Router** local bridge), catalog-driven Advanced Mode with tooltips, Model Explorer, Live Telemetry with zero idle polling, hardened loopback-only Local Web Panel (`127.0.0.1`), reversible OS safety journal & system tray, and CLI (`speedia-cli`).
 
 ---
 
@@ -41,17 +41,17 @@
 
 ---
 
-## Installation (`v0.2.1` — Windows x64; Linux & macOS Experimental)
+## Installation (`v0.2.2` — Windows x64; Linux & macOS Experimental)
 
 Download the Windows package from the GitHub Releases page and verify its hash against `SHA256SUMS.txt`:
 
-- **Windows x64 (published in `v0.2.1` releases — Decision D45):**
+- **Windows x64 (published in `v0.2.2` releases — Decision D45):**
   - **NSIS Installer (recommended):** `SpeedIA-<version>-windows-x64-setup.exe`
   - **MSI Installer:** `SpeedIA-<version>-windows-x64.msi`
   - **Portable Archive:** `SpeedIA-<version>-windows-x64-portable.zip` — extract anywhere and keep `portable.flag` beside `speedia.exe` so all settings, profiles, caches, and downloaded engines stay inside `./data/`.
   - **Standalone CLI Archive:** `SpeedIA-<version>-windows-x64-cli.zip` — headless `speedia-cli.exe` for scripting, planning, benchmarking, and exporting `speedia-hw-profile` v1 JSON (`speedia-cli hw-profile`).
 - **Linux & macOS (experimental — built from source):**
-  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.1` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
+  - Linux and macOS support has not yet been verified on real hardware and is **not attached to `v0.2.2` GitHub Releases**. CI dry-runs (`release.yml` with `dry_run: true`) verify packaging for `linux-x64` (`.AppImage`, `.deb`, `-portable.tar.gz`, `-cli.tar.gz`) and `macos-arm64` (`.dmg`, `-app.tar.gz`, `-cli.tar.gz`). `linux-arm64` and `macos-x64` are source-only. See the build instructions below to compile locally.
 
 ### Unsigned Release Notice (Windows SmartScreen & Local macOS Builds)
 
@@ -101,7 +101,7 @@ Independent `llama-bench` verification from [`docs/pruebas/REPORTE_PRUEBAS_Speed
 
 ---
 
-## Core Features in `v0.2.1`
+## Core Features in `v0.2.2`
 
 - **First-Run Wizard & Unified Simple Mode:** Hardware summary, verified `llama.cpp` setup, embedded Model Explorer, memory-fit warnings with actionable alternatives, one-click **Optimize**, and **Launch** with an **Open Chat UI** link.
 - **Catalog-Driven Advanced Mode:** Every parameter, range, risk level, and bilingual tooltip comes from [`crates/speedia-core/data/param_catalog.json`](crates/speedia-core/data/param_catalog.json) (see the auto-generated [`docs/PARAMETERS.md`](docs/PARAMETERS.md)).
