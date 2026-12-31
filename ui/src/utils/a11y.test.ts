@@ -11,9 +11,22 @@ const stylePartials = import.meta.glob<string>("../styles/*.css", {
 const appCss = [appCssEntry, ...Object.values(stylePartials)].join("\n");
 import advancedParamsTsx from "../components/AdvancedParamsPanel.tsx?raw";
 import enginePanelTsx from "../components/EnginePanel.tsx?raw";
-import simpleModeTsx from "../components/SimpleModePanel.tsx?raw";
+import simpleModeEntryTsx from "../components/SimpleModePanel.tsx?raw";
 import systemSafetyTsx from "../components/SystemSafetyPanel.tsx?raw";
 import tunerPanelTsx from "../components/TunerPanel.tsx?raw";
+
+const simpleModePartials = import.meta.glob<string>(
+  "../components/simple/*.tsx",
+  {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  },
+);
+const simpleModeTsx = [
+  simpleModeEntryTsx,
+  ...Object.values(simpleModePartials),
+].join("\n");
 import {
   contrastRatio,
   getNextRadioIndex,

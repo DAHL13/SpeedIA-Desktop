@@ -1402,13 +1402,18 @@ fn third_party_licenses_are_bundled_and_unused_ui_dialog_plugin_is_removed() {
         "unused @tauri-apps/plugin-dialog must be removed from ui/package.json"
     );
 
-    let download_rs =
-        std::fs::read_to_string(repo_root.join("crates/speedia-engine/src/download.rs"))
-            .expect("read download.rs");
-    assert!(
-        !download_rs.contains("append_dir_all"),
-        "download.rs must not invoke tar::Builder::append_dir_all (CVE-2026-70622)"
-    );
+    let download_dir = repo_root.join("crates/speedia-engine/src/download");
+    for entry in std::fs::read_dir(&download_dir).expect("read download dir") {
+        let path = entry.expect("download dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let content = std::fs::read_to_string(&path).expect("read download module");
+            assert!(
+                !content.contains("append_dir_all"),
+                "{} must not invoke tar::Builder::append_dir_all (CVE-2026-70622)",
+                path.display()
+            );
+        }
+    }
 }
 
 #[test]
