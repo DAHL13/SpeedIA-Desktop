@@ -43,6 +43,14 @@ pub struct JournalFileLock {
     _file: File,
 }
 
+impl Drop for JournalFileLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrently `fork()`'d child awaiting
+        // `execve()` cannot keep the Unix `flock` held via a duplicated file descriptor.
+        let _ = self._file.unlock();
+    }
+}
+
 impl JournalFileLock {
     /// Acquires the exclusive lock file next to `journal_path` (`restore.json.lock`) within a
     /// default bounded timeout of 5 seconds.
@@ -110,6 +118,16 @@ pub struct InstanceLock {
     _inner: win32_mutex::Win32NamedMutex,
     #[cfg(not(target_os = "windows"))]
     _file: File,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly invoke `LOCK_UN` (`flock`) before closing the fd. On Unix/macOS,
+        // closing one fd does not release an `flock` while a concurrently `fork()`'d
+        // child awaiting `execve()` still references the same open file description.
+        let _ = self._file.unlock();
+    }
 }
 
 impl InstanceLock {
@@ -383,6 +401,38 @@ mod tests {
             JournalFileLock::acquire_with_timeout(&dir_journal, Duration::from_millis(50)).is_err(),
             "directory at lock path must be rejected"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_drop_explicitly_unlocks_flock_even_with_duplicated_open_file_description() {
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_instance_lock_dup_fd_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Simulate a concurrently `fork()`'d child holding a duplicate fd to the same open
+        // file description before `O_CLOEXEC` closes it at `execve()`.
+        let first = InstanceLock::try_acquire(&dir).expect("first instance lock succeeds");
+        let inherited_dup = first._file.try_clone().expect("dup instance lock fd");
+        drop(first);
+
+        let second = InstanceLock::try_acquire(&dir)
+            .expect("instance lock must release on drop even with duplicated fd");
+        drop(inherited_dup);
+        drop(second);
+
+        let journal_path = dir.join("restore.json");
+        let j1 = JournalFileLock::acquire(&journal_path).expect("first journal lock");
+        let j_dup = j1._file.try_clone().expect("dup journal lock fd");
+        drop(j1);
+        let j2 = JournalFileLock::acquire_with_timeout(&journal_path, Duration::from_millis(50))
+            .expect("journal lock must release on drop even with duplicated fd");
+        drop(j_dup);
+        drop(j2);
 
         let _ = fs::remove_dir_all(&dir);
     }
