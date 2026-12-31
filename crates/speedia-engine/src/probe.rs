@@ -428,7 +428,7 @@ fn combine_stdout_stderr_str(stdout: &str, stderr: &str) -> String {
 
 fn find_first_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in crate::discovery::iter_absolute_path_dirs(&path_var) {
         for name in names {
             let candidate = dir.join(name);
             if candidate.is_file() {

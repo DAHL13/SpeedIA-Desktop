@@ -592,6 +592,64 @@ pub fn validate_schema(actual: &str, expected: &str) -> Result<(), CoreError> {
     }
 }
 
+/// Returns `true` for Unicode Bidirectional (BiDi) formatting control characters (`Cf`).
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Returns `true` if `text` contains any control character or Unicode BiDi override/isolate.
+pub fn has_control_or_bidi(text: &str) -> bool {
+    text.chars().any(|c| c.is_control() || is_bidi_control(c))
+}
+
+/// Strips ANSI CSI/OSC/2-byte escape sequences, control characters, and Unicode BiDi overrides.
+pub fn strip_unsafe_display_chars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence
+                Some(next) if ('@'..='_').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control() || is_bidi_control(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// High-level optimization goal chosen by the user in Simple Mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

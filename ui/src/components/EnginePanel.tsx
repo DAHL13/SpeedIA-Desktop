@@ -1,4 +1,6 @@
 import {
+  Check,
+  Copy,
   Download,
   FolderOpen,
   RefreshCw,
@@ -49,6 +51,9 @@ interface EnginePanelProps {
   onAutoRestartChange: (val: boolean) => void;
   maxRestarts: string;
   onMaxRestartsChange: (val: string) => void;
+  requireApiKey?: boolean;
+  onRequireApiKeyChange?: (val: boolean) => Promise<void>;
+  onCopyApiKey?: () => Promise<boolean>;
   snapshot: EngineRuntimeSnapshot | null;
   logs: LogEntry[];
   logFilePath: string;
@@ -101,6 +106,9 @@ export function EnginePanel({
   onAutoRestartChange,
   maxRestarts,
   onMaxRestartsChange,
+  requireApiKey = true,
+  onRequireApiKeyChange,
+  onCopyApiKey,
   snapshot,
   logs,
   logFilePath,
@@ -127,6 +135,7 @@ export function EnginePanel({
   const [confirmAccept, setConfirmAccept] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [copiedApiKey, setCopiedApiKey] = useState(false);
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
 
@@ -637,17 +646,69 @@ export function EnginePanel({
             </label>
           </div>
 
+          {engineKind === "llama_cpp" && onRequireApiKeyChange && (
+            <div className="stack-sm">
+              <label className="checkbox-row">
+                <input
+                  id="engine-require-api-key"
+                  type="checkbox"
+                  checked={requireApiKey}
+                  onChange={(e) => void onRequireApiKeyChange(e.target.checked)}
+                />
+                <span>{t("engine.requireApiKeyLabel")}</span>
+              </label>
+              {!requireApiKey && (
+                <p className="warning-banner" role="note">
+                  {t("engine.requireApiKeyDisabledWarning")}
+                </p>
+              )}
+            </div>
+          )}
+
           {currentStatus.state === "running" && (
-            <p className="note-muted mono-text">
-              {t("simple.runningEndpointPid", {
-                endpoint: sanitizeDisplayText(currentStatus.endpoint),
-                pid: currentStatus.pid ?? "?",
-              })}
-              {snapshot?.idle_remaining_secs !== null &&
-              snapshot?.idle_remaining_secs !== undefined
-                ? ` · ${t("engine.idleCountdown", { secs: snapshot.idle_remaining_secs })}`
-                : ""}
-            </p>
+            <div className="endpoint-chip">
+              <p className="note-muted mono-text">
+                {t("simple.runningEndpointPid", {
+                  endpoint: sanitizeDisplayText(currentStatus.endpoint),
+                  pid: currentStatus.pid ?? "?",
+                })}
+                {snapshot?.idle_remaining_secs !== null &&
+                snapshot?.idle_remaining_secs !== undefined
+                  ? ` · ${t("engine.idleCountdown", { secs: snapshot.idle_remaining_secs })}`
+                  : ""}
+              </p>
+              {(snapshot?.engine_kind ?? "llama_cpp") === "llama_cpp" &&
+                snapshot?.api_key_protected && (
+                  <>
+                    <span className="badge badge-ok">
+                      {t("engine.apiKeyProtectedBadge")}
+                    </span>
+                    {onCopyApiKey && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          void onCopyApiKey().then((ok) => {
+                            if (ok) {
+                              setCopiedApiKey(true);
+                              setTimeout(() => setCopiedApiKey(false), 1800);
+                            }
+                          });
+                        }}
+                      >
+                        {copiedApiKey ? (
+                          <Check size={13} aria-hidden="true" />
+                        ) : (
+                          <Copy size={13} aria-hidden="true" />
+                        )}
+                        {copiedApiKey
+                          ? t("engine.apiKeyCopied")
+                          : t("engine.copyApiKey")}
+                      </button>
+                    )}
+                  </>
+                )}
+            </div>
           )}
           {(currentStatus.state === "failed" ||
             currentStatus.state === "unhealthy") && (

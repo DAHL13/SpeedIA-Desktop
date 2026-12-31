@@ -112,6 +112,10 @@ const fn default_ollama_port() -> u16 {
     DEFAULT_OLLAMA_PORT
 }
 
+const fn default_require_api_key() -> bool {
+    true
+}
+
 /// Persisted user preferences for engine selection, lifecycle defaults, and OS safety settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineSettings {
@@ -156,6 +160,9 @@ pub struct EngineSettings {
     /// Last selected Ollama model tag (e.g. `qwen2.5:3b`).
     #[serde(default)]
     pub ollama_model: Option<String>,
+    /// Require an ephemeral per-session API key on `llama-server` (SPD-01, default: enabled).
+    #[serde(default = "default_require_api_key")]
+    pub require_api_key: bool,
 }
 
 impl Default for EngineSettings {
@@ -182,6 +189,7 @@ impl Default for EngineSettings {
             ollama_binary_path: None,
             ollama_port: DEFAULT_OLLAMA_PORT,
             ollama_model: None,
+            require_api_key: true,
         }
     }
 }
@@ -451,6 +459,16 @@ pub fn resolve_server_binary(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Splits a `PATH` environment value and retains only non-empty, absolute directory entries.
+///
+/// Prevents empty (`::` / `;;`) or relative (`.`, `./bin`) entries from resolving executables
+/// inside the process's current working directory (CWE-426 / SPD-03).
+pub(crate) fn iter_absolute_path_dirs(path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect()
+}
+
 /// Discovers all available `llama-server` installations:
 /// (a) user-specified path, (b) SpeedIA-managed downloads, and (c) system `PATH`.
 pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<DiscoveredEngine> {
@@ -510,7 +528,7 @@ pub fn discover_engines(paths: &SpeediaPaths, settings: &EngineSettings) -> Vec<
         "llama-server"
     };
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in iter_absolute_path_dirs(&path_var) {
             let candidate = dir.join(server_name);
             if candidate.is_file() {
                 let canonical =
@@ -1060,5 +1078,31 @@ mod tests {
                 "expected rejection for '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn iter_absolute_path_dirs_filters_empty_and_relative_entries() {
+        let abs_a = if cfg!(target_os = "windows") {
+            PathBuf::from(r"C:\Tools\bin")
+        } else {
+            PathBuf::from("/usr/local/bin")
+        };
+        let abs_b = if cfg!(target_os = "windows") {
+            PathBuf::from(r"D:\Apps")
+        } else {
+            PathBuf::from("/opt/bin")
+        };
+        let joined = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from("./sub"),
+            abs_a.clone(),
+            PathBuf::from(""),
+            abs_b.clone(),
+            PathBuf::from("relative/dir"),
+        ])
+        .expect("join paths");
+        let filtered = iter_absolute_path_dirs(&joined);
+        assert_eq!(filtered, vec![abs_a, abs_b]);
     }
 }

@@ -196,7 +196,7 @@ pub fn discover_ollama_binary(custom_path: Option<&Path>) -> Option<PathBuf> {
 
     let exe_name = ollama_exe_name();
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in crate::discovery::iter_absolute_path_dirs(&path_var) {
             let candidate = dir.join(exe_name);
             if let Some(resolved) = resolve_ollama_binary(&candidate) {
                 return Some(resolved);
@@ -284,15 +284,7 @@ fn kv_cache_rank(kv: KvCacheType) -> u8 {
     }
 }
 
-fn has_control_or_bidi(text: &str) -> bool {
-    text.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            )
-    })
-}
+use speedia_core::has_control_or_bidi;
 
 /// Returns `true` for any inherited environment variable in the `OLLAMA_*` namespace
 /// (case-insensitive) that must be stripped before spawning `ollama serve` (Decision D42).
@@ -450,10 +442,11 @@ pub fn build_ollama_env(
         env_vars.push(("OLLAMA_KEEP_ALIVE".to_owned(), format!("{secs}s")));
     }
 
-    // Align Ollama with SpeedIA's single-active-model & 100% local invariants.
+    // Align Ollama with SpeedIA's single-active-model, loopback-only CORS, & 100% local invariants.
     env_vars.push(("OLLAMA_NUM_PARALLEL".to_owned(), "1".to_owned()));
     env_vars.push(("OLLAMA_MAX_LOADED_MODELS".to_owned(), "1".to_owned()));
     env_vars.push(("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()));
+    env_vars.push(("OLLAMA_ORIGINS".to_owned(), "http://127.0.0.1".to_owned()));
 
     // Preserve inherited OLLAMA_MODELS explicitly only if it is a valid local directory (Decision D42).
     if let Some(models_dir) = sanitized_inherited_ollama_models() {
@@ -786,6 +779,46 @@ pub fn discover_local_ollama_models(models_dir: Option<&Path>) -> Vec<OllamaMode
     )
 }
 
+fn read_sorted_dir_entries(
+    dir: &Path,
+    max_read: usize,
+    priority_name: Option<&str>,
+) -> Vec<std::fs::DirEntry> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, std::fs::DirEntry)> = Vec::new();
+    let mut saw_priority = false;
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if priority_name.is_some_and(|p| name == p) {
+            saw_priority = true;
+        }
+        items.push((name, entry));
+        if items.len() >= max_read {
+            break;
+        }
+    }
+    if let Some(prio) = priority_name
+        && !saw_priority
+        && let Ok(read_dir_prio) = std::fs::read_dir(dir)
+    {
+        for entry in read_dir_prio.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == prio {
+                items.push((name, entry));
+                break;
+            }
+        }
+    }
+    items.sort_by(|(name_a, _), (name_b, _)| {
+        let prio_a = priority_name.is_some_and(|p| name_a == p);
+        let prio_b = priority_name.is_some_and(|p| name_b == p);
+        prio_b.cmp(&prio_a).then_with(|| name_a.cmp(name_b))
+    });
+    items.into_iter().map(|(_, entry)| entry).collect()
+}
+
 fn discover_local_ollama_models_with_limits(
     models_dir: Option<&Path>,
     max_entries: usize,
@@ -823,11 +856,11 @@ fn discover_local_ollama_models_with_limits(
     let mut models = Vec::new();
     let mut entries_visited = 0_usize;
     let mut manifests_scanned = 0_usize;
+    let per_dir_cap = max_entries.saturating_mul(4).clamp(64, 16_384);
 
-    let Ok(registries) = std::fs::read_dir(&manifests_root) else {
-        return Vec::new();
-    };
-    'scan: for reg_entry in registries.flatten() {
+    let registries =
+        read_sorted_dir_entries(&manifests_root, per_dir_cap, Some("registry.ollama.ai"));
+    'scan: for reg_entry in registries {
         if entries_visited >= max_entries || manifests_scanned >= max_manifests {
             break 'scan;
         }
@@ -839,10 +872,8 @@ fn discover_local_ollama_models_with_limits(
             continue;
         }
         let reg_name = reg_entry.file_name().to_string_lossy().into_owned();
-        let Ok(namespaces) = std::fs::read_dir(reg_entry.path()) else {
-            continue;
-        };
-        for ns_entry in namespaces.flatten() {
+        let namespaces = read_sorted_dir_entries(&reg_entry.path(), per_dir_cap, Some("library"));
+        for ns_entry in namespaces {
             if entries_visited >= max_entries || manifests_scanned >= max_manifests {
                 break 'scan;
             }
@@ -854,10 +885,8 @@ fn discover_local_ollama_models_with_limits(
                 continue;
             }
             let ns_name = ns_entry.file_name().to_string_lossy().into_owned();
-            let Ok(model_dirs) = std::fs::read_dir(ns_entry.path()) else {
-                continue;
-            };
-            for model_entry in model_dirs.flatten() {
+            let model_dirs = read_sorted_dir_entries(&ns_entry.path(), per_dir_cap, None);
+            for model_entry in model_dirs {
                 if entries_visited >= max_entries || manifests_scanned >= max_manifests {
                     break 'scan;
                 }
@@ -869,10 +898,8 @@ fn discover_local_ollama_models_with_limits(
                     continue;
                 }
                 let model_name = model_entry.file_name().to_string_lossy().into_owned();
-                let Ok(tag_files) = std::fs::read_dir(model_entry.path()) else {
-                    continue;
-                };
-                for tag_entry in tag_files.flatten() {
+                let tag_files = read_sorted_dir_entries(&model_entry.path(), per_dir_cap, None);
+                for tag_entry in tag_files {
                     if entries_visited >= max_entries || manifests_scanned >= max_manifests {
                         break 'scan;
                     }
@@ -1229,6 +1256,7 @@ impl Engine for OllamaEngine {
                 "OLLAMA_NUM_PARALLEL".to_owned(),
                 "OLLAMA_MAX_LOADED_MODELS".to_owned(),
                 "OLLAMA_NO_CLOUD".to_owned(),
+                "OLLAMA_ORIGINS".to_owned(),
             ],
             backends: vec!["ollama".to_owned()],
         })
@@ -1326,6 +1354,11 @@ mod tests {
             built
                 .env_vars
                 .contains(&("OLLAMA_NO_CLOUD".to_owned(), "1".to_owned()))
+        );
+        assert!(
+            built
+                .env_vars
+                .contains(&("OLLAMA_ORIGINS".to_owned(), "http://127.0.0.1".to_owned()))
         );
         assert_eq!(built.request_options.num_ctx, Some(8192));
         assert_eq!(built.request_options.num_thread, Some(6));
@@ -1736,6 +1769,14 @@ mod tests {
             bounded.is_empty(),
             "expected budget to stop before reaching z_registry, got {bounded:?}"
         );
+
+        // SPD-07: `registry.ollama.ai/library` is prioritized ahead of alphabetically earlier dirs.
+        let official = manifests.join("registry.ollama.ai/library/qwen");
+        std::fs::create_dir_all(&official).expect("create official dir");
+        std::fs::write(official.join("3b"), b"{}").expect("write official manifest");
+        let prioritized = discover_local_ollama_models_with_limits(Some(&root), 10, 512);
+        assert_eq!(prioritized.len(), 1);
+        assert_eq!(prioritized[0].name, "qwen:3b");
 
         let _ = std::fs::remove_dir_all(&root);
     }

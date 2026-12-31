@@ -517,8 +517,9 @@ fn collect_telemetry_sample(
         )
     };
 
+    let api_key = manager.active_api_key();
     let (tokens_per_sec, prompt_tokens_per_sec, tokens_unavailable_code, requests_processing) =
-        poll_server_metrics(&snap, http, prev_metrics);
+        poll_server_metrics(&snap, http, api_key.as_deref(), prev_metrics);
 
     let hardware = platform.hardware_telemetry();
 
@@ -542,6 +543,7 @@ fn collect_telemetry_sample(
 fn poll_server_metrics(
     snap: &EngineRuntimeSnapshot,
     http: Option<&Client>,
+    api_key: Option<&str>,
     prev_metrics: &mut Option<(Option<u32>, LlamaServerMetrics)>,
 ) -> (
     Detected<f64>,
@@ -601,7 +603,7 @@ fn poll_server_metrics(
         );
     };
 
-    let body = match fetch_bounded_metrics_body(client, &metrics_url) {
+    let body = match fetch_bounded_metrics_body(client, &metrics_url, api_key) {
         Ok(text) => text,
         Err(err) => {
             let reason = format!("Could not read local /metrics endpoint: {err}");
@@ -664,8 +666,16 @@ pub fn build_strict_loopback_metrics_url(endpoint: &str) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}/metrics"))
 }
 
-fn fetch_bounded_metrics_body(client: &Client, url: &str) -> Result<String, String> {
-    let resp = client.get(url).send().map_err(|e| e.to_string())?;
+fn fetch_bounded_metrics_body(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<String, String> {
+    let mut req = client.get(url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
@@ -857,9 +867,10 @@ mod tests {
             log_file_path: std::path::PathBuf::new(),
             safety_warnings: Vec::new(),
             metrics_enabled: false,
+            api_key_protected: false,
         };
         let mut prev = None;
-        let (gen_tps, _pp, code, _req) = poll_server_metrics(&snap, None, &mut prev);
+        let (gen_tps, _pp, code, _req) = poll_server_metrics(&snap, None, None, &mut prev);
         assert_eq!(
             code,
             Some(TelemetryUnavailableCode::MetricsNotExposedByOllama)

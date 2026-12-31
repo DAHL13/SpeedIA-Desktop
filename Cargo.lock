@@ -3424,6 +3424,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -3457,6 +3458,7 @@ dependencies = [
 name = "speedia-core"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -3469,6 +3471,7 @@ version = "0.2.1"
 dependencies = [
  "directories",
  "flate2",
+ "getrandom 0.4.4",
  "libc",
  "reqwest",
  "rustls",

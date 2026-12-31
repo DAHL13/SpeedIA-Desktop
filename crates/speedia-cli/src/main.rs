@@ -2043,6 +2043,7 @@ fn handle_run_ollama_command(args: RunArgs, paths: SpeediaPaths) -> ExitCode {
         },
         startup_timeout_secs: 120,
         system_tuning: tuning,
+        require_api_key: true,
     };
 
     if let Err(err) = manager.start_ollama(&binary, config, model_name, options) {
@@ -2323,6 +2324,7 @@ fn handle_run_command(args: RunArgs) -> ExitCode {
         },
         startup_timeout_secs: 120,
         system_tuning: tuning,
+        require_api_key: true,
     };
 
     if let Err(err) = manager.start(&binary, config, options) {

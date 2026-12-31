@@ -78,6 +78,8 @@ pub struct WebStatusResponse {
     pub safety_warnings: Vec<SafetyWarning>,
     pub metrics_enabled: bool,
     pub tuner_running: bool,
+    /// True when the authenticated same-origin `/chat/` reverse proxy is ready (SPD-02).
+    pub chat_proxy_available: bool,
 }
 
 /// Sanitized model entry for `GET /api/models` (Decision D21 & D23: opaque ID, zero paths).

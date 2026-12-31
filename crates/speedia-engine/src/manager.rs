@@ -69,6 +69,10 @@ pub const MIN_STARTUP_TIMEOUT_SECS: u64 = 5;
 /// Maximum engine startup health-check timeout in seconds (10 minutes).
 pub const MAX_STARTUP_TIMEOUT_SECS: u64 = 600;
 
+const fn default_require_api_key() -> bool {
+    true
+}
+
 /// Lifecycle options governing idle model unloading, automatic restarts, and OS safety tuning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleOptions {
@@ -77,6 +81,9 @@ pub struct LifecycleOptions {
     pub startup_timeout_secs: u64,
     #[serde(default)]
     pub system_tuning: SystemTuningOptions,
+    /// Generate and pass an ephemeral per-session `--api-key` to `llama-server` when supported (SPD-01).
+    #[serde(default = "default_require_api_key")]
+    pub require_api_key: bool,
 }
 
 impl LifecycleOptions {
@@ -122,6 +129,7 @@ impl Default for LifecycleOptions {
             auto_restart: AutoRestartConfig::default(),
             startup_timeout_secs: 120,
             system_tuning: SystemTuningOptions::default(),
+            require_api_key: true,
         }
     }
 }
@@ -165,6 +173,10 @@ pub struct EngineRuntimeSnapshot {
     pub safety_warnings: Vec<SafetyWarning>,
     #[serde(default)]
     pub metrics_enabled: bool,
+    /// True when the active `llama-server` process was launched with an ephemeral API key (SPD-01).
+    /// The key itself is NEVER serialized in snapshots or logs.
+    #[serde(default)]
+    pub api_key_protected: bool,
 }
 
 type StatusListener = Arc<dyn Fn(&EngineRuntimeSnapshot) + Send + Sync>;
@@ -175,6 +187,83 @@ struct CachedProbe {
     file_len: u64,
     modified: Option<SystemTime>,
     result: EngineProbeResult,
+}
+
+/// Ephemeral 256-bit API key generated per `llama-server` session (SPD-01).
+/// Always prints `[REDACTED]` in `Debug` and `Display`.
+#[derive(Clone)]
+struct EngineApiKey(String);
+
+impl EngineApiKey {
+    fn generate() -> Result<Self, EngineError> {
+        let mut raw = [0_u8; 32];
+        getrandom::fill(&mut raw).map_err(|err| {
+            EngineError::Runtime(format!("OS cryptographic RNG unavailable: {err}"))
+        })?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = String::with_capacity(64);
+        for b in raw {
+            hex.push(HEX[usize::from(b >> 4)] as char);
+            hex.push(HEX[usize::from(b & 0x0f)] as char);
+        }
+        Ok(Self(hex))
+    }
+
+    fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for EngineApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl std::fmt::Display for EngineApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+const REDACTED_API_KEY_PLACEHOLDER: &str = "[REDACTED]";
+
+fn append_api_key_args(
+    base_args: &[String],
+    api_key: Option<&EngineApiKey>,
+) -> (Vec<String>, Vec<String>) {
+    let mut spawn_args = base_args.to_vec();
+    let mut display_args = base_args.to_vec();
+    if let Some(key) = api_key {
+        spawn_args.push("--api-key".to_owned());
+        spawn_args.push(key.expose_secret().to_owned());
+        display_args.push("--api-key".to_owned());
+        display_args.push(REDACTED_API_KEY_PLACEHOLDER.to_owned());
+    }
+    (spawn_args, display_args)
+}
+
+fn materialize_redacted_api_key_args(
+    display_args: &[String],
+    api_key: Option<&EngineApiKey>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(display_args.len());
+    let mut iter = display_args.iter();
+    while let Some(arg) = iter.next() {
+        out.push(arg.clone());
+        if arg == "--api-key"
+            && let Some(val) = iter.next()
+        {
+            if val == REDACTED_API_KEY_PLACEHOLDER
+                && let Some(key) = api_key
+            {
+                out.push(key.expose_secret().to_owned());
+            } else {
+                out.push(val.clone());
+            }
+        }
+    }
+    out
 }
 
 struct ManagerState {
@@ -191,6 +280,7 @@ struct ManagerState {
     active_supported_flags: Option<SupportedFlags>,
     active_options: Option<LifecycleOptions>,
     active_env_vars: Vec<(String, String)>,
+    active_api_key: Option<EngineApiKey>,
     active_ollama_model: Option<String>,
     active_ollama_options: Option<OllamaModelOptions>,
     command_args: Vec<String>,
@@ -271,6 +361,7 @@ impl EngineManager {
                 active_supported_flags: None,
                 active_options: None,
                 active_env_vars: Vec::new(),
+                active_api_key: None,
                 active_ollama_model: None,
                 active_ollama_options: None,
                 command_args: Vec::new(),
@@ -447,8 +538,23 @@ impl EngineManager {
             );
         }
 
+        let api_key = if options.require_api_key {
+            if probe.supported_flags.supports("--api-key") {
+                Some(EngineApiKey::generate()?)
+            } else {
+                self.logs.append(
+                    LogStream::System,
+                    "Warning: installed llama-server build does not advertise --api-key; starting without API key protection.",
+                );
+                None
+            }
+        } else {
+            None
+        };
+        let (spawn_full_args, display_args) = append_api_key_args(&built.args, api_key.as_ref());
+
         let run_start_seq = self.logs.next_seq();
-        let spawn_args = built.args.get(1..).unwrap_or(&[]);
+        let spawn_args = spawn_full_args.get(1..).unwrap_or(&[]);
         let (child, job_guard, pipe_readers) =
             spawn_server_process(&approved, spawn_args, &self.logs)?;
         let pid = child.id();
@@ -457,7 +563,7 @@ impl EngineManager {
             LogStream::System,
             format!(
                 "Started llama-server (PID {pid}): {}",
-                format_command_line(&built.args)
+                format_command_line(&display_args)
             ),
         );
 
@@ -480,9 +586,10 @@ impl EngineManager {
             guard.active_supported_flags = Some(probe.supported_flags);
             guard.active_options = Some(options);
             guard.active_env_vars.clear();
+            guard.active_api_key = api_key;
             guard.active_ollama_model = None;
             guard.active_ollama_options = None;
-            guard.command_args = built.args;
+            guard.command_args = display_args;
             guard.omitted_flags = built.omitted_flags;
             guard.restart_attempts = 0;
             guard.mlock_fallback_used = false;
@@ -603,6 +710,7 @@ impl EngineManager {
             guard.active_supported_flags = None;
             guard.active_options = Some(options);
             guard.active_env_vars = built.env_vars;
+            guard.active_api_key = None;
             guard.active_ollama_model = built.model_name;
             guard.active_ollama_options = Some(built.request_options);
             guard.command_args = built.args;
@@ -726,6 +834,7 @@ impl EngineManager {
             guard.instance_lock = None;
             guard.idle_unload_suspended = false;
             guard.metrics_enabled = false;
+            guard.active_api_key = None;
             clear_note(&mut guard);
             guard.safety_warnings = restore_warnings;
         }
@@ -847,6 +956,19 @@ impl EngineManager {
         }
     }
 
+    /// Returns the ephemeral API key for the active `llama-server` session, if enabled (SPD-01).
+    ///
+    /// Intended strictly for trusted internal consumers (telemetry sampler, local chat proxy,
+    /// and desktop-only IPC copy action). Never log or serialize over unauthenticated HTTP.
+    pub fn active_api_key(&self) -> Option<String> {
+        self.state.lock().ok().and_then(|guard| {
+            guard
+                .active_api_key
+                .as_ref()
+                .map(|k| k.expose_secret().to_owned())
+        })
+    }
+
     /// Returns a point-in-time [`EngineRuntimeSnapshot`] for UI/CLI polling.
     pub fn snapshot(&self) -> EngineRuntimeSnapshot {
         let Ok(guard) = self.state.lock() else {
@@ -873,6 +995,7 @@ impl EngineManager {
                 log_file_path: self.logs.log_file_path(),
                 safety_warnings: Vec::new(),
                 metrics_enabled: false,
+                api_key_protected: false,
             };
         };
         build_snapshot_from_state(&guard, self.logs.log_file_path())
@@ -1044,7 +1167,14 @@ fn supervisor_loop(
                         .active_binary
                         .clone()
                         .zip(guard.active_config.clone())
-                        .map(|(bin, cfg)| (bin, cfg, guard.active_supported_flags.clone()))
+                        .map(|(bin, cfg)| {
+                            (
+                                bin,
+                                cfg,
+                                guard.active_supported_flags.clone(),
+                                guard.active_api_key.clone(),
+                            )
+                        })
                 } else {
                     None
                 };
@@ -1057,7 +1187,7 @@ fn supervisor_loop(
                 readers.join_with_timeout(Duration::from_millis(500));
             }
 
-            if let Some((bin, mut fallback_cfg, supported_flags)) = mlock_candidate {
+            if let Some((bin, mut fallback_cfg, supported_flags, api_key)) = mlock_candidate {
                 let stopped_during_wait = state.lock().map(|g| g.stop_requested).unwrap_or(true);
                 if stopped_during_wait {
                     return;
@@ -1077,8 +1207,10 @@ fn supervisor_loop(
                         {
                             built.args.push("--slots".to_owned());
                         }
+                        let (spawn_full_args, display_args) =
+                            append_api_key_args(&built.args, api_key.as_ref());
                         let retry_start_seq = logs.next_seq();
-                        if let Some((_, args)) = built.args.split_first()
+                        if let Some((_, args)) = spawn_full_args.split_first()
                             && let Ok((mut new_child, mut new_job, mut new_readers)) =
                                 spawn_server_process(&approved_bin, args, &logs)
                         {
@@ -1123,7 +1255,7 @@ fn supervisor_loop(
                                 guard.pipe_readers = Some(new_readers);
                                 guard.run_start_seq = retry_start_seq;
                                 guard.active_config = Some(fallback_cfg);
-                                guard.command_args = built.args;
+                                guard.command_args = display_args;
                                 guard.omitted_flags = built.omitted_flags;
                                 guard.mlock_fallback_used = true;
                                 guard.idle_unload_suspended = false;
@@ -1225,7 +1357,7 @@ fn supervisor_loop(
                     (Some(bin), Some((_, args))) => Ok((
                         guard.active_kind,
                         bin.clone(),
-                        args.to_vec(),
+                        materialize_redacted_api_key_args(args, guard.active_api_key.as_ref()),
                         guard.active_env_vars.clone(),
                     )),
                     _ => Err(EngineError::Runtime(
@@ -1339,12 +1471,18 @@ fn supervisor_loop(
 
                 if is_poll_due(last_health_check, Duration::from_millis(150)) {
                     last_health_check = Some(Instant::now());
+                    let api_key_opt = state.lock().ok().and_then(|g| {
+                        g.active_api_key
+                            .as_ref()
+                            .map(|k| k.expose_secret().to_owned())
+                    });
                     let health = match (active_kind, http_client.as_ref()) {
                         (EngineKind::LlamaCpp, Some(client)) => check_llama_health_with_client(
                             client,
                             &host,
                             port,
                             Duration::from_millis(500),
+                            api_key_opt.as_deref(),
                         ),
                         (EngineKind::LlamaCpp, None) => {
                             check_llama_health(&host, port, Duration::from_millis(500))
@@ -1468,8 +1606,18 @@ fn supervisor_loop(
                 {
                     if is_poll_due(last_slots_check, Duration::from_millis(500)) {
                         last_slots_check = Some(Instant::now());
+                        let api_key_opt = state.lock().ok().and_then(|g| {
+                            g.active_api_key
+                                .as_ref()
+                                .map(|k| k.expose_secret().to_owned())
+                        });
                         let slots_poll = match http_client.as_ref() {
-                            Some(client) => poll_llama_slots_with_client(client, &host, port),
+                            Some(client) => poll_llama_slots_with_client(
+                                client,
+                                &host,
+                                port,
+                                api_key_opt.as_deref(),
+                            ),
                             None => poll_llama_slots(&host, port),
                         };
                         match slots_poll {
@@ -1563,12 +1711,18 @@ fn supervisor_loop(
 
                 if is_poll_due(last_health_check, Duration::from_secs(2)) {
                     last_health_check = Some(Instant::now());
+                    let api_key_opt = state.lock().ok().and_then(|g| {
+                        g.active_api_key
+                            .as_ref()
+                            .map(|k| k.expose_secret().to_owned())
+                    });
                     let health = match (active_kind, http_client.as_ref()) {
                         (EngineKind::LlamaCpp, Some(client)) => check_llama_health_with_client(
                             client,
                             &host,
                             port,
                             Duration::from_millis(800),
+                            api_key_opt.as_deref(),
                         ),
                         (EngineKind::LlamaCpp, None) => {
                             check_llama_health(&host, port, Duration::from_millis(800))
@@ -1796,6 +1950,7 @@ fn build_snapshot_from_state(
         log_file_path,
         safety_warnings: guard.safety_warnings.clone(),
         metrics_enabled: guard.metrics_enabled,
+        api_key_protected: guard.active_api_key.is_some(),
     }
 }
 
@@ -1885,7 +2040,7 @@ pub fn check_llama_health(host: &str, port: u16, timeout: Duration) -> HealthChe
             reason: "failed to build loopback HTTP client".to_owned(),
         };
     };
-    check_llama_health_with_client(&client, host, port, timeout)
+    check_llama_health_with_client(&client, host, port, timeout, None)
 }
 
 fn check_llama_health_with_client(
@@ -1893,9 +2048,14 @@ fn check_llama_health_with_client(
     host: &str,
     port: u16,
     timeout: Duration,
+    api_key: Option<&str>,
 ) -> HealthCheckResult {
     let url = format!("{}/health", format_endpoint(host, port));
-    match client.get(&url).timeout(timeout).send() {
+    let mut req = client.get(&url).timeout(timeout);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    match req.send() {
         Ok(resp) => {
             let code = resp.status();
             if code.is_success() {
@@ -1933,12 +2093,21 @@ fn poll_llama_slots(host: &str, port: u16) -> SlotsPollResult {
     else {
         return SlotsPollResult::TransientError;
     };
-    poll_llama_slots_with_client(&client, host, port)
+    poll_llama_slots_with_client(&client, host, port, None)
 }
 
-fn poll_llama_slots_with_client(client: &Client, host: &str, port: u16) -> SlotsPollResult {
+fn poll_llama_slots_with_client(
+    client: &Client,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+) -> SlotsPollResult {
     let url = format!("{}/slots", format_endpoint(host, port));
-    let Ok(resp) = client.get(&url).timeout(Duration::from_millis(300)).send() else {
+    let mut req = client.get(&url).timeout(Duration::from_millis(300));
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let Ok(resp) = req.send() else {
         return SlotsPollResult::TransientError;
     };
     let status = resp.status();

@@ -42,6 +42,12 @@ export function createTauriTransport(): DesktopTransport {
     listEngines: () => invoke<EngineListResponse>("list_engines"),
     setEngineKind: (kind) =>
       invoke<EngineListResponse>("set_engine_kind", { kind }),
+    setEngineRequireApiKey: (requireApiKey) =>
+      invoke<EngineListResponse>("set_engine_require_api_key", {
+        requireApiKey,
+      }),
+    getActiveEngineApiKey: () =>
+      invoke<string | null>("get_active_engine_api_key"),
     getOllamaStatus: () => invoke<OllamaDiscoveryInfo>("get_ollama_status"),
     pickOllamaBinary: () =>
       invoke<EngineListResponse | null>("pick_ollama_binary"),
@@ -157,6 +163,7 @@ export function createTauriTransport(): DesktopTransport {
       invoke<WebPanelStatusSnapshot>("configure_web_panel", { enabled, port }),
     generateWebPanelLink: () =>
       invoke<WebPanelStatusSnapshot>("generate_web_panel_link"),
+    generateWebPanelChatLink: () => invoke<string>("generate_web_panel_chat_link"),
     rotateWebPanelToken: () =>
       invoke<WebPanelStatusSnapshot>("rotate_web_panel_token"),
     getOnboardingCompleted: () => invoke<boolean>("get_onboarding_completed"),

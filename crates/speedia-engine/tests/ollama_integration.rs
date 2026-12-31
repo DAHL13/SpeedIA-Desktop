@@ -338,8 +338,12 @@ fn start_ollama_strips_inherited_ollama_env_except_validated_ollama_models() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !text1.contains("FAKE_OLLAMA_ENV OLLAMA_ORIGINS="),
-        "OLLAMA_ORIGINS must be stripped:\n{text1}"
+        text1.contains("FAKE_OLLAMA_ENV OLLAMA_ORIGINS=http://127.0.0.1"),
+        "inherited OLLAMA_ORIGINS must be replaced with strict http://127.0.0.1 (SPD-01):\n{text1}"
+    );
+    assert!(
+        !text1.contains("FAKE_OLLAMA_ENV OLLAMA_ORIGINS=*"),
+        "inherited wildcard OLLAMA_ORIGINS must not leak:\n{text1}"
     );
     assert!(
         !text1.contains("FAKE_OLLAMA_ENV OLLAMA_DEBUG="),

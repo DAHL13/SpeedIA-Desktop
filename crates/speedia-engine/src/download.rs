@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -662,16 +662,20 @@ pub fn ensure_allowed_github_url(url: &str) -> Result<Url, EngineError> {
     Ok(parsed)
 }
 
-/// Validates that an asset download URL points to an official `ggml-org/llama.cpp` GitHub release.
+/// Validates that an initial asset download URL points strictly to an official
+/// `ggml-org/llama.cpp` release URL on `github.com` (SPD-08).
+///
+/// CDN redirect hosts (`*.githubusercontent.com`) remain permitted exclusively via
+/// [`ensure_allowed_github_url`] when following `302` redirects.
 pub fn ensure_llama_release_download_url(url: &str) -> Result<Url, EngineError> {
     let parsed = ensure_allowed_github_url(url)?;
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host == "api.github.com" {
+    if host != "github.com" {
         return Err(EngineError::VerificationFailed(format!(
-            "refusing GitHub API URL as binary download target '{url}'"
+            "refusing initial download URL outside github.com: '{url}'"
         )));
     }
-    if host == "github.com" && !parsed.path().starts_with(LLAMA_RELEASE_PATH_PREFIX) {
+    if !parsed.path().starts_with(LLAMA_RELEASE_PATH_PREFIX) {
         return Err(EngineError::VerificationFailed(format!(
             "refusing github.com download outside {LLAMA_RELEASE_PATH_PREFIX}: '{url}'"
         )));
@@ -826,25 +830,61 @@ pub fn select_asset_for_backend(
     catalog.assets.iter().find(|opt| opt.backend == backend)
 }
 
-/// Queries the live GitHub Releases API for `ggml-org/llama.cpp` and returns compatible assets.
-pub fn fetch_llama_release_catalog(
-    os: TargetOs,
-    arch: TargetArch,
-) -> Result<ReleaseCatalog, EngineError> {
-    ensure_allowed_github_url(LLAMA_RELEASES_API_URL)?;
-    let client = build_https_client(Duration::from_secs(30))?;
+#[derive(Debug, Clone)]
+struct CachedGithubReleases {
+    etag: String,
+    releases: Vec<GithubRelease>,
+}
 
-    let response = client.get(LLAMA_RELEASES_API_URL).send().map_err(|err| {
+static RELEASES_ETAG_CACHE: Mutex<Option<CachedGithubReleases>> = Mutex::new(None);
+
+fn fetch_releases_with_etag_cache(
+    client: &Client,
+    api_url: &str,
+    cache: &Mutex<Option<CachedGithubReleases>>,
+) -> Result<Vec<GithubRelease>, EngineError> {
+    let cached_etag = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|entry| entry.etag.clone());
+
+    let mut req = client.get(api_url);
+    if let Some(etag) = cached_etag.as_deref() {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+
+    let response = req.send().map_err(|err| {
         EngineError::Runtime(format!("failed to query llama.cpp releases: {err}"))
     })?;
 
     ensure_allowed_github_url(response.url().as_str())?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return Ok(cached.releases.clone());
+        }
+        return Err(EngineError::Runtime(
+            "GitHub Releases API returned 304 Not Modified without a cached catalog".to_owned(),
+        ));
+    }
     if !response.status().is_success() {
         return Err(EngineError::Runtime(format!(
             "GitHub Releases API returned HTTP {}",
             response.status()
         )));
     }
+
+    let next_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_owned);
 
     let mut body = Vec::new();
     let mut limited = response.take(MAX_CATALOG_JSON_BYTES.saturating_add(1));
@@ -861,6 +901,28 @@ pub fn fetch_llama_release_catalog(
         EngineError::Runtime(format!("failed to parse GitHub Releases JSON: {err}"))
     })?;
 
+    if let Some(etag) = next_etag {
+        *cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedGithubReleases {
+            etag,
+            releases: releases.clone(),
+        });
+    }
+
+    Ok(releases)
+}
+
+/// Queries the live GitHub Releases API for `ggml-org/llama.cpp` (using `ETag` caching to
+/// preserve API rate limit quota) and returns compatible assets.
+pub fn fetch_llama_release_catalog(
+    os: TargetOs,
+    arch: TargetArch,
+) -> Result<ReleaseCatalog, EngineError> {
+    ensure_allowed_github_url(LLAMA_RELEASES_API_URL)?;
+    let client = build_https_client(Duration::from_secs(30))?;
+    let releases =
+        fetch_releases_with_etag_cache(&client, LLAMA_RELEASES_API_URL, &RELEASES_ETAG_CACHE)?;
     list_compatible_assets(&releases, os, arch)
 }
 
@@ -2151,11 +2213,24 @@ mod tests {
             )
             .is_ok()
         );
+        // SPD-08: CDN hosts are allowed for redirects, not as initial download URLs.
+        assert!(
+            ensure_allowed_github_url(
+                "https://release-assets.githubusercontent.com/some/asset.zip"
+            )
+            .is_ok()
+        );
         assert!(
             ensure_llama_release_download_url(
                 "https://release-assets.githubusercontent.com/some/asset.zip"
             )
-            .is_ok()
+            .is_err()
+        );
+        assert!(
+            ensure_llama_release_download_url(
+                "https://objects.githubusercontent.com/some/asset.zip"
+            )
+            .is_err()
         );
         for bad_url in [
             "http://github.com/ggml-org/llama.cpp/releases/download/b13090/a.zip",

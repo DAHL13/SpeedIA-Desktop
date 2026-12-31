@@ -113,9 +113,10 @@ impl Profile {
                 "profile name exceeds maximum length of {MAX_PROFILE_NAME_LEN} characters"
             )));
         }
-        if self.name.chars().any(char::is_control) {
+        if crate::has_control_or_bidi(&self.name) {
             return Err(CoreError::Validation(
-                "profile name must not contain control characters".to_owned(),
+                "profile name must not contain control or bidirectional override characters"
+                    .to_owned(),
             ));
         }
         if let Some(desc) = &self.description {
@@ -124,9 +125,10 @@ impl Profile {
                     "profile description exceeds maximum length of {MAX_PROFILE_DESCRIPTION_LEN} characters"
                 )));
             }
-            if desc.chars().any(char::is_control) {
+            if crate::has_control_or_bidi(desc) {
                 return Err(CoreError::Validation(
-                    "profile description must not contain control characters".to_owned(),
+                    "profile description must not contain control or bidirectional override characters"
+                        .to_owned(),
                 ));
             }
         }
@@ -756,7 +758,14 @@ mod tests {
             );
         }
 
-        for bad_name in ["Bad\x07Name", "Line1\nLine2", &"n".repeat(101)] {
+        for bad_name in [
+            "Bad\x07Name",
+            "Line1\nLine2",
+            "Spoof\u{202E}gpj.exe",
+            "Iso\u{2066}name\u{2069}",
+            "Rlm\u{200F}name",
+            &"n".repeat(101),
+        ] {
             let p = custom_profile("custom:ok", bad_name);
             assert!(
                 p.validate().is_err(),
@@ -765,7 +774,12 @@ mod tests {
             );
         }
 
-        for bad_desc in ["Escape\x1b[31mRed", &"d".repeat(501)] {
+        for bad_desc in [
+            "Escape\x1b[31mRed",
+            "Spoof\u{202E}desc",
+            "Lrm\u{200E}desc",
+            &"d".repeat(501),
+        ] {
             let mut p = custom_profile("custom:ok", "Valid");
             p.description = Some(bad_desc.to_owned());
             assert!(

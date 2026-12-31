@@ -164,6 +164,15 @@ impl WebPanelController {
         Ok(build_snapshot(&guard))
     }
 
+    /// Generates a fresh one-time access link redirecting straight to `/chat/` (SPD-02).
+    pub fn generate_chat_link(&self) -> Result<String, String> {
+        let guard = self.lock_inner();
+        let Some(running) = guard.running.as_ref() else {
+            return Err("Local web panel is not running.".to_owned());
+        };
+        running.shared.generate_chat_link()
+    }
+
     /// Rotates the 32-byte access token, invalidating all active cookies and closing all SSE streams (Decision D29).
     pub fn rotate_token(&self) -> Result<WebPanelStatusSnapshot, String> {
         let guard = self.lock_inner();

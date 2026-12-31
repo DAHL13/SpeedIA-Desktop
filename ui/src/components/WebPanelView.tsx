@@ -568,41 +568,46 @@ export function WebPanelView({ transport, session }: WebPanelViewProps) {
                 {t("engine.stop")}
               </button>
 
-              {safeRunningEndpoint && (
+              {currentStatus.state === "running" && (
                 <div className="endpoint-chip">
-                  <span className="mono-text">
-                    {safeRunningEndpoint}
-                    {currentStatus.state === "running" && currentStatus.pid
-                      ? ` · ${t("telemetry.pidValue", { pid: currentStatus.pid })}`
-                      : ""}
-                  </span>
-                  {runningEngineKind === "llama_cpp" && (
-                    <a
-                      className="btn btn-secondary btn-sm"
-                      href={safeRunningEndpoint}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <ExternalLink size={13} aria-hidden="true" />
-                      {t("simple.openChatLink")}
-                    </a>
+                  {safeRunningEndpoint && (
+                    <span className="mono-text">
+                      {runningEngineKind === "llama_cpp"
+                        ? t("engine.status.running")
+                        : safeRunningEndpoint}
+                      {currentStatus.pid
+                        ? ` · ${t("telemetry.pidValue", { pid: currentStatus.pid })}`
+                        : ""}
+                    </span>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => void handleCopyEndpoint(safeRunningEndpoint)}
-                  >
-                    {copiedEndpoint ? (
-                      <Check size={13} aria-hidden="true" />
-                    ) : (
-                      <Copy size={13} aria-hidden="true" />
+                  {runningEngineKind === "llama_cpp" &&
+                    (status?.chat_proxy_available ?? true) && (
+                      <a
+                        className="btn btn-secondary btn-sm"
+                        href="/chat/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        {t("simple.openChatLink")}
+                      </a>
                     )}
-                    {copiedEndpoint
-                      ? t("engine.copied")
-                      : runningEngineKind === "ollama"
-                        ? t("ollama.copyApiUrl")
-                        : t("simple.copyEndpoint")}
-                  </button>
+                  {runningEngineKind === "ollama" && safeRunningEndpoint && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void handleCopyEndpoint(safeRunningEndpoint)}
+                    >
+                      {copiedEndpoint ? (
+                        <Check size={13} aria-hidden="true" />
+                      ) : (
+                        <Copy size={13} aria-hidden="true" />
+                      )}
+                      {copiedEndpoint
+                        ? t("engine.copied")
+                        : t("ollama.copyApiUrl")}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

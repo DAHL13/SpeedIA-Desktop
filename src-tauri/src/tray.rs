@@ -98,10 +98,10 @@ impl TrayLanguage {
     }
 }
 
-/// Returns the localized display name for built-in profiles, or the custom profile name verbatim.
+/// Returns the localized display name for built-in profiles, or the sanitized custom profile name.
 pub fn localized_profile_name(lang: TrayLanguage, entry: &TrayProfileEntry) -> String {
     if !entry.builtin {
-        return entry.name.clone();
+        return speedia_core::strip_unsafe_display_chars(&entry.name);
     }
     match (lang, entry.id.as_str()) {
         (TrayLanguage::Es, BUILTIN_PROFILE_FAST_ID) => "Rápido".to_owned(),
@@ -885,5 +885,16 @@ mod tests {
             Some(base),
             base + Duration::from_secs(5)
         ));
+    }
+
+    #[test]
+    fn localized_profile_name_strips_bidi_and_ansi_from_custom_profiles() {
+        let entry = TrayProfileEntry {
+            id: "custom:spoof".to_owned(),
+            name: "Safe\u{202E}\x1b[31mName\x1b[0m\u{2066}".to_owned(),
+            builtin: false,
+        };
+        assert_eq!(localized_profile_name(TrayLanguage::En, &entry), "SafeName");
+        assert_eq!(localized_profile_name(TrayLanguage::Es, &entry), "SafeName");
     }
 }

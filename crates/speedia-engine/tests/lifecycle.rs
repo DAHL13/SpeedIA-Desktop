@@ -451,6 +451,7 @@ fn engine_auto_restart_updates_journal_pid_and_reapplies_priority() {
             process_priority: ProcessPriority::AboveNormal,
             dry_run: false,
         },
+        ..LifecycleOptions::default()
     };
 
     let first_snap = manager.start(bin, cfg, options).expect("start");
@@ -1137,4 +1138,109 @@ fn telemetry_sampler_reads_live_fake_server_metrics_and_stops_polling_when_idle(
     manager2.stop().expect("stop server 2");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn spd_01_api_key_ephemeral_protects_slots_and_metrics_without_leaking() {
+    use speedia_engine::telemetry::TelemetrySampler;
+
+    let _env_guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let bin = fake_server_binary();
+    let (root, paths) = temp_paths("spd01_api_key");
+    let manager = Arc::new(EngineManager::new(paths));
+    let platform = Arc::new(MockPlatform::windows_with_high_performance());
+
+    // 1. Default require_api_key = true launches with ephemeral --api-key, redacted everywhere.
+    let mut cfg = EngineConfig::new("protected_demo.gguf");
+    cfg.port = free_loopback_port();
+    let port = cfg.port;
+    let opts = LifecycleOptions {
+        idle_timeout_secs: Some(60),
+        require_api_key: true,
+        ..LifecycleOptions::default()
+    };
+    let started = manager
+        .start(bin, cfg, opts)
+        .expect("start protected server");
+    assert!(started.api_key_protected);
+    let api_key = manager
+        .active_api_key()
+        .expect("active_api_key must exist when protected");
+    assert_eq!(api_key.len(), 64);
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+
+    // Unauthenticated direct request to /metrics and /slots MUST fail with 401.
+    let raw_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("client");
+    let unauth_metrics = raw_client
+        .get(format!("http://127.0.0.1:{port}/metrics"))
+        .send()
+        .expect("unauth metrics");
+    assert_eq!(unauth_metrics.status().as_u16(), 401);
+    let unauth_slots = raw_client
+        .get(format!("http://127.0.0.1:{port}/slots"))
+        .send()
+        .expect("unauth slots");
+    assert_eq!(unauth_slots.status().as_u16(), 401);
+
+    // TelemetrySampler must authenticate with the active key and read tok/s cleanly.
+    let sampler =
+        TelemetrySampler::with_interval(Arc::clone(&manager), platform, Duration::from_millis(40));
+    let sample = sampler.sample_once_now();
+    assert!(
+        sample.tokens_per_sec.is_known(),
+        "telemetry must succeed with Bearer API key, got: {sample:?}"
+    );
+    sampler.shutdown();
+
+    // Verify the raw secret NEVER appears in command_args, command_line, or logs.
+    let snap = manager.snapshot();
+    assert!(!snap.command_args.iter().any(|a| a.contains(&api_key)));
+    assert!(
+        !snap
+            .command_line
+            .as_deref()
+            .unwrap_or("")
+            .contains(&api_key)
+    );
+    let logs = manager.logs_since(None, 500);
+    assert!(
+        !logs.lines.iter().any(|l| l.line.contains(&api_key)),
+        "API key leaked into engine logs!"
+    );
+
+    manager.stop().expect("stop protected server");
+    assert!(manager.active_api_key().is_none());
+    assert!(!manager.snapshot().api_key_protected);
+
+    // 2. When require_api_key = false, server starts without --api-key.
+    let mut cfg_open = EngineConfig::new("open_demo.gguf");
+    cfg_open.port = free_loopback_port();
+    let open_port = cfg_open.port;
+    let open_opts = LifecycleOptions {
+        require_api_key: false,
+        ..LifecycleOptions::default()
+    };
+    let open_snap = manager
+        .start(bin, cfg_open, open_opts)
+        .expect("start open server");
+    assert!(!open_snap.api_key_protected);
+    assert!(manager.active_api_key().is_none());
+    assert!(wait_until(Duration::from_secs(5), || {
+        matches!(manager.snapshot().status, EngineStatus::Running { .. })
+    }));
+    let open_metrics = raw_client
+        .get(format!("http://127.0.0.1:{open_port}/metrics"))
+        .send()
+        .expect("open metrics");
+    assert_eq!(open_metrics.status().as_u16(), 200);
+
+    manager.stop().expect("stop open server");
+    let _ = std::fs::remove_dir_all(&root);
 }

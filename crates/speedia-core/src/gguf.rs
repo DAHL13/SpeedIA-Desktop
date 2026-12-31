@@ -4,10 +4,10 @@
 //! metadata key-value pairs—never tensor descriptors or tensor weights.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(any(test, feature = "test-fixtures"))]
 use std::io::Write;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -32,6 +32,7 @@ const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_METADATA_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL_ARRAY_ELEMENTS: u64 = 8_000_000;
 const MAX_RETAINED_ENTRIES: usize = 64;
+const MAX_PRE_ARCH_RETAINED_ENTRIES: usize = 512;
 const MAX_N_LAYER: u32 = 4096;
 const MAX_N_EMBD: u32 = 1_048_576;
 const MAX_N_HEAD: u32 = 4096;
@@ -493,21 +494,33 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
             match key.as_str() {
                 "general.architecture" => {
                     if let ExtractedValue::String(ref s) = value {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() || crate::has_control_or_bidi(s) {
+                            return Err(CoreError::Gguf(
+                                "invalid GGUF 'general.architecture': empty or contains control/BiDi characters"
+                                    .to_owned(),
+                            ));
+                        }
                         raw_entries.retain(|k, _| {
-                            k.strip_prefix(s.as_str())
+                            k.strip_prefix(trimmed)
                                 .is_some_and(|rest| rest.starts_with('.'))
                         });
-                        architecture = Some(s.clone());
+                        architecture = Some(trimmed.to_owned());
                     }
                 }
                 "general.name" => {
                     if let ExtractedValue::String(ref s) = value {
-                        name = Some(s.clone());
+                        let cleaned = crate::strip_unsafe_display_chars(s);
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() {
+                            name = Some(trimmed.to_owned());
+                        }
                     }
                 }
                 "general.size_label" => {
                     if let ExtractedValue::String(ref s) = value {
-                        let trimmed = s.trim();
+                        let cleaned = crate::strip_unsafe_display_chars(s);
+                        let trimmed = cleaned.trim();
                         if !trimmed.is_empty() {
                             size_label = Some(trimmed.to_owned());
                         }
@@ -515,7 +528,8 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
                 }
                 "general.type" => {
                     if let ExtractedValue::String(ref s) = value {
-                        let trimmed = s.trim();
+                        let cleaned = crate::strip_unsafe_display_chars(s);
+                        let trimmed = cleaned.trim();
                         if !trimmed.is_empty() {
                             general_type = Some(trimmed.to_owned());
                         }
@@ -543,14 +557,22 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
                 }
                 _ => {
                     if !matches!(value, ExtractedValue::Ignored) {
-                        if !raw_entries.contains_key(&key)
-                            && raw_entries.len() >= MAX_RETAINED_ENTRIES
+                        let already_present = raw_entries.contains_key(&key);
+                        if architecture.is_some() {
+                            if !already_present && raw_entries.len() >= MAX_RETAINED_ENTRIES {
+                                return Err(CoreError::Gguf(format!(
+                                    "retained GGUF metadata entries exceed safety limit {MAX_RETAINED_ENTRIES}"
+                                )));
+                            }
+                            raw_entries.insert(key, value);
+                        } else if already_present
+                            || raw_entries.len() < MAX_PRE_ARCH_RETAINED_ENTRIES
                         {
-                            return Err(CoreError::Gguf(format!(
-                                "retained GGUF metadata entries exceed safety limit {MAX_RETAINED_ENTRIES}"
-                            )));
+                            // SPD-08: Bound pre-architecture buffering without aborting valid
+                            // files that declare many other-arch numeric keys before
+                            // `general.architecture`.
+                            raw_entries.insert(key, value);
                         }
-                        raw_entries.insert(key, value);
                     }
                 }
             }
@@ -725,10 +747,50 @@ pub fn parse_gguf_metadata<R: Read>(reader: R) -> Result<GgufMetadata, CoreError
     })
 }
 
-/// Opens a GGUF file and reads only its header and metadata KV section.
-pub fn read_gguf_metadata_from_path(path: &Path) -> Result<GgufMetadata, CoreError> {
-    let file = File::open(path)
+/// Safely opens a regular, non-symlink GGUF file without blocking on FIFOs or device nodes
+/// (CWE-59 / CWE-400 / SPD-04).
+fn open_regular_gguf_file(path: &Path) -> Result<(File, std::fs::Metadata), CoreError> {
+    let lmeta = std::fs::symlink_metadata(path).map_err(|err| {
+        CoreError::Io(format!("cannot inspect model '{}': {err}", path.display()))
+    })?;
+    if crate::models::is_symlink_or_junction(&lmeta) {
+        return Err(CoreError::Validation(format!(
+            "refusing symlink or junction model path '{}'",
+            path.display()
+        )));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing non-regular model file '{}'",
+            path.display()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
         .map_err(|err| CoreError::Io(format!("cannot open model '{}': {err}", path.display())))?;
+    let fmeta = file.metadata().map_err(|err| {
+        CoreError::Io(format!("cannot inspect model '{}': {err}", path.display()))
+    })?;
+    if !fmeta.file_type().is_file() {
+        return Err(CoreError::Validation(format!(
+            "refusing non-regular model file '{}'",
+            path.display()
+        )));
+    }
+    Ok((file, fmeta))
+}
+
+/// Opens a GGUF file safely and reads only its header and metadata KV section.
+pub fn read_gguf_metadata_from_path(path: &Path) -> Result<GgufMetadata, CoreError> {
+    let (file, _) = open_regular_gguf_file(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut metadata = parse_gguf_metadata(&mut reader)?;
     if matches!(metadata.quantization, QuantizationType::Unknown { .. })
@@ -741,11 +803,9 @@ pub fn read_gguf_metadata_from_path(path: &Path) -> Result<GgufMetadata, CoreErr
 }
 
 /// Reads GGUF metadata, file size (aggregating multipart split shards when present),
-/// and a fast SHA-256 fingerprint for a local model file.
+/// and a fast SHA-256 fingerprint for a local regular model file.
 pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
-    let fs_meta = std::fs::metadata(path).map_err(|err| {
-        CoreError::Io(format!("cannot inspect model '{}': {err}", path.display()))
-    })?;
+    let (mut file, fs_meta) = open_regular_gguf_file(path)?;
     let single_file_size = fs_meta.len();
     let modified_secs = fs_meta
         .modified()
@@ -754,7 +814,16 @@ pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let mut metadata = read_gguf_metadata_from_path(path)?;
+    let mut metadata = {
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut file);
+        parse_gguf_metadata(&mut reader)?
+    };
+    if matches!(metadata.quantization, QuantizationType::Unknown { .. })
+        && let Some(file_name) = path.file_name().and_then(|s| s.to_str())
+        && let Some(inferred) = QuantizationType::from_filename_hint(file_name)
+    {
+        metadata.quantization = inferred;
+    }
 
     let declared_splits = metadata.split_count.filter(|&c| c > 1).or_else(|| {
         path.file_name()
@@ -776,7 +845,8 @@ pub fn read_model_info(path: &Path) -> Result<ModelInfo, CoreError> {
             (single_file_size, None, None)
         };
 
-    let fast_hash = compute_fast_hash(path, file_size_bytes, modified_secs)?;
+    file.seek(SeekFrom::Start(0))?;
+    let fast_hash = compute_fast_hash_reader(&mut file, file_size_bytes, modified_secs)?;
 
     Ok(ModelInfo {
         schema: MODEL_SCHEMA_V1.to_owned(),
@@ -870,8 +940,10 @@ pub(crate) fn aggregate_split_gguf_sizes(
             width = parts.width
         );
         let candidate_path = parent.join(candidate_name);
-        match std::fs::metadata(&candidate_path) {
-            Ok(meta) if meta.is_file() => {
+        match std::fs::symlink_metadata(&candidate_path) {
+            Ok(meta)
+                if !crate::models::is_symlink_or_junction(&meta) && meta.file_type().is_file() =>
+            {
                 total_bytes = total_bytes.saturating_add(meta.len());
                 found = found.saturating_add(1);
             }
@@ -888,12 +960,11 @@ pub(crate) fn aggregate_split_gguf_sizes(
     }
 }
 
-fn compute_fast_hash(
-    path: &Path,
+fn compute_fast_hash_reader<R: Read>(
+    reader: &mut R,
     file_size_bytes: u64,
     modified_secs: u64,
 ) -> Result<String, CoreError> {
-    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     hasher.update(file_size_bytes.to_le_bytes());
     hasher.update(modified_secs.to_le_bytes());
@@ -902,7 +973,7 @@ fn compute_fast_hash(
     let mut remaining = FAST_HASH_PREFIX_BYTES;
     while remaining > 0 {
         let to_read = buffer.len().min(remaining);
-        let read = file.read(&mut buffer[..to_read])?;
+        let read = reader.read(&mut buffer[..to_read])?;
         if read == 0 {
             break;
         }
@@ -1552,8 +1623,8 @@ mod tests {
 
     #[test]
     fn ignores_string_payloads_on_numeric_keys_and_bounds_raw_entries() {
-        // A numeric key with a string value should be skipped without retaining the string,
-        // and excessive distinct junk architectural keys before general.architecture must fail.
+        // SPD-08: Distinct junk architectural keys before `general.architecture` are bounded
+        // safely without aborting valid GGUF files.
         let mut builder = GgufFixtureBuilder::new();
         for i in 0..200 {
             builder = builder.u32(format!("junk{i}.block_count"), 32);
@@ -1564,12 +1635,10 @@ mod tests {
             .u32("llama.embedding_length", 3072)
             .u32("llama.attention.head_count", 24)
             .build();
-        let err = parse_gguf_metadata(Cursor::new(blob))
-            .expect_err("unbounded architectural raw_entries must be rejected");
-        assert!(
-            err.to_string().to_ascii_lowercase().contains("limit"),
-            "expected retained entries limit error, got: {err}"
-        );
+        let meta = parse_gguf_metadata(Cursor::new(blob))
+            .expect("bounded pre-arch keys must not abort valid GGUF");
+        assert_eq!(meta.architecture, "llama");
+        assert_eq!(meta.n_layer, 28);
 
         // When general.architecture appears first, unrelated *.block_count keys and
         // string values on numeric keys are ignored without accumulating memory.
@@ -1964,5 +2033,109 @@ mod tests {
         assert!(meta.is_moe());
         assert_eq!(meta.expert_count, Some(32));
         assert_eq!(meta.expert_used_count, Some(4));
+    }
+
+    #[test]
+    fn rejects_directory_and_symlink_and_fifo_in_read_model_info() {
+        let dir = std::env::temp_dir().join(format!("speedia_spd04_gguf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Directory rejected.
+        assert!(read_model_info(&dir).is_err());
+
+        // Valid base GGUF.
+        let shard1 = dir.join("model-00001-of-00002.gguf");
+        let blob = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama")
+            .u32("split.count", 2)
+            .u32("llama.block_count", 8)
+            .u32("llama.embedding_length", 512)
+            .u32("llama.attention.head_count", 8)
+            .build();
+        std::fs::write(&shard1, &blob).expect("write shard1");
+
+        // Symlink tests (when OS permits symlink creation).
+        let link_main = dir.join("linked.gguf");
+        let link_shard2 = dir.join("model-00002-of-00002.gguf");
+        let symlink_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&shard1, &link_main).is_ok()
+                    && std::os::unix::fs::symlink(&shard1, &link_shard2).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&shard1, &link_main).is_ok()
+                    && std::os::windows::fs::symlink_file(&shard1, &link_shard2).is_ok()
+            }
+        };
+        if symlink_ok {
+            assert!(
+                read_model_info(&link_main).is_err(),
+                "symlinked GGUF must be rejected"
+            );
+            let info = read_model_info(&shard1).expect("shard1 must load");
+            assert_eq!(info.split_files_found, Some(1));
+            assert_eq!(info.split_files_missing, Some(1));
+        }
+
+        // Unix FIFO must fail immediately without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = dir.join("pipe.gguf");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr");
+            // SAFETY: Valid NUL-terminated path created in test temp dir.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo must succeed");
+            assert!(read_model_info(&fifo_path).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_bidi_and_ansi_in_gguf_metadata_and_rejects_bad_architecture() {
+        let bad_arch = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama\u{202E}evil")
+            .u32("llama.block_count", 8)
+            .u32("llama.embedding_length", 512)
+            .u32("llama.attention.head_count", 8)
+            .build();
+        assert!(parse_gguf_metadata(Cursor::new(bad_arch)).is_err());
+
+        let dirty_meta = GgufFixtureBuilder::new()
+            .string("general.architecture", "llama")
+            .string("general.name", "Good\u{202E}\x1b[31mName\x1b[0m\u{2066}")
+            .string("general.size_label", "7B\u{200F}")
+            .string("general.type", "model\x07")
+            .u32("llama.block_count", 8)
+            .u32("llama.embedding_length", 512)
+            .u32("llama.attention.head_count", 8)
+            .build();
+        let parsed = parse_gguf_metadata(Cursor::new(dirty_meta)).expect("parse dirty meta");
+        assert_eq!(parsed.name.as_deref(), Some("GoodName"));
+        assert_eq!(parsed.size_label.as_deref(), Some("7B"));
+        assert_eq!(parsed.general_type.as_deref(), Some("model"));
+    }
+
+    #[test]
+    fn handles_more_than_64_other_arch_keys_before_general_architecture() {
+        let mut builder = GgufFixtureBuilder::new();
+        for i in 0..80 {
+            builder = builder.u32(format!("other_arch_{i}.block_count"), 1);
+        }
+        let bytes = builder
+            .string("general.architecture", "llama")
+            .u32("llama.block_count", 16)
+            .u32("llama.embedding_length", 2048)
+            .u32("llama.attention.head_count", 16)
+            .build();
+        let parsed = parse_gguf_metadata(Cursor::new(bytes))
+            .expect("valid GGUF with >64 pre-arch keys must parse");
+        assert_eq!(parsed.architecture, "llama");
+        assert_eq!(parsed.n_layer, 16);
     }
 }

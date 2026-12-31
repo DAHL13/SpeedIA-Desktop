@@ -177,11 +177,7 @@ impl EngineConfig {
                 "model_path must not be empty".to_owned(),
             ));
         }
-        if self
-            .model_path
-            .chars()
-            .any(|c| c.is_control() || is_bidi_control(c))
-        {
+        if crate::has_control_or_bidi(&self.model_path) {
             return Err(CoreError::Validation(
                 "model_path must not contain control or bidirectional override characters"
                     .to_owned(),
@@ -531,57 +527,6 @@ pub fn build_command(
     })
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn strip_unsafe_display_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                // CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                // OSC sequence: ESC ] ... (BEL or ST)
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                // 2-byte ESC sequence
-                Some(next) if ('@'..='_').contains(&next) => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if c.is_control() || is_bidi_control(c) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn is_safe_unquoted_shell_token(arg: &str) -> bool {
     !arg.is_empty()
         && arg.bytes().all(|b| {
@@ -598,7 +543,7 @@ fn is_safe_unquoted_shell_token(arg: &str) -> bool {
 pub fn format_command_line(args: &[String]) -> String {
     args.iter()
         .map(|raw| {
-            let sanitized = strip_unsafe_display_chars(raw);
+            let sanitized = crate::strip_unsafe_display_chars(raw);
             if is_safe_unquoted_shell_token(&sanitized) {
                 sanitized
             } else if cfg!(windows) {

@@ -195,6 +195,7 @@ function App() {
   const [idleMinutes, setIdleMinutes] = useState("0");
   const [autoRestart, setAutoRestart] = useState(false);
   const [maxRestarts, setMaxRestarts] = useState("2");
+  const [requireApiKey, setRequireApiKey] = useState(true);
 
   const [paramCatalog, setParamCatalog] = useState<ParamCatalog | null>(null);
   const [profilesResponse, setProfilesResponse] =
@@ -305,6 +306,7 @@ function App() {
   const planSeqRef = useRef(0);
   const profilesSeqRef = useRef(0);
   const tunerSeqRef = useRef(0);
+  const lastEngineRefreshRef = useRef(0);
 
   const currentLang: SupportedLanguage =
     i18n.resolvedLanguage === "es" ? "es" : "en";
@@ -417,6 +419,7 @@ function App() {
       );
       setAutoRestart(listRes.settings.auto_restart);
       setMaxRestarts(String(listRes.settings.max_restart_attempts ?? 2));
+      setRequireApiKey(listRes.settings.require_api_key ?? true);
       if (
         !initialModelAppliedRef.current &&
         !modelPathRef.current &&
@@ -466,6 +469,25 @@ function App() {
     [],
   );
 
+  const refreshEnginesIfMissing = useCallback(() => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    if (engines.length > 0 && selectedEngine?.accepted) return;
+    const now = Date.now();
+    if (now - lastEngineRefreshRef.current < 2000) return;
+    lastEngineRefreshRef.current = now;
+    void loadEnginesAndStatus();
+  }, [engines.length, selectedEngine?.accepted, loadEnginesAndStatus]);
+
+  useEffect(() => {
+    if (backend.kind !== "ready") return;
+    const handleFocus = () => {
+      refreshEnginesIfMissing();
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
+  }, [backend.kind, refreshEnginesIfMissing]);
+
   const runPlan = useCallback(
     async (
       pathToPlan: string,
@@ -477,6 +499,7 @@ function App() {
       if (!desktop || !trimmed) {
         return;
       }
+      refreshEnginesIfMissing();
       const reqId = ++planSeqRef.current;
       const targetCtx =
         CONTEXT_OPTIONS.find((opt) => opt.value === selectedCtx)?.tokens ??
@@ -495,7 +518,7 @@ function App() {
         });
       }
     },
-    [],
+    [refreshEnginesIfMissing],
   );
 
   useEffect(() => {
@@ -1192,6 +1215,45 @@ function App() {
     }
   };
 
+  const handleRequireApiKeyChange = async (next: boolean) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setRequireApiKey(next);
+    setEngineError(null);
+    try {
+      const res = await desktop.setEngineRequireApiKey(next);
+      setRequireApiKey(res.settings.require_api_key ?? next);
+    } catch (err) {
+      setRequireApiKey(!next);
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyApiKey = async (): Promise<boolean> => {
+    const desktop = desktopRef.current;
+    if (!desktop) return false;
+    try {
+      const key = await desktop.getActiveEngineApiKey();
+      if (!key) return false;
+      await navigator.clipboard.writeText(key);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleOpenWebPanelChat = async () => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setEngineError(null);
+    try {
+      const chatUrl = await desktop.generateWebPanelChatLink();
+      window.open(chatUrl, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const buildLifecycleOptions = () => {
     const idleMins = Number.parseInt(idleMinutes, 10) || 0;
     return {
@@ -1202,6 +1264,7 @@ function App() {
         backoff_ms: 500,
       },
       startup_timeout_secs: 120,
+      require_api_key: requireApiKey,
       ...(safety
         ? {
             system_tuning: {
@@ -1868,6 +1931,9 @@ function App() {
             onRefreshOllama={handleRefreshOllama}
             onBrowseOllamaBinary={handleBrowseOllamaBinary}
             sizeRecommendation={sizeRecommendation}
+            webPanelRunning={Boolean(webPanelStatus?.running)}
+            onOpenWebPanelChat={handleOpenWebPanelChat}
+            onCopyApiKey={handleCopyApiKey}
           />
 
           <TelemetryPanel
@@ -2720,6 +2786,9 @@ function App() {
             onAutoRestartChange={setAutoRestart}
             maxRestarts={maxRestarts}
             onMaxRestartsChange={setMaxRestarts}
+            requireApiKey={requireApiKey}
+            onRequireApiKeyChange={handleRequireApiKeyChange}
+            onCopyApiKey={handleCopyApiKey}
             snapshot={snapshot}
             logs={logs}
             logFilePath={logFilePath}

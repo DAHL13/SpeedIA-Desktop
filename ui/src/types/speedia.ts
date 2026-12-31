@@ -429,6 +429,7 @@ export interface EngineSettings {
   web_panel_enabled?: boolean;
   web_panel_port?: number | null;
   onboarding_completed?: boolean;
+  require_api_key?: boolean;
 }
 
 export interface EngineListResponse {
@@ -683,6 +684,7 @@ export interface LifecycleOptions {
   auto_restart: AutoRestartConfig;
   startup_timeout_secs: number;
   system_tuning?: SystemTuningOptions;
+  require_api_key?: boolean;
 }
 
 export type EngineStatus =
@@ -720,6 +722,7 @@ export interface EngineRuntimeSnapshot {
   log_file_path: string;
   safety_warnings?: SafetyWarning[];
   metrics_enabled?: boolean;
+  api_key_protected?: boolean;
 }
 
 export type LogStream = "stdout" | "stderr" | "system";

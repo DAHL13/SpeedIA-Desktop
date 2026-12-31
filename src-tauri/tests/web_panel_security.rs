@@ -282,10 +282,10 @@ fn auth_cookie_rotation_and_rate_limit_lockout_are_enforced() {
     .expect("old token after rotation");
     assert_eq!(after_rot_token.status, 401);
 
-    // 5 explicit failed auth attempts within 1 minute trigger 429 lockout (Decision D39).
-    // (Rotation above reset prior failures; absent cookies never count.
-    //  after_rot_cookie and after_rot_token were failures #1 and #2.)
-    for i in 0..2 {
+    // 5 explicit failed token handshake attempts within 1 minute trigger 429 lockout (SPD-06:
+    // invalid cookies are tracked in a separate limiter so stale cookies cannot block new links).
+    // after_rot_token above was handshake failure #1.
+    for i in 0..3 {
         let bad = send_raw_http(
             port,
             &format!(
@@ -1198,7 +1198,7 @@ fn h4_01_cross_site_and_absent_cookie_never_lockout_and_rotate_resets_limiter() 
     // Valid token must still succeed immediately!
     let (_cookie, _csrf) = login_and_get_session(port, &token1);
 
-    // (c) 5 explicit invalid credential attempts trigger 429 lockout.
+    // (c) 5 explicit invalid token handshake attempts trigger 429 lockout.
     for i in 0..4 {
         let resp = send_raw_http(
             port,
@@ -1211,11 +1211,9 @@ fn h4_01_cross_site_and_absent_cookie_never_lockout_and_rotate_resets_limiter() 
     }
     let fifth = send_raw_http(
         port,
-        &format!(
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=deadbeef\r\nConnection: close\r\n\r\n"
-        ),
+        &format!("GET /?t=wrong4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     )
-    .expect("fifth bad cred");
+    .expect("fifth bad token");
     assert_eq!(fifth.status, 429);
 
     // Rotating token clears the active 429 lockout so the new valid token succeeds immediately.
@@ -2326,6 +2324,350 @@ fn h6_07_profiles_api_exposes_speed_source_and_partial_cache() {
         .expect("estimated profile");
     assert_eq!(estimated["speed_source"].as_str(), Some("estimated"));
 
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn spd_06_expired_cookie_burst_clears_cookie_and_never_locks_out_token_handshake() {
+    let (root, state) = make_test_state("spd_06_cookie_burst");
+    let cfg = WebPanelConfig {
+        auth_max_failures: 5,
+        auth_window: Duration::from_secs(60),
+        auth_lockout: Duration::from_secs(60),
+        ..WebPanelConfig::default()
+    };
+    let snap = state
+        .web_panel
+        .start_with_config(state.clone(), cfg)
+        .expect("start panel");
+    let port = snap.active_port.expect("port");
+    let token = extract_token_from_url(snap.url_with_token.as_deref().expect("url"));
+
+    // Simulate a 6-request parallel reload burst with a stale/revoked cookie.
+    for _ in 0..6 {
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=expiredtoken\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("stale cookie request");
+        assert_eq!(resp.status, 401);
+        let set_cookie = resp
+            .header("set-cookie")
+            .expect("stale cookie must emit Set-Cookie clearing header");
+        assert!(
+            set_cookie.contains("Max-Age=0"),
+            "expected Max-Age=0 in Set-Cookie, got: {set_cookie}"
+        );
+    }
+
+    // A fresh valid token link MUST still succeed immediately (never 429).
+    let (_cookie, _csrf) = login_and_get_session(port, &token);
+
+    // Even exhausting the cookie limiter (>20 bad cookies) must not block a fresh token handshake.
+    for _ in 0..20 {
+        let _ = send_raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=bad\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("bad cookie");
+    }
+    let throttled = send_raw_http(
+        port,
+        &format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: speedia_session=bad\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("cookie limiter throttled");
+    assert_eq!(throttled.status, 429);
+    assert!(
+        throttled
+            .header("set-cookie")
+            .is_some_and(|v| v.contains("Max-Age=0"))
+    );
+
+    let new_link = state
+        .web_panel
+        .generate_access_link()
+        .expect("generate access link");
+    let token2 = extract_token_from_url(new_link.url_with_token.as_deref().expect("url2"));
+    let (_cookie2, _csrf2) = login_and_get_session(port, &token2);
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn spd_02_chat_proxy_authenticates_injects_bearer_strips_cookie_and_cors_and_redacts_paths() {
+    let (root, state) = make_test_state("spd_02_chat_proxy");
+    let fake_src = root.join("mock_chat_srv.rs");
+    let fake_bin = root.join(server_exe_name());
+    let key_file = root.join("captured_key.txt");
+    let cookie_flag = root.join("saw_cookie.flag");
+    std::fs::write(
+        &fake_src,
+        r##"
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("version: 13090 (mockchat)");
+        return;
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("  --host HOST\n  --port PORT\n  -m, --model FNAME\n  --api-key KEY");
+        return;
+    }
+    let mut host = "127.0.0.1".to_owned();
+    let mut port: u16 = 8080;
+    let mut api_key = String::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => { host = args[i + 1].clone(); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(8080); i += 2; }
+            "--api-key" if i + 1 < args.len() => { api_key = args[i + 1].clone(); i += 2; }
+            _ => i += 1,
+        }
+    }
+    if let Ok(path) = std::env::var("SPEEDIA_TEST_KEY_FILE") {
+        let _ = std::fs::write(path, &api_key);
+    }
+    let listener = TcpListener::bind((host.as_str(), port)).expect("bind");
+    for mut stream in listener.incoming().flatten() {
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 { continue; }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first = req.lines().next().unwrap_or("");
+        if first.starts_with("GET /health") {
+            let b = r#"{"status":"ok"}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b);
+            continue;
+        }
+        let has_cookie = req.lines().any(|l| l.to_ascii_lowercase().starts_with("cookie:"));
+        if has_cookie {
+            if let Ok(flag) = std::env::var("SPEEDIA_TEST_COOKIE_FLAG") {
+                let _ = std::fs::write(flag, "1");
+            }
+        }
+        let auth_ok = req.lines().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.starts_with("authorization:")
+                && l.split_once(':').is_some_and(|(_, v)| v.trim() == format!("Bearer {api_key}"))
+        });
+        if !auth_ok {
+            let b = r#"{"error":"unauthorized"}"#;
+            let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b);
+            continue;
+        }
+        if first.starts_with("GET /v1/models") {
+            let b = r#"{"data":[{"id":"C:\\Users\\Alice\\secret.gguf"}]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            );
+        } else if first.starts_with("GET / ") {
+            let b = "<html><head><title>Chat</title></head><body><script src=\"/app.js\"></script></body></html>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            );
+        } else if first.starts_with("POST /v1/chat/completions") {
+            let b = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            );
+        } else {
+            let b = r#"{"error":"not found"}"#;
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b);
+        }
+    }
+}
+"##,
+    )
+    .expect("write mock src");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let status = std::process::Command::new(rustc)
+        .arg(&fake_src)
+        .arg("-o")
+        .arg(&fake_bin)
+        .status()
+        .expect("compile mock_chat_srv");
+    assert!(status.success(), "mock_chat_srv failed to compile");
+
+    let mut cfg = speedia_core::engine_config::EngineConfig::new("demo.gguf");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral port");
+    let engine_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    cfg.port = engine_port;
+
+    // SAFETY: test-local env vars for the child binary.
+    unsafe {
+        std::env::set_var("SPEEDIA_TEST_KEY_FILE", &key_file);
+        std::env::set_var("SPEEDIA_TEST_COOKIE_FLAG", &cookie_flag);
+    }
+    let started = state
+        .manager
+        .start(
+            &fake_bin,
+            cfg,
+            LifecycleOptions {
+                require_api_key: true,
+                ..LifecycleOptions::default()
+            },
+        )
+        .expect("start mock llama-server");
+    unsafe {
+        std::env::remove_var("SPEEDIA_TEST_KEY_FILE");
+        std::env::remove_var("SPEEDIA_TEST_COOKIE_FLAG");
+    }
+    assert!(started.api_key_protected);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if matches!(
+            state.manager.snapshot().status,
+            EngineStatus::Running { .. }
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(
+        state.manager.snapshot().status,
+        EngineStatus::Running { .. }
+    ));
+    let api_key = state.manager.active_api_key().expect("active api key");
+    assert_eq!(
+        std::fs::read_to_string(&key_file).expect("read captured api key"),
+        api_key
+    );
+
+    // Direct call to mock engine without Bearer MUST be 401.
+    let direct_unauth = send_raw_http(
+        engine_port,
+        &format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{engine_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("direct unauth");
+    assert_eq!(direct_unauth.status, 401);
+
+    let panel_snap = state
+        .web_panel
+        .start(state.clone(), None)
+        .expect("start web panel");
+    let panel_port = panel_snap.active_port.expect("panel port");
+
+    // 1. Unauthenticated /chat/v1/models -> 401.
+    let unauth_proxy = send_raw_http(
+        panel_port,
+        &format!("GET /chat/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nConnection: close\r\n\r\n"),
+    )
+    .expect("unauth proxy");
+    assert_eq!(unauth_proxy.status, 401);
+
+    // 2. One-time chat link redirects to /chat/ and establishes cookie.
+    let chat_link = state.web_panel.generate_chat_link().expect("chat link");
+    let token_q = chat_link.split('?').nth(1).expect("query");
+    let handshake = send_raw_http(
+        panel_port,
+        &format!(
+            "GET /?{token_q} HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("chat handshake");
+    assert_eq!(handshake.status, 302);
+    assert_eq!(handshake.header("location"), Some("/chat/"));
+    let cookie = handshake
+        .header("set-cookie")
+        .expect("set-cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .trim()
+        .to_owned();
+
+    // 3. Authenticated GET /chat/v1/models injects Bearer, strips Cookie & CORS & Server, redacts paths.
+    let models_resp = send_raw_http(
+        panel_port,
+        &format!(
+            "GET /chat/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("proxied models");
+    assert_eq!(models_resp.status, 200, "models resp: {models_resp:?}");
+    assert!(
+        !models_resp.has_any_cors_header(),
+        "CORS headers must be stripped"
+    );
+    assert!(
+        models_resp.header("server").is_none(),
+        "Server header must be stripped"
+    );
+    assert!(
+        !models_resp.body.contains("Alice"),
+        "local path leaked: {}",
+        models_resp.body
+    );
+    assert!(!models_resp.body.contains(&api_key), "API key leaked!");
+    assert!(
+        !cookie_flag.exists(),
+        "session cookie must NOT be forwarded to llama-server!"
+    );
+
+    // 4. GET /chat/ rewrites HTML with <base href="/chat/"> and /chat/ prefix.
+    let html_resp = send_raw_http(
+        panel_port,
+        &format!(
+            "GET /chat/ HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("proxied html");
+    assert_eq!(html_resp.status, 200);
+    assert!(html_resp.body.contains("<base href=\"/chat/\">"));
+    assert!(html_resp.body.contains("src=\"/chat/app.js\""));
+    assert!(!html_resp.has_any_cors_header());
+
+    // 5. Cross-origin POST /chat/v1/chat/completions is rejected with 403.
+    let evil_post = send_raw_http(
+        panel_port,
+        &format!(
+            "POST /chat/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nCookie: {cookie}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("evil post");
+    assert_eq!(evil_post.status, 403);
+
+    // 6. Same-origin POST /chat/v1/chat/completions streams SSE cleanly.
+    let ok_post = send_raw_http(
+        panel_port,
+        &format!(
+            "POST /chat/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{panel_port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{panel_port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .expect("ok post");
+    assert_eq!(ok_post.status, 200, "ok post: {ok_post:?}");
+    assert!(ok_post.body.contains("[DONE]"));
+    assert!(!ok_post.has_any_cors_header());
+
+    let _ = state.manager.stop();
     state.web_panel.stop();
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);

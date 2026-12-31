@@ -36,6 +36,7 @@ fn main() {
         println!("         --mlock                        enable mlock");
         println!("         --list-devices                 list devices");
         println!("         --slots                        expose slots monitoring endpoint");
+        println!("         --api-key KEY                  API key for authentication");
         if !hide_metrics {
             println!("         --metrics                      enable prometheus compatible metrics endpoint");
         }
@@ -52,6 +53,7 @@ fn main() {
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 8080;
     let mut model = String::new();
+    let mut api_key: Option<String> = None;
     let simulate_loading =
         std::env::var("SPEEDIA_FAKE_SRV_SIMULATE_LOADING").ok().as_deref() == Some("1");
     let simulate_mlock_fail =
@@ -90,6 +92,10 @@ fn main() {
                 model = args[idx + 1].clone();
                 idx += 2;
             }
+            "--api-key" if idx + 1 < args.len() => {
+                api_key = Some(args[idx + 1].clone());
+                idx += 2;
+            }
             _ => idx += 1,
         }
     }
@@ -118,6 +124,7 @@ fn main() {
             simulate_loading,
             disable_slots,
             metrics_enabled,
+            api_key.as_deref(),
             fake_predicted_tps,
             fake_prompt_tps,
             fake_requests_processing,
@@ -130,6 +137,7 @@ fn handle_connection(
     simulate_loading: bool,
     disable_slots: bool,
     metrics_enabled: bool,
+    expected_api_key: Option<&str>,
     fake_predicted_tps: f64,
     fake_prompt_tps: f64,
     fake_requests_processing: u64,
@@ -141,6 +149,29 @@ fn handle_connection(
     }
     let req = String::from_utf8_lossy(&buf[..n]);
     let first_line = req.lines().next().unwrap_or("");
+    let auth_ok = match expected_api_key {
+        None => true,
+        Some(expected) => req.lines().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("authorization:") {
+                if let Some((_, val)) = line.split_once(':') {
+                    return val.trim() == format!("Bearer {expected}");
+                }
+            }
+            false
+        }),
+    };
+    let is_health = first_line.starts_with("GET /health");
+    if !is_health && !auth_ok {
+        let body = r#"{"error":{"message":"Invalid API Key","type":"authentication_error"}}"#;
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
 
     let (status_line, content_type, body): (&str, &str, String) = if first_line
         .starts_with("GET /health")

@@ -48,6 +48,11 @@ pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024;
 /// Maximum failed authentication attempts permitted within [`AUTH_FAILURE_WINDOW`] before lockout (Decision D27).
 pub const MAX_AUTH_FAILURES_PER_MINUTE: usize = 5;
 
+/// Maximum invalid/expired session cookie attempts permitted within [`AUTH_FAILURE_WINDOW`]
+/// before throttling cookie auth (kept higher than handshake limit so a parallel `loadAll()`
+/// burst with a stale cookie never locks out the user or blocks new token links — SPD-06).
+pub const MAX_COOKIE_FAILURES_PER_MINUTE: usize = 20;
+
 /// Sliding window for counting authentication failures (Decision D27: 60 seconds).
 pub const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -242,6 +247,83 @@ pub fn validate_mutating_headers(
     Ok(())
 }
 
+/// Dedicated Content-Security-Policy for the authenticated `/chat/` reverse proxy (SPD-02).
+///
+/// Scoped exclusively to `/chat/*` so `llama-server`'s embedded chat UI functions while keeping
+/// the main web panel CSP strictly `default-src 'none'`.
+pub const CHAT_PROXY_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+/// Validates `Origin` and optional `Sec-Fetch-Site` on mutating requests routed through `/chat/*`
+/// (SPD-02). Does not require `X-SpeedIA-CSRF` because `llama.cpp`'s embedded UI does not send it.
+pub fn validate_chat_proxy_mutating_headers(
+    headers: &HeaderMap,
+    port: u16,
+) -> Result<(), &'static str> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin_val) = origins.next() else {
+        return Err("missing Origin header");
+    };
+    if origins.next().is_some() {
+        return Err("duplicate Origin header");
+    }
+    let Ok(origin_str) = origin_val.to_str() else {
+        return Err("invalid Origin header encoding");
+    };
+    let expected_origin = format!("http://{WEB_PANEL_BIND_HOST}:{port}");
+    let expected_origin_default = format!("http://{WEB_PANEL_BIND_HOST}");
+    if origin_str != expected_origin && !(port == 80 && origin_str == expected_origin_default) {
+        return Err("Origin header mismatch");
+    }
+    validate_same_origin_fetch_site(headers)
+}
+
+/// Applies strict security headers (and ZERO CORS headers) tailored for `/chat/*` proxy responses.
+pub fn apply_chat_proxy_security_headers(
+    mut builder: http::response::Builder,
+) -> http::response::Builder {
+    if let Some(headers) = builder.headers_mut() {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("DENY"),
+        );
+        headers.insert(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(CHAT_PROXY_CSP),
+        );
+    }
+    builder
+}
+
+/// Extracts an allowlisted post-login redirect target from `GET /?t=<token>&next=<target>`.
+/// Only `"chat"` -> `"/chat/"` is allowed; everything else falls back to `"/"`.
+pub fn extract_safe_next_redirect(query: Option<&str>) -> &'static str {
+    let Some(q) = query else {
+        return "/";
+    };
+    let mut found_chat = false;
+    for pair in q.split('&') {
+        if let Some((key, val)) = pair.split_once('=')
+            && key == "next"
+        {
+            if val == "chat" && !found_chat {
+                found_chat = true;
+            } else {
+                return "/";
+            }
+        }
+    }
+    if found_chat { "/chat/" } else { "/" }
+}
+
 /// Validates that `Content-Type` is present exactly once and equals `application/json`.
 pub fn validate_json_content_type(headers: &HeaderMap) -> Result<(), &'static str> {
     let mut vals = headers.get_all(header::CONTENT_TYPE).iter();
@@ -418,6 +500,11 @@ pub fn format_session_set_cookie(session_id: &SecretToken, max_age_secs: u64) ->
         "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}",
         session_id.expose_secret()
     )
+}
+
+/// Formats a `Set-Cookie` header that clears an expired or revoked `speedia_session` cookie (SPD-06).
+pub fn format_clear_session_set_cookie() -> &'static str {
+    "speedia_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
 }
 
 /// Applies strict security headers (and ZERO CORS headers) to every web panel response (Decisions D26 & D28).

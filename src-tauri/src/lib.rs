@@ -1276,6 +1276,7 @@ pub(crate) fn lifecycle_options_from_settings(
             process_priority: settings.process_priority,
             dry_run: settings.system_dry_run || guard.is_dry_run(),
         },
+        require_api_key: settings.require_api_key,
     }
 }
 
@@ -1742,6 +1743,41 @@ async fn set_engine_kind(
     tauri::async_runtime::spawn_blocking(move || set_engine_kind_for_state(&temp_state, kind))
         .await
         .map_err(|err| format!("Switching engine backend failed: {err}"))?
+}
+
+/// Persists whether `llama-server` requires an ephemeral per-session API key (SPD-01).
+pub fn set_engine_require_api_key_for_state(
+    state: &AppEngineState,
+    require_api_key: bool,
+) -> Result<EngineListResponse, String> {
+    let updated = {
+        let _guard = lock_unpoisoned(&state.settings_io_lock);
+        let mut settings = state.load_settings_checked();
+        settings.require_api_key = require_api_key;
+        state.save_settings_checked(&settings)?;
+        settings
+    };
+    Ok(build_engine_list_response(state, updated, false))
+}
+
+#[tauri::command]
+async fn set_engine_require_api_key(
+    state: tauri::State<'_, AppEngineState>,
+    require_api_key: bool,
+) -> Result<EngineListResponse, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_engine_require_api_key_for_state(&temp_state, require_api_key)
+    })
+    .await
+    .map_err(|err| format!("Updating API key setting failed: {err}"))?
+}
+
+/// Returns the ephemeral API key for the active `llama-server` session (desktop-only IPC).
+/// Never exposed over the local web panel HTTP boundary (SPD-01).
+#[tauri::command]
+fn get_active_engine_api_key(state: tauri::State<'_, AppEngineState>) -> Option<String> {
+    state.manager.active_api_key()
 }
 
 #[tauri::command]
@@ -3752,6 +3788,9 @@ fn get_telemetry_snapshot(state: tauri::State<'_, AppEngineState>) -> TelemetryS
 }
 
 /// Persists web panel enablement and optional fixed port (NEVER the secret token) and starts/stops the server.
+///
+/// Rejects fixed ports that collide with configured engine ports and rolls back the running
+/// server state if persisting `engine.json` fails (SPD-08).
 pub fn configure_web_panel_for_state(
     state: &AppEngineState,
     enabled: bool,
@@ -3763,18 +3802,39 @@ pub fn configure_web_panel_for_state(
         );
     }
 
+    if enabled && let Some(fixed_port) = port {
+        let current = state.load_settings_synchronized();
+        if fixed_port == current.port || fixed_port == current.ollama_port {
+            return Err(format!(
+                "Web panel port {fixed_port} conflicts with a configured engine port (llama.cpp: {}, Ollama: {}). Choose a different port.",
+                current.port, current.ollama_port
+            ));
+        }
+    }
+
+    let prev = state.web_panel.snapshot();
     let snap = if enabled {
         state.web_panel.start(state.clone(), port)?
     } else {
         state.web_panel.stop()
     };
 
-    {
+    let persist_res = {
         let _guard = lock_unpoisoned(&state.settings_io_lock);
         let mut settings = state.load_settings_checked();
         settings.web_panel_enabled = enabled;
         settings.web_panel_port = port;
-        state.save_settings_checked(&settings)?;
+        state.save_settings_checked(&settings)
+    };
+
+    if let Err(err) = persist_res {
+        // Roll back runtime web panel state so it stays consistent with disk.
+        if prev.running {
+            let _ = state.web_panel.start(state.clone(), prev.configured_port);
+        } else {
+            let _ = state.web_panel.stop();
+        }
+        return Err(err);
     }
 
     Ok(snap)
@@ -3804,6 +3864,11 @@ fn generate_web_panel_link(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<WebPanelStatusSnapshot, String> {
     state.web_panel.generate_access_link()
+}
+
+#[tauri::command]
+fn generate_web_panel_chat_link(state: tauri::State<'_, AppEngineState>) -> Result<String, String> {
+    state.web_panel.generate_chat_link()
 }
 
 #[tauri::command]
@@ -4139,6 +4204,8 @@ pub fn run() {
             pick_model_file,
             list_engines,
             set_engine_kind,
+            set_engine_require_api_key,
+            get_active_engine_api_key,
             get_ollama_status,
             pick_ollama_binary,
             clear_ollama_binary,
@@ -4188,6 +4255,7 @@ pub fn run() {
             get_web_panel_status,
             configure_web_panel,
             generate_web_panel_link,
+            generate_web_panel_chat_link,
             rotate_web_panel_token,
             get_onboarding_completed,
             set_onboarding_completed
@@ -6806,6 +6874,7 @@ fn main() {
             log_file_path: PathBuf::new(),
             safety_warnings: Vec::new(),
             metrics_enabled: false,
+            api_key_protected: false,
         };
         assert!(!tray_should_restart_last_engine(
             &snap,
@@ -6859,6 +6928,49 @@ fn main() {
         assert_eq!(third.as_deref(), Some("0.34.0"));
         assert_eq!(calls, 2, "changed binary size must invalidate cache");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spd_08_configure_web_panel_rejects_engine_port_collision_and_rolls_back_on_save_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "speedia_spd08_panel_rollback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = SpeediaPaths::from_base_dir(&dir);
+        paths.ensure_dirs().expect("ensure dirs");
+        let state = AppEngineState::with_platform(
+            paths.clone(),
+            Arc::new(speedia_platform::MockPlatform::windows_with_high_performance()),
+        );
+
+        let settings = state.load_settings_checked();
+        let err_llama = configure_web_panel_for_state(&state, true, Some(settings.port))
+            .expect_err("collision with llama-server port must fail");
+        assert!(err_llama.contains("conflicts"));
+        assert!(!state.web_panel.snapshot().running);
+
+        let err_ollama = configure_web_panel_for_state(&state, true, Some(settings.ollama_port))
+            .expect_err("collision with ollama port must fail");
+        assert!(err_ollama.contains("conflicts"));
+        assert!(!state.web_panel.snapshot().running);
+
+        // Replacing engine.json with a directory forces save_settings_checked to fail on rename ->
+        // web panel must roll back to stopped.
+        let settings_path = paths.engine_settings_path();
+        let _ = std::fs::remove_file(&settings_path);
+        std::fs::create_dir_all(&settings_path).expect("create blocking dir at engine.json");
+        let err_save = configure_web_panel_for_state(&state, true, None)
+            .expect_err("save failure must propagate");
+        assert!(!err_save.is_empty());
+        assert!(
+            !state.web_panel.snapshot().running,
+            "web panel must roll back to stopped when save_settings_checked fails"
+        );
+        let _ = std::fs::remove_dir_all(&settings_path);
+
+        state.telemetry.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

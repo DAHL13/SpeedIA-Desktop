@@ -121,6 +121,9 @@ interface SimpleModePanelProps {
   onRefreshOllama?: () => Promise<void>;
   onBrowseOllamaBinary?: () => Promise<void>;
   sizeRecommendation?: ModelSizeRecommendation | null;
+  webPanelRunning?: boolean;
+  onOpenWebPanelChat?: () => Promise<void>;
+  onCopyApiKey?: () => Promise<boolean>;
 }
 
 function sizeFitBadgeClass(estimate: SizeFitEstimate): string {
@@ -217,6 +220,9 @@ export function SimpleModePanel({
   onRefreshOllama,
   onBrowseOllamaBinary,
   sizeRecommendation = null,
+  webPanelRunning = false,
+  onOpenWebPanelChat,
+  onCopyApiKey,
 }: SimpleModePanelProps) {
   const { t } = useTranslation();
   const [releases, setReleases] = useState<ReleaseCatalog | null>(null);
@@ -233,6 +239,7 @@ export function SimpleModePanel({
   const [downloading, setDownloading] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
+  const [copiedApiKey, setCopiedApiKey] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const profileRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -1242,16 +1249,53 @@ export function SimpleModePanel({
                 })}
               </span>
               {safeRunningEndpoint && runningEngineKind === "llama_cpp" && (
-                <a
-                  className="btn btn-secondary btn-sm"
-                  href={safeRunningEndpoint}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <ExternalLink size={13} aria-hidden="true" />
-                  {t("simple.openChatLink")}
-                </a>
+                webPanelRunning && onOpenWebPanelChat ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void onOpenWebPanelChat()}
+                  >
+                    <ExternalLink size={13} aria-hidden="true" />
+                    {t("simple.openChatLink")}
+                  </button>
+                ) : (
+                  <a
+                    className="btn btn-secondary btn-sm"
+                    href={safeRunningEndpoint}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <ExternalLink size={13} aria-hidden="true" />
+                    {t("simple.openChatLink")}
+                  </a>
+                )
               )}
+              {safeRunningEndpoint &&
+                runningEngineKind === "llama_cpp" &&
+                snapshot?.api_key_protected &&
+                onCopyApiKey && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      void onCopyApiKey().then((ok) => {
+                        if (ok) {
+                          setCopiedApiKey(true);
+                          setTimeout(() => setCopiedApiKey(false), 1800);
+                        }
+                      });
+                    }}
+                  >
+                    {copiedApiKey ? (
+                      <Check size={13} aria-hidden="true" />
+                    ) : (
+                      <Copy size={13} aria-hidden="true" />
+                    )}
+                    {copiedApiKey
+                      ? t("engine.apiKeyCopied")
+                      : t("engine.copyApiKey")}
+                  </button>
+                )}
               {safeRunningEndpoint && (
                 <button
                   type="button"

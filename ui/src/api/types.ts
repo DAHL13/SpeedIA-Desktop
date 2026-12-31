@@ -76,6 +76,7 @@ export interface WebStatusResponse {
   safety_warnings: SafetyWarning[];
   metrics_enabled: boolean;
   tuner_running: boolean;
+  chat_proxy_available?: boolean;
 }
 
 export interface WebModelEntry {
@@ -178,6 +179,8 @@ export interface DesktopTransport {
   pickModelFile(): Promise<string | null>;
   listEngines(): Promise<EngineListResponse>;
   setEngineKind(kind: EngineKind): Promise<EngineListResponse>;
+  setEngineRequireApiKey(requireApiKey: boolean): Promise<EngineListResponse>;
+  getActiveEngineApiKey(): Promise<string | null>;
   getOllamaStatus(): Promise<OllamaDiscoveryInfo>;
   pickOllamaBinary(): Promise<EngineListResponse | null>;
   clearOllamaBinary(): Promise<EngineListResponse>;
@@ -268,6 +271,7 @@ export interface DesktopTransport {
     port: number | null,
   ): Promise<WebPanelStatusSnapshot>;
   generateWebPanelLink(): Promise<WebPanelStatusSnapshot>;
+  generateWebPanelChatLink(): Promise<string>;
   rotateWebPanelToken(): Promise<WebPanelStatusSnapshot>;
   getOnboardingCompleted(): Promise<boolean>;
   setOnboardingCompleted(completed: boolean): Promise<boolean>;
