@@ -21,6 +21,7 @@
     "invalidGgufFile": "El archivo seleccionado no es un modelo GGUF válido ({{detail}}). Verifica que la descarga haya terminado y no esté dañada.",
     "fileOrFolderNotFound": "No se encontró el archivo o carpeta indicado ({{detail}}). Verifica que la ruta siga existiendo y vuelve a escanear.",
     "portInUse": "El puerto local seleccionado en 127.0.0.1 ya está en uso ({{detail}}). Elige otro puerto o déjalo vacío para asignación automática.",
+    "tunerTimedOut": "La prueba de rendimiento superó el límite de tiempo ({{detail}}). Desactiva «Prueba térmica extendida», conecta el equipo a la corriente o aumenta el presupuesto de tiempo; para modelos muy pesados, también puedes lanzarlo directamente sin optimizar.",
     "networkUnavailable": "No se pudo conectar con GitHub Releases ({{detail}}). Revisa tu conexión a internet o selecciona un binario local de llama-server.",
     "staleWebSelection": "El modelo o perfil seleccionado ya no está vigente. Actualiza el panel y vuelve a elegirlo."
   },
@@ -595,7 +596,9 @@
       "estimatedExceedsBudget": "El tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso) supera el presupuesto de {{budgetSecs}} s; considera ampliarlo a ~{{suggestedSecs}} s.",
       "adaptedDefaultBudget": "Tiempo estimado (~{{estimatedSecs}} s para {{steps}} pasos a ~{{stepSecs}} s/paso); se adaptó el presupuesto por defecto de {{prevSecs}} s a {{nextSecs}} s.",
       "skippedNoOpOffload": "Se omitió el candidato {{flag}} tras -ngl 0 porque esta compilación de llama.cpp no lo soporta.",
-      "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas."
+      "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas.",
+      "candidateTrialTimeout": "El candidato '{{label}}' superó el límite de {{secs}} s por prueba y se omitió.",
+      "baselineTimeoutFallback": "La línea base heurística de SpeedIA superó el límite de {{secs}} s por prueba; se continúa desde los valores por defecto de llama.cpp."
     },
     "measuredTag": "Medido",
     "estimatedTag": "Estimado",

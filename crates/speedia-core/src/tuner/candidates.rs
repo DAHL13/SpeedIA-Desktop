@@ -7,8 +7,12 @@ use crate::gguf::ModelInfo;
 use crate::hardware::{HardwareFingerprint, PowerState};
 use crate::planner::MemoryPlan;
 
-use super::DEFAULT_REPETITIONS;
 use super::types::TunerOptions;
+use super::{DEFAULT_REPETITIONS, DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TRIAL_TIMEOUT_SECS};
+
+/// Weighted token work `(n_prompt + 4 * n_gen) * (repetitions + 1)` of the standard desktop
+/// benchmark workload (`p=512, n=128, r=3` plus 1 discarded warmup run).
+const STANDARD_WORKLOAD_WEIGHT: u128 = (512 + 4 * 128) * (3 + 1);
 
 /// Workload sizing for `llama-bench` runs (longer runs on battery/laptops to expose throttling).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +54,25 @@ impl BenchWorkload {
                 .max(1),
             extended_for_throttling: extended,
         }
+    }
+
+    /// Computes the per-trial timeout (in seconds) scaled to this workload's token/repetition count.
+    ///
+    /// - Standard `(512, 128, r=3)` returns [`DEFAULT_TRIAL_TIMEOUT_SECS`] (`120s`).
+    /// - Mobile iGPU `(768, 192, r=3)` returns `180s`.
+    /// - Extended thermal / battery `(1024, 256, r=3)` returns `240s`.
+    /// - Always clamped to `[DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TRIAL_TIMEOUT_SECS]`.
+    pub fn trial_timeout_secs(&self) -> u64 {
+        let prompt = u128::from(self.n_prompt);
+        let gen_weighted = u128::from(self.n_gen).saturating_mul(4);
+        let runs = u128::from(self.repetitions).saturating_add(1);
+        let weight = prompt.saturating_add(gen_weighted).saturating_mul(runs);
+        let scaled = weight
+            .saturating_mul(u128::from(DEFAULT_TRIAL_TIMEOUT_SECS))
+            .saturating_add(STANDARD_WORKLOAD_WEIGHT - 1)
+            / STANDARD_WORKLOAD_WEIGHT;
+        let secs = u64::try_from(scaled).unwrap_or(MAX_TRIAL_TIMEOUT_SECS);
+        secs.clamp(DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TRIAL_TIMEOUT_SECS)
     }
 }
 

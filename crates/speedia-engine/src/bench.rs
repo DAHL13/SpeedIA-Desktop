@@ -827,6 +827,13 @@ where
 
     run_autotune_with_io_lock(&input, &driver, bench_io_lock, on_progress).map_err(
         |err| match err {
+            CoreError::Validation(msg)
+                if msg.contains("timed out")
+                    || msg.contains("time budget exhausted")
+                    || msg.contains("could not fit in memory") =>
+            {
+                EngineError::Runtime(msg)
+            }
             CoreError::Validation(msg) | CoreError::Gguf(msg) => EngineError::InvalidConfig(msg),
             other => EngineError::Runtime(other.to_string()),
         },

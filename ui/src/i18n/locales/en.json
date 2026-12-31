@@ -21,6 +21,7 @@
     "invalidGgufFile": "The selected file is not a valid GGUF model ({{detail}}). Verify the file finished downloading and is not corrupted.",
     "fileOrFolderNotFound": "The selected file or folder could not be found ({{detail}}). Verify the path still exists and rescan.",
     "portInUse": "The selected local port on 127.0.0.1 is already in use ({{detail}}). Choose another port or leave it blank for an automatic port.",
+    "tunerTimedOut": "The benchmark exceeded its time limit ({{detail}}). Disable \"Extended thermal test\", plug in AC power, or increase the time budget; for very heavy models, you can also launch directly without optimizing.",
     "networkUnavailable": "Could not reach GitHub Releases ({{detail}}). Check your internet connection or browse to an existing local llama-server binary.",
     "staleWebSelection": "The selected model or profile is no longer current. Refresh the panel and select again."
   },
@@ -595,7 +596,9 @@
       "estimatedExceedsBudget": "Estimated run time (~{{estimatedSecs}}s for {{steps}} steps at ~{{stepSecs}}s/step) exceeds the {{budgetSecs}}s time budget; consider raising the budget to ~{{suggestedSecs}}s.",
       "adaptedDefaultBudget": "Estimated run time (~{{estimatedSecs}}s for {{steps}} steps at ~{{stepSecs}}s/step); adapted default time budget from {{prevSecs}}s to {{nextSecs}}s.",
       "skippedNoOpOffload": "Skipped {{flag}} candidate after -ngl 0 because this llama.cpp build does not advertise it.",
-      "discardedNglOom": "Discarded -ngl {{ngl}} after out-of-memory error; backing off."
+      "discardedNglOom": "Discarded -ngl {{ngl}} after out-of-memory error; backing off.",
+      "candidateTrialTimeout": "Candidate '{{label}}' exceeded the {{secs}}s per-trial timeout; skipped.",
+      "baselineTimeoutFallback": "SpeedIA heuristic baseline exceeded the {{secs}}s per-trial timeout; continuing from llama.cpp defaults."
     },
     "measuredTag": "Measured",
     "estimatedTag": "Estimated",

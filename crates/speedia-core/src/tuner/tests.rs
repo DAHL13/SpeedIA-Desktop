@@ -683,7 +683,7 @@ fn oom_detection_avoids_benign_memory_allocation_logs_and_trials_have_per_trial_
         }
     }
 
-    let hw = sample_hw(PowerState::Ac, None);
+    let hw = sample_hw(PowerState::Ac, Some(8));
     let model = sample_model();
     let runner = CapCheckRunner {
         caps: BenchCapabilities::default(),
@@ -707,8 +707,8 @@ fn oom_detection_avoids_benign_memory_allocation_logs_and_trials_have_per_trial_
     let outcome = run_autotune(&input, &runner, |_| {}).expect("autotune completes");
     let max_seen = *runner.max_seen_budget.lock().unwrap();
     assert!(
-        max_seen <= Duration::from_secs(120),
-        "per-trial budget must be capped at 120s, saw {max_seen:?}"
+        max_seen <= Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS),
+        "standard workload per-trial budget must be capped at {DEFAULT_TRIAL_TIMEOUT_SECS}s, saw {max_seen:?}"
     );
     match outcome {
         TunerOutcome::Completed(report) => {
@@ -3024,4 +3024,162 @@ fn e6_01_newer_schema_bench_cache_and_checkpoint_stay_untouched_and_legacy_prese
     assert_eq!(fs::read(&cp_v1_bak).expect("read cp v1 bak"), cp_v1_bytes);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trial_timeout_scales_with_workload_and_baseline_timeout_falls_back_to_defaults() {
+    let desktop_hw = sample_hw(PowerState::Ac, Some(8));
+    let mobile_hw = sample_hw(PowerState::Ac, None);
+    let battery_hw = sample_hw(PowerState::Battery, Some(8));
+
+    let std_wl = BenchWorkload::for_hardware(&desktop_hw, &TunerOptions::default());
+    assert_eq!(std_wl.trial_timeout_secs(), DEFAULT_TRIAL_TIMEOUT_SECS);
+
+    let mobile_wl = BenchWorkload::for_hardware(&mobile_hw, &TunerOptions::default());
+    assert_eq!(mobile_wl.trial_timeout_secs(), 180);
+
+    let ext_wl = BenchWorkload::for_hardware(
+        &desktop_hw,
+        &TunerOptions {
+            extended_thermal_test: true,
+            ..TunerOptions::default()
+        },
+    );
+    assert_eq!(ext_wl.trial_timeout_secs(), 240);
+
+    let battery_wl = BenchWorkload::for_hardware(&battery_hw, &TunerOptions::default());
+    assert_eq!(battery_wl.trial_timeout_secs(), 240);
+
+    let tiny_wl = BenchWorkload::for_hardware(
+        &desktop_hw,
+        &TunerOptions {
+            n_prompt_override: Some(256),
+            n_gen_override: Some(64),
+            repetitions_override: Some(1),
+            ..TunerOptions::default()
+        },
+    );
+    assert_eq!(tiny_wl.trial_timeout_secs(), DEFAULT_TRIAL_TIMEOUT_SECS);
+
+    let huge_wl = BenchWorkload::for_hardware(
+        &desktop_hw,
+        &TunerOptions {
+            n_prompt_override: Some(2048),
+            n_gen_override: Some(512),
+            repetitions_override: Some(5),
+            ..TunerOptions::default()
+        },
+    );
+    assert_eq!(huge_wl.trial_timeout_secs(), MAX_TRIAL_TIMEOUT_SECS);
+
+    struct BaselineTimeoutRunner {
+        caps: BenchCapabilities,
+        calls: std::sync::atomic::AtomicUsize,
+        max_seen_budget: std::sync::Mutex<Duration>,
+        fail_defaults_too: bool,
+    }
+    impl BenchRunner for BaselineTimeoutRunner {
+        fn capabilities(&self) -> &BenchCapabilities {
+            &self.caps
+        }
+        fn run_bench(
+            &self,
+            _params: &BenchRunParams,
+            remaining_budget: Duration,
+        ) -> Result<BenchMeasurement, BenchFailureKind> {
+            let mut guard = self.max_seen_budget.lock().unwrap();
+            if remaining_budget > *guard {
+                *guard = remaining_budget;
+            }
+            drop(guard);
+
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_defaults_too && call <= 2 {
+                return Err(BenchFailureKind::Timeout);
+            }
+            // Call 1 = llama.cpp defaults (succeeds), Call 2 = SpeedIA heuristic baseline (times out).
+            if call == 2 {
+                return Err(BenchFailureKind::Timeout);
+            }
+            Ok(BenchMeasurement {
+                pp_tokens_per_sec: 120.0,
+                tg_tokens_per_sec: 20.0,
+                pp_samples: vec![120.0],
+                tg_samples: vec![20.0],
+                repetitions: 3,
+                n_prompt: 1024,
+                n_gen: 256,
+                warmup_discarded: true,
+                elapsed_ms: 5,
+                throttling_detected: false,
+                build_number: None,
+                build_commit: None,
+                backends: None,
+            })
+        }
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    let model = sample_model();
+    let runner_fallback = BaselineTimeoutRunner {
+        caps: BenchCapabilities::default(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        max_seen_budget: std::sync::Mutex::new(Duration::ZERO),
+        fail_defaults_too: false,
+    };
+    let input = TunerInput {
+        hardware: &desktop_hw,
+        model: &model,
+        supported_server_flags: None,
+        engine_version: Some("b13091"),
+        binary_path: Path::new("llama-bench.exe"),
+        options: TunerOptions {
+            time_budget_secs: 900,
+            extended_thermal_test: true,
+            ..TunerOptions::default()
+        },
+        cache_path: None,
+        checkpoint_path: None,
+    };
+
+    let outcome =
+        run_autotune(&input, &runner_fallback, |_| {}).expect("falls back to llama.cpp defaults");
+    let max_seen = *runner_fallback.max_seen_budget.lock().unwrap();
+    assert!(
+        max_seen > Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS)
+            && max_seen <= Duration::from_secs(240),
+        "extended thermal workload must allow up to 240s per trial, saw {max_seen:?}"
+    );
+    match outcome {
+        TunerOutcome::Completed(report) => {
+            assert!(
+                report.warnings.iter().any(|w| {
+                    w.contains("SpeedIA heuristic baseline exceeded the 240s per-trial timeout")
+                        && w.contains("continuing from llama.cpp defaults")
+                }),
+                "expected baseline timeout fallback warning, got: {:?}",
+                report.warnings
+            );
+            assert!(report.defaults_tg_tps.is_some());
+        }
+        TunerOutcome::Cancelled { .. } => panic!("unexpected cancel"),
+    }
+
+    // When BOTH defaults and heuristic baseline time out, autotune returns an explicit limit error.
+    let runner_both_fail = BaselineTimeoutRunner {
+        caps: BenchCapabilities::default(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        max_seen_budget: std::sync::Mutex::new(Duration::ZERO),
+        fail_defaults_too: true,
+    };
+    let err = run_autotune(&input, &runner_both_fail, |_| {})
+        .expect_err("must fail when both defaults and baseline time out");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("autotuner timed out during baseline benchmark")
+            && err_msg.contains("240s per-trial limit"),
+        "unexpected baseline timeout error: {err_msg}"
+    );
 }

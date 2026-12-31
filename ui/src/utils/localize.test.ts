@@ -268,5 +268,53 @@ describe("Spanish localization of backend-generated strings (H3-15)", () => {
     expect(formatUserError("Engine is already running", t)).toContain(
       "Detén el servidor",
     );
+
+    const baselineTimeoutEs = formatUserError(
+      "engine runtime error: autotuner timed out during baseline benchmark (240s per-trial limit)",
+      t,
+    );
+    expect(baselineTimeoutEs).toContain("límite de tiempo");
+    expect(baselineTimeoutEs).toContain("Prueba térmica extendida");
+    expect(baselineTimeoutEs).not.toContain("GitHub Releases");
+
+    const legacyBaselineTimeoutEs = formatUserError(
+      "invalid engine configuration: autotuner timed out during baseline benchmark",
+      t,
+    );
+    expect(legacyBaselineTimeoutEs).toContain("límite de tiempo");
+    expect(legacyBaselineTimeoutEs).not.toContain("GitHub Releases");
+
+    const githubTimeoutEs = formatUserError(
+      "failed to query llama.cpp releases: operation timed out",
+      t,
+    );
+    expect(githubTimeoutEs).toContain("GitHub Releases");
+
+    const genericLocalTimeoutEs = formatUserError("local probe timed out", t);
+    expect(genericLocalTimeoutEs).not.toContain("GitHub Releases");
+    expect(genericLocalTimeoutEs).toContain("local probe timed out");
+
+    expect(
+      formatTunerWarning(
+        "Candidate 'Threads: -t 8' exceeded the 240s per-trial timeout; skipped.",
+        t,
+      ),
+    ).toBe("El candidato 'Hilos: -t 8' superó el límite de 240 s por prueba y se omitió.");
+
+    expect(
+      formatTunerWarning(
+        "SpeedIA heuristic baseline exceeded the 240s per-trial timeout; continuing from llama.cpp defaults.",
+        t,
+      ),
+    ).toContain("240 s por prueba");
+
+    await i18n.changeLanguage("en");
+    const baselineTimeoutEn = formatUserError(
+      "engine runtime error: autotuner timed out during baseline benchmark (240s per-trial limit)",
+      i18n.t.bind(i18n),
+    );
+    expect(baselineTimeoutEn).toContain("Extended thermal test");
+    expect(baselineTimeoutEn).not.toContain("GitHub Releases");
+    await i18n.changeLanguage("es");
   });
 });

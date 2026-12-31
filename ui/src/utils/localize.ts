@@ -451,6 +451,23 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
     return t("tuner.warningMessages.discardedNglOom", { ngl: m[1] });
   }
 
+  m = clean.match(
+    /^Candidate '(.+)' exceeded the (\d+)s per-trial timeout; skipped\.$/,
+  );
+  if (m) {
+    return t("tuner.warningMessages.candidateTrialTimeout", {
+      label: formatTunerCandidateLabel(m[1], t),
+      secs: m[2],
+    });
+  }
+
+  m = clean.match(
+    /^SpeedIA heuristic baseline exceeded the (\d+)s per-trial timeout; continuing from llama\.cpp defaults\.$/,
+  );
+  if (m) {
+    return t("tuner.warningMessages.baselineTimeoutFallback", { secs: m[1] });
+  }
+
   return clean;
 }
 
@@ -582,11 +599,21 @@ export function formatUserError(rawError: string, t: TFunction): string {
     return t("errors.portInUse", { detail: clean });
   }
   if (
+    lower.includes("autotuner timed out") ||
+    lower.includes("time budget exhausted") ||
+    (lower.includes("benchmark") && lower.includes("timed out"))
+  ) {
+    return t("errors.tunerTimedOut", { detail: clean });
+  }
+  if (
     lower.includes("dns") ||
     lower.includes("failed to connect") ||
     lower.includes("network") ||
-    lower.includes("timed out") ||
-    lower.includes("github")
+    lower.includes("github") ||
+    (lower.includes("timed out") &&
+      (lower.includes("release") ||
+        lower.includes("download") ||
+        lower.includes("http")))
   ) {
     return t("errors.networkUnavailable", { detail: clean });
   }

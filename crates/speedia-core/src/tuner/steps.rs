@@ -3,10 +3,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::ParamCatalog;
 use crate::engine_config::FlashAttnMode;
 use crate::planner::KvCacheType;
-use crate::tuner::{
-    DEFAULT_TRIAL_TIMEOUT_SECS, MAX_CONSECUTIVE_NON_IMPROVING, NOISE_THRESHOLD_RATIO,
-    TUNER_REPORT_SCHEMA_V2,
-};
+use crate::tuner::{MAX_CONSECUTIVE_NON_IMPROVING, NOISE_THRESHOLD_RATIO, TUNER_REPORT_SCHEMA_V2};
 use crate::{CoreError, OptimizationGoal, format_newer_schema_notice};
 
 use super::cache::BenchCacheStore;
@@ -54,7 +51,8 @@ where
                 &self.workload,
                 Some(self.input.model.metadata.n_layer),
             );
-            let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+            let trial_timeout_secs = self.trial_timeout_secs();
+            let trial_budget = rem.min(Duration::from_secs(trial_timeout_secs));
             let trial_started = Instant::now();
             match self.runner.run_bench(&params, trial_budget) {
                 Ok(meas) => {
@@ -112,14 +110,14 @@ where
                 Err(BenchFailureKind::Timeout) => {
                     if self.remaining_budget().is_none() {
                         self.save_cp();
-                        return Err(CoreError::Validation(
-                            "autotuner timed out during llama.cpp defaults benchmark".to_owned(),
-                        ));
+                        return Err(CoreError::Validation(format!(
+                            "autotuner timed out during llama.cpp defaults benchmark ({trial_timeout_secs}s per-trial limit)"
+                        )));
                     }
                     self.tested_set.insert(sig.clone());
                     self.cp.tested_signatures.push(sig);
                     let detail = format!(
-                        "Candidate '{label}' exceeded the {DEFAULT_TRIAL_TIMEOUT_SECS}s per-trial timeout; skipped."
+                        "Candidate '{label}' exceeded the {trial_timeout_secs}s per-trial timeout; skipped."
                     );
                     self.cp.warnings.push(detail.clone());
                     let trial = BenchTrial {
@@ -187,7 +185,8 @@ where
                     &self.workload,
                     Some(self.input.model.metadata.n_layer),
                 );
-                let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+                let trial_timeout_secs = self.trial_timeout_secs();
+                let trial_budget = rem.min(Duration::from_secs(trial_timeout_secs));
                 let trial_started = Instant::now();
                 match self.runner.run_bench(&params, trial_budget) {
                     Ok(meas) => {
@@ -327,17 +326,39 @@ where
                         }
                     }
                     Err(BenchFailureKind::Timeout) => {
-                        if self.cp.defaults_measurement.is_some()
-                            && self.remaining_budget().is_none()
-                        {
-                            self.budget_exhausted = true;
+                        if self.cp.defaults_measurement.is_some() {
+                            if self.remaining_budget().is_none() {
+                                self.budget_exhausted = true;
+                                self.save_cp();
+                                break;
+                            }
+                            self.tested_set.insert(sig.clone());
+                            self.cp.tested_signatures.push(sig);
+                            let detail = format!(
+                                "SpeedIA heuristic baseline exceeded the {trial_timeout_secs}s per-trial timeout; continuing from llama.cpp defaults."
+                            );
+                            self.cp.warnings.push(detail.clone());
+                            let trial = BenchTrial {
+                                step: TunerStep::Baseline,
+                                candidate_label: label.clone(),
+                                config: candidate.clone(),
+                                measurement: None,
+                                outcome: TrialOutcome::Failed,
+                                tg_delta_percent: None,
+                                pp_delta_percent: None,
+                                note: Some(detail),
+                            };
+                            self.cp.completed_trials.push(trial.clone());
+                            self.cp.current_step_index = 1;
+                            self.progress_plan.borrow_mut().step0_remaining = 0;
                             self.save_cp();
+                            self.emit_progress(TunerStep::Baseline, label, Some(trial), None);
                             break;
                         }
                         self.save_cp();
-                        return Err(CoreError::Validation(
-                            "autotuner timed out during baseline benchmark".to_owned(),
-                        ));
+                        return Err(CoreError::Validation(format!(
+                            "autotuner timed out during baseline benchmark ({trial_timeout_secs}s per-trial limit)"
+                        )));
                     }
                     Err(err) => {
                         self.save_cp();

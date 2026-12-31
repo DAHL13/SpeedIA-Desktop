@@ -98,8 +98,14 @@ pub fn compute_adaptive_budget_secs(estimated_total_secs: u64) -> u64 {
 /// Improvements strictly below 3% are treated as measurement noise (Section 6.5).
 pub const NOISE_THRESHOLD_RATIO: f64 = 0.03;
 
-/// Maximum wall-clock time allowed for any single candidate `llama-bench` trial (seconds).
+/// Maximum wall-clock time allowed for a standard `(512/128, r=3)` single candidate `llama-bench`
+/// trial (seconds). Longer workloads (e.g. mobile/battery or extended thermal test) scale up to
+/// [`MAX_TRIAL_TIMEOUT_SECS`].
 pub const DEFAULT_TRIAL_TIMEOUT_SECS: u64 = 120;
+
+/// Hard upper bound on wall-clock time allowed for any single `llama-bench` trial (seconds),
+/// even with extended thermal tests or large custom token/repetition overrides.
+pub const MAX_TRIAL_TIMEOUT_SECS: u64 = 360;
 
 /// Abstraction over `llama-bench` execution so core coordinate descent stays pure & testable.
 pub trait BenchRunner {

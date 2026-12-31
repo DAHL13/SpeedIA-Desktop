@@ -21,9 +21,8 @@ use super::types::{
     BenchTrial, TrialOutcome, TunerInput, TunerOutcome, TunerProgressEvent, TunerStep,
 };
 use super::{
-    BenchRunner, DEFAULT_TIME_BUDGET_SECS, DEFAULT_TRIAL_TIMEOUT_SECS, MAX_TIME_BUDGET_SECS,
-    MIN_TIME_BUDGET_SECS, NOISE_THRESHOLD_RATIO, TUNER_CHECKPOINT_SCHEMA_V2,
-    compute_adaptive_budget_secs,
+    BenchRunner, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS,
+    NOISE_THRESHOLD_RATIO, TUNER_CHECKPOINT_SCHEMA_V2, compute_adaptive_budget_secs,
 };
 
 pub(super) fn with_optional_io_lock<R>(lock: Option<&Mutex<()>>, f: impl FnOnce() -> R) -> R {
@@ -230,6 +229,10 @@ where
         Duration::from_secs(self.budget_secs.get())
             .checked_sub(used)
             .filter(|d| !d.is_zero())
+    }
+
+    pub(super) fn trial_timeout_secs(&self) -> u64 {
+        self.workload.trial_timeout_secs()
     }
 
     pub(super) fn save_cp(&mut self) {
@@ -468,7 +471,8 @@ where
             &self.workload,
             Some(self.model_n_layers),
         );
-        let trial_budget = rem.min(Duration::from_secs(DEFAULT_TRIAL_TIMEOUT_SECS));
+        let trial_timeout_secs = self.trial_timeout_secs();
+        let trial_budget = rem.min(Duration::from_secs(trial_timeout_secs));
         match self.runner.run_bench(&params, trial_budget) {
             Ok(meas) => {
                 self.tested_set.insert(sig.clone());
@@ -551,7 +555,7 @@ where
                     self.tested_set.insert(sig.clone());
                     self.cp.tested_signatures.push(sig);
                     let detail = format!(
-                        "Candidate '{label}' exceeded the {DEFAULT_TRIAL_TIMEOUT_SECS}s per-trial timeout; skipped."
+                        "Candidate '{label}' exceeded the {trial_timeout_secs}s per-trial timeout; skipped."
                     );
                     self.cp.warnings.push(detail.clone());
                     let trial = BenchTrial {
