@@ -29,15 +29,19 @@
 | --- | --- |
 | ![SpeedIA Desktop First-Run Wizard](docs/img/wizard-hardware.png) | ![SpeedIA Desktop Simple Mode](docs/img/simple-mode-overview.png) |
 
-| Optimize Result & Profiles (Dark) | Advanced Mode Catalog & Tooltips (Light) |
+| Optimize Result & Profiles (Dark) | Launch Server, API Key & Verified Command (Light) |
 | --- | --- |
-| ![SpeedIA Desktop Optimize Result](docs/img/simple-mode-optimize-result.png) | ![SpeedIA Desktop Advanced Mode](docs/img/advanced-catalog-tooltips.png) |
+| ![SpeedIA Desktop Optimize Result](docs/img/simple-mode-optimize-result.png) | ![SpeedIA Desktop Launch Server with API Key](docs/img/simple-mode-launch.png) |
 
-| Live Telemetry & Launch Command (Dark) | Local Web Panel `127.0.0.1` (Light) |
+| Advanced Mode Catalog & Tooltips (Light) | Engine Security & Local SpeedIA Router Bridge (Dark) |
+| --- | --- |
+| ![SpeedIA Desktop Advanced Mode](docs/img/advanced-catalog-tooltips.png) | ![SpeedIA Desktop Engine Security and Local SpeedIA Router Bridge](docs/img/engine-router-bridge.png) |
+
+| Live Telemetry & Resource History (Dark) | Local Web Panel `127.0.0.1` (Light) |
 | --- | --- |
 | ![SpeedIA Desktop Live Telemetry](docs/img/model-explorer-telemetry.png) | ![SpeedIA Desktop Local Web Panel](docs/img/web-panel-local.png) |
 
-> Captured from the production `ui/dist/` bundle under SpeedIA's strict CSP (`style-src 'self'`) using real hardware and benchmark measurements from [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md). See [`docs/img/README.md`](docs/img/README.md).
+> Captured from the `v0.2.2` production `ui/dist/` bundle under SpeedIA's strict CSP (`style-src 'self'`) using real hardware and benchmark measurements from [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md) (no PII, redacted `--api-key`, no active Web Panel tokens). See [`docs/img/README.md`](docs/img/README.md).
 
 ---
 

@@ -29,15 +29,19 @@
 | --- | --- |
 | ![Asistente inicial de SpeedIA Desktop](docs/img/wizard-hardware.png) | ![Modo Simple de SpeedIA Desktop](docs/img/simple-mode-overview.png) |
 
-| Resultado de Optimizar y perfiles (Oscuro) | Modo Avanzado y tooltips (Claro) |
+| Resultado de Optimizar y perfiles (Oscuro) | Lanzar servidor, API key y comando verificado (Claro) |
 | --- | --- |
-| ![Resultado de optimización en SpeedIA Desktop](docs/img/simple-mode-optimize-result.png) | ![Modo Avanzado de SpeedIA Desktop](docs/img/advanced-catalog-tooltips.png) |
+| ![Resultado de optimización en SpeedIA Desktop](docs/img/simple-mode-optimize-result.png) | ![Paso 3 Lanzar servidor con API key y comando verificado en SpeedIA Desktop](docs/img/simple-mode-launch.png) |
 
-| Telemetría en vivo y comando (Oscuro) | Panel web local `127.0.0.1` (Claro) |
+| Modo Avanzado, diff y tooltips (Claro) | Seguridad del motor y puente local SpeedIA Router (Oscuro) |
+| --- | --- |
+| ![Modo Avanzado de SpeedIA Desktop](docs/img/advanced-catalog-tooltips.png) | ![Seguridad del motor y puente local con SpeedIA Router en SpeedIA Desktop](docs/img/engine-router-bridge.png) |
+
+| Telemetría en vivo e historial (Oscuro) | Panel web local `127.0.0.1` (Claro) |
 | --- | --- |
 | ![Telemetría en vivo en SpeedIA Desktop](docs/img/model-explorer-telemetry.png) | ![Panel web local de SpeedIA Desktop](docs/img/web-panel-local.png) |
 
-> Capturas obtenidas desde el build de producción `ui/dist/` bajo la CSP estricta de Tauri (`style-src 'self'`) con hardware y mediciones reales de [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md). Ver [`docs/img/README.md`](docs/img/README.md).
+> Capturas obtenidas desde el build de producción `v0.2.2` en `ui/dist/` bajo la CSP estricta de Tauri (`style-src 'self'`) con hardware y mediciones reales de [`docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md`](docs/pruebas/REPORTE_PRUEBAS_SpeedIA.md) (sin PII, con `--api-key` redactada y sin tokens activos del Panel web). Ver [`docs/img/README.md`](docs/img/README.md).
 
 ---
 
