@@ -38,11 +38,16 @@ pub use crate::commands::profiles::build_profile_catalog_for_state;
 pub(crate) use crate::commands::profiles::{
     WebPanelLaunchError, launch_with_profile_for_web_panel,
 };
+pub use crate::commands::tuner::{
+    export_bench_report_v1_for_state, import_bench_report_v1_from_path_for_state,
+    save_bench_report_v1_to_path_for_state,
+};
 pub use crate::commands::web_panel::configure_web_panel_for_state;
 pub use crate::dto::{
-    AppInfo, CommandPreviewResponse, EngineListResponse, HwProfileExportResponse,
-    LocalRouterBridgeStatus, OllamaDiscoveryInfo, PlanModelResponse, ProfileCatalogResponse,
-    ProfileChangedEvent, build_app_info,
+    AppInfo, BenchReportExportResponse, CommandPreviewResponse, EngineListResponse,
+    HwProfileExportResponse, ImportedBenchReportPreview, LocalRouterBridgeStatus,
+    OllamaDiscoveryInfo, PlanModelResponse, ProfileCatalogResponse, ProfileChangedEvent,
+    build_app_info,
 };
 use crate::startup::{prepare_startup_state_with_hooks, show_fatal_startup_error};
 pub use crate::state::AppEngineState;
@@ -333,6 +338,9 @@ pub fn run() {
             commands::tuner::cancel_autotune,
             commands::tuner::clear_tuner_checkpoint,
             commands::tuner::clear_bench_cache,
+            commands::tuner::export_bench_report_v1,
+            commands::tuner::save_bench_report_v1_dialog,
+            commands::tuner::import_bench_report_v1_dialog,
             commands::models::add_model_folder,
             commands::models::remove_model_folder,
             commands::models::scan_models,

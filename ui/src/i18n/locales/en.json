@@ -581,7 +581,8 @@
       "batchSize": "Batch size: {{flag}}",
       "ubatchSize": "Micro-batch size: {{flag}}",
       "flashAttn": "Flash Attention: {{flag}}",
-      "kvCache": "KV Cache: {{flag}}"
+      "kvCache": "KV Cache: {{flag}}",
+      "communitySeed": "Community seed: {{summary}}"
     },
     "warningMessages": {
       "keptCompleteCache": "Kept the existing complete bench cache entry instead of overwriting it with this partial result.",
@@ -598,7 +599,10 @@
       "skippedNoOpOffload": "Skipped {{flag}} candidate after -ngl 0 because this llama.cpp build does not advertise it.",
       "discardedNglOom": "Discarded -ngl {{ngl}} after out-of-memory error; backing off.",
       "candidateTrialTimeout": "Candidate '{{label}}' exceeded the {{secs}}s per-trial timeout; skipped.",
-      "baselineTimeoutFallback": "SpeedIA heuristic baseline exceeded the {{secs}}s per-trial timeout; continuing from llama.cpp defaults."
+      "baselineTimeoutFallback": "SpeedIA heuristic baseline exceeded the {{secs}}s per-trial timeout; continuing from llama.cpp defaults.",
+      "communitySeedNoise": "Imported community config did not beat the local baseline beyond the 3% noise threshold; continuing from local baseline.",
+      "communitySeedSlower": "Imported community config was slower than the local baseline; continuing from local baseline.",
+      "communitySeedDuplicate": "Imported community config matches an already-measured baseline; skipped duplicate trial."
     },
     "measuredTag": "Measured",
     "estimatedTag": "Estimated",
@@ -613,6 +617,7 @@
     "steps": {
       "defaults": "Measuring llama.cpp defaults",
       "baseline": "Measuring heuristic baseline",
+      "community_seed": "Testing imported community config",
       "threads": "Tuning CPU threads",
       "gpu_layers": "Tuning GPU layers",
       "batch_size": "Tuning batch size (-b)",
@@ -630,6 +635,50 @@
       "rejected_slower": "Slower",
       "out_of_memory": "Out of memory (backed off)",
       "failed": "Failed"
+    },
+    "shareReport": {
+      "button": "Share benchmark report",
+      "title": "Share benchmark report",
+      "description": "Review the exact JSON generated from your local llama-bench run before copying or saving it.",
+      "closeButton": "Close",
+      "closeAria": "Close share benchmark report dialog",
+      "loading": "Preparing privacy-safe benchmark report...",
+      "qualityWarningTitle": "Check measurement conditions before sharing",
+      "throttlingWarning": "Thermal or power throttling was detected during this run. Consider re-running on a cool system for cleaner community data.",
+      "batteryWarning": "This benchmark ran on battery power. Consider re-running on AC power before sharing.",
+      "summaryModel": "Model",
+      "summaryHardware": "Hardware",
+      "summaryRam": "RAM",
+      "summaryRamValue": "{{ramGb}} GiB",
+      "summarySpeeds": "Measured throughput",
+      "summarySpeedsWithDelta": "{{tg}} tok/s gen · {{pp}} tok/s prompt ({{delta}} vs defaults)",
+      "summarySpeedsPlain": "{{tg}} tok/s gen · {{pp}} tok/s prompt",
+      "privacyNote": "Inspect the JSON below: it never includes local file paths, username, hostname, or ports. SpeedIA never uploads files automatically.",
+      "jsonPreviewAria": "Shareable benchmark report JSON preview",
+      "copyJsonButton": "Copy JSON",
+      "copiedJsonButton": "JSON copied",
+      "copiedJsonNotice": "Benchmark report JSON copied to clipboard.",
+      "saveJsonButton": "Save .json file",
+      "savedNotice": "Saved benchmark report to {{path}}.",
+      "githubSubmitHint": "To contribute this measurement, paste the copied JSON into the GitHub Issue form:",
+      "copyUrlButton": "Copy URL",
+      "copiedUrlButton": "URL copied",
+      "copiedUrlNotice": "GitHub Issue URL copied to clipboard.",
+      "copyFailedNotice": "Could not access the clipboard. Select and copy the text manually."
+    },
+    "seed": {
+      "importButton": "Import report (.json)",
+      "cardAria": "Imported community benchmark seed",
+      "title": "Imported seed: {{model}}",
+      "modelMatchBadge": "Exact model match",
+      "modelMismatchBadge": "Different model",
+      "hardwareMatchBadge": "Same hardware",
+      "hardwareDifferentBadge": "Different hardware",
+      "paramsSummary": "threads={{threads}}, gpuLayers={{gpuLayers}}, ctxSize={{ctxSize}}, batchSize={{batchSize}}, flashAttn={{flashAttn}}, noOpOffload={{noOpOffload}}",
+      "flagOn": "on",
+      "flagOff": "off",
+      "optimizeButton": "Optimize with this starting point",
+      "removeButton": "Remove seed"
     }
   },
   "models": {

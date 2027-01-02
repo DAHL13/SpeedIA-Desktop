@@ -117,3 +117,21 @@ pub struct LocalRouterBridgeStatus {
     pub session_file_active: bool,
     pub desktop_portable: bool,
 }
+
+/// Response payload returned by `export_bench_report_v1`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BenchReportExportResponse {
+    pub json: String,
+    pub report: speedia_core::bench_report::BenchReportV1,
+    pub suggested_filename: String,
+    pub warnings: Vec<String>,
+}
+
+/// Preview payload returned by `import_bench_report_v1_dialog`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ImportedBenchReportPreview {
+    pub report: speedia_core::bench_report::BenchReportV1,
+    pub model_hash_matches: bool,
+    pub hardware_hash_matches: bool,
+    pub adjustments: Vec<String>,
+}

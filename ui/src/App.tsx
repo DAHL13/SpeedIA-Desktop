@@ -18,6 +18,7 @@ import { StatusBanners } from "./components/StatusBanners";
 import { TelemetryPanel } from "./components/TelemetryPanel";
 import { AdvancedModeDialog } from "./components/ui/AdvancedModeDialog";
 import { OrbiMascot } from "./components/ui/OrbiMascot";
+import { ShareBenchReportDialog } from "./components/ui/ShareBenchReportDialog";
 import { Spinner } from "./components/ui/spinner";
 import { WebPanelSettingsPanel } from "./components/WebPanelSettingsPanel";
 import { WebPanelView } from "./components/WebPanelView";
@@ -188,9 +189,10 @@ function App() {
 
   useEffect(() => {
     if (backgroundShellRef.current) {
-      backgroundShellRef.current.inert = safetyPanel.wizardOpen;
+      backgroundShellRef.current.inert =
+        safetyPanel.wizardOpen || profilesTuner.shareReportOpen;
     }
-  }, [safetyPanel.wizardOpen]);
+  }, [safetyPanel.wizardOpen, profilesTuner.shareReportOpen]);
 
   const currentLang: SupportedLanguage =
     i18n.resolvedLanguage === "es" ? "es" : "en";
@@ -338,7 +340,12 @@ function App() {
       <div
         ref={backgroundShellRef}
         className="app-background-shell"
-        aria-hidden={safetyPanel.wizardOpen || advancedWarningOpen || undefined}
+        aria-hidden={
+          safetyPanel.wizardOpen ||
+          advancedWarningOpen ||
+          profilesTuner.shareReportOpen ||
+          undefined
+        }
       >
         <a className="skip-link" href="#main-content">
           {t("a11y.skipToContent")}
@@ -480,6 +487,10 @@ function App() {
                 onCancelOptimize={profilesTuner.handleCancelOptimize}
                 onDiscardCheckpoint={profilesTuner.handleDiscardCheckpoint}
                 onClearBenchCache={profilesTuner.handleClearBenchCache}
+                importedBenchSeed={profilesTuner.importedBenchSeed}
+                onImportBenchSeed={profilesTuner.handleImportBenchSeed}
+                onClearBenchSeed={profilesTuner.handleClearBenchSeed}
+                onShareBenchReport={profilesTuner.handleOpenShareBenchReport}
                 modelExplorer={{
                   scanResult: models.modelScan,
                   scanning: models.modelsScanning,
@@ -606,6 +617,10 @@ function App() {
               onCancelOptimize={profilesTuner.handleCancelOptimize}
               onDiscardCheckpoint={profilesTuner.handleDiscardCheckpoint}
               onClearBenchCache={profilesTuner.handleClearBenchCache}
+              importedBenchSeed={profilesTuner.importedBenchSeed}
+              onImportBenchSeed={profilesTuner.handleImportBenchSeed}
+              onClearBenchSeed={profilesTuner.handleClearBenchSeed}
+              onShareBenchReport={profilesTuner.handleOpenShareBenchReport}
               onDraftChange={(next) => {
                 profilesTuner.setDraftConfig(next);
                 profilesTuner.setDraftDirty(true);
@@ -657,6 +672,16 @@ function App() {
         open={advancedWarningOpen}
         onCancel={handleCancelAdvancedMode}
         onConfirm={handleConfirmAdvancedMode}
+      />
+
+      <ShareBenchReportDialog
+        open={profilesTuner.shareReportOpen}
+        loading={profilesTuner.shareReportLoading}
+        data={profilesTuner.shareReportData}
+        error={profilesTuner.shareReportError}
+        savedPath={profilesTuner.shareReportSavedPath}
+        onClose={profilesTuner.handleCloseShareBenchReport}
+        onSaveFile={profilesTuner.handleSaveBenchReport}
       />
 
       {backend.kind === "ready" && (

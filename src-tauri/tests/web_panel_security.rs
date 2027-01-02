@@ -2672,3 +2672,44 @@ fn main() {
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn d22_web_panel_does_not_expose_bench_report_endpoints() {
+    let (root, state) = make_test_state("d22_bench_report");
+    let status = configure_web_panel_for_state(&state, true, None).expect("start local web panel");
+    let port = status.active_port.expect("active port");
+    let token = extract_token_from_url(status.url_with_token.as_deref().expect("token url"));
+    let (cookie, csrf) = login_and_get_session(port, &token);
+
+    for (method, path) in [
+        ("GET", "/api/bench-report"),
+        ("POST", "/api/bench-report/export"),
+        ("POST", "/api/bench-report/import"),
+        ("POST", "/api/tuner/export"),
+    ] {
+        let extra = if method == "POST" {
+            format!(
+                "Origin: http://127.0.0.1:{port}\r\nX-SpeedIA-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            )
+        } else {
+            String::new()
+        };
+        let body = if method == "POST" { "{}" } else { "" };
+        let resp = send_raw_http(
+            port,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{extra}Connection: close\r\n\r\n{body}"
+            ),
+        )
+        .expect("send request");
+        assert_eq!(
+            resp.status, 404,
+            "D22 violation: {method} {path} must return 404, got {}",
+            resp.status
+        );
+    }
+
+    state.web_panel.stop();
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

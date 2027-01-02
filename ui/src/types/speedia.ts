@@ -753,6 +753,7 @@ export interface LogSnapshot {
 export type TunerStep =
   | "defaults"
   | "baseline"
+  | "community_seed"
   | "threads"
   | "gpu_layers"
   | "batch_size"
@@ -896,6 +897,105 @@ export interface TunerProgressEvent {
   notice?: string | null;
 }
 
+export type BenchPowerState = "ac" | "battery" | "unknown";
+
+export type BenchEngineKind = "llama_cpp";
+
+export interface ShareableBenchConfig {
+  threads: number | null;
+  gpuLayers: number | null;
+  ctxSize: number | null;
+  batchSize: number | null;
+  ubatchSize: number | null;
+  flashAttn: FlashAttnMode | null;
+  cacheTypeK: KvCacheType | null;
+  cacheTypeV: KvCacheType | null;
+  noMmap: boolean;
+  mlock: boolean;
+  noOpOffload: boolean;
+  cpuMoe: boolean;
+  nCpuMoe: number | null;
+}
+
+export interface BenchHardwareSummary {
+  profile: HwProfileV1;
+  osFamily: string;
+  cpuArch: string;
+  ramSpeedMts?: number | null;
+  ramChannels?: number | null;
+  gpuName?: string | null;
+  gpuBackend?: string | null;
+  powerState: BenchPowerState;
+  hardwareHash: string;
+}
+
+export interface BenchModelSummary {
+  modelFastHash: string;
+  name: string;
+  architecture: string;
+  sizeLabel?: string | null;
+  quantization: string;
+  fileSizeBytes: number;
+  isMoe: boolean;
+  expertCount?: number | null;
+  expertUsedCount?: number | null;
+}
+
+export interface BenchEngineSummary {
+  kind: BenchEngineKind;
+  version: string;
+  backends: string[];
+}
+
+export interface BenchWorkloadSummary {
+  goal: OptimizationGoal;
+  workloadSignature: string;
+  allowKvQualityLoss: boolean;
+  extendedThermalTest: boolean;
+  completed: boolean;
+  throttlingDetected: boolean;
+}
+
+export interface BenchResultsSummary {
+  defaultsPpTps?: number | null;
+  defaultsTgTps?: number | null;
+  heuristicPpTps: number;
+  heuristicTgTps: number;
+  chosenPpTps: number;
+  chosenTgTps: number;
+  tgDeltaVsDefaultsPercent?: number | null;
+  ppDeltaVsDefaultsPercent?: number | null;
+  defaultsWereAlreadyBest: boolean;
+  heuristicWasAlreadyBest: boolean;
+}
+
+export interface BenchReportV1 {
+  schema: "speedia.bench_report.v1";
+  schemaVersion: 1;
+  speediaVersion: string;
+  createdAtUtc: string;
+  hardware: BenchHardwareSummary;
+  model: BenchModelSummary;
+  engine: BenchEngineSummary;
+  workload: BenchWorkloadSummary;
+  results: BenchResultsSummary;
+  winningConfig: ShareableBenchConfig;
+}
+
+export interface BenchReportExportResponse {
+  json: string;
+  report: BenchReportV1;
+  suggested_filename: string;
+  warnings: string[];
+}
+
+export interface ImportedBenchReportPreview {
+  report: BenchReportV1;
+  model_hash_matches: boolean;
+  hardware_hash_matches: boolean;
+  adjustments: string[];
+}
+
 export interface TunerStartOptions {
   time_budget_secs?: number;
   time_budget_explicit?: boolean;
@@ -903,6 +1003,8 @@ export interface TunerStartOptions {
   force_rerun?: boolean;
   resume?: boolean;
   extended_thermal_test?: boolean;
+  seed_config?: ShareableBenchConfig | null;
+  seed_label?: string | null;
 }
 
 export type TunerStateKind =

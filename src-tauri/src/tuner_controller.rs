@@ -32,6 +32,10 @@ pub struct TunerStartOptions {
     pub force_rerun: Option<bool>,
     pub resume: Option<bool>,
     pub extended_thermal_test: Option<bool>,
+    #[serde(default)]
+    pub seed_config: Option<speedia_core::bench_report::ShareableBenchConfig>,
+    #[serde(default)]
+    pub seed_label: Option<String>,
 }
 
 /// Subset of saved checkpoint options exposed to the UI so Resume reflects and locks them.

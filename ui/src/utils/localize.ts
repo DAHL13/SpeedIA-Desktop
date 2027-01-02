@@ -317,6 +317,10 @@ export function formatTunerCandidateLabel(label: string, t: TFunction): string {
   if (m) {
     return t("tuner.candidateLabels.baseline", { summary: m[1] });
   }
+  m = clean.match(/^Imported community config \((.+)\)$/);
+  if (m) {
+    return t("tuner.candidateLabels.communitySeed", { summary: m[1] });
+  }
   m = clean.match(/^Threads:\s*(-t\s+\S+)$/);
   if (m) {
     return t("tuner.candidateLabels.threads", { flag: m[1] });
@@ -392,6 +396,27 @@ export function formatTunerWarning(warning: string, t: TFunction): string {
     clean.startsWith("Baseline OOM with f16 KV cache")
   ) {
     return t("tuner.warningMessages.baselineOomF16Kv");
+  }
+  if (
+    clean.startsWith(
+      "Imported community config did not beat local baseline beyond the 3% noise threshold",
+    )
+  ) {
+    return t("tuner.warningMessages.communitySeedNoise");
+  }
+  if (
+    clean.startsWith(
+      "Imported community config was slower than local baseline",
+    )
+  ) {
+    return t("tuner.warningMessages.communitySeedSlower");
+  }
+  if (
+    clean.startsWith(
+      "Imported community config matches an already-measured baseline",
+    )
+  ) {
+    return t("tuner.warningMessages.communitySeedDuplicate");
   }
 
   let m = clean.match(

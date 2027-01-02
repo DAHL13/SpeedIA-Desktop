@@ -43,6 +43,7 @@ import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
 import { AdvancedModeDialog } from "./ui/AdvancedModeDialog";
 import { HeaderMenu } from "./ui/HeaderMenu";
+import { ShareBenchReportDialog } from "./ui/ShareBenchReportDialog";
 import { WebPanelSettingsPanel } from "./WebPanelSettingsPanel";
 import { WebPanelView } from "./WebPanelView";
 
@@ -1517,5 +1518,204 @@ describe("Automated Accessibility (axe-core), WCAG AA Contrast, Reduced Motion &
       </I18nextProvider>,
     );
     await expectNoAxeViolations(container);
+  });
+
+  it("ShareBenchReportDialog and TunerPanel seed card have zero WCAG 2.1 AA axe violations", async () => {
+    await i18n.changeLanguage("es");
+    const sampleReport = {
+      schema: "speedia.bench_report.v1" as const,
+      schemaVersion: 1 as const,
+      speediaVersion: "0.2.2",
+      createdAtUtc: "2027-01-02",
+      hardware: {
+        profile: {
+          schema: "speedia-hw-profile" as const,
+          schemaVersion: 1 as const,
+          ramGb: 30,
+          ramType: "ddr4" as const,
+          gpuMemoryType: "uma" as const,
+          cpuVendor: "amd" as const,
+          cpuCores: 6,
+          cpuModel: "AMD Ryzen 5 7530U",
+        },
+        osFamily: "windows",
+        cpuArch: "x86_64",
+        gpuName: "AMD Radeon Graphics",
+        gpuBackend: "vulkan",
+        powerState: "battery" as const,
+        hardwareHash: "a".repeat(64),
+      },
+      model: {
+        modelFastHash: "b".repeat(64),
+        name: "Demo",
+        architecture: "llama",
+        quantization: "Q4_K_M",
+        fileSizeBytes: 2_000_000_000,
+        isMoe: false,
+      },
+      engine: {
+        kind: "llama_cpp" as const,
+        version: "b13091",
+        backends: ["vulkan"],
+      },
+      workload: {
+        goal: "fast" as const,
+        workloadSignature: "p512_g128_r3",
+        allowKvQualityLoss: false,
+        extendedThermalTest: true,
+        completed: true,
+        throttlingDetected: true,
+      },
+      results: {
+        defaultsPpTps: 80,
+        defaultsTgTps: 10,
+        heuristicPpTps: 82,
+        heuristicTgTps: 11,
+        chosenPpTps: 85,
+        chosenTgTps: 12,
+        tgDeltaVsDefaultsPercent: 20,
+        ppDeltaVsDefaultsPercent: 6.25,
+        defaultsWereAlreadyBest: false,
+        heuristicWasAlreadyBest: false,
+      },
+      winningConfig: {
+        threads: 6,
+        gpuLayers: 0,
+        ctxSize: 4096,
+        batchSize: 512,
+        ubatchSize: 512,
+        flashAttn: "on" as const,
+        cacheTypeK: "f16" as const,
+        cacheTypeV: "f16" as const,
+        noMmap: false,
+        mlock: false,
+        noOpOffload: false,
+        cpuMoe: false,
+        nCpuMoe: null,
+      },
+    };
+
+    const { container: dialogWarnContainer } = render(
+      <I18nextProvider i18n={i18n}>
+        <ShareBenchReportDialog
+          open={true}
+          loading={false}
+          data={{
+            json: JSON.stringify(sampleReport, null, 2),
+            report: sampleReport,
+            suggested_filename: "speedia-bench-demo.json",
+            warnings: ["throttling"],
+          }}
+          error={null}
+          savedPath={null}
+          onClose={vi.fn()}
+          onSaveFile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    await expectNoAxeViolations(dialogWarnContainer);
+    cleanup();
+
+    const cleanReport = {
+      ...sampleReport,
+      hardware: { ...sampleReport.hardware, powerState: "ac" as const },
+      workload: { ...sampleReport.workload, throttlingDetected: false },
+    };
+    const { container: dialogCleanContainer } = render(
+      <I18nextProvider i18n={i18n}>
+        <ShareBenchReportDialog
+          open={true}
+          loading={false}
+          data={{
+            json: JSON.stringify(cleanReport, null, 2),
+            report: cleanReport,
+            suggested_filename: "speedia-bench-demo.json",
+            warnings: [],
+          }}
+          error={null}
+          savedPath={null}
+          onClose={vi.fn()}
+          onSaveFile={vi.fn().mockResolvedValue(undefined)}
+        />
+      </I18nextProvider>,
+    );
+    await expectNoAxeViolations(dialogCleanContainer);
+    cleanup();
+
+    const { container: tunerContainer } = render(
+      <I18nextProvider i18n={i18n}>
+        <main>
+          <TunerPanel
+            modelPath="C:\\models\\demo.gguf"
+            hasAcceptedEngine={true}
+            goal="fast"
+            snapshot={{
+              state: "completed",
+              model_path: "C:\\models\\demo.gguf",
+              goal: "fast",
+              progress: null,
+              cached_report_available: true,
+              checkpoint: null,
+              error: null,
+              report: {
+                schema: "speedia.tuner_report.v2",
+                cache_key: {
+                  model_fast_hash: "b".repeat(64),
+                  quantization: "Q4_K_M",
+                  engine_version: "b13091",
+                  engine_backends: ["vulkan"],
+                  hardware_hash: "a".repeat(64),
+                  power_state: "ac",
+                  goal: "fast",
+                  allow_kv_quality_loss: false,
+                  workload_signature: "p=512:n=128:r=3:ext=0",
+                  baseline_reference: "llama_defaults",
+                },
+                cache_key_digest: "abc",
+                from_cache: false,
+                completed: true,
+                budget_exhausted: false,
+                selected_goal: "fast",
+                model_name: "Demo",
+                quantization: "Q4_K_M",
+                engine_version: "b13091",
+                power_state: "ac",
+                extended_thermal_test: false,
+                throttling_detected: false,
+                elapsed_ms: 1000,
+                baseline_config: SAMPLE_CONFIG,
+                baseline_pp_tps: 80,
+                baseline_tg_tps: 10,
+                chosen_config: SAMPLE_CONFIG,
+                chosen_pp_tps: 85,
+                chosen_tg_tps: 12,
+                tg_improvement_percent: 20,
+                pp_improvement_percent: 6.25,
+                heuristic_was_already_best: false,
+                profiles: [],
+                trials: [],
+                alternatives: [],
+                warnings: [],
+              },
+            }}
+            onStartOptimize={vi.fn().mockResolvedValue(undefined)}
+            onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+            onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+            onClearCache={vi.fn().mockResolvedValue(undefined)}
+            onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+            importedBenchSeed={{
+              report: cleanReport,
+              model_hash_matches: true,
+              hardware_hash_matches: false,
+              adjustments: ["Clamped threads from 16 to 12."],
+            }}
+            onImportBenchSeed={vi.fn().mockResolvedValue(undefined)}
+            onClearBenchSeed={vi.fn()}
+            onShareBenchReport={vi.fn().mockResolvedValue(undefined)}
+          />
+        </main>
+      </I18nextProvider>,
+    );
+    await expectNoAxeViolations(tunerContainer);
   });
 });

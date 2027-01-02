@@ -4,12 +4,14 @@ import type {
   EngineKind,
   EngineRuntimeSnapshot,
   EngineStatus,
+  ImportedBenchReportPreview,
   InstalledEngineEntry,
   LocalRouterBridgeStatus,
   LogEntry,
   ModelScanResult,
   ModelSizeRecommendation,
   OllamaDiscoveryInfo,
+  OptimizationGoal,
   PlanModelResponse,
   ProfileCatalogResponse,
   ReleaseCatalog,
@@ -67,6 +69,10 @@ interface SimpleModePanelProps {
   onCancelOptimize: () => Promise<void>;
   onDiscardCheckpoint: () => Promise<void>;
   onClearBenchCache: () => Promise<void>;
+  importedBenchSeed?: ImportedBenchReportPreview | null;
+  onImportBenchSeed?: () => Promise<void>;
+  onClearBenchSeed?: () => void;
+  onShareBenchReport?: (goal: OptimizationGoal) => Promise<void>;
   modelExplorer?: SimpleModelExplorerProps;
   engineKind?: EngineKind;
   onEngineKindChange?: (kind: EngineKind) => Promise<void>;
@@ -118,6 +124,10 @@ export function SimpleModePanel({
   onCancelOptimize,
   onDiscardCheckpoint,
   onClearBenchCache,
+  importedBenchSeed,
+  onImportBenchSeed,
+  onClearBenchSeed,
+  onShareBenchReport,
   modelExplorer,
   engineKind = "llama_cpp",
   onEngineKindChange,
@@ -201,6 +211,10 @@ export function SimpleModePanel({
         onCancelOptimize={onCancelOptimize}
         onDiscardCheckpoint={onDiscardCheckpoint}
         onClearBenchCache={onClearBenchCache}
+        importedBenchSeed={importedBenchSeed}
+        onImportBenchSeed={onImportBenchSeed}
+        onClearBenchSeed={onClearBenchSeed}
+        onShareBenchReport={onShareBenchReport}
       />
 
       <LaunchStep

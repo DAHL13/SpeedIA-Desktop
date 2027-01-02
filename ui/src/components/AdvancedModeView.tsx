@@ -24,6 +24,7 @@ import type {
   EngineKind,
   EngineProbeResult,
   EngineRuntimeSnapshot,
+  ImportedBenchReportPreview,
   InstalledEngineEntry,
   KvCacheType,
   LocalRouterBridgeStatus,
@@ -117,6 +118,10 @@ interface AdvancedModeViewProps {
   onCancelOptimize: () => Promise<void>;
   onDiscardCheckpoint: () => Promise<void>;
   onClearBenchCache: () => Promise<void>;
+  importedBenchSeed?: ImportedBenchReportPreview | null;
+  onImportBenchSeed?: () => Promise<void>;
+  onClearBenchSeed?: () => void;
+  onShareBenchReport?: (goal: OptimizationGoal) => Promise<void>;
   onDraftChange: (next: EngineConfig) => void;
   onSelectProfile: (profileId: string) => Promise<void>;
   onResetToProfile: () => void;
@@ -320,6 +325,10 @@ export function AdvancedModeView(props: AdvancedModeViewProps) {
           onDiscardCheckpoint={props.onDiscardCheckpoint}
           onClearCache={props.onClearBenchCache}
           onSelectProfile={props.onSelectProfile}
+          importedBenchSeed={props.importedBenchSeed}
+          onImportBenchSeed={props.onImportBenchSeed}
+          onClearBenchSeed={props.onClearBenchSeed}
+          onShareBenchReport={props.onShareBenchReport}
         />
       )}
 

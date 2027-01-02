@@ -1571,3 +1571,309 @@ fn parses_router_bridge_cli_flags_and_resolves_precedence() {
     assert!(resolve_cli_router_bridge(true, false, false));
     assert!(!resolve_cli_router_bridge(false, true, true));
 }
+
+#[test]
+fn bench_report_cli_parsing_export_validation_and_inspect() {
+    use crate::commands::bench::{
+        find_complete_cached_report_for_export, format_bench_report_summary,
+        load_and_parse_bench_report_file, validate_bench_args_compatibility,
+        validate_bench_report_export_path,
+    };
+    use speedia_core::bench_report::{BenchReportV1, MAX_BENCH_REPORT_BYTES};
+    use speedia_core::tuner::{BenchCacheKey, BenchCacheStore, TUNER_REPORT_SCHEMA_V2};
+
+    let root = std::env::temp_dir().join(format!("speedia_cli_bench_rep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root.join("app_data"));
+    paths.ensure_dirs().expect("ensure dirs");
+    let out_dir = root.join("exports");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    // 1. Clap parsing preserves `bench <model>` and supports `bench --from-report` & `bench-report`.
+    let bench_plain =
+        Cli::try_parse_from(["speedia-cli", "bench", "model.gguf"]).expect("parse plain bench");
+    assert!(matches!(bench_plain.command, Command::Bench(_)));
+
+    let bench_seed = Cli::try_parse_from([
+        "speedia-cli",
+        "bench",
+        "model.gguf",
+        "--from-report",
+        "peer.json",
+    ])
+    .expect("parse bench --from-report");
+    if let Command::Bench(args) = bench_seed.command {
+        assert!(validate_bench_args_compatibility(&args).is_ok());
+    } else {
+        panic!("expected Bench command");
+    }
+
+    let bench_conflict = Cli::try_parse_from([
+        "speedia-cli",
+        "bench",
+        "model.gguf",
+        "--from-report",
+        "peer.json",
+        "--resume",
+    ])
+    .expect("parse conflicting args");
+    if let Command::Bench(args) = bench_conflict.command {
+        let err = validate_bench_args_compatibility(&args)
+            .expect_err("must reject --from-report with --resume");
+        assert!(err.contains("--from-report") && err.contains("--resume"));
+    } else {
+        panic!("expected Bench command");
+    }
+
+    let export_cmd = Cli::try_parse_from([
+        "speedia-cli",
+        "bench-report",
+        "export",
+        "model.gguf",
+        "--goal",
+        "long_context",
+        "--out",
+        "out.json",
+    ])
+    .expect("parse bench-report export");
+    assert!(matches!(
+        export_cmd.command,
+        Command::BenchReport {
+            action: BenchReportCommand::Export { .. }
+        }
+    ));
+
+    let inspect_cmd =
+        Cli::try_parse_from(["speedia-cli", "bench-report", "inspect", "r.json", "--json"])
+            .expect("parse bench-report inspect");
+    assert!(matches!(
+        inspect_cmd.command,
+        Command::BenchReport {
+            action: BenchReportCommand::Inspect { json: true, .. }
+        }
+    ));
+
+    // 2. Export destination path guard rejects SpeediaPaths, traversal, and non-.json.
+    assert!(validate_bench_report_export_path(&paths, &paths.config_dir.join("r.json")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &paths.cache_dir.join("r.json")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &paths.logs_dir.join("r.json")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &paths.engines_dir.join("r.json")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &out_dir.join("../escape.json")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &out_dir.join("report.txt")).is_err());
+    assert!(validate_bench_report_export_path(&paths, &out_dir.join("report.json")).is_ok());
+
+    // 3. Inspect validates good JSON, rejects unknown fields, rejects > 8 KiB, rejects non-.json.
+    let valid_json = r#"{
+  "schema": "speedia.bench_report.v1",
+  "schemaVersion": 1,
+  "speediaVersion": "0.2.2",
+  "createdAtUtc": "2027-01-02",
+  "hardware": {
+    "profile": {
+      "schema": "speedia-hw-profile",
+      "schemaVersion": 1,
+      "ramGb": 30.0,
+      "ramType": "ddr4",
+      "gpuMemoryType": "uma",
+      "cpuVendor": "amd",
+      "cpuCores": 6,
+      "cpuModel": "AMD Ryzen 5 7530U"
+    },
+    "osFamily": "windows",
+    "cpuArch": "x86_64",
+    "ramSpeedMts": 3200,
+    "ramChannels": 2,
+    "gpuName": "AMD Radeon Graphics",
+    "gpuBackend": "vulkan",
+    "powerState": "ac",
+    "hardwareHash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+  },
+  "model": {
+    "modelFastHash": "9f8e7d6c5b4a392817162534435261709f8e7d6c5b4a39281716253443526170",
+    "name": "gpt-oss-20b",
+    "architecture": "gptoss",
+    "sizeLabel": "20B",
+    "quantization": "MXFP4_MOE",
+    "fileSizeBytes": 12109566496,
+    "isMoe": true,
+    "expertCount": 32,
+    "expertUsedCount": 4
+  },
+  "engine": { "kind": "llama_cpp", "version": "b13091", "backends": ["vulkan"] },
+  "workload": {
+    "goal": "fast",
+    "workloadSignature": "p512_g128_r3",
+    "allowKvQualityLoss": false,
+    "extendedThermalTest": false,
+    "completed": true,
+    "throttlingDetected": false
+  },
+  "results": {
+    "defaultsPpTps": 81.2,
+    "defaultsTgTps": 11.2,
+    "heuristicPpTps": 79.1,
+    "heuristicTgTps": 13.4,
+    "chosenPpTps": 79.3,
+    "chosenTgTps": 13.52,
+    "tgDeltaVsDefaultsPercent": 20.71,
+    "ppDeltaVsDefaultsPercent": -2.34,
+    "defaultsWereAlreadyBest": false,
+    "heuristicWasAlreadyBest": false
+  },
+  "winningConfig": {
+    "threads": 6,
+    "gpuLayers": 0,
+    "ctxSize": 8192,
+    "batchSize": 512,
+    "ubatchSize": 512,
+    "flashAttn": "on",
+    "cacheTypeK": "f16",
+    "cacheTypeV": "f16",
+    "noMmap": false,
+    "mlock": false,
+    "noOpOffload": false,
+    "cpuMoe": false,
+    "nCpuMoe": null
+  }
+}"#;
+    let valid_path = out_dir.join("valid.json");
+    std::fs::write(&valid_path, valid_json).expect("write valid");
+    let parsed: BenchReportV1 =
+        load_and_parse_bench_report_file(&valid_path).expect("parse valid report");
+    let summary = format_bench_report_summary(&parsed);
+    assert!(summary.contains("gpt-oss-20b"));
+    assert!(summary.contains("13.52"));
+    assert!(summary.contains("+20.71%"));
+
+    let extra_path = out_dir.join("extra.json");
+    std::fs::write(
+        &extra_path,
+        valid_json.replace(
+            "\"schemaVersion\": 1,",
+            "\"schemaVersion\": 1, \"hostname\": \"pc\",",
+        ),
+    )
+    .expect("write extra");
+    assert!(load_and_parse_bench_report_file(&extra_path).is_err());
+
+    let huge_path = out_dir.join("huge.json");
+    std::fs::write(
+        &huge_path,
+        format!("{valid_json}{}", " ".repeat(MAX_BENCH_REPORT_BYTES)),
+    )
+    .expect("write huge");
+    assert!(load_and_parse_bench_report_file(&huge_path).is_err());
+
+    let txt_path = out_dir.join("report.txt");
+    std::fs::write(&txt_path, valid_json).expect("write txt");
+    assert!(load_and_parse_bench_report_file(&txt_path).is_err());
+
+    // 4. Export cache selection distinguishes missing, partial, and complete entries.
+    let fixture_model =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/small_3b_q4_k_m.gguf");
+    let model_info = speedia_core::gguf::read_model_info(&fixture_model).expect("read fixture");
+    let hw = HardwareFingerprint {
+        schema: speedia_core::hardware::HARDWARE_SCHEMA_V1.to_owned(),
+        cpu: speedia_core::hardware::CpuInfo {
+            model: Detected::known("AMD Ryzen 5 7530U".to_owned()),
+            arch: "x86_64".to_owned(),
+            physical_cores: Detected::known(6),
+            logical_cores: Detected::known(12),
+            instruction_sets: vec!["avx2".to_owned()],
+        },
+        ram: speedia_core::hardware::RamInfo {
+            total_bytes: Detected::known(32 * 1024 * 1024 * 1024),
+            available_bytes: Detected::known(20 * 1024 * 1024 * 1024),
+            speed_mts: Detected::known(3200),
+            channels: Detected::known(2),
+            memory_type: Detected::known("DDR4".to_owned()),
+            module_count: Detected::known(2),
+        },
+        gpus: Vec::new(),
+        gpu_detection_note: None,
+        gpu_detection_note_code: None,
+        os: speedia_core::hardware::OsInfo {
+            family: "windows".to_owned(),
+            name: Detected::known("Windows 11".to_owned()),
+            version: Detected::known("26300".to_owned()),
+        },
+        power: Detected::known(PowerState::Ac),
+    };
+    let identity = BenchCacheIdentity {
+        engine_version: Some("b13091".to_owned()),
+        engine_backends: vec!["cpu".to_owned()],
+    };
+    let mut store = BenchCacheStore::new();
+    let missing_err =
+        find_complete_cached_report_for_export(&store, &hw, &model_info, &identity, None)
+            .expect_err("empty cache must fail");
+    assert!(missing_err.contains("speedia-cli bench"));
+
+    let key = BenchCacheKey::build_full(
+        &model_info,
+        Some("b13091"),
+        &["cpu".to_owned()],
+        &hw,
+        false,
+        Some(OptimizationGoal::Fast),
+        None,
+    );
+    let make_report = |completed: bool, budget_exhausted: bool| TunerReport {
+        schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
+        cache_key_digest: key.digest(),
+        cache_key: key.clone(),
+        from_cache: false,
+        completed,
+        budget_exhausted,
+        steps_done: Some(4),
+        steps_total: Some(8),
+        saved_to_cache: true,
+        selected_goal: OptimizationGoal::Fast,
+        model_name: "small-3b".to_owned(),
+        quantization: "Q4_K_M".to_owned(),
+        engine_version: Some("b13091".to_owned()),
+        power_state: Some(PowerState::Ac),
+        extended_thermal_test: false,
+        throttling_detected: false,
+        elapsed_ms: 1000,
+        defaults_config: Some(EngineConfig::new(&model_info.path)),
+        defaults_pp_tps: Some(80.0),
+        defaults_tg_tps: Some(10.0),
+        baseline_config: EngineConfig::new(&model_info.path),
+        baseline_pp_tps: 82.0,
+        baseline_tg_tps: 11.0,
+        chosen_config: EngineConfig::new(&model_info.path),
+        chosen_pp_tps: 85.0,
+        chosen_tg_tps: 12.0,
+        tg_improvement_percent: 20.0,
+        pp_improvement_percent: 6.25,
+        tg_delta_vs_defaults_percent: Some(20.0),
+        pp_delta_vs_defaults_percent: Some(6.25),
+        tg_delta_vs_heuristic_percent: 9.09,
+        pp_delta_vs_heuristic_percent: 3.66,
+        defaults_were_already_best: false,
+        heuristic_was_already_best: false,
+        profiles: Vec::new(),
+        trials: Vec::new(),
+        alternatives: Vec::new(),
+        warnings: Vec::new(),
+    };
+    store.upsert(key.clone(), make_report(false, true));
+    let partial_err =
+        find_complete_cached_report_for_export(&store, &hw, &model_info, &identity, None)
+            .expect_err("partial cache must fail");
+    assert!(partial_err.contains("--resume"));
+
+    store.upsert(key.clone(), make_report(true, false));
+    let ok_rep = find_complete_cached_report_for_export(
+        &store,
+        &hw,
+        &model_info,
+        &identity,
+        Some(OptimizationGoal::Fast),
+    )
+    .expect("complete cached report found");
+    assert!(ok_rep.completed);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

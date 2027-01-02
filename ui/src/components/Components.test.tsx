@@ -13,9 +13,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import i18n from "../i18n";
 import type {
+  BenchReportExportResponse,
   EngineConfig,
   EngineRuntimeSnapshot,
   HardwareFingerprint,
+  ImportedBenchReportPreview,
   ModelScanResult,
   ParamCatalog,
   ProfileCatalogResponse,
@@ -35,6 +37,10 @@ import { TelemetryPanel } from "./TelemetryPanel";
 import { TunerPanel } from "./TunerPanel";
 import { AdvancedModeDialog } from "./ui/AdvancedModeDialog";
 import { HeaderMenu } from "./ui/HeaderMenu";
+import {
+  BENCH_REPORT_ISSUE_URL,
+  ShareBenchReportDialog,
+} from "./ui/ShareBenchReportDialog";
 import { WebPanelView } from "./WebPanelView";
 import type { WebPanelTransport, WebStatusResponse } from "../api/types";
 
@@ -3103,5 +3109,339 @@ describe("UI Component & Accessibility Tests (H3-13 / H3-14 / H3-15)", () => {
     });
     fireEvent.click(advSwitch);
     expect(onAdvToggle).toHaveBeenCalledWith(true);
+  });
+
+  it("TunerPanel gates share button on completed reports and manages imported community seed", async () => {
+    await i18n.changeLanguage("es");
+    const onShare = vi.fn().mockResolvedValue(undefined);
+    const onImport = vi.fn().mockResolvedValue(undefined);
+    const onClear = vi.fn();
+    const onStart = vi.fn().mockResolvedValue(undefined);
+
+    const sampleSeed: ImportedBenchReportPreview = {
+      model_hash_matches: false,
+      hardware_hash_matches: false,
+      adjustments: ["Reduced gpu_layers from 40 to 0 for local hardware."],
+      report: {
+        schema: "speedia.bench_report.v1",
+        schemaVersion: 1,
+        speediaVersion: "0.2.2",
+        createdAtUtc: "2027-01-02",
+        hardware: {
+          profile: {
+            schema: "speedia-hw-profile",
+            schemaVersion: 1,
+            ramGb: 30,
+            ramType: "ddr4",
+            gpuMemoryType: "uma",
+            cpuVendor: "amd",
+            cpuCores: 6,
+            cpuModel: "AMD Ryzen 5 7530U",
+          },
+          osFamily: "windows",
+          cpuArch: "x86_64",
+          gpuName: "AMD Radeon Graphics",
+          gpuBackend: "vulkan",
+          powerState: "ac",
+          hardwareHash: "a".repeat(64),
+        },
+        model: {
+          modelFastHash: "b".repeat(64),
+          name: "gpt-oss-20b",
+          architecture: "gptoss",
+          quantization: "MXFP4_MOE",
+          fileSizeBytes: 12109566496,
+          isMoe: true,
+          expertCount: 32,
+          expertUsedCount: 4,
+        },
+        engine: { kind: "llama_cpp", version: "b13091", backends: ["vulkan"] },
+        workload: {
+          goal: "fast",
+          workloadSignature: "p512_g128_r3",
+          allowKvQualityLoss: false,
+          extendedThermalTest: false,
+          completed: true,
+          throttlingDetected: false,
+        },
+        results: {
+          defaultsPpTps: 81.2,
+          defaultsTgTps: 11.2,
+          heuristicPpTps: 79.1,
+          heuristicTgTps: 13.4,
+          chosenPpTps: 79.3,
+          chosenTgTps: 13.52,
+          tgDeltaVsDefaultsPercent: 20.71,
+          ppDeltaVsDefaultsPercent: -2.34,
+          defaultsWereAlreadyBest: false,
+          heuristicWasAlreadyBest: false,
+        },
+        winningConfig: {
+          threads: 6,
+          gpuLayers: 0,
+          ctxSize: 8192,
+          batchSize: 512,
+          ubatchSize: 512,
+          flashAttn: "on",
+          cacheTypeK: "f16",
+          cacheTypeV: "f16",
+          noMmap: false,
+          mlock: false,
+          noOpOffload: false,
+          cpuMoe: false,
+          nCpuMoe: null,
+        },
+      },
+    };
+
+    const baseReport = {
+      schema: "speedia.tuner_report.v2",
+      cache_key: {
+        model_fast_hash: "c".repeat(64),
+        quantization: "Q4_K_M",
+        engine_version: "b13091",
+        engine_backends: ["vulkan"],
+        hardware_hash: "d".repeat(64),
+        power_state: "ac",
+        goal: "fast" as const,
+        allow_kv_quality_loss: false,
+        workload_signature: "p=512:n=128:r=3:ext=0",
+        baseline_reference: "llama_defaults",
+      },
+      cache_key_digest: "abc",
+      from_cache: false,
+      completed: true,
+      budget_exhausted: true,
+      selected_goal: "fast" as const,
+      model_name: "Demo",
+      quantization: "Q4_K_M",
+      engine_version: "b13091",
+      power_state: "ac" as const,
+      extended_thermal_test: false,
+      throttling_detected: false,
+      elapsed_ms: 1000,
+      baseline_config: SAMPLE_CONFIG,
+      baseline_pp_tps: 80,
+      baseline_tg_tps: 10,
+      chosen_config: SAMPLE_CONFIG,
+      chosen_pp_tps: 85,
+      chosen_tg_tps: 12,
+      tg_improvement_percent: 20,
+      pp_improvement_percent: 6.25,
+      heuristic_was_already_best: false,
+      profiles: [],
+      trials: [],
+      alternatives: [],
+      warnings: [],
+    };
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={{
+            state: "completed",
+            model_path: "C:\\models\\demo.gguf",
+            goal: "fast",
+            progress: null,
+            cached_report_available: true,
+            checkpoint: null,
+            error: null,
+            report: baseReport,
+          }}
+          onStartOptimize={onStart}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          onImportBenchSeed={onImport}
+          onClearBenchSeed={onClear}
+          onShareBenchReport={onShare}
+          importedBenchSeed={sampleSeed}
+        />
+      </I18nextProvider>,
+    );
+
+    // Partial report hides Share button.
+    expect(
+      screen.queryByRole("button", { name: /Compartir reporte de bench/i }),
+    ).not.toBeInTheDocument();
+
+    // Seed card shows badges, adjustment, optimize, and remove actions.
+    expect(screen.getByText(/Modelo distinto/i)).toBeInTheDocument();
+    expect(screen.getByText(/Hardware distinto/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Reduced gpu_layers from 40 to 0/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Importar reporte/i }),
+    );
+    expect(onImport).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Optimizar con este punto de partida/i }),
+    );
+    expect(onStart).toHaveBeenCalledWith(
+      expect.objectContaining({
+        force_rerun: true,
+        seed_config: sampleSeed.report.winningConfig,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Quitar semilla/i }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    // Completed report shows Share button.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TunerPanel
+          modelPath="C:\\models\\demo.gguf"
+          hasAcceptedEngine={true}
+          goal="fast"
+          snapshot={{
+            state: "completed",
+            model_path: "C:\\models\\demo.gguf",
+            goal: "fast",
+            progress: null,
+            cached_report_available: true,
+            checkpoint: null,
+            error: null,
+            report: { ...baseReport, budget_exhausted: false },
+          }}
+          onStartOptimize={onStart}
+          onCancelOptimize={vi.fn().mockResolvedValue(undefined)}
+          onDiscardCheckpoint={vi.fn().mockResolvedValue(undefined)}
+          onClearCache={vi.fn().mockResolvedValue(undefined)}
+          onSelectProfile={vi.fn().mockResolvedValue(undefined)}
+          onShareBenchReport={onShare}
+        />
+      </I18nextProvider>,
+    );
+    const shareBtn = screen.getByRole("button", {
+      name: /Compartir reporte de bench/i,
+    });
+    fireEvent.click(shareBtn);
+    expect(onShare).toHaveBeenCalledWith("fast");
+  });
+
+  it("ShareBenchReportDialog displays preview, warnings, copies JSON, saves file, and closes on Escape", async () => {
+    await i18n.changeLanguage("es");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const onClose = vi.fn();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    const exportData: BenchReportExportResponse = {
+      json: '{"schema":"speedia.bench_report.v1"}',
+      suggested_filename: "speedia-bench-demo-q4.json",
+      warnings: ["throttling"],
+      report: {
+        schema: "speedia.bench_report.v1",
+        schemaVersion: 1,
+        speediaVersion: "0.2.2",
+        createdAtUtc: "2027-01-02",
+        hardware: {
+          profile: {
+            schema: "speedia-hw-profile",
+            schemaVersion: 1,
+            ramGb: 30,
+            ramType: "ddr4",
+            gpuMemoryType: "uma",
+            cpuVendor: "amd",
+            cpuCores: 6,
+            cpuModel: "AMD Ryzen 5 7530U",
+          },
+          osFamily: "windows",
+          cpuArch: "x86_64",
+          gpuName: "AMD Radeon Graphics",
+          gpuBackend: "vulkan",
+          powerState: "battery",
+          hardwareHash: "a".repeat(64),
+        },
+        model: {
+          modelFastHash: "b".repeat(64),
+          name: "Demo",
+          architecture: "llama",
+          quantization: "Q4_K_M",
+          fileSizeBytes: 2_000_000_000,
+          isMoe: false,
+        },
+        engine: { kind: "llama_cpp", version: "b13091", backends: ["vulkan"] },
+        workload: {
+          goal: "fast",
+          workloadSignature: "p512_g128_r3",
+          allowKvQualityLoss: false,
+          extendedThermalTest: true,
+          completed: true,
+          throttlingDetected: true,
+        },
+        results: {
+          defaultsPpTps: 80,
+          defaultsTgTps: 10,
+          heuristicPpTps: 82,
+          heuristicTgTps: 11,
+          chosenPpTps: 85,
+          chosenTgTps: 12,
+          tgDeltaVsDefaultsPercent: 20,
+          ppDeltaVsDefaultsPercent: 6.25,
+          defaultsWereAlreadyBest: false,
+          heuristicWasAlreadyBest: false,
+        },
+        winningConfig: {
+          threads: 6,
+          gpuLayers: 0,
+          ctxSize: 4096,
+          batchSize: 512,
+          ubatchSize: 512,
+          flashAttn: "on",
+          cacheTypeK: "f16",
+          cacheTypeV: "f16",
+          noMmap: false,
+          mlock: false,
+          noOpOffload: false,
+          cpuMoe: false,
+          nCpuMoe: null,
+        },
+      },
+    };
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <ShareBenchReportDialog
+          open={true}
+          loading={false}
+          data={exportData}
+          error={null}
+          savedPath={null}
+          onClose={onClose}
+          onSaveFile={onSave}
+        />
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText(/estrangulamiento térmico/i)).toBeInTheDocument();
+    expect(screen.getByText(/ejecutó con batería/i)).toBeInTheDocument();
+    expect(screen.getByText(BENCH_REPORT_ISSUE_URL)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Copiar JSON/i }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(exportData.json);
+      expect(screen.getByText(/copiado al portapapeles/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Guardar archivo \.json/i }),
+    );
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -23,7 +23,7 @@ use speedia_engine::{
 use speedia_platform::{current_platform, detect_hardware};
 
 use crate::args::{Cli, Command, PlanJsonOutput};
-use crate::commands::bench::handle_bench_command;
+use crate::commands::bench::{handle_bench_command, handle_bench_report_command};
 use crate::commands::engine::handle_engine_command;
 use crate::commands::info::{
     handle_catalog_command, handle_hw_profile_command, handle_telemetry_command,
@@ -221,6 +221,7 @@ fn run_command(cli: Cli) -> ExitCode {
         }
         Command::Engine { action } => handle_engine_command(action),
         Command::Bench(args) => handle_bench_command(args),
+        Command::BenchReport { action } => handle_bench_report_command(action),
         Command::Run(args) => handle_run_command(args),
         Command::System { action } => handle_system_command(action),
         Command::Profile { action } => handle_profile_command(action),

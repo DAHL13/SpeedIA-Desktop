@@ -2263,6 +2263,8 @@ if args.iter().any(|a| a == "--version") {
         force_rerun: Some(false),
         resume: Some(false),
         extended_thermal_test: Some(true),
+        seed_config: None,
+        seed_label: None,
     };
     let (_, first_outcome) = run_autotune_from_start_options(
         &state,
@@ -2308,6 +2310,8 @@ if args.iter().any(|a| a == "--version") {
         force_rerun: Some(false),
         resume: Some(true),
         extended_thermal_test: Some(false),
+        seed_config: None,
+        seed_label: None,
     };
     let mut saw_resumed_event = false;
     let (effective_goal, resumed_outcome) = run_autotune_from_start_options(
@@ -2800,6 +2804,210 @@ fn local_router_bridge_ipc_persists_setting_and_forwards_lifecycle_options() {
     assert!(
         !lifecycle_options_from_settings(&saved_off, &state.system_guard).allow_local_router_bridge
     );
+
+    state.telemetry.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bench_report_export_save_import_and_seed_option_propagation() {
+    use speedia_core::bench_report::{MAX_BENCH_REPORT_BYTES, ShareableBenchConfig};
+    use speedia_core::hardware::PowerState;
+    use speedia_core::tuner::TUNER_REPORT_SCHEMA_V2;
+
+    let root = std::env::temp_dir().join(format!("speedia_tauri_bench_rep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let paths = SpeediaPaths::from_base_dir(&root.join("app_data"));
+    paths.ensure_dirs().expect("ensure dirs");
+    let export_dir = root.join("user_exports");
+    std::fs::create_dir_all(&export_dir).expect("create export dir");
+
+    let platform = Arc::new(speedia_platform::MockPlatform::windows_with_high_performance());
+    let state = AppEngineState::with_platform(paths.clone(), platform);
+
+    let model_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/small_3b_q4_k_m.gguf");
+    let model = read_model_info(&model_path).expect("read model");
+    let hw = collect_hardware_for_platform(state.platform.as_ref(), &paths, None);
+    let identity = state.resolve_bench_cache_identity(None, None);
+    let key = BenchCacheKey::build_full(
+        &model,
+        identity.engine_version.as_deref(),
+        &identity.engine_backends,
+        &hw,
+        false,
+        Some(OptimizationGoal::Fast),
+        None,
+    );
+
+    let mut chosen = EngineConfig::new(model_path.to_string_lossy());
+    chosen.threads = Some(4);
+    chosen.gpu_layers = Some(0);
+    chosen.ctx_size = Some(4096);
+    chosen.batch_size = Some(512);
+    chosen.ubatch_size = Some(256);
+    chosen.override_tensors = vec![".ffn_.*_exps.=CPU".to_owned()];
+
+    let make_report = |completed: bool, budget_exhausted: bool, throttling: bool| TunerReport {
+        schema: TUNER_REPORT_SCHEMA_V2.to_owned(),
+        cache_key_digest: key.digest(),
+        cache_key: key.clone(),
+        from_cache: false,
+        completed,
+        budget_exhausted,
+        steps_done: Some(4),
+        steps_total: Some(8),
+        saved_to_cache: true,
+        selected_goal: OptimizationGoal::Fast,
+        model_name: "small-3b".to_owned(),
+        quantization: model.metadata.quantization.display_name(),
+        engine_version: identity.engine_version.clone(),
+        power_state: Some(PowerState::Battery),
+        extended_thermal_test: true,
+        throttling_detected: throttling,
+        elapsed_ms: 1500,
+        defaults_config: Some(EngineConfig::new(model_path.to_string_lossy())),
+        defaults_pp_tps: Some(80.0),
+        defaults_tg_tps: Some(10.0),
+        baseline_config: chosen.clone(),
+        baseline_pp_tps: 82.0,
+        baseline_tg_tps: 11.5,
+        chosen_config: chosen.clone(),
+        chosen_pp_tps: 84.0,
+        chosen_tg_tps: 12.0,
+        tg_improvement_percent: 20.0,
+        pp_improvement_percent: 5.0,
+        tg_delta_vs_defaults_percent: Some(20.0),
+        pp_delta_vs_defaults_percent: Some(5.0),
+        tg_delta_vs_heuristic_percent: 4.35,
+        pp_delta_vs_heuristic_percent: 2.44,
+        defaults_were_already_best: false,
+        heuristic_was_already_best: false,
+        profiles: Vec::new(),
+        trials: Vec::new(),
+        alternatives: Vec::new(),
+        warnings: vec!["C:\\Users\\secret\\private.gguf".to_owned()],
+    };
+
+    // Partial report is rejected on export.
+    let mut store = BenchCacheStore::new();
+    store.upsert(key.clone(), make_report(false, true, false));
+    state
+        .save_bench_cache_checked(&store)
+        .expect("save partial");
+    let partial_err =
+        export_bench_report_v1_for_state(&state, &model_path, Some(OptimizationGoal::Fast))
+            .expect_err("partial must be rejected");
+    assert!(partial_err.to_lowercase().contains("incomplete"));
+
+    // Complete report exports cleanly with zero leaked paths and battery/throttling warnings.
+    store.upsert(key.clone(), make_report(true, false, true));
+    state
+        .save_bench_cache_checked(&store)
+        .expect("save complete");
+    let exported =
+        export_bench_report_v1_for_state(&state, &model_path, Some(OptimizationGoal::Fast))
+            .expect("export complete");
+    assert!(exported.json.len() <= MAX_BENCH_REPORT_BYTES);
+    assert!(!exported.json.contains("small_3b_q4_k_m.gguf"));
+    assert!(!exported.json.contains("secret"));
+    assert!(!exported.json.contains("overrideTensors"));
+    assert!(exported.suggested_filename.ends_with(".json"));
+    assert!(
+        exported
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("throttling")),
+        "expected throttling warning, got {:?}",
+        exported.warnings
+    );
+    assert!(
+        exported
+            .warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("battery")),
+        "expected battery warning, got {:?}",
+        exported.warnings
+    );
+
+    // Save rejects internal SpeedIA directories and writes externally.
+    assert!(
+        save_bench_report_v1_to_path_for_state(
+            &state,
+            &model_path,
+            Some(OptimizationGoal::Fast),
+            &paths.config_dir.join("bad.json"),
+        )
+        .is_err()
+    );
+    let saved_file = export_dir.join(&exported.suggested_filename);
+    save_bench_report_v1_to_path_for_state(
+        &state,
+        &model_path,
+        Some(OptimizationGoal::Fast),
+        &saved_file,
+    )
+    .expect("save external report");
+    assert!(saved_file.is_file());
+
+    // Import validates, reports hash matches, and rejects >8 KiB & non-.json.
+    let preview =
+        import_bench_report_v1_from_path_for_state(&state, &saved_file, Some(&model_path))
+            .expect("import saved report");
+    assert!(preview.model_hash_matches);
+    assert!(preview.hardware_hash_matches);
+    assert_eq!(preview.report.winning_config.threads, Some(4));
+
+    let bad_txt = export_dir.join("bad.txt");
+    std::fs::write(&bad_txt, &exported.json).expect("write txt");
+    assert!(import_bench_report_v1_from_path_for_state(&state, &bad_txt, None).is_err());
+
+    let huge = export_dir.join("huge.json");
+    std::fs::write(
+        &huge,
+        format!("{}{}", exported.json, " ".repeat(MAX_BENCH_REPORT_BYTES)),
+    )
+    .expect("write huge");
+    assert!(import_bench_report_v1_from_path_for_state(&state, &huge, None).is_err());
+
+    // resolve_tuner_options_for_start propagates seed when !resume and ignores new seed when resume.
+    let settings = state.load_settings_checked();
+    let seed = ShareableBenchConfig {
+        threads: Some(3),
+        gpu_layers: Some(0),
+        ..ShareableBenchConfig::default()
+    };
+    let fresh_opts = resolve_tuner_options_for_start(
+        &state,
+        &model_path,
+        OptimizationGoal::Fast,
+        &TunerStartOptions {
+            resume: Some(false),
+            seed_config: Some(seed.clone()),
+            seed_label: Some("Peer\u{202E}PC".to_owned()),
+            ..TunerStartOptions::default()
+        },
+        &settings,
+        DEFAULT_TIME_BUDGET_SECS,
+    );
+    assert_eq!(fresh_opts.seed_config, Some(seed.clone()));
+    assert_eq!(fresh_opts.seed_label.as_deref(), Some("PeerPC"));
+
+    let resume_opts = resolve_tuner_options_for_start(
+        &state,
+        &model_path,
+        OptimizationGoal::Fast,
+        &TunerStartOptions {
+            resume: Some(true),
+            seed_config: Some(seed),
+            seed_label: Some("ShouldIgnore".to_owned()),
+            ..TunerStartOptions::default()
+        },
+        &settings,
+        DEFAULT_TIME_BUDGET_SECS,
+    );
+    assert_eq!(resume_opts.seed_config, None);
+    assert_eq!(resume_opts.seed_label, None);
 
     state.telemetry.shutdown();
     let _ = std::fs::remove_dir_all(&root);

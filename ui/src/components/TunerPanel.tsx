@@ -1,18 +1,22 @@
 import {
   RotateCcw,
+  Share2,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type {
+  ImportedBenchReportPreview,
   OptimizationGoal,
   TunerRuntimeSnapshot,
   TunerStartOptions,
 } from "../types/speedia";
+import { sanitizeDisplayText } from "../utils/format";
 import {
   formatTunerAlternativeLabel,
   formatTunerCandidateLabel,
@@ -37,6 +41,10 @@ interface TunerPanelProps {
   onDiscardCheckpoint: () => Promise<void>;
   onClearCache: () => Promise<void>;
   onSelectProfile: (profileId: string) => Promise<void>;
+  importedBenchSeed?: ImportedBenchReportPreview | null;
+  onImportBenchSeed?: () => Promise<void>;
+  onClearBenchSeed?: () => void;
+  onShareBenchReport?: (goal: OptimizationGoal) => Promise<void>;
 }
 
 export function TunerPanel({
@@ -50,6 +58,10 @@ export function TunerPanel({
   onDiscardCheckpoint,
   onClearCache,
   onSelectProfile,
+  importedBenchSeed = null,
+  onImportBenchSeed,
+  onClearBenchSeed,
+  onShareBenchReport,
 }: TunerPanelProps) {
   const { t } = useTranslation();
   const [showOptions, setShowOptions] = useState(!compact);
@@ -272,7 +284,130 @@ export function TunerPanel({
                 {t("tuner.clearCacheButton")}
               </button>
             )}
+
+            {!isRunning && !hasResumableCheckpoint && onImportBenchSeed && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void onImportBenchSeed()}
+              >
+                <Upload size={13} aria-hidden="true" />
+                {t("tuner.seed.importButton")}
+              </button>
+            )}
           </div>
+
+          {!isRunning && !hasResumableCheckpoint && importedBenchSeed && (
+            <div className="tuner-seed-card" role="region" aria-label={t("tuner.seed.cardAria")}>
+              <div className="tuner-seed-header">
+                <strong>
+                  {t("tuner.seed.title", {
+                    model: sanitizeDisplayText(
+                      `${importedBenchSeed.report.model.name} (${importedBenchSeed.report.model.quantization})`,
+                    ),
+                  })}
+                </strong>
+                <div className="badge-row">
+                  <span
+                    className={
+                      importedBenchSeed.model_hash_matches
+                        ? "badge badge-ok"
+                        : "badge badge-warn"
+                    }
+                  >
+                    {importedBenchSeed.model_hash_matches
+                      ? t("tuner.seed.modelMatchBadge")
+                      : t("tuner.seed.modelMismatchBadge")}
+                  </span>
+                  <span
+                    className={
+                      importedBenchSeed.hardware_hash_matches
+                        ? "badge badge-ok"
+                        : "badge badge-neutral"
+                    }
+                  >
+                    {importedBenchSeed.hardware_hash_matches
+                      ? t("tuner.seed.hardwareMatchBadge")
+                      : t("tuner.seed.hardwareDifferentBadge")}
+                  </span>
+                </div>
+              </div>
+              <p className="note-muted">
+                {sanitizeDisplayText(
+                  [
+                    importedBenchSeed.report.hardware.gpuName,
+                    importedBenchSeed.report.hardware.profile.cpuModel,
+                    t("tuner.shareReport.summaryRamValue", {
+                      ramGb:
+                        importedBenchSeed.report.hardware.profile.ramGb.toFixed(
+                          1,
+                        ),
+                    }),
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                )}
+              </p>
+              <p className="tuner-seed-params mono-text">
+                {t("tuner.seed.paramsSummary", {
+                  threads:
+                    importedBenchSeed.report.winningConfig.threads ??
+                    t("engine.autoPlaceholder"),
+                  gpuLayers:
+                    importedBenchSeed.report.winningConfig.gpuLayers ??
+                    t("engine.autoPlaceholder"),
+                  ctxSize:
+                    importedBenchSeed.report.winningConfig.ctxSize ??
+                    t("engine.autoPlaceholder"),
+                  batchSize:
+                    importedBenchSeed.report.winningConfig.batchSize ??
+                    t("engine.autoPlaceholder"),
+                  flashAttn:
+                    importedBenchSeed.report.winningConfig.flashAttn ??
+                    t("engine.autoPlaceholder"),
+                  noOpOffload: importedBenchSeed.report.winningConfig
+                    .noOpOffload
+                    ? t("tuner.seed.flagOn")
+                    : t("tuner.seed.flagOff"),
+                })}
+              </p>
+              {importedBenchSeed.adjustments.length > 0 && (
+                <ul className="warning-list">
+                  {importedBenchSeed.adjustments.map((adj, idx) => (
+                    <li key={`seed-adj-${idx}`}>{sanitizeDisplayText(adj)}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="engine-actions-bar">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!canStart}
+                  onClick={() =>
+                    void onStartOptimize(
+                      buildOptions({
+                        force_rerun: true,
+                        seed_config: importedBenchSeed.report.winningConfig,
+                      }),
+                    )
+                  }
+                >
+                  <Sparkles size={13} aria-hidden="true" />
+                  {t("tuner.seed.optimizeButton")}
+                </button>
+                {onClearBenchSeed && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={onClearBenchSeed}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    {t("tuner.seed.removeButton")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -401,6 +536,16 @@ export function TunerPanel({
               </p>
               </div>
             </div>
+            {report.completed && !report.budget_exhausted && onShareBenchReport && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void onShareBenchReport(report.selected_goal)}
+              >
+                <Share2 size={13} aria-hidden="true" />
+                {t("tuner.shareReport.button")}
+              </button>
+            )}
             <span
               className={
                 report.defaults_were_already_best ||

@@ -581,7 +581,8 @@
       "batchSize": "Tamaño de lote: {{flag}}",
       "ubatchSize": "Tamaño de microlote: {{flag}}",
       "flashAttn": "Flash Attention: {{flag}}",
-      "kvCache": "Caché KV: {{flag}}"
+      "kvCache": "Caché KV: {{flag}}",
+      "communitySeed": "Semilla comunitaria: {{summary}}"
     },
     "warningMessages": {
       "keptCompleteCache": "Se conservó la entrada completa existente en la caché en lugar de sobrescribirla con este resultado parcial.",
@@ -598,7 +599,10 @@
       "skippedNoOpOffload": "Se omitió el candidato {{flag}} tras -ngl 0 porque esta compilación de llama.cpp no lo soporta.",
       "discardedNglOom": "Se descartó -ngl {{ngl}} tras un error de memoria; reduciendo capas.",
       "candidateTrialTimeout": "El candidato '{{label}}' superó el límite de {{secs}} s por prueba y se omitió.",
-      "baselineTimeoutFallback": "La línea base heurística de SpeedIA superó el límite de {{secs}} s por prueba; se continúa desde los valores por defecto de llama.cpp."
+      "baselineTimeoutFallback": "La línea base heurística de SpeedIA superó el límite de {{secs}} s por prueba; se continúa desde los valores por defecto de llama.cpp.",
+      "communitySeedNoise": "La configuración comunitaria importada no superó la línea base local más allá del umbral de ruido del 3 %; se continúa desde la línea base local.",
+      "communitySeedSlower": "La configuración comunitaria importada fue más lenta que la línea base local; se continúa desde la línea base local.",
+      "communitySeedDuplicate": "La configuración comunitaria importada coincide con una línea base ya medida; se omitió la prueba duplicada."
     },
     "measuredTag": "Medido",
     "estimatedTag": "Estimado",
@@ -613,6 +617,7 @@
     "steps": {
       "defaults": "Midiendo valores por defecto de llama.cpp",
       "baseline": "Midiendo línea base heurística",
+      "community_seed": "Probando configuración comunitaria importada",
       "threads": "Ajustando hilos de CPU",
       "gpu_layers": "Ajustando capas en GPU",
       "batch_size": "Ajustando tamaño de lote (-b)",
@@ -630,6 +635,50 @@
       "rejected_slower": "Más lento",
       "out_of_memory": "Sin memoria (retroceso)",
       "failed": "Error"
+    },
+    "shareReport": {
+      "button": "Compartir reporte de bench",
+      "title": "Compartir reporte de bench",
+      "description": "Revisa el JSON exacto generado a partir de tu medición local de llama-bench antes de copiarlo o guardarlo.",
+      "closeButton": "Cerrar",
+      "closeAria": "Cerrar el diálogo para compartir reporte de bench",
+      "loading": "Preparando reporte de bench sin datos personales...",
+      "qualityWarningTitle": "Revisa las condiciones de medición antes de compartir",
+      "throttlingWarning": "Se detectó estrangulamiento térmico o de energía en esta ejecución. Considera volver a medir con el equipo frío para datos más limpios.",
+      "batteryWarning": "Este benchmark se ejecutó con batería. Considera volver a medir conectado a corriente (AC) antes de compartir.",
+      "summaryModel": "Modelo",
+      "summaryHardware": "Hardware",
+      "summaryRam": "RAM",
+      "summaryRamValue": "{{ramGb}} GiB",
+      "summarySpeeds": "Velocidad medida",
+      "summarySpeedsWithDelta": "{{tg}} tok/s gen · {{pp}} tok/s prompt ({{delta}} vs valores por defecto)",
+      "summarySpeedsPlain": "{{tg}} tok/s gen · {{pp}} tok/s prompt",
+      "privacyNote": "Revisa el JSON: no incluye rutas locales, usuario, nombre de equipo ni puertos. SpeedIA nunca sube archivos automáticamente.",
+      "jsonPreviewAria": "Vista previa del JSON del reporte de bench compartible",
+      "copyJsonButton": "Copiar JSON",
+      "copiedJsonButton": "JSON copiado",
+      "copiedJsonNotice": "JSON del reporte de bench copiado al portapapeles.",
+      "saveJsonButton": "Guardar archivo .json",
+      "savedNotice": "Reporte de bench guardado en {{path}}.",
+      "githubSubmitHint": "Para aportar esta medición, pega el JSON copiado en el formulario de Issue en GitHub:",
+      "copyUrlButton": "Copiar URL",
+      "copiedUrlButton": "URL copiada",
+      "copiedUrlNotice": "URL del formulario en GitHub copiada al portapapeles.",
+      "copyFailedNotice": "No se pudo acceder al portapapeles. Selecciona y copia el texto manualmente."
+    },
+    "seed": {
+      "importButton": "Importar reporte (.json)",
+      "cardAria": "Semilla de benchmark comunitario importada",
+      "title": "Semilla importada: {{model}}",
+      "modelMatchBadge": "Coincidencia exacta de modelo",
+      "modelMismatchBadge": "Modelo distinto",
+      "hardwareMatchBadge": "Mismo hardware",
+      "hardwareDifferentBadge": "Hardware distinto",
+      "paramsSummary": "threads={{threads}}, gpuLayers={{gpuLayers}}, ctxSize={{ctxSize}}, batchSize={{batchSize}}, flashAttn={{flashAttn}}, noOpOffload={{noOpOffload}}",
+      "flagOn": "on",
+      "flagOff": "off",
+      "optimizeButton": "Optimizar con este punto de partida",
+      "removeButton": "Quitar semilla"
     }
   },
   "models": {

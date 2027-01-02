@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import type {
   DiscoveredEngine,
+  ImportedBenchReportPreview,
   OptimizationGoal,
   ProfileCatalogResponse,
   ResolvedProfile,
@@ -30,6 +31,10 @@ interface ProfileStepProps {
   onCancelOptimize: () => Promise<void>;
   onDiscardCheckpoint: () => Promise<void>;
   onClearBenchCache: () => Promise<void>;
+  importedBenchSeed?: ImportedBenchReportPreview | null;
+  onImportBenchSeed?: () => Promise<void>;
+  onClearBenchSeed?: () => void;
+  onShareBenchReport?: (goal: OptimizationGoal) => Promise<void>;
 }
 
 export function ProfileStep({
@@ -45,6 +50,10 @@ export function ProfileStep({
   onCancelOptimize,
   onDiscardCheckpoint,
   onClearBenchCache,
+  importedBenchSeed,
+  onImportBenchSeed,
+  onClearBenchSeed,
+  onShareBenchReport,
 }: ProfileStepProps) {
   const { t } = useTranslation();
   const profileRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -317,6 +326,10 @@ export function ProfileStep({
             onDiscardCheckpoint={onDiscardCheckpoint}
             onClearCache={onClearBenchCache}
             onSelectProfile={onSelectProfile}
+            importedBenchSeed={importedBenchSeed}
+            onImportBenchSeed={onImportBenchSeed}
+            onClearBenchSeed={onClearBenchSeed}
+            onShareBenchReport={onShareBenchReport}
           />
         )}
       </div>

@@ -10,10 +10,13 @@ import {
 import type { DesktopTransport } from "../api";
 import type { HardwareState } from "../components/HardwareCard";
 import type {
+  BenchReportExportResponse,
+  BenchReportV1,
   CommandPreviewResponse,
   DiscoveredEngine,
   EngineConfig,
   EngineKind,
+  ImportedBenchReportPreview,
   OptimizationGoal,
   ParamCatalog,
   ProfileCatalogResponse,
@@ -41,6 +44,14 @@ export const EMPTY_CONFIG: EngineConfig = {
   n_cpu_moe: null,
   override_tensors: [],
 };
+
+function deriveBenchSeedLabel(report: BenchReportV1): string {
+  const raw =
+    report.hardware.gpuName ??
+    report.hardware.profile.cpuModel ??
+    report.model.name;
+  return raw.trim().slice(0, 64) || "community-report";
+}
 
 interface UseProfilesAndTunerOptions {
   backendReady: boolean;
@@ -78,11 +89,24 @@ export function useProfilesAndTuner({
   const [preview, setPreview] = useState<CommandPreviewResponse | null>(null);
   const [tunerSnapshot, setTunerSnapshot] =
     useState<TunerRuntimeSnapshot | null>(null);
+  const [rawBenchSeed, setRawBenchSeed] =
+    useState<ImportedBenchReportPreview | null>(null);
+  const [shareReportOpen, setShareReportOpen] = useState(false);
+  const [shareReportGoal, setShareReportGoal] =
+    useState<OptimizationGoal | null>(null);
+  const [shareReportData, setShareReportData] =
+    useState<BenchReportExportResponse | null>(null);
+  const [shareReportLoading, setShareReportLoading] = useState(false);
+  const [shareReportError, setShareReportError] = useState<string | null>(null);
+  const [shareReportSavedPath, setShareReportSavedPath] = useState<
+    string | null
+  >(null);
 
   const draftDirtyRef = useRef(draftDirty);
   draftDirtyRef.current = draftDirty;
   const profilesSeqRef = useRef(0);
   const tunerSeqRef = useRef(0);
+  const shareSeqRef = useRef(0);
 
   const loadProfiles = useCallback(
     async (targetModelPath: string, forceSyncDraft = false) => {
@@ -132,6 +156,13 @@ export function useProfilesAndTuner({
     },
     [desktopRef],
   );
+
+  useEffect(() => {
+    setShareReportOpen(false);
+    setShareReportData(null);
+    setShareReportError(null);
+    setShareReportSavedPath(null);
+  }, [modelPath]);
 
   useEffect(() => {
     if (!backendReady) return;
@@ -215,6 +246,22 @@ export function useProfilesAndTuner({
     draftConfig,
     modelPath,
   ]);
+
+  const importedBenchSeed: ImportedBenchReportPreview | null = useMemo(() => {
+    if (!rawBenchSeed) return null;
+    const activeHash = profilesResponse?.model?.fast_hash;
+    if (!activeHash) return rawBenchSeed;
+    const matches =
+      activeHash.toLowerCase() ===
+      rawBenchSeed.report.model.modelFastHash.toLowerCase();
+    if (matches === rawBenchSeed.model_hash_matches) {
+      return rawBenchSeed;
+    }
+    return {
+      ...rawBenchSeed,
+      model_hash_matches: matches,
+    };
+  }, [rawBenchSeed, profilesResponse?.model?.fast_hash]);
 
   const handleSelectProfile = async (profileId: string) => {
     const desktop = desktopRef.current;
@@ -340,15 +387,95 @@ export function useProfilesAndTuner({
     return matched?.profile.goal ?? "fast";
   }, [profilesResponse, activeProfileId]);
 
-  const handleStartOptimize = async (options: TunerStartOptions) => {
+  const handleImportBenchSeed = async () => {
     const desktop = desktopRef.current;
     if (!desktop) return;
     setEngineError(null);
     try {
+      const previewRes = await desktop.importBenchReportV1Dialog(
+        modelPath.trim() ? modelPath.trim() : null,
+      );
+      if (!previewRes) return;
+      setRawBenchSeed(previewRes);
+    } catch (err) {
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearBenchSeed = () => {
+    setRawBenchSeed(null);
+  };
+
+  const handleOpenShareBenchReport = async (goal: OptimizationGoal) => {
+    const desktop = desktopRef.current;
+    const trimmed = modelPath.trim();
+    if (!desktop || !trimmed) return;
+    const reqId = ++shareSeqRef.current;
+    setShareReportOpen(true);
+    setShareReportGoal(goal);
+    setShareReportData(null);
+    setShareReportError(null);
+    setShareReportSavedPath(null);
+    setShareReportLoading(true);
+    try {
+      const res = await desktop.exportBenchReportV1(trimmed, goal);
+      if (reqId !== shareSeqRef.current) return;
+      setShareReportData(res);
+    } catch (err) {
+      if (reqId !== shareSeqRef.current) return;
+      setShareReportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === shareSeqRef.current) {
+        setShareReportLoading(false);
+      }
+    }
+  };
+
+  const handleCloseShareBenchReport = () => {
+    shareSeqRef.current++;
+    setShareReportOpen(false);
+    setShareReportLoading(false);
+  };
+
+  const handleSaveBenchReport = async () => {
+    const desktop = desktopRef.current;
+    const trimmed = modelPath.trim();
+    if (!desktop || !trimmed) return;
+    setShareReportError(null);
+    setShareReportSavedPath(null);
+    try {
+      const saved = await desktop.saveBenchReportV1Dialog(
+        trimmed,
+        shareReportGoal,
+      );
+      if (saved) {
+        setShareReportSavedPath(saved);
+      }
+    } catch (err) {
+      setShareReportError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStartOptimize = async (options: TunerStartOptions) => {
+    const desktop = desktopRef.current;
+    if (!desktop) return;
+    setEngineError(null);
+    const effectiveOptions: TunerStartOptions =
+      !options.resume && importedBenchSeed
+        ? {
+            ...options,
+            seed_config:
+              options.seed_config ?? importedBenchSeed.report.winningConfig,
+            seed_label:
+              options.seed_label ??
+              deriveBenchSeedLabel(importedBenchSeed.report),
+          }
+        : options;
+    try {
       const snap = await desktop.startAutotune(
         modelPath.trim(),
         activeGoal,
-        options,
+        effectiveOptions,
       );
       setTunerSnapshot(snap);
     } catch (err) {
@@ -405,6 +532,12 @@ export function useProfilesAndTuner({
     tunerSnapshot,
     setTunerSnapshot,
     activeGoal,
+    importedBenchSeed,
+    shareReportOpen,
+    shareReportData,
+    shareReportLoading,
+    shareReportError,
+    shareReportSavedPath,
     loadProfiles,
     loadTunerStatus,
     handleSelectProfile,
@@ -413,6 +546,11 @@ export function useProfilesAndTuner({
     handleDeleteCustomProfile,
     handleExportProfile,
     handleImportProfile,
+    handleImportBenchSeed,
+    handleClearBenchSeed,
+    handleOpenShareBenchReport,
+    handleCloseShareBenchReport,
+    handleSaveBenchReport,
     handleStartOptimize,
     handleCancelOptimize,
     handleDiscardCheckpoint,

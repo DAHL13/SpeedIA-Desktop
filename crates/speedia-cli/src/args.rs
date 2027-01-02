@@ -98,6 +98,7 @@ impl From<CliPriority> for ProcessPriority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliGoal {
     Fast,
+    #[value(alias = "long_context")]
     LongContext,
     Lightweight,
 }
@@ -152,9 +153,38 @@ pub(crate) struct BenchArgs {
     /// Override generation tokens per run (-n).
     #[arg(long)]
     pub(crate) n_gen: Option<u32>,
+    /// Import a shareable speedia.bench_report.v1 JSON file as an initial autotuner seed.
+    #[arg(long)]
+    pub(crate) from_report: Option<PathBuf>,
     /// Output machine-readable JSON.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BenchReportCommand {
+    /// Export a completed cached benchmark report as privacy-safe speedia.bench_report.v1 JSON.
+    Export {
+        /// Path to the local GGUF model file.
+        model: PathBuf,
+        /// Optional optimization goal to select from cache (fast, long_context, lightweight).
+        #[arg(long, value_enum)]
+        goal: Option<CliGoal>,
+        /// Optional path to llama-bench or llama-server binary (or directory) for hardware/cache identity.
+        #[arg(long)]
+        bench_bin: Option<PathBuf>,
+        /// Optional output .json file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Validate and summarize a speedia.bench_report.v1 JSON file.
+    Inspect {
+        /// Path to the .json benchmark report file.
+        report: PathBuf,
+        /// Output validated JSON instead of human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -404,6 +434,11 @@ pub(crate) enum Command {
     },
     /// Run Section 6.5 coordinate-descent autotuning with llama-bench.
     Bench(BenchArgs),
+    /// Export or inspect shareable speedia.bench_report.v1 benchmark reports.
+    BenchReport {
+        #[command(subcommand)]
+        action: BenchReportCommand,
+    },
     /// Launch llama-server with a model on loopback and manage its lifecycle.
     Run(RunArgs),
     /// Inspect or recover reversible OS integration state (power plans and restore.json).

@@ -284,4 +284,92 @@
     border-radius: 0.875rem;
     background-color: var(--color-surface-subtle);
   }
+
+  /* --------------------------------------------------------------------------
+   * Shareable Bench Report Dialog & Imported Seed Card (Stage 9A-2)
+   * ------------------------------------------------------------------------ */
+  .share-bench-dialog {
+    max-width: 720px;
+    width: min(720px, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
+  }
+
+  .bench-report-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 0.6rem;
+    margin: 0;
+  }
+
+  .bench-report-json-preview {
+    margin: 0;
+    padding: 0.85rem 1rem;
+    max-height: 260px;
+    overflow: auto;
+    border: 1px solid var(--color-border);
+    border-radius: 0.625rem;
+    background-color: var(--color-surface-subtle);
+    color: var(--color-text);
+    font-size: 0.78rem;
+    line-height: 1.45;
+    white-space: pre;
+    user-select: all;
+  }
+
+  .bench-report-submit-box {
+    padding: 0.75rem 0.9rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.625rem;
+    background-color: var(--color-surface-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .bench-report-url-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .bench-report-url-box {
+    flex: 1 1 260px;
+    min-width: 0;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.45rem;
+    background-color: var(--color-surface-elevated);
+    color: var(--color-text);
+    font-size: 0.76rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  .tuner-seed-card {
+    margin-top: 0.75rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid var(--color-border);
+    border-radius: 0.625rem;
+    background-color: var(--color-surface-elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .tuner-seed-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .tuner-seed-params {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--color-text-secondary);
+    overflow-wrap: anywhere;
+  }
 }

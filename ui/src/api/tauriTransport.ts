@@ -3,12 +3,14 @@ import { listen } from "@tauri-apps/api/event";
 
 import type {
   AppInfo,
+  BenchReportExportResponse,
   CommandPreviewResponse,
   EngineListResponse,
   EngineProbeResult,
   EngineRuntimeSnapshot,
   HardwareFingerprint,
   HwProfileExportResponse,
+  ImportedBenchReportPreview,
   InstalledEngineEntry,
   LocalRouterBridgeStatus,
   LogSnapshot,
@@ -153,6 +155,21 @@ export function createTauriTransport(): DesktopTransport {
     clearTunerCheckpoint: () =>
       invoke<TunerRuntimeSnapshot>("clear_tuner_checkpoint"),
     clearBenchCache: () => invoke<TunerRuntimeSnapshot>("clear_bench_cache"),
+    exportBenchReportV1: (modelPath, goal) =>
+      invoke<BenchReportExportResponse>("export_bench_report_v1", {
+        modelPath,
+        goal,
+      }),
+    saveBenchReportV1Dialog: (modelPath, goal) =>
+      invoke<string | null>("save_bench_report_v1_dialog", {
+        modelPath,
+        goal,
+      }),
+    importBenchReportV1Dialog: (modelPath) =>
+      invoke<ImportedBenchReportPreview | null>(
+        "import_bench_report_v1_dialog",
+        { modelPath },
+      ),
     addModelFolder: () => invoke<ModelScanResult | null>("add_model_folder"),
     removeModelFolder: (folder) =>
       invoke<ModelScanResult>("remove_model_folder", { folder }),

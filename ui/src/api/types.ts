@@ -1,5 +1,6 @@
 import type {
   AppInfo,
+  BenchReportExportResponse,
   CommandPreviewResponse,
   EngineConfig,
   EngineKind,
@@ -11,6 +12,7 @@ import type {
   FitStatus,
   HardwareFingerprint,
   HwProfileExportResponse,
+  ImportedBenchReportPreview,
   InstalledEngineEntry,
   KvCacheType,
   LifecycleOptions,
@@ -262,6 +264,17 @@ export interface DesktopTransport {
   cancelAutotune(): Promise<TunerRuntimeSnapshot>;
   clearTunerCheckpoint(): Promise<TunerRuntimeSnapshot>;
   clearBenchCache(): Promise<TunerRuntimeSnapshot>;
+  exportBenchReportV1(
+    modelPath: string,
+    goal: OptimizationGoal | null,
+  ): Promise<BenchReportExportResponse>;
+  saveBenchReportV1Dialog(
+    modelPath: string,
+    goal: OptimizationGoal | null,
+  ): Promise<string | null>;
+  importBenchReportV1Dialog(
+    modelPath: string | null,
+  ): Promise<ImportedBenchReportPreview | null>;
   addModelFolder(): Promise<ModelScanResult | null>;
   removeModelFolder(folder: string): Promise<ModelScanResult>;
   scanModels(): Promise<ModelScanResult>;

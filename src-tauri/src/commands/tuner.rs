@@ -2,31 +2,42 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use speedia_core::bench_report::{
+    BenchPowerState, BenchReportV1, MAX_BENCH_REPORT_BYTES, current_utc_date,
+};
 use speedia_core::gguf::{ModelInfo, read_model_info};
 use speedia_core::hardware::HardwareFingerprint;
+use speedia_core::models::is_symlink_or_junction;
 use speedia_core::profile::builtin_id_for_goal;
 use speedia_core::tuner::{
     BenchCacheKey, DEFAULT_TIME_BUDGET_SECS, MAX_TIME_BUDGET_SECS, MIN_TIME_BUDGET_SECS,
     TunerCheckpoint, TunerOptions, TunerOutcome, TunerProgressEvent, TunerReport,
+    compute_hardware_hash,
 };
-use speedia_core::{CoreError, OptimizationGoal, format_newer_schema_notice};
+use speedia_core::{
+    APP_VERSION, CoreError, OptimizationGoal, format_newer_schema_notice, read_bounded_utf8_file,
+    strip_unsafe_display_chars, write_atomic_user_file,
+};
 use speedia_engine::{
     BenchCacheIdentity, BenchCacheQuery, EngineSettings, EngineStatus,
     find_cached_tuner_report_for_paths, resolve_active_server_binary,
     resolve_approved_bench_binary, run_autotune_with_engine_and_io_lock,
 };
 use tauri::Emitter;
+use tauri_plugin_dialog::DialogExt;
 
 use crate::commands::hardware::collect_hardware_for_platform;
-use crate::dto::ProfileChangedEvent;
+use crate::dto::{BenchReportExportResponse, ImportedBenchReportPreview, ProfileChangedEvent};
 use crate::state::{AppEngineState, lock_unpoisoned};
+use crate::tray::TrayLanguage;
 use crate::tray_actions::sync_tray_from_state;
 use crate::tuner_controller::{
     TunerRunGuard, TunerRuntimeSnapshot, TunerStartOptions, TunerStateKind,
-    checkpoint_matches_runtime_env, summarize_tuner_checkpoint,
+    checkpoint_matches_runtime_env, paths_refer_to_same_file, summarize_tuner_checkpoint,
 };
 use crate::validation::{
-    resolve_tuner_budget_secs, validate_ipc_local_path, validate_optional_model_path,
+    has_json_extension, resolve_tuner_budget_secs, safe_export_file_name, validate_ipc_local_path,
+    validate_optional_model_path, validate_profile_export_path,
 };
 
 pub(crate) fn find_cached_tuner_report(
@@ -159,21 +170,36 @@ pub(crate) fn resolve_tuner_options_for_start(
             .time_budget_secs
             .is_some_and(|v| v != DEFAULT_TIME_BUDGET_SECS)
     });
+    let is_resume = start_opts.resume.unwrap_or(false);
+    let sanitized_seed_label = start_opts
+        .seed_label
+        .as_deref()
+        .map(strip_unsafe_display_chars)
+        .map(|s| s.trim().chars().take(128).collect::<String>())
+        .filter(|s| !s.is_empty());
     let mut tuner_opts = TunerOptions {
         goal,
         time_budget_secs,
         time_budget_explicit,
         allow_kv_quality_loss: start_opts.allow_kv_quality_loss.unwrap_or(false),
         force_rerun: start_opts.force_rerun.unwrap_or(false),
-        resume: start_opts.resume.unwrap_or(false),
+        resume: is_resume,
         extended_thermal_test: start_opts.extended_thermal_test.unwrap_or(false),
         repetitions_override: None,
         n_prompt_override: None,
         n_gen_override: None,
         host: settings.host.clone(),
         port: settings.port,
-        seed_config: None,
-        seed_label: None,
+        seed_config: if is_resume {
+            None
+        } else {
+            start_opts.seed_config.clone()
+        },
+        seed_label: if is_resume {
+            None
+        } else {
+            sanitized_seed_label
+        },
     };
 
     if tuner_opts.resume {
@@ -220,6 +246,8 @@ pub(crate) fn resolve_tuner_options_for_start(
                 tuner_opts.repetitions_override = cp.options.repetitions_override;
                 tuner_opts.n_prompt_override = cp.options.n_prompt_override;
                 tuner_opts.n_gen_override = cp.options.n_gen_override;
+                tuner_opts.seed_config = cp.options.seed_config.clone();
+                tuner_opts.seed_label = cp.options.seed_label.clone();
             }
         }
     }
@@ -301,6 +329,9 @@ pub(crate) async fn start_autotune(
     }
     validate_ipc_local_path(Path::new(&trimmed_model), "model_path")?;
     let start_opts = options.unwrap_or_default();
+    if let Some(ref seed) = start_opts.seed_config {
+        seed.validate().map_err(|err| err.to_string())?;
+    }
     let time_budget_secs = resolve_tuner_budget_secs(start_opts.time_budget_secs)?;
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -587,4 +618,324 @@ pub(crate) fn clear_bench_cache(
     state: tauri::State<'_, AppEngineState>,
 ) -> Result<TunerRuntimeSnapshot, String> {
     clear_bench_cache_for_state(&state)
+}
+
+fn select_complete_tuner_report_for_export(
+    state: &AppEngineState,
+    model_path: &Path,
+    model: &ModelInfo,
+    hardware: &HardwareFingerprint,
+    identity: &BenchCacheIdentity,
+    goal: Option<OptimizationGoal>,
+) -> Result<TunerReport, String> {
+    let mut saw_partial = false;
+
+    let snap = state.tuner.snapshot();
+    if snap
+        .model_path
+        .as_deref()
+        .is_some_and(|p| paths_refer_to_same_file(Path::new(p), model_path))
+        && let Some(active_report) = snap.report
+        && goal.is_none_or(|g| active_report.selected_goal == g)
+    {
+        if active_report.completed && !active_report.budget_exhausted {
+            return Ok(active_report);
+        }
+        saw_partial = true;
+    }
+
+    let store = {
+        let _guard = lock_unpoisoned(&state.bench_io_lock);
+        state.load_bench_cache_checked()
+    };
+
+    let mut matching_complete = Vec::new();
+    for allow_kv_quality_loss in [false, true] {
+        let env_key = BenchCacheKey::build_full(
+            model,
+            identity.engine_version.as_deref(),
+            &identity.engine_backends,
+            hardware,
+            allow_kv_quality_loss,
+            None,
+            None,
+        );
+        for entry in &store.entries {
+            if !entry.key.matches_environment(&env_key) {
+                continue;
+            }
+            if entry.complete && entry.report.completed && !entry.report.budget_exhausted {
+                matching_complete.push(entry);
+            } else {
+                saw_partial = true;
+            }
+        }
+        if !matching_complete.is_empty() {
+            break;
+        }
+    }
+
+    if matching_complete.is_empty() {
+        return if saw_partial {
+            Err(
+                "Only an incomplete benchmark report is available for this model. Resume and finish optimization before exporting."
+                    .to_owned(),
+            )
+        } else {
+            Err(
+                "No completed benchmark report found for this model on the current hardware and power state. Run Optimize first."
+                    .to_owned(),
+            )
+        };
+    }
+
+    if let Some(target_goal) = goal
+        && let Some(best_goal) = matching_complete
+            .iter()
+            .filter(|e| e.report.selected_goal == target_goal || e.key.goal == Some(target_goal))
+            .max_by_key(|e| e.created_at_unix_ms)
+    {
+        return Ok(best_goal.report.clone());
+    }
+
+    matching_complete
+        .into_iter()
+        .max_by_key(|e| e.created_at_unix_ms)
+        .map(|e| e.report.clone())
+        .ok_or_else(|| {
+            "No completed benchmark report found for this model on the current hardware and power state. Run Optimize first."
+                .to_owned()
+        })
+}
+
+/// Builds a shareable `speedia.bench_report.v1` payload for `model_path` (desktop-only, D22).
+pub fn export_bench_report_v1_for_state(
+    state: &AppEngineState,
+    model_path: &Path,
+    goal: Option<OptimizationGoal>,
+) -> Result<BenchReportExportResponse, String> {
+    validate_ipc_local_path(model_path, "model_path")?;
+    let model = read_model_info(model_path).map_err(|err| err.to_string())?;
+    let server_bin = resolve_active_server_binary(&state.paths, None).ok();
+    let probed = server_bin
+        .as_deref()
+        .and_then(|bin| state.manager.probe_cached(bin).ok());
+    let cache_identity = state.resolve_bench_cache_identity(server_bin.as_deref(), probed.as_ref());
+    let hardware =
+        collect_hardware_for_platform(state.platform.as_ref(), &state.paths, server_bin.as_deref());
+
+    let tuner_report = select_complete_tuner_report_for_export(
+        state,
+        model_path,
+        &model,
+        &hardware,
+        &cache_identity,
+        goal,
+    )?;
+    let report = BenchReportV1::from_tuner_report(
+        &tuner_report,
+        &hardware,
+        &model,
+        APP_VERSION,
+        &current_utc_date(),
+    )
+    .map_err(|err| err.to_string())?;
+    let json = report.to_json_pretty().map_err(|err| err.to_string())?;
+    let suggested_filename = safe_export_file_name(&format!(
+        "speedia-bench-{}-{}",
+        report.model.name, report.model.quantization
+    ));
+
+    let mut warnings = Vec::new();
+    if report.workload.throttling_detected {
+        warnings.push(
+            "Thermal or power throttling was detected during this benchmark; consider re-running on a cool system before sharing."
+                .to_owned(),
+        );
+    }
+    if report.hardware.power_state == BenchPowerState::Battery {
+        warnings.push(
+            "This benchmark was measured on battery power; consider re-running on AC power before sharing."
+                .to_owned(),
+        );
+    }
+
+    Ok(BenchReportExportResponse {
+        json,
+        report,
+        suggested_filename,
+        warnings,
+    })
+}
+
+/// Validates destination path and writes an exported `speedia.bench_report.v1` JSON atomically.
+pub fn save_bench_report_v1_to_path_for_state(
+    state: &AppEngineState,
+    model_path: &Path,
+    goal: Option<OptimizationGoal>,
+    dest: &Path,
+) -> Result<String, String> {
+    validate_profile_export_path(&state.paths, dest)?;
+    let exported = export_bench_report_v1_for_state(state, model_path, goal)?;
+    write_atomic_user_file(dest, exported.json.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(dest.display().to_string())
+}
+
+/// Reads and validates a `speedia.bench_report.v1` JSON file (<= 8 KiB) as an autotuner seed preview.
+pub fn import_bench_report_v1_from_path_for_state(
+    state: &AppEngineState,
+    source_path: &Path,
+    model_path: Option<&Path>,
+) -> Result<ImportedBenchReportPreview, String> {
+    validate_ipc_local_path(source_path, "benchmark report import path")?;
+    if !has_json_extension(source_path) {
+        return Err("Benchmark report file must have a .json extension.".to_owned());
+    }
+    let meta = std::fs::symlink_metadata(source_path).map_err(|err| {
+        format!(
+            "Cannot read benchmark report '{}': {err}",
+            source_path.display()
+        )
+    })?;
+    if is_symlink_or_junction(&meta) {
+        return Err(format!(
+            "Refusing symlink or junction benchmark report '{}'.",
+            source_path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Benchmark report path '{}' is not a regular file.",
+            source_path.display()
+        ));
+    }
+    let raw = read_bounded_utf8_file(source_path, MAX_BENCH_REPORT_BYTES as u64)
+        .map_err(|err| err.to_string())?;
+    let report = BenchReportV1::parse_json(&raw).map_err(|err| err.to_string())?;
+
+    let server_bin = resolve_active_server_binary(&state.paths, None).ok();
+    let probed = server_bin
+        .as_deref()
+        .and_then(|bin| state.manager.probe_cached(bin).ok());
+    let cache_identity = state.resolve_bench_cache_identity(server_bin.as_deref(), probed.as_ref());
+    let hardware =
+        collect_hardware_for_platform(state.platform.as_ref(), &state.paths, server_bin.as_deref());
+    let settings = state.load_settings_checked();
+
+    let hardware_hash_matches =
+        compute_hardware_hash(&hardware).eq_ignore_ascii_case(&report.hardware.hardware_hash);
+
+    let (model_hash_matches, adjustments) = if let Some(mp) = model_path {
+        validate_ipc_local_path(mp, "model_path")?;
+        if let Ok(local_model) = read_model_info(mp) {
+            let matches = local_model
+                .fast_hash
+                .eq_ignore_ascii_case(&report.model.model_fast_hash);
+            let adj = report
+                .winning_config
+                .resolve_for_local_model(
+                    &hardware,
+                    &local_model,
+                    probed.as_ref().map(|p| &p.supported_flags),
+                    &cache_identity.engine_backends,
+                    &settings.host,
+                    settings.port,
+                )
+                .map(|r| r.adjustments)
+                .unwrap_or_else(|err| vec![format!("Seed adjustment warning: {err}")]);
+            (matches, adj)
+        } else {
+            (false, Vec::new())
+        }
+    } else {
+        (false, Vec::new())
+    };
+
+    Ok(ImportedBenchReportPreview {
+        report,
+        model_hash_matches,
+        hardware_hash_matches,
+        adjustments,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn export_bench_report_v1(
+    state: tauri::State<'_, AppEngineState>,
+    model_path: String,
+    goal: Option<OptimizationGoal>,
+) -> Result<BenchReportExportResponse, String> {
+    let temp_state = state.inner().clone();
+    let trimmed = model_path.trim().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        export_bench_report_v1_for_state(&temp_state, Path::new(&trimmed), goal)
+    })
+    .await
+    .map_err(|err| format!("Failed to export benchmark report: {err}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn save_bench_report_v1_dialog(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+    model_path: String,
+    goal: Option<OptimizationGoal>,
+) -> Result<Option<String>, String> {
+    let temp_state = state.inner().clone();
+    let trimmed = model_path.trim().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let exported = export_bench_report_v1_for_state(&temp_state, Path::new(&trimmed), goal)?;
+        let filter_name = match *lock_unpoisoned(&temp_state.ui_language) {
+            TrayLanguage::Es => "Reporte de bench JSON de SpeedIA",
+            TrayLanguage::En => "SpeedIA Benchmark Report JSON",
+        };
+        let Some(selected) = app_handle
+            .dialog()
+            .file()
+            .set_file_name(&exported.suggested_filename)
+            .add_filter(filter_name, &["json"])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let dest = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        validate_profile_export_path(&temp_state.paths, &dest)?;
+        write_atomic_user_file(&dest, exported.json.as_bytes()).map_err(|err| err.to_string())?;
+        Ok(Some(dest.display().to_string()))
+    })
+    .await
+    .map_err(|err| format!("Failed to save benchmark report: {err}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn import_bench_report_v1_dialog(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppEngineState>,
+    model_path: Option<String>,
+) -> Result<Option<ImportedBenchReportPreview>, String> {
+    let temp_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let model_buf = validate_optional_model_path(model_path.as_deref())?;
+        let filter_name = match *lock_unpoisoned(&temp_state.ui_language) {
+            TrayLanguage::Es => "Reporte de bench JSON de SpeedIA",
+            TrayLanguage::En => "SpeedIA Benchmark Report JSON",
+        };
+        let Some(selected) = app_handle
+            .dialog()
+            .file()
+            .add_filter(filter_name, &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let source_path = selected
+            .into_path()
+            .map_err(|err| format!("Unsupported file path returned by dialog: {err}"))?;
+        import_bench_report_v1_from_path_for_state(&temp_state, &source_path, model_buf.as_deref())
+            .map(Some)
+    })
+    .await
+    .map_err(|err| format!("Failed to import benchmark report: {err}"))?
 }
