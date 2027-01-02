@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::OptimizationGoal;
+use crate::bench_report::ShareableBenchConfig;
 use crate::engine_config::{EngineConfig, SupportedFlags};
 use crate::gguf::ModelInfo;
 use crate::hardware::{HardwareFingerprint, PowerState};
@@ -21,6 +22,7 @@ use super::parser::BenchMeasurement;
 pub enum TunerStep {
     Defaults,
     Baseline,
+    CommunitySeed,
     Threads,
     GpuLayers,
     BatchSize,
@@ -73,6 +75,10 @@ pub struct TunerOptions {
     pub n_gen_override: Option<u32>,
     pub host: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_config: Option<ShareableBenchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_label: Option<String>,
 }
 
 impl Default for TunerOptions {
@@ -90,6 +96,8 @@ impl Default for TunerOptions {
             n_gen_override: None,
             host: "127.0.0.1".to_owned(),
             port: 8080,
+            seed_config: None,
+            seed_label: None,
         }
     }
 }

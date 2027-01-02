@@ -1831,6 +1831,7 @@ if args.iter().any(|a| a == "--version") {
         updated_at_unix_ms: 2,
         elapsed_ms: 100,
         defaults_attempted: true,
+        seed_attempted: false,
         defaults_config: None,
         defaults_measurement: None,
         baseline_config: Some(rep.baseline_config.clone()),

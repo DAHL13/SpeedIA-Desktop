@@ -59,6 +59,8 @@ pub(crate) fn handle_bench_command(args: BenchArgs) -> ExitCode {
         n_gen_override: args.n_gen,
         host: settings.host,
         port: settings.port,
+        seed_config: None,
+        seed_label: None,
     };
 
     if !args.json {

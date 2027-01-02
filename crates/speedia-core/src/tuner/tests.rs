@@ -587,6 +587,7 @@ fn bench_cache_and_checkpoint_validate_configs_speeds_and_size_bounds() {
         updated_at_unix_ms: 2,
         elapsed_ms: 10,
         defaults_attempted: true,
+        seed_attempted: false,
         defaults_config: None,
         defaults_measurement: None,
         baseline_config: Some(bad_cfg.clone()),
@@ -1964,6 +1965,7 @@ fn resume_ignores_rejected_trials_when_rebuilding_peak_tg_and_peak_pp() {
         updated_at_unix_ms: 2,
         elapsed_ms: 100,
         defaults_attempted: true,
+        seed_attempted: false,
         defaults_config: None,
         defaults_measurement: None,
         baseline_config: Some(base_cfg.clone()),
@@ -3182,4 +3184,446 @@ fn trial_timeout_scales_with_workload_and_baseline_timeout_falls_back_to_default
             && err_msg.contains("240s per-trial limit"),
         "unexpected baseline timeout error: {err_msg}"
     );
+}
+
+struct SeedMockRunner {
+    caps: BenchCapabilities,
+    cancelled: AtomicBool,
+    calls: RefCell<Vec<BenchRunParams>>,
+    seed_threads: u32,
+    seed_tg: f64,
+    seed_pp: f64,
+    seed_oom: bool,
+    cancel_on_call: Option<usize>,
+}
+
+impl SeedMockRunner {
+    fn new(caps: BenchCapabilities, seed_threads: u32, seed_tg: f64, seed_pp: f64) -> Self {
+        Self {
+            caps,
+            cancelled: AtomicBool::new(false),
+            calls: RefCell::new(Vec::new()),
+            seed_threads,
+            seed_tg,
+            seed_pp,
+            seed_oom: false,
+            cancel_on_call: None,
+        }
+    }
+}
+
+impl BenchRunner for SeedMockRunner {
+    fn capabilities(&self) -> &BenchCapabilities {
+        &self.caps
+    }
+
+    fn run_bench(
+        &self,
+        params: &BenchRunParams,
+        _remaining_budget: Duration,
+    ) -> Result<BenchMeasurement, BenchFailureKind> {
+        let call_num = {
+            let mut guard = self.calls.borrow_mut();
+            guard.push(params.clone());
+            guard.len()
+        };
+        if let Some(limit) = self.cancel_on_call
+            && call_num >= limit
+        {
+            self.cancelled.store(true, Ordering::SeqCst);
+            return Err(BenchFailureKind::Cancelled);
+        }
+        if params.threads == Some(self.seed_threads) && params.gpu_layers == Some(0) {
+            if self.seed_oom {
+                return Err(BenchFailureKind::OutOfMemory {
+                    detail: "vk::OutOfDeviceMemoryError".to_owned(),
+                });
+            }
+            return Ok(BenchMeasurement {
+                pp_tokens_per_sec: self.seed_pp,
+                tg_tokens_per_sec: self.seed_tg,
+                pp_samples: vec![self.seed_pp],
+                tg_samples: vec![self.seed_tg],
+                repetitions: params.repetitions,
+                n_prompt: params.n_prompt,
+                n_gen: params.n_gen,
+                warmup_discarded: true,
+                elapsed_ms: 15,
+                throttling_detected: false,
+                build_number: Some(13091),
+                build_commit: None,
+                backends: Some("Vulkan".to_owned()),
+            });
+        }
+        Ok(BenchMeasurement {
+            pp_tokens_per_sec: 100.0,
+            tg_tokens_per_sec: 20.0,
+            pp_samples: vec![100.0],
+            tg_samples: vec![20.0],
+            repetitions: params.repetitions,
+            n_prompt: params.n_prompt,
+            n_gen: params.n_gen,
+            warmup_discarded: true,
+            elapsed_ms: 15,
+            throttling_detected: false,
+            build_number: Some(13091),
+            build_commit: None,
+            backends: Some("Vulkan".to_owned()),
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn community_seed_adopted_when_faster_and_saved_only_after_local_measurement() {
+    let dir = std::env::temp_dir().join(format!("speedia_seed_accept_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let cache_path = dir.join("bench_cache.json");
+    let cp_path = dir.join("tuner_checkpoint.json");
+
+    let hw = sample_hw(PowerState::Ac, None);
+    let model = sample_model();
+    let caps = BenchCapabilities::from_help(
+        REAL_BENCH_HELP_B13091,
+        Some("b13091".to_owned()),
+        vec!["Vulkan".to_owned()],
+    );
+    let seed = crate::bench_report::ShareableBenchConfig {
+        threads: Some(4),
+        gpu_layers: Some(0),
+        batch_size: Some(512),
+        ubatch_size: Some(256),
+        ..crate::bench_report::ShareableBenchConfig::default()
+    };
+
+    let runner = SeedMockRunner::new(caps, 4, 28.0, 120.0);
+    let input = TunerInput {
+        hardware: &hw,
+        model: &model,
+        supported_server_flags: None,
+        engine_version: Some("b13091"),
+        binary_path: Path::new("llama-bench.exe"),
+        options: TunerOptions {
+            seed_config: Some(seed),
+            seed_label: Some("Ryzen 7530U peer".to_owned()),
+            ..TunerOptions::default()
+        },
+        cache_path: Some(cache_path.clone()),
+        checkpoint_path: Some(cp_path),
+    };
+
+    let TunerOutcome::Completed(report) =
+        run_autotune(&input, &runner, |_| {}).expect("autotune with seed")
+    else {
+        panic!("expected completion");
+    };
+
+    let seed_trial = report
+        .trials
+        .iter()
+        .find(|t| t.step == TunerStep::CommunitySeed)
+        .expect("community seed trial recorded");
+    assert_eq!(seed_trial.outcome, TrialOutcome::Accepted);
+    assert!(seed_trial.candidate_label.contains("Ryzen 7530U peer"));
+    assert_eq!(report.chosen_config.threads, Some(4));
+    assert!((report.chosen_tg_tps - 28.0).abs() < 0.01);
+    assert!(report.saved_to_cache);
+
+    // Only locally measured result is persisted to bench_cache.json.
+    let store = BenchCacheStore::load_from_path(&cache_path).expect("load cache");
+    assert_eq!(store.entries.len(), 1);
+    assert!((store.entries[0].report.chosen_tg_tps - 28.0).abs() < 0.01);
+    assert!(!store.entries[0].report.from_cache);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn community_seed_rejected_when_slower_or_within_noise() {
+    let hw = sample_hw(PowerState::Ac, None);
+    let model = sample_model();
+    let caps = BenchCapabilities::from_help(
+        REAL_BENCH_HELP_B13091,
+        Some("b13091".to_owned()),
+        vec!["Vulkan".to_owned()],
+    );
+    let seed = crate::bench_report::ShareableBenchConfig {
+        threads: Some(4),
+        gpu_layers: Some(0),
+        batch_size: Some(512),
+        ubatch_size: Some(256),
+        ..crate::bench_report::ShareableBenchConfig::default()
+    };
+
+    // Slower seed
+    let slower_runner = SeedMockRunner::new(caps.clone(), 4, 15.0, 90.0);
+    let input = TunerInput {
+        hardware: &hw,
+        model: &model,
+        supported_server_flags: None,
+        engine_version: Some("b13091"),
+        binary_path: Path::new("llama-bench.exe"),
+        options: TunerOptions {
+            seed_config: Some(seed.clone()),
+            ..TunerOptions::default()
+        },
+        cache_path: None,
+        checkpoint_path: None,
+    };
+    let TunerOutcome::Completed(slower_report) =
+        run_autotune(&input, &slower_runner, |_| {}).expect("slower seed completes")
+    else {
+        panic!("expected completion");
+    };
+    let slower_trial = slower_report
+        .trials
+        .iter()
+        .find(|t| t.step == TunerStep::CommunitySeed)
+        .expect("seed trial");
+    assert_eq!(slower_trial.outcome, TrialOutcome::RejectedSlower);
+    assert!(
+        slower_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("slower than local baseline"))
+    );
+
+    // Within 3% noise threshold (20.4 vs 20.0 = +2.0%)
+    let noise_runner = SeedMockRunner::new(caps, 4, 20.4, 100.0);
+    let TunerOutcome::Completed(noise_report) =
+        run_autotune(&input, &noise_runner, |_| {}).expect("noise seed completes")
+    else {
+        panic!("expected completion");
+    };
+    let noise_trial = noise_report
+        .trials
+        .iter()
+        .find(|t| t.step == TunerStep::CommunitySeed)
+        .expect("seed trial");
+    assert_eq!(noise_trial.outcome, TrialOutcome::RejectedNoise);
+    assert!(
+        noise_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("3% noise threshold"))
+    );
+}
+
+#[test]
+fn community_seed_handles_oom_and_duplicate_baseline_gracefully() {
+    let hw = sample_hw(PowerState::Ac, None);
+    let model = sample_model();
+    let caps = BenchCapabilities::from_help(
+        REAL_BENCH_HELP_B13091,
+        Some("b13091".to_owned()),
+        vec!["Vulkan".to_owned()],
+    );
+    let oom_seed = crate::bench_report::ShareableBenchConfig {
+        threads: Some(4),
+        gpu_layers: Some(0),
+        batch_size: Some(512),
+        ubatch_size: Some(256),
+        ..crate::bench_report::ShareableBenchConfig::default()
+    };
+    let mut oom_runner = SeedMockRunner::new(caps.clone(), 4, 30.0, 120.0);
+    oom_runner.seed_oom = true;
+
+    let input = TunerInput {
+        hardware: &hw,
+        model: &model,
+        supported_server_flags: None,
+        engine_version: Some("b13091"),
+        binary_path: Path::new("llama-bench.exe"),
+        options: TunerOptions {
+            seed_config: Some(oom_seed),
+            ..TunerOptions::default()
+        },
+        cache_path: None,
+        checkpoint_path: None,
+    };
+    let TunerOutcome::Completed(oom_report) =
+        run_autotune(&input, &oom_runner, |_| {}).expect("oom seed recovers")
+    else {
+        panic!("expected completion");
+    };
+    let oom_trial = oom_report
+        .trials
+        .iter()
+        .find(|t| t.step == TunerStep::CommunitySeed)
+        .expect("oom seed trial");
+    assert_eq!(oom_trial.outcome, TrialOutcome::OutOfMemory);
+    assert!(
+        oom_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("ran out of memory"))
+    );
+
+    // Duplicate of llama.cpp defaults skips extra benchmark call.
+    let dup_runner = SeedMockRunner::new(caps, 4, 30.0, 120.0);
+    let dup_input = TunerInput {
+        options: TunerOptions {
+            seed_config: Some(crate::bench_report::ShareableBenchConfig::default()),
+            ..TunerOptions::default()
+        },
+        ..input
+    };
+    let TunerOutcome::Completed(dup_report) =
+        run_autotune(&dup_input, &dup_runner, |_| {}).expect("duplicate seed skips")
+    else {
+        panic!("expected completion");
+    };
+    assert!(
+        !dup_report
+            .trials
+            .iter()
+            .any(|t| t.step == TunerStep::CommunitySeed)
+    );
+    assert!(
+        dup_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("already-measured baseline"))
+    );
+}
+
+#[test]
+fn community_seed_bypasses_cache_hit_and_supports_legacy_checkpoint_and_resume() {
+    let dir = std::env::temp_dir().join(format!("speedia_seed_cache_cp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let cache_path = dir.join("bench_cache.json");
+    let cp_path = dir.join("tuner_checkpoint.json");
+
+    let hw = sample_hw(PowerState::Ac, None);
+    let model = sample_model();
+    let caps = BenchCapabilities::from_help(
+        REAL_BENCH_HELP_B13091,
+        Some("b13091".to_owned()),
+        vec!["Vulkan".to_owned()],
+    );
+
+    // Seed cache with a baseline run first.
+    let base_runner = SeedMockRunner::new(caps.clone(), 4, 20.0, 100.0);
+    let base_input = TunerInput {
+        hardware: &hw,
+        model: &model,
+        supported_server_flags: None,
+        engine_version: Some("b13091"),
+        binary_path: Path::new("llama-bench.exe"),
+        options: TunerOptions::default(),
+        cache_path: Some(cache_path.clone()),
+        checkpoint_path: Some(cp_path.clone()),
+    };
+    let _ = run_autotune(&base_input, &base_runner, |_| {}).expect("populate cache");
+    assert!(cache_path.is_file());
+
+    // Now run with a seed config: must bypass cache hit and test the seed locally.
+    let seed = crate::bench_report::ShareableBenchConfig {
+        threads: Some(4),
+        gpu_layers: Some(0),
+        batch_size: Some(512),
+        ubatch_size: Some(256),
+        ..crate::bench_report::ShareableBenchConfig::default()
+    };
+    let seed_runner = SeedMockRunner::new(caps.clone(), 4, 31.0, 130.0);
+    let seed_input = TunerInput {
+        options: TunerOptions {
+            seed_config: Some(seed.clone()),
+            ..TunerOptions::default()
+        },
+        ..base_input
+    };
+    let TunerOutcome::Completed(seed_report) =
+        run_autotune(&seed_input, &seed_runner, |_| {}).expect("seed bypasses cache")
+    else {
+        panic!("expected completion");
+    };
+    assert!(!seed_report.from_cache);
+    assert!((seed_report.chosen_tg_tps - 31.0).abs() < 0.01);
+
+    // Legacy checkpoint JSON without seed_attempted / seed_config / seed_label deserializes cleanly.
+    let mut legacy_json: serde_json::Value = serde_json::to_value(TunerCheckpoint {
+        schema: TUNER_CHECKPOINT_SCHEMA_V2.to_owned(),
+        cache_key: seed_report.cache_key.clone(),
+        model_path: model.path.clone(),
+        binary_path: "llama-bench.exe".to_owned(),
+        options: TunerOptions::default(),
+        created_at_unix_ms: 1,
+        updated_at_unix_ms: 2,
+        elapsed_ms: 50,
+        defaults_attempted: false,
+        seed_attempted: false,
+        defaults_config: None,
+        defaults_measurement: None,
+        baseline_config: None,
+        baseline_measurement: None,
+        current_best_config: None,
+        current_best_measurement: None,
+        current_step_index: 0,
+        completed_trials: Vec::new(),
+        tested_signatures: Vec::new(),
+        oom_ngl_ceiling: None,
+        last_ok_ngl: None,
+        step3_batch_done: false,
+        warnings: Vec::new(),
+    })
+    .expect("serialize cp");
+    legacy_json
+        .as_object_mut()
+        .expect("cp obj")
+        .remove("seed_attempted");
+    let decoded: TunerCheckpoint =
+        serde_json::from_value(legacy_json).expect("legacy checkpoint deserializes");
+    assert!(!decoded.seed_attempted);
+    assert_eq!(decoded.options.seed_config, None);
+
+    // Cancel after CommunitySeed runs, then resume: CommunitySeed must NOT run twice.
+    let mut cancel_runner = SeedMockRunner::new(caps.clone(), 4, 32.0, 130.0);
+    cancel_runner.cancel_on_call = Some(4); // defaults (1), baseline (2), seed (3), cancel on threads (4)
+    let cancel_input = TunerInput {
+        options: TunerOptions {
+            seed_config: Some(seed.clone()),
+            force_rerun: true,
+            ..TunerOptions::default()
+        },
+        cache_path: None,
+        checkpoint_path: Some(cp_path.clone()),
+        ..base_input
+    };
+    let TunerOutcome::Cancelled { checkpoint } =
+        run_autotune(&cancel_input, &cancel_runner, |_| {}).expect("cancel after seed")
+    else {
+        panic!("expected cancel");
+    };
+    assert!(checkpoint.seed_attempted);
+
+    let resume_runner = SeedMockRunner::new(caps, 4, 32.0, 130.0);
+    let resume_input = TunerInput {
+        options: TunerOptions {
+            seed_config: Some(seed),
+            resume: true,
+            ..TunerOptions::default()
+        },
+        cache_path: None,
+        checkpoint_path: Some(cp_path.clone()),
+        ..base_input
+    };
+    let TunerOutcome::Completed(resumed_report) =
+        run_autotune(&resume_input, &resume_runner, |_| {}).expect("resume after seed")
+    else {
+        panic!("expected completion after resume");
+    };
+    let seed_trials_count = resumed_report
+        .trials
+        .iter()
+        .filter(|t| t.step == TunerStep::CommunitySeed)
+        .count();
+    assert_eq!(seed_trials_count, 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

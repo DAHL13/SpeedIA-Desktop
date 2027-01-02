@@ -1,5 +1,6 @@
 //! Pure, OS- and UI-agnostic core domain types and helpers for SpeedIA.
 
+pub mod bench_report;
 pub mod catalog;
 pub mod engine_config;
 pub mod error;

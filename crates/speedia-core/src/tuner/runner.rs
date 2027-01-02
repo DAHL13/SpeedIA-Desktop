@@ -62,7 +62,7 @@ impl ProgressPlan {
 
     pub(super) fn on_trial_completed(&mut self, step: TunerStep) {
         match step {
-            TunerStep::Defaults | TunerStep::Baseline => {
+            TunerStep::Defaults | TunerStep::Baseline | TunerStep::CommunitySeed => {
                 self.step0_remaining = self.step0_remaining.saturating_sub(1);
             }
             TunerStep::Threads => {
@@ -672,6 +672,7 @@ where
     let mut initial_warnings: Vec<String> = Vec::new();
     if !input.options.force_rerun
         && !input.options.resume
+        && input.options.seed_config.is_none()
         && let Some(cache_path) = input.cache_path.as_deref()
     {
         let (store, warn) = with_optional_io_lock(bench_io_lock, || {
@@ -804,6 +805,7 @@ where
         && loaded.options.repetitions_override == input.options.repetitions_override
         && loaded.options.n_prompt_override == input.options.n_prompt_override
         && loaded.options.n_gen_override == input.options.n_gen_override
+        && loaded.options.seed_config == input.options.seed_config
     {
         resumed_from_checkpoint = true;
         loaded.warnings.extend(initial_warnings);
@@ -826,6 +828,7 @@ where
             updated_at_unix_ms: now,
             elapsed_ms: 0,
             defaults_attempted: false,
+            seed_attempted: false,
             defaults_config: None,
             defaults_measurement: None,
             baseline_config: None,
@@ -847,7 +850,8 @@ where
     let tested_set: HashSet<String> = cp.tested_signatures.iter().cloned().collect();
     let progress_plan = RefCell::new(ProgressPlan {
         step0_remaining: u32::from(!cp.defaults_attempted)
-            + u32::from(cp.baseline_measurement.is_none()),
+            + u32::from(cp.baseline_measurement.is_none())
+            + u32::from(input.options.seed_config.is_some() && !cp.seed_attempted),
         step1_remaining: if cp.current_step_index <= 1 {
             u32::try_from(thread_cands.len()).unwrap_or(0)
         } else {
@@ -936,6 +940,9 @@ where
         return Ok(early);
     }
     if let Some(early) = session.run_step_baseline()? {
+        return Ok(early);
+    }
+    if let Some(early) = session.run_step_community_seed()? {
         return Ok(early);
     }
     session.sync_baseline_state()?;

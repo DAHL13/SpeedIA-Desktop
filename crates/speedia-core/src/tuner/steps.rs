@@ -144,6 +144,22 @@ where
         Ok(None)
     }
 
+    fn finish_step0_baseline(&mut self) {
+        if self.input.options.seed_config.is_none() || self.cp.seed_attempted {
+            self.cp.current_step_index = 1;
+            self.progress_plan.borrow_mut().step0_remaining = 0;
+        } else {
+            self.cp.current_step_index = 0;
+            self.progress_plan.borrow_mut().step0_remaining = 1;
+        }
+    }
+
+    fn finish_step0_seed(&mut self) {
+        self.cp.seed_attempted = true;
+        self.cp.current_step_index = 1;
+        self.progress_plan.borrow_mut().step0_remaining = 0;
+    }
+
     pub(super) fn run_step_baseline(&mut self) -> Result<Option<TunerOutcome>, CoreError> {
         // Step 0b: SpeedIA 6.6 heuristic baseline
         if self.cp.baseline_measurement.is_none() && !self.budget_exhausted {
@@ -162,8 +178,7 @@ where
                     self.cp.baseline_config = Some(candidate.clone());
                     self.cp.baseline_measurement = Some(dm);
                     self.cp.last_ok_ngl = candidate.gpu_layers;
-                    self.cp.current_step_index = 1;
-                    self.progress_plan.borrow_mut().step0_remaining = 0;
+                    self.finish_step0_baseline();
                     self.save_cp();
                     break;
                 }
@@ -244,7 +259,7 @@ where
                         self.cp.baseline_config = Some(candidate.clone());
                         self.cp.baseline_measurement = Some(meas.clone());
                         self.cp.last_ok_ngl = candidate.gpu_layers;
-                        self.cp.current_step_index = 1;
+                        self.finish_step0_baseline();
                         self.cp.completed_trials.push(trial.clone());
                         let budget_notice = self.maybe_estimate_budget(&meas, wall_ms);
                         self.save_cp();
@@ -314,8 +329,7 @@ where
                             self.cp.warnings.push(format!(
                             "SpeedIA heuristic baseline ran out of memory ({detail}); continuing from llama.cpp defaults."
                         ));
-                            self.cp.current_step_index = 1;
-                            self.progress_plan.borrow_mut().step0_remaining = 0;
+                            self.finish_step0_baseline();
                             self.save_cp();
                             break;
                         } else {
@@ -349,8 +363,7 @@ where
                                 note: Some(detail),
                             };
                             self.cp.completed_trials.push(trial.clone());
-                            self.cp.current_step_index = 1;
-                            self.progress_plan.borrow_mut().step0_remaining = 0;
+                            self.finish_step0_baseline();
                             self.save_cp();
                             self.emit_progress(TunerStep::Baseline, label, Some(trial), None);
                             break;
@@ -365,6 +378,287 @@ where
                         return Err(CoreError::Validation(err.to_string()));
                     }
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn run_step_community_seed(&mut self) -> Result<Option<TunerOutcome>, CoreError> {
+        if self.cp.seed_attempted || self.budget_exhausted {
+            return Ok(None);
+        }
+        let Some(seed) = self.input.options.seed_config.clone() else {
+            return Ok(None);
+        };
+
+        let resolved = match seed.resolve_for_local_model(
+            self.input.hardware,
+            self.input.model,
+            self.input.supported_server_flags,
+            &self.caps.backends,
+            &self.input.options.host,
+            self.input.options.port,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let warn = format!("Ignored invalid imported community config: {err}.");
+                if !self.cp.warnings.iter().any(|w| w == &warn) {
+                    self.cp.warnings.push(warn);
+                }
+                self.finish_step0_seed();
+                self.save_cp();
+                return Ok(None);
+            }
+        };
+
+        for adj in resolved.adjustments {
+            if !self.cp.warnings.iter().any(|w| w == &adj) {
+                self.cp.warnings.push(adj);
+            }
+        }
+
+        let candidate = resolved.config;
+        let sig = config_bench_signature(&candidate);
+        if self.tested_set.contains(&sig) {
+            let warn = "Imported community config matches an already-measured baseline; skipping duplicate benchmark trial.".to_owned();
+            if !self.cp.warnings.iter().any(|w| w == &warn) {
+                self.cp.warnings.push(warn);
+            }
+            self.finish_step0_seed();
+            self.save_cp();
+            return Ok(None);
+        }
+
+        if self.runner.is_cancelled() {
+            self.save_cp();
+            return Ok(Some(TunerOutcome::Cancelled {
+                checkpoint: Box::new(self.cp.clone()),
+            }));
+        }
+
+        let Some(rem) = self.remaining_budget() else {
+            self.budget_exhausted = true;
+            self.cp.seed_attempted = true;
+            self.save_cp();
+            return Ok(None);
+        };
+
+        let label = match self
+            .input
+            .options
+            .seed_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !crate::has_control_or_bidi(s))
+        {
+            Some(seed_label) => format!(
+                "Imported community config ({seed_label}: {})",
+                config_summary(&candidate)
+            ),
+            None => format!("Imported community config ({})", config_summary(&candidate)),
+        };
+
+        self.emit_progress(TunerStep::CommunitySeed, label.clone(), None, None);
+        let params = BenchRunParams::from_config_with_layers(
+            &candidate,
+            &self.workload,
+            Some(self.input.model.metadata.n_layer),
+        );
+        let trial_timeout_secs = self.trial_timeout_secs();
+        let trial_budget = rem.min(Duration::from_secs(trial_timeout_secs));
+        match self.runner.run_bench(&params, trial_budget) {
+            Ok(meas) => {
+                self.tested_set.insert(sig.clone());
+                self.cp.tested_signatures.push(sig);
+                let ref_meas = self
+                    .cp
+                    .current_best_measurement
+                    .clone()
+                    .or_else(|| self.cp.baseline_measurement.clone())
+                    .or_else(|| self.cp.defaults_measurement.clone());
+                let (outcome, tg_delta, pp_delta, note) = if let Some(ref reference) = ref_meas {
+                    let (peak_tg, peak_pp) = self
+                        .cp
+                        .completed_trials
+                        .iter()
+                        .filter(|t| {
+                            matches!(t.outcome, TrialOutcome::Baseline | TrialOutcome::Accepted)
+                        })
+                        .filter_map(|t| t.measurement.as_ref())
+                        .fold(
+                            (reference.tg_tokens_per_sec, reference.pp_tokens_per_sec),
+                            |(tg, pp), m| {
+                                (tg.max(m.tg_tokens_per_sec), pp.max(m.pp_tokens_per_sec))
+                            },
+                        );
+                    let tg_d = pct_delta(meas.tg_tokens_per_sec, reference.tg_tokens_per_sec);
+                    let pp_d = pct_delta(meas.pp_tokens_per_sec, reference.pp_tokens_per_sec);
+                    let (elig_tg, noise_tg, _) = evaluate_step_candidate(
+                        StepCriterion::Tg,
+                        &meas,
+                        reference,
+                        peak_tg,
+                        peak_pp,
+                    );
+                    let (elig_pp, noise_pp, _) =
+                        if self.input.options.goal == OptimizationGoal::LongContext {
+                            evaluate_step_candidate(
+                                StepCriterion::Pp,
+                                &meas,
+                                reference,
+                                peak_tg,
+                                peak_pp,
+                            )
+                        } else {
+                            (false, false, 0.0)
+                        };
+                    if elig_tg || elig_pp {
+                        self.cp.current_best_config = Some(candidate.clone());
+                        self.cp.current_best_measurement = Some(meas.clone());
+                        if let Some(ngl) = candidate.gpu_layers {
+                            self.cp.last_ok_ngl = Some(ngl);
+                        }
+                        (
+                            TrialOutcome::Accepted,
+                            Some(tg_d),
+                            Some(pp_d),
+                            Some(
+                                "Adopted imported community config as starting point for coordinate descent."
+                                    .to_owned(),
+                            ),
+                        )
+                    } else if noise_tg || noise_pp {
+                        let msg = "Imported community config did not beat local baseline beyond the 3% noise threshold; continuing from local baseline.".to_owned();
+                        self.cp.warnings.push(msg.clone());
+                        (
+                            TrialOutcome::RejectedNoise,
+                            Some(tg_d),
+                            Some(pp_d),
+                            Some(msg),
+                        )
+                    } else {
+                        let msg = "Imported community config was slower than local baseline; continuing from local baseline.".to_owned();
+                        self.cp.warnings.push(msg.clone());
+                        (
+                            TrialOutcome::RejectedSlower,
+                            Some(tg_d),
+                            Some(pp_d),
+                            Some(msg),
+                        )
+                    }
+                } else {
+                    self.cp.current_best_config = Some(candidate.clone());
+                    self.cp.current_best_measurement = Some(meas.clone());
+                    if let Some(ngl) = candidate.gpu_layers {
+                        self.cp.last_ok_ngl = Some(ngl);
+                    }
+                    (
+                        TrialOutcome::Accepted,
+                        Some(0.0),
+                        Some(0.0),
+                        Some(
+                            "Adopted imported community config as starting point for coordinate descent."
+                                .to_owned(),
+                        ),
+                    )
+                };
+                let trial = BenchTrial {
+                    step: TunerStep::CommunitySeed,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: Some(meas),
+                    outcome,
+                    tg_delta_percent: tg_delta,
+                    pp_delta_percent: pp_delta,
+                    note,
+                };
+                self.cp.completed_trials.push(trial.clone());
+                self.finish_step0_seed();
+                self.save_cp();
+                self.emit_progress(TunerStep::CommunitySeed, label, Some(trial), None);
+            }
+            Err(BenchFailureKind::Cancelled) => {
+                self.save_cp();
+                return Ok(Some(TunerOutcome::Cancelled {
+                    checkpoint: Box::new(self.cp.clone()),
+                }));
+            }
+            Err(BenchFailureKind::OutOfMemory { detail }) => {
+                self.tested_set.insert(sig.clone());
+                self.cp.tested_signatures.push(sig);
+                if let Some(ngl) = candidate.gpu_layers.filter(|&n| n > 0) {
+                    self.cp.oom_ngl_ceiling =
+                        Some(self.cp.oom_ngl_ceiling.map_or(ngl, |prev| prev.min(ngl)));
+                }
+                let warn = format!(
+                    "Imported community config ran out of memory ({detail}); continuing from local baseline."
+                );
+                self.cp.warnings.push(warn);
+                let trial = BenchTrial {
+                    step: TunerStep::CommunitySeed,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: None,
+                    outcome: TrialOutcome::OutOfMemory,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                self.cp.completed_trials.push(trial.clone());
+                self.finish_step0_seed();
+                self.save_cp();
+                self.emit_progress(TunerStep::CommunitySeed, label, Some(trial), None);
+            }
+            Err(BenchFailureKind::Timeout) => {
+                if self.remaining_budget().is_none() {
+                    self.budget_exhausted = true;
+                    self.cp.seed_attempted = true;
+                    self.save_cp();
+                    return Ok(None);
+                }
+                self.tested_set.insert(sig.clone());
+                self.cp.tested_signatures.push(sig);
+                let detail = format!(
+                    "Imported community config exceeded the {trial_timeout_secs}s per-trial timeout; continuing from local baseline."
+                );
+                self.cp.warnings.push(detail.clone());
+                let trial = BenchTrial {
+                    step: TunerStep::CommunitySeed,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: None,
+                    outcome: TrialOutcome::Failed,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                self.cp.completed_trials.push(trial.clone());
+                self.finish_step0_seed();
+                self.save_cp();
+                self.emit_progress(TunerStep::CommunitySeed, label, Some(trial), None);
+            }
+            Err(other) => {
+                self.tested_set.insert(sig.clone());
+                self.cp.tested_signatures.push(sig);
+                let detail = other.to_string();
+                let warn = format!(
+                    "Imported community config failed to benchmark ({detail}); continuing from local baseline."
+                );
+                self.cp.warnings.push(warn);
+                let trial = BenchTrial {
+                    step: TunerStep::CommunitySeed,
+                    candidate_label: label.clone(),
+                    config: candidate,
+                    measurement: None,
+                    outcome: TrialOutcome::Failed,
+                    tg_delta_percent: None,
+                    pp_delta_percent: None,
+                    note: Some(detail),
+                };
+                self.cp.completed_trials.push(trial.clone());
+                self.finish_step0_seed();
+                self.save_cp();
+                self.emit_progress(TunerStep::CommunitySeed, label, Some(trial), None);
             }
         }
         Ok(None)

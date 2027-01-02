@@ -172,6 +172,8 @@ pub(crate) fn resolve_tuner_options_for_start(
         n_gen_override: None,
         host: settings.host.clone(),
         port: settings.port,
+        seed_config: None,
+        seed_label: None,
     };
 
     if tuner_opts.resume {

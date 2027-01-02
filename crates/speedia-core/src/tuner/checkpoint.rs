@@ -30,6 +30,8 @@ pub struct TunerCheckpoint {
     #[serde(default)]
     pub defaults_attempted: bool,
     #[serde(default)]
+    pub seed_attempted: bool,
+    #[serde(default)]
     pub defaults_config: Option<EngineConfig>,
     #[serde(default)]
     pub defaults_measurement: Option<BenchMeasurement>,
@@ -52,6 +54,9 @@ impl TunerCheckpoint {
     /// Validates checkpoint schema, embedded configs, and finite positive speeds.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_schema(&self.schema, TUNER_CHECKPOINT_SCHEMA_V2)?;
+        if let Some(seed) = &self.options.seed_config {
+            seed.validate()?;
+        }
         if let Some(cfg) = &self.defaults_config {
             cfg.validate_parameters()?;
         }
