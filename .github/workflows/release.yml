@@ -167,7 +167,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-audit,cargo-deny
 
