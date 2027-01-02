@@ -965,7 +965,7 @@ fn release_workflow_avoids_shell_injection_global_write_and_clobber() {
 #[test]
 fn ci_workflows_pin_action_shas_restrict_permissions_audit_deps_and_harden_packaging() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    for wf_name in ["ci.yml", "release.yml"] {
+    for wf_name in ["ci.yml", "release.yml", "validate-bench-issue.yml"] {
         let content = std::fs::read_to_string(repo_root.join(".github/workflows").join(wf_name))
             .expect("read workflow");
         let mut saw_checkout = false;
@@ -1018,6 +1018,30 @@ fn ci_workflows_pin_action_shas_restrict_permissions_audit_deps_and_harden_packa
         ci_yml.contains("clippy::unwrap_used"),
         "ci.yml must enforce clippy::unwrap_used"
     );
+    assert!(
+        ci_yml.contains("scripts/test_validate_bench_report.py"),
+        "ci.yml must run scripts/test_validate_bench_report.py"
+    );
+
+    let validate_wf =
+        std::fs::read_to_string(repo_root.join(".github/workflows/validate-bench-issue.yml"))
+            .expect("read validate-bench-issue.yml");
+    assert!(
+        validate_wf.contains("permissions: {}")
+            && validate_wf.contains("issues: write")
+            && validate_wf.contains("ISSUE_BODY: ${{ github.event.issue.body }}"),
+        "validate-bench-issue.yml must lock down permissions and pass ISSUE_BODY via env"
+    );
+    for (idx, line) in validate_wf.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(after_run) = trimmed.strip_prefix("run:") {
+            assert!(
+                !after_run.contains("${{"),
+                "validate-bench-issue.yml:{} must not interpolate expressions in run:",
+                idx + 1
+            );
+        }
+    }
 
     let deny_toml = std::fs::read_to_string(repo_root.join("deny.toml")).expect("read deny.toml");
     assert!(

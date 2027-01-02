@@ -1,0 +1,37 @@
+name: Validate Bench Report Issue
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions: {}
+
+concurrency:
+  group: bench-issue-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate speedia.bench_report.v1
+    if: contains(github.event.issue.labels.*.name, 'bench-report')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate report JSON from issue body
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: python3 scripts/validate_bench_report.py --issue-body-env ISSUE_BODY --json-output "$RUNNER_TEMP/bench-result.json"
+
+      - name: Apply labels and update validator comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: python3 scripts/validate_bench_report.py --apply-github-result "$RUNNER_TEMP/bench-result.json"

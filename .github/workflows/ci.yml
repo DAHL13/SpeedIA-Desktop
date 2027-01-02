@@ -78,6 +78,8 @@ jobs:
         run: cargo deny check
       - name: Verify THIRD_PARTY_LICENSES.txt is in sync
         run: python3 scripts/generate-third-party-licenses.py --check
+      - name: Run bench report validator tests
+        run: python3 -m unittest scripts/test_validate_bench_report.py
 
   rust:
     name: Rust (${{ matrix.os }})

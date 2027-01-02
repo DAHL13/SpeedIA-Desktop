@@ -1,0 +1,45 @@
+name: Benchmark Report / Reporte de benchmark
+description: Share an anonymous speedia.bench_report.v1 JSON exported from SpeedIA Desktop (no personal data).
+title: "[Bench]: "
+labels: ["bench-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Share an anonymous SpeedIA benchmark / Comparte un benchmark anónimo de SpeedIA
+
+        - **EN:** Export the JSON from **SpeedIA Desktop** (*Share bench report* after a completed Optimize run) or with `speedia-cli bench-report export <model.gguf>`. **Do not** paste local file paths, usernames, hostnames, emails, or IP addresses.
+        - **ES:** Exporta el JSON desde **SpeedIA Desktop** (*Compartir reporte de bench* tras completar Optimizar) o con `speedia-cli bench-report export <modelo.gguf>`. **No** pegues rutas locales, usuario, nombre de equipo, correos ni direcciones IP.
+
+        > Note: An automated CI check validates your JSON against `speedia.bench_report.v1` and posts a summary table with status labels. If anything needs fixing, simply **edit this issue** and the bot will re-validate it.
+  - type: textarea
+    id: report_json
+    attributes:
+      label: JSON del reporte (speedia.bench_report.v1)
+      description: Paste the exact unmodified JSON exported by SpeedIA Desktop (max 8 KiB). / Pega el JSON exacto sin modificar exportado por SpeedIA Desktop (máx. 8 KiB).
+      placeholder: |
+        {
+          "schema": "speedia.bench_report.v1",
+          "schemaVersion": 1,
+          ...
+        }
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Optional technical notes / Notas técnicas opcionales
+      description: Optional non-personal context (e.g. laptop vs. desktop, cooling pad, GPU driver version, dual-channel RAM). No PII or local paths.
+      placeholder: "e.g. Laptop plugged into AC, room ~22C, dual-channel DDR4-3200, Radeon driver 25.x"
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations / Confirmaciones
+      options:
+        - label: El JSON proviene de una medición real de llama-bench ejecutada desde SpeedIA Desktop (no editada manualmente).
+          required: true
+        - label: Revisé el JSON, confirmo que no contiene datos personales ni rutas locales y acepto su publicación anónima en SpeedIA Bench (CC0 / MIT).
+          required: true

@@ -4,12 +4,12 @@ This guide walks a new user from installation to running an optimized local GGUF
 
 ---
 
-## 1. Install SpeedIA (`v0.2.2` — Windows x64; Linux & macOS Experimental)
+## 1. Install SpeedIA (`v0.2.3` — Windows x64; Linux & macOS Experimental)
 
 Download the Windows package from the GitHub Releases page and verify its SHA-256 checksum against `SHA256SUMS.txt`:
 
-- **Windows x64 (published in `v0.2.2` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
-- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.2` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
+- **Windows x64 (published in `v0.2.3` — Decision D45):** NSIS installer (`-setup.exe`, recommended), MSI installer (`.msi`), or Portable ZIP (`-portable.zip` with `portable.flag` -> `./data/`).
+- **Linux & macOS (experimental — built from source):** Not yet verified on real hardware and not published in `v0.2.3` GitHub Releases. CI dry-runs test packaging for `linux-x64` and `macos-arm64`; `linux-arm64` and `macos-x64` are source-only. See the repository `README.md` to build from source.
 
 > **Unsigned release notice:** Community release binaries are not code-signed or notarized. Windows Defender SmartScreen (*"Windows protected your PC"*) and macOS Gatekeeper (on locally built unsigned bundles) may warn on first run. Verify downloaded archives against `SHA256SUMS.txt` on GitHub Releases before running, or build directly from source.
 
@@ -71,12 +71,16 @@ Simple Mode is the default screen and unifies the entire workflow:
 - **Advanced Mode:** Switch to **Advanced** in the top bar for the full catalog-driven parameter editor (every control has hover/keyboard tooltips), profile diff table, custom JSON profile export/import, engine probing, and OS safety/dry-run controls. See [PARAMETERS.md](PARAMETERS.md) for the complete generated glossary.
 - **Local Web Panel:** Control and monitor SpeedIA from a local browser tab on `127.0.0.1`. See [WEB_PANEL.md](WEB_PANEL.md).
 - **Using Ollama Instead of `llama.cpp`:** In the First-Run Wizard, Simple Mode, or Advanced Mode, click **Ollama** in the engine backend switcher. SpeedIA auto-detects your local `ollama` installation (or lets you browse to it), lists locally pulled models with coarse **Size estimate** memory indicators (**Cannot determine** whenever size or available memory is unknown), shows only the profile settings that apply to Ollama (`Context`, `KV`, `FA`), binds `ollama serve` strictly to `127.0.0.1:<port>` (default `11434`), applies settings via verified `OLLAMA_*` environment variables, and displays the exact launch configuration before starting.
+- **Share or Import Community Benchmark Reports (`speedia.bench_report.v1`):** After a completed **Optimize** run in the desktop app, click **Share bench report** (*Compartir reporte de bench*) to inspect the exact anonymized JSON (zero local paths, usernames, hostnames, emails, or IP addresses), copy or save it as `.json`, and optionally submit it via the GitHub Issue template. To test someone else's winning parameters as a starting seed on your own machine, click **Import report (.json)** in the **Optimize** options panel (desktop only — SpeedIA always re-measures locally with `llama-bench` and never treats imported speeds as local results).
 - **Command-Line Interface (`speedia-cli`):**
   ```powershell
   speedia-cli detect
   speedia-cli models scan C:\Models
   speedia-cli plan C:\Models\model.gguf
   speedia-cli bench C:\Models\model.gguf --goal fast
+  speedia-cli bench-report export C:\Models\model.gguf --out report.json
+  speedia-cli bench-report inspect report.json
+  speedia-cli bench C:\Models\model.gguf --from-report report.json
   speedia-cli run C:\Models\model.gguf --profile builtin:fast
   speedia-cli engine probe --engine ollama
   speedia-cli run --engine ollama qwen2.5:3b --ctx 8192 --dry-run

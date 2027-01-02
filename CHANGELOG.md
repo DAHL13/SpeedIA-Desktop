@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Post-`v0.2.2` work (native Linux/macOS hardware validation and community roadmap).
+- Post-`v0.2.3` work (native Linux/macOS hardware validation and community benchmark aggregation once ≥ 10–15 verified reports are collected).
+
+## [0.2.3] - 2027-01-02
+
+> **Release scope (Public Beta — Decision D45):** `v0.2.3` publishes **Windows x64** binaries only (`-setup.exe`, `.msi`, `-portable.zip`, `-cli.zip`, `SHA256SUMS.txt`). Linux and macOS support remains **experimental** and built from source.
+
+### Added
+- **Stage 9A — Serverless Community Benchmarks (`speedia.bench_report.v1`):**
+  - **Shared Privacy-Preserving Contract (`crates/speedia-core/src/bench_report.rs`):** Added strict 8 KiB closed schema (`BenchReportV1`, `ShareableBenchConfig` with 13 whitelisted performance fields, UTC calendar date `YYYY-MM-DD`, zero PII/local paths/BiDi/control chars, `±0.5` pp delta coherence, D18 future-schema detection) and `resolve_for_local_model` seed adaptation.
+  - **Community Seed Support in Autotuner (`speedia-core::tuner`):** Added `TunerStep::CommunitySeed`, `TunerOptions.{seed_config, seed_label}`, and `TunerCheckpoint.seed_attempted`, bypassing `bench_cache.json` reads when seeded so imported settings are always measured locally (Decision D10).
+  - **CLI Commands (`speedia-cli`):** Added `speedia-cli bench-report export <model.gguf> [--goal fast|long_context|lightweight] [--bench-bin <path>] [--out <file.json>]`, `speedia-cli bench-report inspect <report.json> [--json]`, and `speedia-cli bench --from-report <report.json>` (rejects combining with `--resume`, validates paths outside `SpeediaPaths`, and writes atomically via `write_atomic_user_file`).
+  - **Desktop-Only Tauri IPC & Accessible UI (`src-tauri`, `ui/`):** Added `export_bench_report_v1`, `save_bench_report_v1_dialog`, and `import_bench_report_v1_dialog` (strictly excluded from the Local Web Panel per Decision D22), the accessible **Share bench report** dialog (`ShareBenchReportDialog` with exact JSON preview, throttling/battery warning, copy JSON/Issue URL, zero automatic network calls, `Escape` close & `aria-live="polite"`), and **Import report (.json)** seed preview/clear card in `TunerPanel` with full `en`/`es` parity and 0 `axe-core` WCAG 2.1 AA violations.
+  - **GitHub Issue Collection & Hardened CI Validator (`.github/`, `scripts/`):** Added bilingual Issue Form `.github/ISSUE_TEMPLATE/bench_report.yml`, zero-dependency Python 3 validator `scripts/validate_bench_report.py` mirroring `bench_report.rs` 1:1 with `unittest` coverage (`scripts/test_validate_bench_report.py` integrated into `ci.yml`), and hardened `.github/workflows/validate-bench-issue.yml` (`permissions: {}`, SHA-40 pins, `persist-credentials: false`, zero `${{ ... }}` interpolation in `run:` blocks, sticky comment updates, and `bench-valid` / `bench-invalid` / `bench-battery` / `bench-throttled` labels).
+- **Documentation:** Updated `docs/GETTING_STARTED.md` and `docs/FAQ.md` with export/import instructions for `speedia.bench_report.v1`.
 
 ## [0.2.2] - 2026-12-30
 

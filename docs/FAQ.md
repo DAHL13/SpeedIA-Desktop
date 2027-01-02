@@ -64,6 +64,11 @@ SpeedIA saves two things atomically:
 
 After the first benchmark trial finishes, SpeedIA estimates total tuning time (`remaining steps × trial duration`). If you did not set an explicit time budget, SpeedIA automatically adapts the default budget between `600s` (10 min) and `1800s` (30 min) so large models have a realistic chance to complete. Explicit `--budget-secs` values or user-edited UI budgets are always respected.
 
+### How do I share my benchmark report or import one from another PC?
+
+- **Exporting/sharing:** After a **completed** Optimize run (partial runs must be finished with `--resume` first), click **Share bench report** (*Compartir reporte de bench*) in **SpeedIA Desktop** or run `speedia-cli bench-report export <model.gguf> --out report.json`. SpeedIA never uploads anything automatically: you review the exact `speedia.bench_report.v1` JSON (strict 8 KiB cap, zero local paths, usernames, hostnames, emails, or IP addresses), copy or save it, and optionally paste it into the GitHub **Benchmark Report** issue form (`https://github.com/DAHL13/SpeedIA-Desktop/issues/new?template=bench_report.yml`), where a zero-dependency CI check validates it and posts a summary table.
+- **Importing as a seed:** In Desktop **Tuner** options (not exposed in the Local Web Panel per Decision D22) click **Import report (.json)**, or run `speedia-cli bench <model.gguf> --from-report report.json`. SpeedIA validates the JSON, safely clamps parameters to your local hardware, model, and `llama.cpp` flags, and always runs `llama-bench` locally before updating profiles or `bench_cache.json`.
+
 ---
 
 ## Safety, Privacy & Troubleshooting
