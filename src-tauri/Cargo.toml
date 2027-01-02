@@ -41,4 +41,4 @@ speedia-engine.workspace = true
 speedia-platform.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging"] }
